@@ -403,7 +403,7 @@ pockets = prep.get_pockets()
 prepared.show(pockets=pockets)
 ```
 
-Inspect the candidates (volume, druggability score, location), choose one, and
+Inspect the candidates (volume, pocket score, location), choose one, and
 pass it to `Docking` as above:
 
 ```{.python notest}

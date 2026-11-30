@@ -230,9 +230,13 @@ You should see a table similar to:
     ├─────────────────────────┼──────────────┤
     │ Polarity                │ 17.0         │
     ├─────────────────────────┼──────────────┤
-    │ Drugability score       │ 0.83243614   │
+    │ Pocket score            │ 0.83243614   │
     ╰─────────────────────────┴──────────────╯
 ```
+
+The pocket score (`pocket.pocket_score`) is between 0 and 1, and higher is
+more promising. Pockets you define by selection or from a crystal ligand have no
+score.
 
 
 ### 3D visualization in a protein

@@ -46,6 +46,10 @@ class Pocket(Entity):
     PocketFinder results attach a parent :class:`Protein` on :attr:`protein`
     (and :attr:`protein_id` when known). :meth:`show` overlays this pocket on
     that protein.
+
+    :attr:`pocket_score` (stored as :attr:`drugability_score`) is the pocket
+    score, between 0 and 1; higher is more promising. It is ``None`` for pockets
+    defined by selection or from a crystal ligand.
     """
 
     _remote_path_base = "entities/pockets/"
@@ -98,6 +102,14 @@ class Pocket(Entity):
             )
 
         self._sync_protein_id_from_parent()
+
+    @property
+    def pocket_score(self) -> Optional[float]:
+        """The pocket score, between 0 and 1; higher is more promising.
+
+        ``None`` for pockets defined by selection or from a crystal ligand.
+        """
+        return self.drugability_score
 
     def __setattr__(self, name: str, value: object) -> None:
         """Assign attributes; attaching ``protein`` fills ``protein_id`` when missing."""
@@ -409,7 +421,7 @@ class Pocket(Entity):
             ("Polar/Apolar SASA ratio", self.polar_apolar_sasa_ratio, ""),
             ("Hydrophobicity", self.hydrophobicity, ""),
             ("Polarity", self.polarity, ""),
-            ("Drugability score", self.drugability_score, ""),
+            ("Pocket score", self.drugability_score, ""),
             ("Pocket count", self.pocket_count, ""),
             ("Pocket min size", self.pocket_min_size, " \u00c5\u00b3"),
         ]
