@@ -46,6 +46,9 @@ test = [
     "pytest-markdown-docs",
     "pytest-dependency<0.6.0",
     "fastapi",
+    # FastAPI 0.165 calls opentelemetry._logs.get_logger with positional
+    # arguments, which opentelemetry-api 1.46 rejects: every mock request 500s.
+    "opentelemetry-api<1.46",
     "uvicorn[standard]",
     "nbconvert",
     "ipykernel",
