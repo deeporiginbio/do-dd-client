@@ -21,7 +21,7 @@ if TYPE_CHECKING:
     from deeporigin.platform.client import DeepOriginClient
 
 from deeporigin.platform.constants import (
-    CREATE_IN_REQUEST_STATES,
+    CREATE_ANSWERED_STATES,
     EXECUTION_VISIBILITY_VALUES,
     TERMINAL_STATES,
     WORKFLOW_EXECUTION_METHOD,
@@ -68,11 +68,11 @@ def _create_has_answered(dto: dict, *, quote_only: bool) -> bool:
 
     tools-service can still be working inside the create request while the row
     is ``Created`` or ``Quoted`` (estimating, quoting, auto-confirming), or
-    ``Running`` for a direct or deferred run. Every other status is written only
-    after the POST answered, or as its answer. A quote-only request
-    (``approveAmount`` below zero) is never auto-confirmed, so its ``Quoted``
-    row is the answer once it carries a ``quotationResult``. Without one the
-    tool's billing is skipped, and tools-service runs it anyway.
+    ``Running`` for a direct or deferred run, so those are not answers. A
+    workflow run answers once it is queued, so its ``Running`` row is one. A
+    quote-only request (``approveAmount`` below zero) is never auto-confirmed,
+    so its ``Quoted`` row is the answer once it carries a ``quotationResult``;
+    without one the tool's billing is skipped, and tools-service runs it anyway.
 
     Args:
         dto: Execution DTO as returned by :meth:`Executions.get`.
@@ -82,17 +82,15 @@ def _create_has_answered(dto: dict, *, quote_only: bool) -> bool:
         ``True`` when the row can be handed back to the create caller.
     """
     status = dto.get("status")
-    if status == "Quoted" and quote_only and dto.get("quotationResult"):
-        return True
-    if status in CREATE_IN_REQUEST_STATES:
-        return False
+    if status == "Quoted":
+        return quote_only and bool(dto.get("quotationResult"))
     if status == "Running":
         # tools-service reads a missing method as "workflow"; waiting on such a
         # row is deliberately more cautious than the server.
         estimator = dto.get("estimatorOutput")
         method = estimator.get("method") if isinstance(estimator, dict) else None
         return method == WORKFLOW_EXECUTION_METHOD
-    return True
+    return status in CREATE_ANSWERED_STATES
 
 
 @dataclass
@@ -232,6 +230,13 @@ class Executions:
     ) -> dict:
         """Create (run) an execution of a tool with a specific version.
 
+        Each call sends a fresh correlation id as the ``x-correlation-id``
+        header. If the response is lost after the request was sent (read
+        timeout, read error, or the server closing the connection), the
+        execution may still exist: ``create`` finds it by that id and, once
+        tools-service has certainly answered the POST, returns its DTO with a
+        warning instead of raising. The POST itself is never sent twice.
+
         Args:
             tool_key: Key of the tool to run.
             tool_version: Version of the tool to run.
@@ -248,7 +253,7 @@ class Executions:
                 the caller already included ``billing`` in ``data``.
                 Uses ``retry=False`` so a failed create (including gateway 504)
                 is not retried; retries can otherwise duplicate long sync jobs.
-                The same value bounds the recovery described below.
+                The same value bounds the recovery described above.
             visibility: Optional activity-history visibility, ``"visible"`` or
                 ``"hidden"``. ``"hidden"`` opts the run out of user-facing activity
                 views (it still exists, and stays visible to admin/audit/billing).
@@ -260,13 +265,6 @@ class Executions:
                 default -- ``None`` reads as "unset" at every level, so resolution
                 falls through to it. To force one run visible on a client that
                 defaults to hidden, pass ``visibility="visible"`` explicitly.
-
-        Each call sends a fresh correlation id as the ``x-correlation-id``
-        header. If the response is lost after the request was sent (read
-        timeout, read error, or the server closing the connection), the
-        execution may still exist: ``create`` finds it by that id and, once
-        tools-service has certainly answered the POST, returns its DTO with a
-        warning instead of raising. The POST itself is never sent twice.
 
         Returns:
             Dictionary containing the execution response from the API, or the
@@ -281,11 +279,12 @@ class Executions:
             httpx.TransportError: The original read timeout, read error or
                 protocol error, when no single execution carries this call's
                 correlation id, or when looking it up fails.
-            DeepOriginException: When the response was lost and the recovered
-                execution is still ``Created``, ``Quoted`` or running inside the
-                request after ``timeout`` more seconds, or cannot be read. The
-                message names the execution id; inspect it before confirming or
-                starting again.
+            DeepOriginException: When the response was lost and, after
+                ``timeout`` more seconds, the recovered execution is still
+                ``Created``, ``Quoted``, running inside the request or in a
+                status not known to be the answer or to follow it, or when it
+                cannot be read. The message names the execution id; inspect it
+                before confirming, cancelling or starting it again.
         """
         payload = data.copy()
 
@@ -343,8 +342,6 @@ class Executions:
         req_timeout = (
             timeout if timeout is not None else TOOL_EXECUTION_POST_TIMEOUT_SECONDS
         )
-        # Per request, never on the shared client: the cached client is used
-        # across threads.
         correlation_id = str(uuid.uuid4())
 
         # Single attempt: retrying a timed-out sync create can spawn duplicate
@@ -355,6 +352,7 @@ class Executions:
                 body=payload,
                 timeout=req_timeout,
                 retry=False,
+                # Per request: the cached client is shared across threads.
                 headers={TOOL_EXECUTION_CORRELATION_HEADER: correlation_id},
             )
         except _LOST_CREATE_RESPONSE_ERRORS as error:
@@ -385,9 +383,8 @@ class Executions:
     ) -> dict:
         """Return the execution a create call made after its response was lost.
 
-        Looks the execution up by the correlation id the create sent (one
-        re-check after a short pause when nothing matches), then reads it until
-        tools-service has certainly answered the create POST (see
+        Finds the execution by the correlation id the create sent, then reads it
+        until tools-service has certainly answered the create POST (see
         :func:`_create_has_answered`).
 
         Args:
@@ -404,125 +401,133 @@ class Executions:
             httpx.TransportError: ``error`` itself, when no single execution
                 carries this correlation id, or when the lookup fails (chained
                 from the lookup's error).
-            DeepOriginException: Once the execution is found, when it is still
-                in the request after ``budget`` (chained from ``error``) or
-                cannot be read (chained from the read's error). Both name the
+            DeepOriginException: Once the execution is found, when its create
+                is still unanswered after ``budget`` (chained from ``error``) or
+                it cannot be read (chained from the read's error). Both name the
                 execution, so the caller does not start it again blindly.
         """
         deadline = time.monotonic() + budget
-        created_after = datetime.now(timezone.utc) - timedelta(
-            seconds=budget + TOOL_EXECUTION_RECOVERY_LOOKBACK_SECONDS
-        )
-        # If ``error`` is re-raised below, the caller can still find a run that
-        # shows up later.
         error.add_note(
             f"Correlation id {correlation_id}: find a late execution with "
             f"client.executions.list(correlation_id={correlation_id!r})."
         )
-        try:
-            matches = self._find_created_executions(
-                correlation_id=correlation_id,
-                tool_key=tool_key,
-                created_after=created_after,
-            )
-            if not matches:
-                time.sleep(
-                    max(
-                        0.0,
-                        min(
-                            TOOL_EXECUTION_RECOVERY_POLL_SECONDS,
-                            deadline - time.monotonic(),
-                        ),
-                    )
-                )
-                matches = self._find_created_executions(
-                    correlation_id=correlation_id,
-                    tool_key=tool_key,
-                    created_after=created_after,
-                )
-        except (httpx.HTTPError, DeepOriginException) as lookup_error:
-            raise error from lookup_error
-        if len(matches) != 1:
-            raise error
-        execution_id = matches[0]
+        execution_id = self._find_lost_create(
+            error=error,
+            correlation_id=correlation_id,
+            tool_key=tool_key,
+            created_after=datetime.now(timezone.utc)
+            - timedelta(seconds=budget + TOOL_EXECUTION_RECOVERY_LOOKBACK_SECONDS),
+            deadline=deadline,
+        )
 
         # Only the error type: an h11 protocol error's text can echo bytes from
-        # a malformed server response, and the full error stays on the chain.
+        # a malformed server response.
+        lost = (
+            f"The response to creating execution {execution_id!r} was lost "
+            f"({type(error).__name__})"
+        )
         warnings.warn(
-            f"The create response for execution {execution_id!r} was not "
-            f"received ({type(error).__name__}); recovering it by its "
-            "correlation id.",
+            f"{lost}; recovering it by its correlation id.",
             stacklevel=3,
+        )
+        title = "Tool execution create response lost"
+        advice = (
+            f"Inspect it with client.executions.get({execution_id!r}) before "
+            "confirming, cancelling or starting it again."
         )
         while True:
             try:
                 dto = self.get(execution_id)
-            except (httpx.HTTPError, DeepOriginException) as poll_error:
+                if not isinstance(dto, dict):
+                    raise ValueError(
+                        f"expected a JSON object, got {type(dto).__name__}"
+                    )
+            except (httpx.HTTPError, DeepOriginException, ValueError) as read_error:
                 raise DeepOriginException(
-                    title="Tool execution create response lost",
-                    message=(
-                        f"The response to creating execution {execution_id!r} "
-                        f"was lost ({type(error).__name__}), and reading the "
-                        "execution failed. Inspect it with "
-                        f"client.executions.get({execution_id!r}) before "
-                        "confirming, cancelling or starting it again."
-                    ),
-                ) from poll_error
+                    title=title,
+                    message=f"{lost}, and reading the execution failed. {advice}",
+                ) from read_error
             if _create_has_answered(dto, quote_only=quote_only):
                 return dto
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise DeepOriginException(
-                    title="Tool execution create response lost",
+                    title=title,
                     message=(
-                        f"The response to creating execution {execution_id!r} "
-                        f"was lost ({type(error).__name__}), and the execution "
-                        f"is still {dto.get('status')!r} after {budget:.0f}s. "
-                        "Inspect it with "
-                        f"client.executions.get({execution_id!r}) before "
-                        "confirming, cancelling or starting it again."
+                        f"{lost}, and the execution is still "
+                        f"{dto.get('status')!r} after {budget:.0f}s. {advice}"
                     ),
                 ) from error
             time.sleep(min(TOOL_EXECUTION_RECOVERY_POLL_SECONDS, remaining))
 
-    def _find_created_executions(
+    def _find_lost_create(
         self,
         *,
+        error: httpx.TransportError,
         correlation_id: str,
         tool_key: str,
         created_after: datetime,
-    ) -> builtins.list[str]:
-        """Return the ids of this client's executions carrying ``correlation_id``.
+        deadline: float,
+    ) -> str:
+        """Return the id of the one execution a lost create made.
 
-        The server filter only narrows the scan. Rows are then matched exactly
-        on correlation id, session and tool key, so a lax or changed server
-        filter can never hand back someone else's execution.
+        Only a row whose correlation id, session and tool key all match counts,
+        whatever the server's list filter lets through. Looks once, and once more
+        after a pause (never past ``deadline``) when nothing matches yet, since
+        the row may not be visible at once.
 
         Args:
+            error: The transport error the create POST raised.
             correlation_id: The ``x-correlation-id`` the create POST carried.
             tool_key: Key of the tool the create POST ran.
             created_after: Lower bound on the execution's ``createdAt``.
+            deadline: ``time.monotonic()`` value the pause must not pass.
 
         Returns:
-            The matching execution ids (normally one, or none).
+            The execution id.
+
+        Raises:
+            httpx.TransportError: ``error`` itself, when no single execution
+                matches, or when the lookup fails (chained from its error).
         """
-        response = self.list(
-            tool_key=tool_key,
-            session=self._c._session,
-            created_after=created_after,
-            correlation_id=correlation_id,
-        )
-        rows = response.get("data", []) if isinstance(response, dict) else response
-        matches = [
-            row
-            for row in rows or []
-            if isinstance(row, dict)
-            and row.get("correlationId") == correlation_id
-            and row.get("session") == self._c._session
-            and (row.get("tool") or {}).get("key") == tool_key
-            and row.get("executionId")
-        ]
-        return [row["executionId"] for row in matches]
+        session = self._c._session
+
+        def matching_ids() -> builtins.list[str]:
+            """List the ids of the rows that carry this create's identity.
+
+            Returns:
+                The matching execution ids (normally one, or none).
+            """
+            response = self.list(
+                tool_key=tool_key,
+                session=session,
+                created_after=created_after,
+                correlation_id=correlation_id,
+            )
+            rows = response.get("data") if isinstance(response, dict) else None
+            return [
+                row["executionId"]
+                for row in rows or []
+                if isinstance(row, dict)
+                and row.get("correlationId") == correlation_id
+                and row.get("session") == session
+                and (row.get("tool") or {}).get("key") == tool_key
+                and row.get("executionId")
+            ]
+
+        try:
+            matches = matching_ids()
+            if not matches:
+                pause = min(
+                    TOOL_EXECUTION_RECOVERY_POLL_SECONDS, deadline - time.monotonic()
+                )
+                time.sleep(max(pause, 0.0))
+                matches = matching_ids()
+        except (httpx.HTTPError, DeepOriginException, ValueError) as lookup_error:
+            raise error from lookup_error
+        if len(matches) != 1:
+            raise error
+        return matches[0]
 
     def _list_tools_executions_page(
         self,

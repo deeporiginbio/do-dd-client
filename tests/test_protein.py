@@ -213,9 +213,9 @@ def test_mark_prepared_and_refresh_lv1(client: DeepOriginClient) -> None:
 def test_create_correlation_id_round_trip_lv1(client: DeepOriginClient) -> None:
     """The correlation id ``create`` sends is the one the platform stores.
 
-    A create whose response is lost finds its execution by this id (QA-1000),
-    so the header must survive the edge and the gateway, be stored by
-    tools-service, and match the executions list filter.
+    A create whose response is lost finds its execution by this id, so the
+    header must survive the edge and the gateway, be stored by tools-service
+    with the client's session, and be honoured by the executions list filter.
     """
     remote = f"testing/correlation-{uuid.uuid4().hex[:10]}.pdb"
     client.files.upload(BRD_DATA_DIR / "brd.pdb", remote)
@@ -246,10 +246,11 @@ def test_create_correlation_id_round_trip_lv1(client: DeepOriginClient) -> None:
 
     assert len(sent) == 1
     listed = client.executions.list(correlation_id=sent[0])  # ty:ignore[unresolved-attribute]
-    rows = listed.get("data", [])
-    matches = [row for row in rows if row.get("correlationId") == sent[0]]
-    assert len(matches) == 1
-    assert matches[0]["tool"]["key"] == "deeporigin.protein-prep"
+    rows = listed["data"]
+    assert len(rows) == 1
+    assert rows[0]["correlationId"] == sent[0]
+    assert rows[0]["session"] == client._session
+    assert rows[0]["tool"]["key"] == "deeporigin.protein-prep"
 
 
 def test_from_id_download_false_rehydrates_lv1(

@@ -232,16 +232,11 @@ TOOL_EXECUTION_POST_TIMEOUT_SECONDS = 600.0
 
 600s aligns with typical server-side ``timeoutSeconds`` for tool workloads such
 as molprops and protonation, where synchronous executions can take longer than
-the client's default short timeout. ``Executions.create`` also uses it as the
-default budget for recovering an execution whose create response was lost, and
-``Execution.confirm`` as the HTTP timeout of its PATCH."""
+the client's default short timeout."""
 
 TOOL_EXECUTION_CORRELATION_HEADER = "x-correlation-id"
-"""Request header carrying a create call's correlation id.
-
-The gateway forwards it, and tools-service stores it as the execution's
-``correlationId`` before the tool runs, so a create whose response is lost can
-find its execution again with ``Executions.list(correlation_id=...)``."""
+"""Request header carrying a create call's correlation id, which the gateway
+forwards to tools-service (see ``Executions.list``'s ``correlation_id``)."""
 
 TOOL_EXECUTION_RECOVERY_POLL_SECONDS = 5.0
 """Seconds between reads while recovering a create whose response was lost."""

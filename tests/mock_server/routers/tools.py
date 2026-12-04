@@ -4323,19 +4323,24 @@ def create_tools_router(
     async def run_tool(
         org_key: str, tool_key: str, tool_version: str, request: Request
     ) -> dict[str, Any]:
-        """Run a tool, storing the request's ``x-correlation-id`` on the execution.
+        """Run a tool, storing its correlation id and session on the execution.
 
-        tools-service keeps that header as the execution's ``correlationId``,
-        and the SDK finds a create whose response was lost by it (QA-1000).
-        Stamped here, once, because ``_run_tool`` returns from many branches.
+        Like tools-service, the execution keeps the ``x-correlation-id`` header
+        as ``correlationId`` and the body's ``session``; the SDK finds a create
+        whose response was lost by both. Stamped here, once, because
+        ``_run_tool`` returns from many branches.
         """
         result = await _run_tool(org_key, tool_key, tool_version, request)
-        correlation_id = request.headers.get("x-correlation-id")
-        if correlation_id and isinstance(result, dict):
-            stored = executions.get(result.get("executionId"))
-            if stored is not None:
-                stored["correlationId"] = correlation_id
-            result["correlationId"] = correlation_id
+        body = await request.json()
+        identity = {
+            "correlationId": request.headers.get("x-correlation-id"),
+            "session": body.get("session"),
+        }
+        identity = {key: value for key, value in identity.items() if value}
+        stored = executions.get(result.get("executionId"))
+        if stored is not None:
+            stored.update(identity)
+        result.update(identity)
         return result
 
     return router

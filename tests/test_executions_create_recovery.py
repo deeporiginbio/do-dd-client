@@ -1,7 +1,7 @@
 """Tests for ``Executions.create`` recovering an execution whose response was lost.
 
-QA-1000: a create POST's 201 can be lost between the platform edge and the
-client. ``create`` sends a correlation id, and on a read timeout, read error or
+A create POST's 201 can be lost between the platform edge and the client.
+``create`` sends a correlation id, and on a read timeout, read error or
 protocol error it finds the execution by that id instead of failing. These tests
 drive a real :class:`DeepOriginClient` over :class:`httpx.MockTransport`, the
 library-native double at the HTTP boundary, and replace only the module clock.
@@ -44,25 +44,31 @@ class FakeToolsService:
         self,
         *,
         post_error: Exception | None = None,
-        list_rows: list[list[dict]] | None = None,
-        dtos: list[dict] | None = None,
+        list_rows: list[list[dict] | bytes] | None = None,
+        dtos: list[dict | bytes] | None = None,
         list_status: int = 200,
         get_status: int = 200,
+        get_error: Exception | None = None,
     ) -> None:
         """Configure the fake.
 
         Args:
             post_error: Raised by the create POST; ``None`` answers 201.
-            list_rows: Rows returned by successive list calls (last one repeats).
-            dtos: DTOs returned by successive GET-by-id calls (last one repeats).
+            list_rows: Row templates for successive list calls (last one
+                repeats), each filled in by :func:`row_for`. ``bytes`` is sent
+                as a raw body.
+            dtos: DTOs returned by successive GET-by-id calls (last one
+                repeats). ``bytes`` is sent as a raw body.
             list_status: HTTP status of the list endpoint.
             get_status: HTTP status of the GET-by-id endpoint.
+            get_error: Raised by the GET-by-id call.
         """
         self.post_error = post_error
         self.list_rows = list_rows or [[]]
         self.dtos = dtos or []
         self.list_status = list_status
         self.get_status = get_status
+        self.get_error = get_error
         self.posts: list[httpx.Request] = []
         self.list_filters: list[dict] = []
         self.gets = 0
@@ -92,15 +98,22 @@ class FakeToolsService:
             if self.list_status != 200:
                 return httpx.Response(self.list_status, json={}, request=request)
             index = min(len(self.list_filters) - 1, len(self.list_rows) - 1)
-            rows = self.list_rows[index]
+            templates = self.list_rows[index]
+            if isinstance(templates, bytes):
+                return httpx.Response(200, content=templates, request=request)
+            rows = [row_for(self, **template) for template in templates]
             return httpx.Response(
                 200, json={"data": rows, "count": len(rows)}, request=request
             )
         if request.method == "GET" and path == GET_PATH:
             self.gets += 1
+            if self.get_error is not None:
+                raise self.get_error
             if self.get_status != 200:
                 return httpx.Response(self.get_status, json={}, request=request)
             dto = self.dtos[min(self.gets - 1, len(self.dtos) - 1)]
+            if isinstance(dto, bytes):
+                return httpx.Response(200, content=dto, request=request)
             return httpx.Response(200, json=dto, request=request)
         return httpx.Response(404, json={"path": path}, request=request)
 
@@ -199,70 +212,35 @@ def create(
     )
 
 
-def row_for(client: DeepOriginClient, fake: FakeToolsService, **extra: Any) -> dict:
-    """Return the list row tools-service would hold for the create call.
+def row_for(fake: FakeToolsService, **extra: Any) -> dict:
+    """Return the list row tools-service would hold for the captured create.
 
     Args:
-        client: Client whose session the row belongs to.
         fake: Fake that captured the create POST.
         **extra: Fields that override the defaults.
 
     Returns:
         A list row matching the create's correlation id, session and tool.
     """
-    correlation_id = fake.posts[0].headers["x-correlation-id"]
+    post = fake.posts[0]
     return {
         "executionId": EXECUTION_ID,
-        "correlationId": correlation_id,
-        "session": client._session,
+        "correlationId": post.headers["x-correlation-id"],
+        "session": json.loads(post.content)["session"],
         "tool": {"key": TOOL_KEY, "version": TOOL_VERSION},
         "status": "Running",
         **extra,
     }
 
 
-class LateRows(FakeToolsService):
-    """Fake whose list rows are built after the POST, once the id is known."""
-
-    def __init__(
-        self, client_holder: dict, rows: list[list[dict]], **kwargs: Any
-    ) -> None:
-        """Configure the fake.
-
-        Args:
-            client_holder: Dict that will hold the client under ``"client"``.
-            rows: Row templates per list call; each gets the call's id fields.
-            **kwargs: Passed to :class:`FakeToolsService`.
-        """
-        super().__init__(**kwargs)
-        self._holder = client_holder
-        self._templates = rows
-
-    def handler(self, request: httpx.Request) -> httpx.Response:
-        """Fill row templates with the create's ids, then answer.
-
-        Args:
-            request: The outgoing request.
-
-        Returns:
-            The canned response for the request's route.
-        """
-        if request.method == "GET" and request.url.path == LIST_PATH:
-            client = self._holder["client"]
-            self.list_rows = [
-                [row_for(client, self, **template) for template in templates]
-                for templates in self._templates
-            ]
-        return super().handler(request)
-
-
 def recovering_fake(
     *,
-    dtos: list[dict],
+    dtos: list[dict | bytes],
     rows: list[list[dict]] | None = None,
     error: Exception | None = None,
     get_status: int = 200,
-) -> tuple[DeepOriginClient, LateRows]:
+    get_error: Exception | None = None,
+) -> tuple[DeepOriginClient, FakeToolsService]:
     """Build a client whose create POST fails and whose execution exists.
 
     Args:
@@ -270,21 +248,19 @@ def recovering_fake(
         rows: Row templates per list call (default: one matching row).
         error: The transport error the POST raises (default: read timeout).
         get_status: HTTP status of the GET-by-id endpoint.
+        get_error: Raised by the GET-by-id call.
 
     Returns:
         The client and its fake.
     """
-    holder: dict = {}
-    fake = LateRows(
-        holder,
-        rows if rows is not None else [[{}]],
+    fake = FakeToolsService(
         post_error=error or httpx.ReadTimeout("The read operation timed out"),
+        list_rows=rows if rows is not None else [[{}]],
         dtos=dtos,
         get_status=get_status,
+        get_error=get_error,
     )
-    client = make_client(fake)
-    holder["client"] = client
-    return client, fake
+    return make_client(fake), fake
 
 
 def recovery_warnings(record: list[warnings.WarningMessage]) -> list[str]:
@@ -299,12 +275,15 @@ def recovery_warnings(record: list[warnings.WarningMessage]) -> list[str]:
     return [str(w.message) for w in record if RECOVERY_WARNING in str(w.message)]
 
 
-def test_list_sends_correlation_id_filter() -> None:
+@pytest.mark.parametrize("fetch_all_pages", [False, True], ids=["page", "all-pages"])
+def test_list_sends_correlation_id_filter(fetch_all_pages: bool) -> None:
     """``list(correlation_id=...)`` sends it as ``correlationId`` in the filter."""
     fake = FakeToolsService(list_rows=[[]])
     client = make_client(fake)
 
-    client.executions.list(correlation_id="cid-1")  # ty:ignore[unresolved-attribute]
+    client.executions.list(  # ty:ignore[unresolved-attribute]
+        correlation_id="cid-1", fetch_all_pages=fetch_all_pages
+    )
 
     assert fake.list_filters == [{"correlationId": "cid-1"}]
 
@@ -464,8 +443,23 @@ def test_create_waits_out_quoted_when_the_request_may_still_run(
         {"status": "PendingCallback", "estimatorOutput": {"method": "deferred"}},
         {"status": "Failed", "statusReason": "boom"},
         {"status": "Completed"},
+        {"status": "Succeeded"},
+        {"status": "Cancelled"},
+        {"status": "FailedQuotation"},
+        {"status": "Suspended"},
+        {"status": "Finishing"},
     ],
-    ids=["workflow-running", "pending-callback", "failed", "completed"],
+    ids=[
+        "workflow-running",
+        "pending-callback",
+        "failed",
+        "completed",
+        "succeeded",
+        "cancelled",
+        "failed-quotation",
+        "suspended",
+        "finishing",
+    ],
 )
 def test_create_returns_settled_rows_at_once(clock: FakeClock, dto: dict) -> None:
     """Rows written only after the POST answered are returned without waiting."""
@@ -502,6 +496,27 @@ def test_create_keeps_reading_running_rows_still_in_the_request(
     assert len(fake.posts) == 1
 
 
+@pytest.mark.parametrize(
+    "dto",
+    [{"status": "Submitting"}, {}],
+    ids=["unknown-status", "no-status"],
+)
+def test_create_keeps_reading_a_status_it_does_not_know(
+    clock: FakeClock, dto: dict
+) -> None:
+    """A status not known to follow the create's answer is read again."""
+    client, fake = recovering_fake(
+        dtos=[dto, {"executionId": EXECUTION_ID, "status": "Completed"}]
+    )
+
+    with pytest.warns(UserWarning):
+        result = create(client)
+
+    assert result["status"] == "Completed"
+    assert fake.gets == 2
+    assert len(fake.posts) == 1
+
+
 def test_create_names_the_execution_when_it_stays_quoted(clock: FakeClock) -> None:
     """Still ``Quoted`` once the budget is spent raises with the id; one POST only."""
     client, fake = recovering_fake(dtos=[{"status": "Quoted"}])
@@ -509,7 +524,7 @@ def test_create_names_the_execution_when_it_stays_quoted(clock: FakeClock) -> No
     with pytest.warns(UserWarning), pytest.raises(DeepOriginException) as raised:
         create(client, timeout=20)
 
-    assert EXECUTION_ID in str(raised.value)
+    assert f"client.executions.get({EXECUTION_ID!r})" in str(raised.value)
     assert "Quoted" in str(raised.value)
     assert isinstance(raised.value.__cause__, httpx.ReadTimeout)
     assert len(fake.posts) == 1
@@ -528,52 +543,27 @@ def test_create_counts_the_recheck_against_the_budget(clock: FakeClock) -> None:
     assert len(fake.posts) == 1
 
 
-def test_create_names_the_execution_when_reading_it_fails(clock: FakeClock) -> None:
+@pytest.mark.parametrize(
+    ("failure", "cause"),
+    [
+        ({"get_status": 400}, DeepOriginException),
+        ({"get_error": httpx.ReadTimeout("read timed out")}, httpx.TransportError),
+        ({"dtos": [b"<html>Bad gateway</html>"]}, ValueError),
+        ({"dtos": [b"null"]}, ValueError),
+    ],
+    ids=["http-error", "read-timeout", "not-json", "not-an-object"],
+)
+def test_create_names_the_execution_when_reading_it_fails(
+    clock: FakeClock, failure: dict, cause: type[Exception]
+) -> None:
     """Once the execution is known, a failed read names it instead of hiding it."""
-    client, fake = recovering_fake(dtos=[{"status": "Completed"}], get_status=400)
+    client, fake = recovering_fake(**{"dtos": [{"status": "Completed"}], **failure})
 
     with pytest.warns(UserWarning), pytest.raises(DeepOriginException) as raised:
         create(client)
 
-    assert EXECUTION_ID in str(raised.value)
-    assert isinstance(raised.value.__cause__, DeepOriginException)
-    assert len(fake.posts) == 1
-
-
-def test_create_names_the_execution_when_its_read_times_out(clock: FakeClock) -> None:
-    """A transport error on the read is handled like an HTTP error."""
-
-    class TimingOutReads(LateRows):
-        """Fake whose GET-by-id times out."""
-
-        def handler(self, request: httpx.Request) -> httpx.Response:
-            """Time out on the GET by id, answer everything else.
-
-            Args:
-                request: The outgoing request.
-
-            Returns:
-                The canned response for any other route.
-            """
-            if request.method == "GET" and request.url.path == GET_PATH:
-                raise httpx.ReadTimeout("read timed out")
-            return super().handler(request)
-
-    holder: dict = {}
-    fake = TimingOutReads(
-        holder,
-        [[{}]],
-        post_error=httpx.ReadTimeout("The read operation timed out"),
-        dtos=[{"status": "Completed"}],
-    )
-    client = make_client(fake)
-    holder["client"] = client
-
-    with pytest.warns(UserWarning), pytest.raises(DeepOriginException) as raised:
-        create(client)
-
-    assert EXECUTION_ID in str(raised.value)
-    assert isinstance(raised.value.__cause__, httpx.TransportError)
+    assert f"client.executions.get({EXECUTION_ID!r})" in str(raised.value)
+    assert isinstance(raised.value.__cause__, cause)
     assert len(fake.posts) == 1
 
 
@@ -587,14 +577,20 @@ def test_create_caps_the_recheck_by_a_short_budget(clock: FakeClock) -> None:
         create(client, timeout=2)
 
     assert clock.sleeps == [pytest.approx(2)]
+    assert len(fake.posts) == 1
 
 
+@pytest.mark.parametrize(
+    "list_rows",
+    [[[]], [b"null"], [b'{"data": [null]}']],
+    ids=["no-rows", "null-body", "null-row"],
+)
 def test_create_reraises_the_original_error_when_nothing_was_created(
-    clock: FakeClock,
+    clock: FakeClock, list_rows: list[list[dict] | bytes]
 ) -> None:
     """No row after one re-check: the original read timeout comes back, unwarned."""
     error = httpx.ReadTimeout("The read operation timed out")
-    fake = FakeToolsService(post_error=error, list_rows=[[]])
+    fake = FakeToolsService(post_error=error, list_rows=list_rows)
     client = make_client(fake)
 
     with (
@@ -663,19 +659,27 @@ def test_create_never_recovers_a_foreign_row(
     assert len(fake.posts) == 1
 
 
+@pytest.mark.parametrize(
+    ("failure", "cause"),
+    [
+        ({"list_status": 400}, DeepOriginException),
+        ({"list_rows": [b"<html>Bad gateway</html>"]}, ValueError),
+    ],
+    ids=["http-error", "not-json"],
+)
 def test_create_reraises_the_original_error_when_the_lookup_fails(
-    clock: FakeClock,
+    clock: FakeClock, failure: dict, cause: type[Exception]
 ) -> None:
     """A failing lookup surfaces the original error, chained from the lookup's."""
     error = httpx.ReadTimeout("The read operation timed out")
-    fake = FakeToolsService(post_error=error, list_status=400)
+    fake = FakeToolsService(post_error=error, **failure)
     client = make_client(fake)
 
     with pytest.raises(httpx.ReadTimeout) as raised:
         create(client)
 
     assert raised.value is error
-    assert isinstance(raised.value.__cause__, DeepOriginException)
+    assert isinstance(raised.value.__cause__, cause)
     assert len(fake.posts) == 1
 
 
