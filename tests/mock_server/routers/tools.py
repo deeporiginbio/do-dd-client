@@ -3673,6 +3673,14 @@ def create_tools_router(
                 or exec.get("session") == session_filter_value
             ]
 
+        if filter_dict and "correlationId" in filter_dict:
+            correlation_filter_value = filter_dict["correlationId"]
+            filtered_executions = [
+                exec
+                for exec in filtered_executions
+                if exec.get("correlationId") == correlation_filter_value
+            ]
+
         if created_after_gt is not None:
 
             def _parse_created_at(value: str) -> datetime:
@@ -3848,11 +3856,10 @@ def create_tools_router(
 
         return fixture
 
-    @router.post("/tools/{org_key}/tools/{tool_key}/{tool_version}/executions")
-    async def run_tool(
+    async def _run_tool(
         org_key: str, tool_key: str, tool_version: str, request: Request
     ) -> dict[str, Any]:
-        """Run a tool."""
+        """Run a tool and return its execution DTO (see :func:`run_tool`)."""
         body = await request.json()
 
         approve_amount = body.get("approveAmount", 0)
@@ -4311,5 +4318,29 @@ def create_tools_router(
         executions[execution_id] = execution
 
         return _normalize_execution(execution)
+
+    @router.post("/tools/{org_key}/tools/{tool_key}/{tool_version}/executions")
+    async def run_tool(
+        org_key: str, tool_key: str, tool_version: str, request: Request
+    ) -> dict[str, Any]:
+        """Run a tool, storing its correlation id and session on the execution.
+
+        Like tools-service, the execution keeps the ``x-correlation-id`` header
+        as ``correlationId`` and the body's ``session``; the SDK finds a create
+        whose response was lost by both. Stamped here, once, because
+        ``_run_tool`` returns from many branches.
+        """
+        result = await _run_tool(org_key, tool_key, tool_version, request)
+        body = await request.json()
+        identity = {
+            "correlationId": request.headers.get("x-correlation-id"),
+            "session": body.get("session"),
+        }
+        identity = {key: value for key, value in identity.items() if value}
+        stored = executions.get(result.get("executionId"))
+        if stored is not None:
+            stored.update(identity)
+        result.update(identity)
+        return result
 
     return router
