@@ -38,6 +38,7 @@ from deeporigin.platform.constants import (
     normalize_platform_status,
 )
 from deeporigin.platform.errors import raise_for_platform_restriction
+from deeporigin.platform.executions import quotation_total
 from deeporigin.platform.project_scope import (
     adopt_client_project_from_execution_dto,
     execution_project_scope,
@@ -407,29 +408,13 @@ class Execution:
     def _quotation_total(dto: dict[str, Any]) -> float | None:
         """Return the summed ``priceTotal`` across all successful quotations in a DTO.
 
-        Workflow tools (for example RBFE with system-prep + FEP) return one
-        quotation row per billable item. Single-tool executions typically have
-        one row.
-
         Args:
             dto: Raw execution dictionary from ``executions.create`` or ``get``.
 
         Returns:
             The total price, or ``None`` if no successful quotation row has a price.
         """
-        quotation = dto.get("quotationResult") or {}
-        successful = quotation.get("successfulQuotations") or []
-        total = 0.0
-        found = False
-        for row in successful:
-            if not isinstance(row, dict):
-                continue
-            price = row.get("priceTotal")
-            if price is None:
-                continue
-            total += float(price)
-            found = True
-        return total if found else None
+        return quotation_total(dto)
 
     @staticmethod
     def _strip_tool_key_prefix(tool_key: str | None) -> str | None:

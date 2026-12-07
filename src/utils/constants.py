@@ -234,6 +234,19 @@ TOOL_EXECUTION_POST_TIMEOUT_SECONDS = 600.0
 as molprops and protonation, where synchronous executions can take longer than
 the client's default short timeout."""
 
+TOOL_EXECUTION_CORRELATION_HEADER = "x-correlation-id"
+"""Request header carrying a create call's correlation id, which the gateway
+forwards to tools-service (see ``Executions.list``'s ``correlation_id``)."""
+
+TOOL_EXECUTION_RECOVERY_POLL_SECONDS = 5.0
+"""Seconds between reads while recovering a create whose response was lost."""
+
+TOOL_EXECUTION_RECOVERY_LOOKBACK_SECONDS = 1800.0
+"""Slack (seconds) added to the create budget for the recovery lookup window.
+
+The lookup filters on ``createdAt`` only to bound the scan (the correlation id
+is unique), so the window is wide enough to absorb client clock skew."""
+
 QUOTE_APPROVE_AMOUNT = -1
 """``approveAmount`` value sent when ``quote=True``.
 
