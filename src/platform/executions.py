@@ -99,8 +99,11 @@ def _create_has_answered(dto: dict, *, approve_amount: float | None) -> bool:
     ``Running`` for a direct or deferred run, so none of those is an answer by
     itself. A workflow run answers once it is queued: the write that queues it
     turns its ``Quoted`` row into ``Created``, so a ``Created`` row with a
-    ``quotationResult`` is the answer, and so is its ``Running`` row. A tool
-    whose billing is skipped has no quote, so only its ``Running`` row is.
+    ``quotationResult`` is the answer, and so is its ``Running`` row. A manual
+    confirm's claim writes the same ``Created`` row before billing and queueing
+    it, marked by ``confirmClaimedAt`` until it queues, so a marked row is not.
+    A tool whose billing is skipped has no quote, so only its ``Running`` row
+    is.
     tools-service never auto-confirms a quote above an explicit
     ``approveAmount``, so a ``Quoted`` row whose total exceeds it is the
     answer.
@@ -126,7 +129,8 @@ def _create_has_answered(dto: dict, *, approve_amount: float | None) -> bool:
         # row is deliberately more cautious than the server.
         estimator = dto.get("estimatorOutput")
         method = estimator.get("method") if isinstance(estimator, dict) else None
-        return method == WORKFLOW_EXECUTION_METHOD and (status == "Running" or quoted)
+        queued = quoted and not dto.get("confirmClaimedAt")
+        return method == WORKFLOW_EXECUTION_METHOD and (status == "Running" or queued)
     return status in CREATE_ANSWERED_STATES
 
 

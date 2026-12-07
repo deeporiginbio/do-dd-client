@@ -472,6 +472,7 @@ def test_create_waits_out_quoted_when_the_request_may_still_run(
             "status": "Created",
             "estimatorOutput": {"method": "workflow"},
             "quotationResult": QUOTE_OF_12,
+            "confirmClaimedAt": None,
         },
         {"status": "PendingCallback", "estimatorOutput": {"method": "deferred"}},
         {"status": "Failed", "statusReason": "boom"},
@@ -524,6 +525,12 @@ def test_create_returns_settled_rows_at_once(clock: FakeClock, dto: dict) -> Non
             "estimatorOutput": {"method": "workflow"},
             "quotationResult": "not an object",
         },
+        {
+            "status": "Created",
+            "estimatorOutput": {"method": "workflow"},
+            "quotationResult": QUOTE_OF_12,
+            "confirmClaimedAt": "2026-12-07T18:00:00.000Z",
+        },
     ],
     ids=[
         "deferred-running",
@@ -531,6 +538,7 @@ def test_create_returns_settled_rows_at_once(clock: FakeClock, dto: dict) -> Non
         "direct-created",
         "created-without-method",
         "created-quote-not-an-object",
+        "claimed-by-a-manual-confirm",
     ],
 )
 def test_create_keeps_reading_rows_still_in_the_request(
@@ -539,7 +547,8 @@ def test_create_keeps_reading_rows_still_in_the_request(
     """A run not known to be queued or answered yet is read again.
 
     That is a deferred run before its 202, a ``Created`` row that is not a
-    quoted workflow run, or a row with no method.
+    quoted workflow run or that a manual confirm still holds, or a row with no
+    method.
     """
     client, fake = recovering_fake(dtos=[dto, {"status": "Completed"}])
 
