@@ -63,33 +63,70 @@ _LOST_CREATE_RESPONSE_ERRORS = (
 )
 
 
-def _create_has_answered(dto: dict, *, quote_only: bool) -> bool:
+def quotation_total(dto: dict[str, Any]) -> float | None:
+    """Return the summed ``priceTotal`` across all successful quotations in a DTO.
+
+    Workflow tools (for example RBFE with system-prep + FEP) return one
+    quotation row per billable item. Single-tool executions typically have
+    one row.
+
+    Args:
+        dto: Raw execution dictionary from ``executions.create`` or ``get``.
+
+    Returns:
+        The total price, or ``None`` if no successful quotation row has a price.
+    """
+    quotation = dto.get("quotationResult") or {}
+    successful = quotation.get("successfulQuotations") or []
+    total = 0.0
+    found = False
+    for row in successful:
+        if not isinstance(row, dict):
+            continue
+        price = row.get("priceTotal")
+        if price is None:
+            continue
+        total += float(price)
+        found = True
+    return total if found else None
+
+
+def _create_has_answered(dto: dict, *, approve_amount: float | None) -> bool:
     """Return whether the create POST that made ``dto`` has certainly answered.
 
     tools-service can still be working inside the create request while the row
     is ``Created`` or ``Quoted`` (estimating, quoting, auto-confirming), or
-    ``Running`` for a direct or deferred run, so those are not answers. A
-    workflow run answers once it is queued, so its ``Running`` row is one. A
-    quote-only request (``approveAmount`` below zero) is never auto-confirmed,
-    so its ``Quoted`` row is the answer once it carries a ``quotationResult``;
-    without one the tool's billing is skipped, and tools-service runs it anyway.
+    ``Running`` for a direct or deferred run, so none of those is an answer by
+    itself. A workflow run answers once it is queued: the write that queues it
+    turns its ``Quoted`` row into ``Created``, so a ``Created`` row with a
+    ``quotationResult`` is the answer, and so is its ``Running`` row. A tool
+    whose billing is skipped has no quote, so only its ``Running`` row is.
+    tools-service never auto-confirms a quote above an explicit
+    ``approveAmount``, so a ``Quoted`` row whose total exceeds it is the
+    answer.
 
     Args:
         dto: Execution DTO as returned by :meth:`Executions.get`.
-        quote_only: Whether the create asked for a quote only.
+        approve_amount: The ``approveAmount`` the create sent, if any.
 
     Returns:
         ``True`` when the row can be handed back to the create caller.
     """
     status = dto.get("status")
+    quotation = dto.get("quotationResult")
+    quoted = isinstance(quotation, dict) and bool(quotation)
     if status == "Quoted":
-        return quote_only and bool(dto.get("quotationResult"))
-    if status == "Running":
+        return (
+            quoted
+            and approve_amount is not None
+            and (quotation_total(dto) or 0.0) > approve_amount
+        )
+    if status in ("Created", "Running"):
         # tools-service reads a missing method as "workflow"; waiting on such a
         # row is deliberately more cautious than the server.
         estimator = dto.get("estimatorOutput")
         method = estimator.get("method") if isinstance(estimator, dict) else None
-        return method == WORKFLOW_EXECUTION_METHOD
+        return method == WORKFLOW_EXECUTION_METHOD and (status == "Running" or quoted)
     return status in CREATE_ANSWERED_STATES
 
 
@@ -280,11 +317,12 @@ class Executions:
                 protocol error, when no single execution carries this call's
                 correlation id, or when looking it up fails.
             DeepOriginException: When the response was lost and, after
-                ``timeout`` more seconds, the recovered execution is still
-                ``Created``, ``Quoted``, running inside the request or in a
-                status not known to be the answer or to follow it, or when it
-                cannot be read. The message names the execution id; inspect it
-                before confirming, cancelling or starting it again.
+                ``timeout`` more seconds, the recovered execution is still in
+                a state not known to be the answer or to follow it (a
+                ``Created`` or ``Quoted`` row the SDK cannot tell apart from
+                one inside the request, or a run inside the request), or when
+                it cannot be read. The message names the execution id; inspect
+                it before confirming, cancelling or starting it again.
         """
         payload = data.copy()
 
@@ -357,17 +395,17 @@ class Executions:
             )
         except _LOST_CREATE_RESPONSE_ERRORS as error:
             amount = payload.get("approveAmount")
-            quote_only = (
-                isinstance(amount, int | float)
-                and not isinstance(amount, bool)
-                and amount < 0
+            approve_amount = (
+                amount
+                if isinstance(amount, int | float) and not isinstance(amount, bool)
+                else None
             )
             result = self._recover_lost_create(
                 error=error,
                 correlation_id=correlation_id,
                 tool_key=tool_key,
                 budget=req_timeout,
-                quote_only=quote_only,
+                approve_amount=approve_amount,
             )
         raise_for_platform_restriction(result)
         return result
@@ -379,7 +417,7 @@ class Executions:
         correlation_id: str,
         tool_key: str,
         budget: float,
-        quote_only: bool,
+        approve_amount: float | None,
     ) -> dict:
         """Return the execution a create call made after its response was lost.
 
@@ -392,7 +430,7 @@ class Executions:
             correlation_id: The ``x-correlation-id`` the create POST carried.
             tool_key: Key of the tool the create POST ran.
             budget: Seconds, counted from now, before giving up.
-            quote_only: Whether the create asked for a quote only.
+            approve_amount: The ``approveAmount`` the create sent, if any.
 
         Returns:
             The execution DTO, as :meth:`get` returns it.
@@ -447,7 +485,7 @@ class Executions:
                     title=title,
                     message=f"{lost}, and reading the execution failed. {advice}",
                 ) from read_error
-            if _create_has_answered(dto, quote_only=quote_only):
+            if _create_has_answered(dto, approve_amount=approve_amount):
                 return dto
             remaining = deadline - time.monotonic()
             if remaining <= 0:

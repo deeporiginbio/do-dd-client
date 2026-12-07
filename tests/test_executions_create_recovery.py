@@ -30,6 +30,8 @@ from deeporigin.utils.constants import (
 TOOL_KEY = "deeporigin.system-prep"
 TOOL_VERSION = "2"
 EXECUTION_ID = "exec-1"
+# Two billable items, 12 in total: the shape a workflow tool's quote takes.
+QUOTE_OF_12 = {"successfulQuotations": [{"priceTotal": 5}, {"priceTotal": 7}]}
 CREATE_PATH = f"/tools/test_org/tools/{TOOL_KEY}/{TOOL_VERSION}/executions"
 LIST_PATH = "/tools/test_org/tools/executions"
 GET_PATH = f"/tools/test_org/tools/executions/{EXECUTION_ID}"
@@ -371,7 +373,7 @@ def test_create_polls_a_direct_run_until_it_finishes(clock: FakeClock) -> None:
 
 
 def test_create_waits_out_created_and_quoted(clock: FakeClock) -> None:
-    """``Quoted`` and ``Created`` are never handed back; a later state is."""
+    """A ``Quoted`` row with no amount and an unquoted ``Created`` row are read again."""
     client, fake = recovering_fake(
         dtos=[
             {"status": "Quoted"},
@@ -388,17 +390,32 @@ def test_create_waits_out_created_and_quoted(clock: FakeClock) -> None:
     assert len(fake.posts) == 1
 
 
-def test_create_returns_the_quote_of_a_quote_only_request(clock: FakeClock) -> None:
-    """A quote-only create (``approveAmount`` below zero) is answered by ``Quoted``."""
+@pytest.mark.parametrize(
+    ("approve_amount", "quotation"),
+    [
+        (-1, {"successfulQuotations": []}),
+        (0, QUOTE_OF_12),
+        (11.5, QUOTE_OF_12),
+    ],
+    ids=["quote-only", "zero", "below-total"],
+)
+def test_create_returns_a_quote_above_the_approve_amount(
+    clock: FakeClock, approve_amount: float, quotation: dict
+) -> None:
+    """A ``Quoted`` row whose total exceeds ``approveAmount`` is the answer.
+
+    tools-service never auto-confirms a quote above an explicit amount, so the
+    row stays ``Quoted`` until a confirm.
+    """
     quoted = {
         "executionId": EXECUTION_ID,
         "status": "Quoted",
-        "quotationResult": {"successfulQuotations": [{"priceTotal": 1}]},
+        "quotationResult": quotation,
     }
     client, fake = recovering_fake(dtos=[quoted])
 
     with pytest.warns(UserWarning):
-        result = create(client, approve_amount=-1)
+        result = create(client, approve_amount=approve_amount)
 
     assert result == quoted
     assert fake.gets == 1
@@ -410,19 +427,30 @@ def test_create_returns_the_quote_of_a_quote_only_request(clock: FakeClock) -> N
     ("approve_amount", "quoted"),
     [
         (0, {"status": "Quoted", "quotationResult": {"successfulQuotations": []}}),
+        (12, {"status": "Quoted", "quotationResult": QUOTE_OF_12}),
+        (None, {"status": "Quoted", "quotationResult": QUOTE_OF_12}),
         (True, {"status": "Quoted", "quotationResult": {"successfulQuotations": []}}),
         (-1, {"status": "Quoted"}),
+        (-1, {"status": "Quoted", "quotationResult": ["not", "an", "object"]}),
     ],
-    ids=["zero", "bool", "quote-only-billing-skipped"],
+    ids=[
+        "zero-for-free",
+        "amount-covers-total",
+        "no-amount",
+        "bool",
+        "quote-only-billing-skipped",
+        "quote-not-an-object",
+    ],
 )
 def test_create_waits_out_quoted_when_the_request_may_still_run(
-    clock: FakeClock, approve_amount: float, quoted: dict
+    clock: FakeClock, approve_amount: float | None, quoted: dict
 ) -> None:
     """``Quoted`` is not the answer when the run may still go ahead.
 
-    ``approveAmount`` 0 can auto-confirm a $0 quote, a bool is no amount, and a
-    quote-only ``Quoted`` row without a ``quotationResult`` belongs to a tool
-    whose billing is skipped, which tools-service runs anyway.
+    An amount at or above the total can be auto-confirmed, with no amount the
+    org's threshold decides, a bool is no amount, and a ``Quoted`` row without
+    a ``quotationResult`` belongs to a tool whose billing is skipped, which
+    tools-service runs anyway.
     """
     client, fake = recovering_fake(
         dtos=[quoted, {"executionId": EXECUTION_ID, "status": "Completed"}]
@@ -440,6 +468,11 @@ def test_create_waits_out_quoted_when_the_request_may_still_run(
     "dto",
     [
         {"status": "Running", "estimatorOutput": {"method": "workflow"}},
+        {
+            "status": "Created",
+            "estimatorOutput": {"method": "workflow"},
+            "quotationResult": QUOTE_OF_12,
+        },
         {"status": "PendingCallback", "estimatorOutput": {"method": "deferred"}},
         {"status": "Failed", "statusReason": "boom"},
         {"status": "Completed"},
@@ -451,6 +484,7 @@ def test_create_waits_out_quoted_when_the_request_may_still_run(
     ],
     ids=[
         "workflow-running",
+        "workflow-queued",
         "pending-callback",
         "failed",
         "completed",
@@ -479,13 +513,34 @@ def test_create_returns_settled_rows_at_once(clock: FakeClock, dto: dict) -> Non
     [
         {"status": "Running", "estimatorOutput": {"method": "deferred"}},
         {"status": "Running"},
+        {
+            "status": "Created",
+            "estimatorOutput": {"method": "direct"},
+            "quotationResult": QUOTE_OF_12,
+        },
+        {"status": "Created", "quotationResult": QUOTE_OF_12},
+        {
+            "status": "Created",
+            "estimatorOutput": {"method": "workflow"},
+            "quotationResult": "not an object",
+        },
     ],
-    ids=["deferred-running", "running-without-method"],
+    ids=[
+        "deferred-running",
+        "running-without-method",
+        "direct-created",
+        "created-without-method",
+        "created-quote-not-an-object",
+    ],
 )
-def test_create_keeps_reading_running_rows_still_in_the_request(
+def test_create_keeps_reading_rows_still_in_the_request(
     clock: FakeClock, dto: dict
 ) -> None:
-    """A deferred run before its 202, or a run with no method, is not settled."""
+    """A run not known to be queued or answered yet is read again.
+
+    That is a deferred run before its 202, a ``Created`` row that is not a
+    quoted workflow run, or a row with no method.
+    """
     client, fake = recovering_fake(dtos=[dto, {"status": "Completed"}])
 
     with pytest.warns(UserWarning):
