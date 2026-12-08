@@ -9,9 +9,11 @@ mutually exclusive scoring methods, chosen at construction:
 
 The tool schema has no ``inputs.sync`` field (unlike ``deeporigin.docking``), so
 ``method`` alone decides the execution mode. :meth:`get_results` returns a
-:class:`pandas.DataFrame` either way, but reads from different places: ligand-ml
-results come back in the run's ``jobOutputs``, while docking results are only in
-result-explorer (``jobOutputs`` is empty for an async run). For the docked poses
+:class:`pandas.DataFrame` either way, reading whichever source holds that run's
+rows: ligand-ml prefers the run's ``jobOutputs``, docking the result explorer,
+and each falls back to the other. :meth:`fetch_results` instead reads every
+stored result for a ligand, across all the runs that produced them. For the
+docked poses
 themselves, use :meth:`get_poses`; each pose carries the path of its verified
 panel receptor in ``pose.props["receptor_local_path"]`` when the run recorded
 one. :meth:`show_panel_pose` shows one in its pocket.
@@ -207,20 +209,33 @@ _RESULT_TYPE_BY_METHOD = {
 }
 
 # Both methods are read back as one table, so the shared keys lead and each
-# method's own measurements follow. Columns absent from a method's rows are
-# simply missing from it; pandas fills them with NaN on concat.
+# method's own fields follow. Every field either method publishes is listed, so
+# the frame has the same columns however many methods answered -- a column the
+# answering method does not produce reads as NaN rather than being absent.
 _FETCH_COLUMNS: tuple[str, ...] = (
+    # Shared.
     "method",
     "ligand_id",
     "ligand_smiles",
     "uniprot_id",
     "gene_name",
     "type",
+    # Ligand-ml.
     "p_active",
+    # Docking.
     "pose_score",
     "binding_energy",
     "best_pose",
     "panel_version",
+    "effort",
+    "file_path",
+    "receptor_file_path",
+    "structure_sha256",
+    "pdb_id",
+    "pocket_center",
+    "box_size_x",
+    "box_size_y",
+    "box_size_z",
 )
 
 
@@ -461,7 +476,14 @@ def _load_execution_rows(
         ),
         f".{outputs_key} is empty",
     )
-    sources = (outputs, explorer) if prefer_outputs else (explorer, outputs)
+    if exec_id is None:
+        # Nothing to query the index by, so it is not a source here and must
+        # not appear in the failure message as though it had been consulted.
+        sources = (outputs,)
+    elif prefer_outputs:
+        sources = (outputs, explorer)
+    else:
+        sources = (explorer, outputs)
 
     errors: list[str] = []
     for label, load, empty_suffix in sources:
@@ -1199,6 +1221,12 @@ class SecondaryPharmacology(
                 message=(f"Execution {self.id!r} ended in {self.status!r} state."),
             )
 
+        if not _execution_outputs_dict(dto).get("ligand_ml_predictions"):
+            # Above INLINE_LIGAND_CAP the tool indexes its rows instead of
+            # returning them, so the read below comes from the index and the
+            # rows arrive in chunks. Wait, as Docking.run does, or a run that
+            # out-paced ingestion would return a partial panel as if complete.
+            self._wait_for_result_ingestion()
         return self.get_results(dto)
 
     def _start_impl(self, *, approve_amount: int | None = None, **kwargs: Any) -> None:

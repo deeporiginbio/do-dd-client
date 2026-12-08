@@ -466,7 +466,7 @@ def test_secondary_pharma_make_inputs_ligand_ml_above_cap_uses_synced_file(
 def test_secondary_pharma_ensure_platform_inputs_syncs_ligands(
     client: DeepOriginClient,
 ) -> None:
-    """``_ensure_platform_inputs`` (docking-only) syncs ligands to the platform."""
+    """``_ensure_platform_inputs`` syncs ligands to the platform."""
     _assert_tool_available(client)
     ligand = Ligand.from_smiles("CCO")
     assert ligand.id is None
@@ -1509,11 +1509,15 @@ def test_secondary_pharma_fetch_results_ligand_ml_reads_indexed_rows(
     cross-execution count depend on test order. The ligand is deliberately not
     synced by hand -- ``run()`` must do it, or the published rows carry no
     ``ligand_id`` and nothing is findable here afterwards.
+
+    The row-count assertion is what guards that sync: ``get_results`` backfills
+    ``ligand.id`` from the echoed SMILES whether or not the run synced, so the
+    id alone proves nothing.
     """
     _assert_tool_available(client)
     ligand = Ligand.from_smiles("CCCCO")
     SecondaryPharmacology(ligands=[ligand], method="ligand-ml", client=client).run()
-    assert ligand.id is not None, "run() must sync its ligands before submitting"
+    assert ligand.id is not None
 
     df = SecondaryPharmacology.fetch_results(ligand, method="ligand-ml", client=client)
 
@@ -1524,9 +1528,22 @@ def test_secondary_pharma_fetch_results_ligand_ml_reads_indexed_rows(
     assert "p_affinity" not in df.columns
     assert df.columns[0] == "method"
     # A one-method answer carries the other method's columns as NaN, so a
-    # caller can read the same names whatever came back.
-    for col in ("pose_score", "binding_energy", "best_pose"):
-        assert col in df.columns
+    # caller can read the same names whatever came back. Covers the docking
+    # detail fields too, not just its headline scores.
+    for col in (
+        "pose_score",
+        "binding_energy",
+        "best_pose",
+        "panel_version",
+        "file_path",
+        "receptor_file_path",
+        "structure_sha256",
+        "pdb_id",
+        "pocket_center",
+        "effort",
+        "box_size_x",
+    ):
+        assert col in df.columns, f"{col} missing from a ligand-ml-only answer"
         assert df[col].isna().all()
 
 
