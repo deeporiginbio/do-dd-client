@@ -452,7 +452,7 @@ def _load_execution_rows(
     explorer = (
         "result-explorer",
         lambda: _explorer_rows(exec_id, client=client, result_type=result_type),
-        f"returned zero {result_type} rows",
+        f" returned zero {result_type} rows",
     )
     outputs = (
         "jobOutputs",
@@ -1054,12 +1054,15 @@ class SecondaryPharmacology(
     def _ensure_platform_inputs(self) -> None:
         """Sync ligands to the data platform so every row has a persisted id.
 
-        Docking always needs persisted ligand ids (as in
-        ``Docking._ensure_platform_inputs``), and so does any batch above
+        Every submitting path needs them: docking (as in
+        ``Docking._ensure_platform_inputs``), any batch above
         :data:`~deeporigin.utils.constants.INLINE_LIGAND_CAP` (a Ligand list
-        file). Small ligand-ml batches score straight from SMILES and backfill
-        ids afterwards; see :meth:`_backfill_ligand_ids`.
+        file), and ligand-ml, whose result rows reach the index only when they
+        carry a ligand id. A row published without one is returned over HTTP
+        but never indexed, so :meth:`fetch_results` could never find it.
         """
+        if not self._ligands:
+            return
         LigandSet(ligands=self._ligands).sync(lazy=True, client=self.client)
 
     def _validate_effort(self) -> None:
@@ -1180,6 +1183,8 @@ class SecondaryPharmacology(
         self._ensure_uniprots_for_run()
         resolved_amount = 0 if quote else approve_amount
         sync = resolved_amount is None
+        if resolved_amount != 0:
+            self._ensure_platform_inputs()
         dto = self._create_execution(
             data=self._make_payload(approve_amount=resolved_amount, sync=sync),
         )
@@ -1245,11 +1250,11 @@ class SecondaryPharmacology(
         no platform id contribute no filter keys, and rows that were never
         indexed are omitted, so a partial or empty table is a valid answer.
 
-        A run started on an unsynced ligand publishes rows carrying no
-        ``ligand_id``, and those rows stay unreachable here even once the ligand
-        is synced afterwards. :meth:`get_results` still reads them, because it
-        backfills the id from the SMILES the platform echoed back. Sync the
-        ligands before the run to keep their results findable.
+        Only rows carrying a platform ``ligand_id`` are indexed, so
+        :meth:`run` and :meth:`start` sync their ligands before submitting. Rows
+        published by an older client that did not are returned by
+        :meth:`get_results`, which backfills the id from the echoed SMILES, but
+        stay unreachable here.
 
         Args:
             ligands: A ligand, list, or :class:`LigandSet`.
@@ -1288,8 +1293,10 @@ class SecondaryPharmacology(
 
         df = pd.concat(frames, ignore_index=True, sort=False)
         df = df.drop(columns=["p_affinity"], errors="ignore")
-        lead = [col for col in _FETCH_COLUMNS if col in df.columns]
-        return df[lead + [col for col in df.columns if col not in lead]]
+        # Reindex rather than intersect, so a one-method answer has the same
+        # columns as a two-method one and the caller can read either.
+        extra = [col for col in df.columns if col not in _FETCH_COLUMNS]
+        return df.reindex(columns=list(_FETCH_COLUMNS) + extra)
 
     @beartype
     def get_results(self, dto: dict[str, Any] | None = None) -> pd.DataFrame:
@@ -1308,8 +1315,8 @@ class SecondaryPharmacology(
         that omission, not missing data.
 
         Args:
-            dto: Optional execution payload, consulted only if result-explorer has
-                no rows yet.
+            dto: Optional execution payload. Ligand-ml reads it first; docking
+                consults it only if result-explorer has no rows yet.
 
         Returns:
             A DataFrame of ``ligand_ml_predictions`` or ``panel_poses`` rows.

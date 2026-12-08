@@ -29,7 +29,6 @@ import pytest
 from deeporigin.drug_discovery import (
     BRD_DATA_DIR,
     Ligand,
-    LigandSet,
     SecondaryPharmacology,
 )
 from deeporigin.drug_discovery.ligand_list_file import ligand_rows_from_inputs
@@ -1503,14 +1502,18 @@ def test_secondary_pharma_plot_docking_heatmap_metric_choice(
 def test_secondary_pharma_fetch_results_ligand_ml_reads_indexed_rows(
     client: DeepOriginClient,
 ) -> None:
-    """``fetch_results`` reads a past ligand-ml run's rows back by ligand id."""
+    """``fetch_results`` reads a past ligand-ml run's rows back by ligand id.
+
+    Uses its own SMILES: the result store is shared across this module's runs
+    and ligands dedupe by canonical SMILES, so a shared one would make this
+    cross-execution count depend on test order. The ligand is deliberately not
+    synced by hand -- ``run()`` must do it, or the published rows carry no
+    ``ligand_id`` and nothing is findable here afterwards.
+    """
     _assert_tool_available(client)
-    ligand = Ligand.from_smiles("CCO")
-    # The run must publish a platform ligand_id for the rows to be findable
-    # later, and only a synced ligand has one before the run starts.
-    LigandSet(ligands=[ligand]).sync(client=client)
-    assert ligand.id is not None
+    ligand = Ligand.from_smiles("CCCCO")
     SecondaryPharmacology(ligands=[ligand], method="ligand-ml", client=client).run()
+    assert ligand.id is not None, "run() must sync its ligands before submitting"
 
     df = SecondaryPharmacology.fetch_results(ligand, method="ligand-ml", client=client)
 
@@ -1520,6 +1523,11 @@ def test_secondary_pharma_fetch_results_ligand_ml_reads_indexed_rows(
     assert set(df["uniprot_id"]) == set(_PANEL_ACCESSIONS)
     assert "p_affinity" not in df.columns
     assert df.columns[0] == "method"
+    # A one-method answer carries the other method's columns as NaN, so a
+    # caller can read the same names whatever came back.
+    for col in ("pose_score", "binding_energy", "best_pose"):
+        assert col in df.columns
+        assert df[col].isna().all()
 
 
 def test_secondary_pharma_fetch_results_spans_methods(
