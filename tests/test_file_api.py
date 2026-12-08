@@ -459,43 +459,42 @@ def test_round_trip_content_integrity_lv1(client: DeepOriginClient):
     if client.env == "local":
         pytest.skip("Requires a real file service (use --env dev/staging/prod)")
 
-    remote_dir = "/testing-round-trip/"
+    remote_dir = f"testing-round-trip-{uuid.uuid4()}/"
     num_files = 5
     file_size = 256 * 1024  # 256 KB each
 
-    with tempfile.TemporaryDirectory() as upload_dir:
-        originals: dict[str, bytes] = {}
-        for i in range(num_files):
-            name = f"rt_{i:03d}.bin"
-            data = os.urandom(file_size)
-            originals[name] = data
-            with open(os.path.join(upload_dir, name), "wb") as f:
-                f.write(data)
+    try:
+        with tempfile.TemporaryDirectory() as upload_dir:
+            originals: dict[str, bytes] = {}
+            for i in range(num_files):
+                name = f"rt_{i:03d}.bin"
+                data = os.urandom(file_size)
+                originals[name] = data
+                with open(os.path.join(upload_dir, name), "wb") as f:
+                    f.write(data)
 
-        results = client.files.upload_tree(
-            local_path=upload_dir,
-            remote_dir=remote_dir,
-        )
-        assert len(results) == num_files
-
-    # Download each file and compare bytes
-    with tempfile.TemporaryDirectory() as download_dir:
-        for name, expected_bytes in originals.items():
-            local_path = client.files.download(
-                remote_path=f"{remote_dir}{name}",
-                download_to_dir=download_dir,
+            results = client.files.upload_tree(
+                local_path=upload_dir,
+                remote_dir=remote_dir,
             )
-            with open(local_path, "rb") as f:
-                actual_bytes = f.read()
+            assert len(results) == num_files
 
-            assert actual_bytes == expected_bytes, (
-                f"content mismatch for {name}: "
-                f"expected {len(expected_bytes)} bytes, got {len(actual_bytes)}"
-            )
+        # Download each file and compare bytes
+        with tempfile.TemporaryDirectory() as download_dir:
+            for name, expected_bytes in originals.items():
+                local_path = client.files.download(
+                    remote_path=f"{remote_dir}{name}",
+                    download_to_dir=download_dir,
+                )
+                with open(local_path, "rb") as f:
+                    actual_bytes = f.read()
 
-    # Clean up
-    remote_files = [f"{remote_dir}{name}" for name in originals]
-    client.files.delete_many(remote_paths=remote_files, timeout=120.0)
+                assert actual_bytes == expected_bytes, (
+                    f"content mismatch for {name}: "
+                    f"expected {len(expected_bytes)} bytes, got {len(actual_bytes)}"
+                )
+    finally:
+        client.files.delete(remote_dir, timeout=120.0)
 
 
 def test_list_files_metadata_size_lv1(client: DeepOriginClient):
@@ -504,45 +503,44 @@ def test_list_files_metadata_size_lv1(client: DeepOriginClient):
     if client.env == "local":
         pytest.skip("Requires a real file service (use --env dev/staging/prod)")
 
-    remote_dir = "/testing-metadata-size/"
+    remote_dir = f"testing-metadata-size-{uuid.uuid4()}/"
     sizes = {
         "small.bin": 1024,  # 1 KB
         "medium.bin": 100 * 1024,  # 100 KB
         "large.bin": 1024 * 1024,  # 1 MB
     }
 
-    with tempfile.TemporaryDirectory() as tmpdir:
-        for name, size in sizes.items():
-            with open(os.path.join(tmpdir, name), "wb") as f:
-                f.write(os.urandom(size))
+    try:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for name, size in sizes.items():
+                with open(os.path.join(tmpdir, name), "wb") as f:
+                    f.write(os.urandom(size))
 
-        client.files.upload_tree(
-            local_path=tmpdir,
-            remote_dir=remote_dir,
+            client.files.upload_tree(
+                local_path=tmpdir,
+                remote_dir=remote_dir,
+            )
+
+        # Fetch full metadata
+        file_objects = client.files.list(
+            remote_path=remote_dir,
+            recursive=True,
+            metadata=True,
         )
 
-    # Fetch full metadata
-    file_objects = client.files.list(
-        remote_path=remote_dir,
-        recursive=True,
-        metadata=True,
-    )
+        size_by_name = {
+            os.path.basename(obj["Key"]): obj["Size"]
+            for obj in file_objects
+            if "Size" in obj
+        }
 
-    size_by_name = {
-        os.path.basename(obj["Key"]): obj["Size"]
-        for obj in file_objects
-        if "Size" in obj
-    }
-
-    for name, expected_size in sizes.items():
-        assert name in size_by_name, f"{name} should appear in listing"
-        assert size_by_name[name] == expected_size, (
-            f"Size mismatch for {name}: expected {expected_size}, got {size_by_name[name]}"
-        )
-
-    # Clean up
-    remote_files = [obj["Key"] for obj in file_objects]
-    client.files.delete_many(remote_paths=remote_files, timeout=120.0)
+        for name, expected_size in sizes.items():
+            assert name in size_by_name, f"{name} should appear in listing"
+            assert size_by_name[name] == expected_size, (
+                f"Size mismatch for {name}: expected {expected_size}, got {size_by_name[name]}"
+            )
+    finally:
+        client.files.delete(remote_dir, timeout=120.0)
 
 
 def test_download_stream_signed_url_lv1(client: DeepOriginClient):
