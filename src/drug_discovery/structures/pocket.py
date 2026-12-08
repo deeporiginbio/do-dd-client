@@ -108,6 +108,8 @@ class Pocket(Entity):
         """The pocket score, between 0 and 1; higher is more promising.
 
         ``None`` for pockets defined by selection or from a crystal ligand.
+        Scores from pockets found before Pocket Finder 3.5.0 are not comparable
+        with newer ones.
         """
         return self.drugability_score
 
