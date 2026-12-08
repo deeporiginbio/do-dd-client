@@ -47,9 +47,8 @@ class Pocket(Entity):
     (and :attr:`protein_id` when known). :meth:`show` overlays this pocket on
     that protein.
 
-    :attr:`pocket_score` (stored as :attr:`drugability_score`) is the pocket
-    score, between 0 and 1; higher is more promising. It is ``None`` for pockets
-    defined by selection or from a crystal ligand.
+    See :attr:`pocket_score` for the pocket score (stored as
+    :attr:`drugability_score`).
     """
 
     _remote_path_base = "entities/pockets/"
@@ -107,9 +106,10 @@ class Pocket(Entity):
     def pocket_score(self) -> Optional[float]:
         """The pocket score, between 0 and 1; higher is more promising.
 
-        ``None`` for pockets defined by selection or from a crystal ligand.
-        Scores from pockets found before Pocket Finder 3.5.0 are not comparable
-        with newer ones.
+        ``None`` when Pocket Finder didn't score the pocket, for example pockets
+        defined by selection or from a crystal ligand, pockets you build
+        yourself, and the pocket a docking run restores. Scores from pockets
+        found before Pocket Finder 3.5.0 are not comparable with newer ones.
         """
         return self.drugability_score
 

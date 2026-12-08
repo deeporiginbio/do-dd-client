@@ -235,9 +235,10 @@ You should see a table similar to:
 ```
 
 The pocket score (`pocket.pocket_score`) is between 0 and 1, and higher is
-more promising. Pockets you define by selection or from a crystal ligand have no
-score. Scores from pockets found before Pocket Finder 3.5.0 are not comparable
-with newer ones.
+more promising. A pocket has no score when Pocket Finder didn't score it, for
+example pockets you define by selection or from a crystal ligand, pockets you
+build yourself, and the pocket a docking run restores. Scores from pockets found
+before Pocket Finder 3.5.0 are not comparable with newer ones.
 
 
 ### 3D visualization in a protein
