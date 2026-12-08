@@ -236,10 +236,23 @@ _FETCH_COLUMNS: tuple[str, ...] = (
     "box_size_x",
     "box_size_y",
     "box_size_z",
+    # Which run wrote the row (fetch_results only).
+    "measured_at",
+    "compute_job_id",
+    "tool_version",
 )
 
 
-def _rows_from_records(response: Any) -> list[dict[str, Any]]:
+# Record-level fields that say which run wrote a row. Selected and carried only
+# by fetch_results, which spans executions; a per-execution read already knows.
+_PROVENANCE_FIELDS: tuple[str, ...] = ("measured_at", "compute_job_id", "tool_version")
+
+
+def _rows_from_records(
+    response: Any,
+    *,
+    carry: tuple[str, ...] = (),
+) -> list[dict[str, Any]]:
     """Flatten a result-explorer response into row dicts.
 
     Each record nests the tool's row under ``data``; the record's own ``id`` is
@@ -247,6 +260,7 @@ def _rows_from_records(response: Any) -> list[dict[str, Any]]:
 
     Args:
         response: Return value of :meth:`deeporigin.platform.results.Results.get`.
+        carry: Record-level field names to copy onto each row.
 
     Returns:
         One dict per record that carried a ``data`` object.
@@ -264,6 +278,9 @@ def _rows_from_records(response: Any) -> list[dict[str, Any]]:
         row = dict(data)
         if rec.get("id") is not None:
             row["id"] = str(rec["id"])
+        for field in carry:
+            if rec.get(field) is not None:
+                row[field] = rec[field]
         rows.append(row)
     return rows
 
@@ -1269,6 +1286,7 @@ class SecondaryPharmacology(
         ligands: Ligand | list[Ligand] | LigandSet,
         *,
         method: Literal["ligand-ml", "docking"] | None = None,
+        latest: bool = True,
         client: DeepOriginClient | None = None,
     ) -> pd.DataFrame:
         """Load indexed panel results for *ligands* from any past execution.
@@ -1284,9 +1302,17 @@ class SecondaryPharmacology(
         :meth:`get_results`, which backfills the id from the echoed SMILES, but
         stay unreachable here.
 
+        Results are kept rather than replaced, so a ligand run twice has two rows
+        for each panel member. By default only the newest of each
+        ``(method, ligand_id, uniprot_id)`` is returned, ranked on
+        ``measured_at``; pass ``latest=False`` for the full history. Every row
+        carries ``measured_at``, ``compute_job_id`` and ``tool_version``, so a
+        caller can rank or group them another way.
+
         Args:
             ligands: A ligand, list, or :class:`LigandSet`.
             method: Restrict to one method. Both are returned when omitted.
+            latest: Keep only the newest row per ligand and panel member.
             client: Optional API client. Uses the default if not provided.
 
         Returns:
@@ -1308,8 +1334,9 @@ class SecondaryPharmacology(
                 tool_key=cls.tool_key,
                 result_type=_RESULT_TYPE_BY_METHOD[name],
                 page_size=SECONDARY_PHARMA_RESULT_EXPLORER_PAGE_SIZE,
+                select=["id", "data", *_PROVENANCE_FIELDS],
             )
-            rows = _rows_from_records({"data": records})
+            rows = _rows_from_records({"data": records}, carry=_PROVENANCE_FIELDS)
             if not rows:
                 continue
             frame = pd.DataFrame(rows)
@@ -1321,6 +1348,16 @@ class SecondaryPharmacology(
 
         df = pd.concat(frames, ignore_index=True, sort=False)
         df = df.drop(columns=["p_affinity"], errors="ignore")
+        if latest and "measured_at" in df.columns:
+            # A row with no timestamp loses to one that has it, rather than
+            # sorting last and winning by accident.
+            df = (
+                df.sort_values("measured_at", na_position="first")
+                .drop_duplicates(
+                    subset=["method", "ligand_id", "uniprot_id"], keep="last"
+                )
+                .reset_index(drop=True)
+            )
         # Reindex rather than intersect, so a one-method answer has the same
         # columns as a two-method one and the caller can read either.
         extra = [col for col in df.columns if col not in _FETCH_COLUMNS]

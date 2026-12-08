@@ -1658,3 +1658,28 @@ def test_secondary_pharma_get_results_ligand_ml_falls_back_to_explorer(
     assert set(df["method"]) == {"ligand-ml"}
     assert "p_affinity" not in df.columns
     assert "id" not in df.columns, "the index's row key is not part of this output"
+
+
+def test_secondary_pharma_fetch_results_latest_wins(
+    client: DeepOriginClient,
+) -> None:
+    """Running a ligand twice returns one row per panel member, the newer one.
+
+    Results accumulate rather than replace, so without ``latest`` the caller
+    gets a row per run per panel member.
+    """
+    _assert_tool_available(client)
+    ligand = Ligand.from_smiles("CCCCCCO")
+    for _ in range(2):
+        SecondaryPharmacology(ligands=[ligand], method="ligand-ml", client=client).run()
+
+    keys = ["method", "ligand_id", "uniprot_id"]
+    history = SecondaryPharmacology.fetch_results(ligand, latest=False, client=client)
+    latest = SecondaryPharmacology.fetch_results(ligand, client=client)
+
+    assert not history.empty
+    assert len(history) == 2 * len(latest)
+    assert not latest.duplicated(subset=keys).any()
+    assert sorted(latest["measured_at"]) == sorted(
+        history.groupby(keys)["measured_at"].max()
+    )

@@ -170,9 +170,18 @@ The columns are the same whichever method answered: a method that produced no
 rows leaves its own columns empty rather than dropping them, so `pose_score`
 and `p_active` are always there to read.
 
-Results are kept, not replaced, so a ligand run twice returns both runs' rows.
-Docking rows carry `panel_version`, which tells runs from different panels
-apart; ligand-ml rows do not record a panel version.
+Results are kept, not replaced, so a ligand run twice has two sets of rows.
+Only the newer of each ligand and panel member is returned, so a repeated run
+reads as one table rather than two. Pass `latest=False` for the full history:
+
+```{.python notest}
+history = SecondaryPharmacology.fetch_results(ligands, latest=False)
+```
+
+Every row says which run wrote it -- `measured_at`, `compute_job_id` and
+`tool_version` -- so a history can be ranked or grouped another way. Docking
+rows also carry `panel_version`, which tells runs from different panels apart;
+ligand-ml rows do not record a panel version.
 
 ## Working with existing runs
 

@@ -2857,6 +2857,7 @@ def create_tools_router(
                     "result_type": "ligandmlprediction",
                     "data": dict(item),
                     "compute_job_id": execution_id,
+                    "measured_at": datetime.now(timezone.utc).isoformat(),
                 }
                 if project_id is not None:
                     ml_record["project_id"] = project_id
