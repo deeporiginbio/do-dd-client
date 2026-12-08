@@ -46,6 +46,26 @@ TERMINAL_STATES = {
 # Non-terminal states for tool executions
 NON_TERMINAL_STATES = {"Created", "Queued", "Running"}
 
+# Statuses tools-service writes only once the create POST has answered, or as its
+# answer. A status missing here, including one added later, keeps recovery waiting.
+CREATE_ANSWERED_STATES = frozenset(
+    {
+        "Completed",
+        "Succeeded",
+        "Failed",
+        "Cancelled",
+        "FailedQuotation",
+        "InsufficientFunds",
+        "PendingCallback",
+        "Suspended",
+        "Finishing",
+    }
+)
+
+# ``estimatorOutput.method`` of a run tools-service queues as a workflow; its
+# create POST answers before the run reaches ``Running``.
+WORKFLOW_EXECUTION_METHOD = "workflow"
+
 # Non-failed states for tool executions
 NON_FAILED_STATES = {"Completed", "Running", "Queued", "Created"}
 
