@@ -330,6 +330,7 @@ def test_from_json_extra_keys_go_to_props_lv0():
 
     assert pocket.volume == pytest.approx(100.0)
     assert pocket.drugability_score == pytest.approx(0.8)
+    assert pocket.pocket_score == pytest.approx(0.8)
     assert "file_path" not in (pocket.props or {})
 
 
