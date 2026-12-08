@@ -430,6 +430,12 @@ METABOLISM_RESULT_EXPLORER_PAGE_SIZE = 1000
 Site rows are flat (every atom × CYP isoform), so large ligands can require
 many sequential HTTP round-trips when the platform page size is 100."""
 
+SECONDARY_PHARMA_RESULT_EXPLORER_PAGE_SIZE = 1000
+"""Per-request page size for Secondary Pharmacology result-explorer fetches.
+
+Panel results are one row per ligand × panel protein × method, so a ligand
+carries as many rows as the panel has members."""
+
 JOB_WATCH_BLOCK_ENV = "JOB_WATCH_BLOCK"
 """Env var for blocking :meth:`~deeporigin.drug_discovery.notebook_watch_mixin.NotebookWatchMixin.watch`.
 

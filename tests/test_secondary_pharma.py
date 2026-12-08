@@ -29,6 +29,7 @@ import pytest
 from deeporigin.drug_discovery import (
     BRD_DATA_DIR,
     Ligand,
+    LigandSet,
     SecondaryPharmacology,
 )
 from deeporigin.drug_discovery.ligand_list_file import ligand_rows_from_inputs
@@ -1494,3 +1495,119 @@ def test_secondary_pharma_plot_docking_heatmap_metric_choice(
         # around, guaranteed.
         assert "pose_score value(s)" in out
         assert f"({narrow_clim[0]}, {narrow_clim[1]})" in out
+
+
+# --- fetch_results (reads across executions) -------------------------------------
+
+
+def test_secondary_pharma_fetch_results_ligand_ml_reads_indexed_rows(
+    client: DeepOriginClient,
+) -> None:
+    """``fetch_results`` reads a past ligand-ml run's rows back by ligand id."""
+    _assert_tool_available(client)
+    ligand = Ligand.from_smiles("CCO")
+    # The run must publish a platform ligand_id for the rows to be findable
+    # later, and only a synced ligand has one before the run starts.
+    LigandSet(ligands=[ligand]).sync(client=client)
+    assert ligand.id is not None
+    SecondaryPharmacology(ligands=[ligand], method="ligand-ml", client=client).run()
+
+    df = SecondaryPharmacology.fetch_results(ligand, method="ligand-ml", client=client)
+
+    assert len(df) == len(_PANEL_ACCESSIONS)
+    assert set(df["method"]) == {"ligand-ml"}
+    assert set(df["ligand_id"]) == {ligand.id}
+    assert set(df["uniprot_id"]) == set(_PANEL_ACCESSIONS)
+    assert "p_affinity" not in df.columns
+    assert df.columns[0] == "method"
+
+
+def test_secondary_pharma_fetch_results_spans_methods(
+    client: DeepOriginClient,
+) -> None:
+    """With no ``method``, one table carries both methods' rows for a ligand."""
+    docking_job = _completed_docking_job(client)
+    ligand = docking_job.ligands[0]
+    SecondaryPharmacology(ligands=[ligand], method="ligand-ml", client=client).run()
+    assert ligand.id is not None
+
+    df = SecondaryPharmacology.fetch_results(ligand, client=client)
+
+    assert set(df["method"]) == {"docking", "ligand-ml"}
+    assert set(df["ligand_id"]) == {ligand.id}
+    # Each method keeps its own measurements; the other method's are absent.
+    assert df.loc[df["method"] == "ligand-ml", "pose_score"].isna().all()
+    assert df.loc[df["method"] == "docking", "pose_score"].notna().all()
+
+
+def test_secondary_pharma_fetch_results_unsynced_ligand_returns_empty_frame(
+    client: DeepOriginClient,
+) -> None:
+    """A ligand with no platform id contributes no filter keys, so the table is empty."""
+    _assert_tool_available(client)
+
+    df = SecondaryPharmacology.fetch_results(
+        Ligand.from_smiles("CCOCCN"), client=client
+    )
+
+    assert df.empty
+    for col in ("method", "ligand_id", "uniprot_id"):
+        assert col in df.columns
+
+
+# --- ligand-ml get_results() source precedence -----------------------------------
+
+
+def test_secondary_pharma_get_results_ligand_ml_prefers_job_outputs(
+    client: DeepOriginClient,
+) -> None:
+    """A supplied payload's rows win over the indexed copy.
+
+    Ligand-ml is served, so its response carries every row before indexing has
+    necessarily caught up; reading the index first could silently truncate.
+    """
+    _assert_tool_available(client)
+    ligand = Ligand.from_smiles("CCO")
+    job = SecondaryPharmacology(ligands=[ligand], method="ligand-ml", client=client)
+    job.run()
+
+    # One row, distinguishable from the whole panel the index now holds.
+    only_row = _synthesize_secondary_pharma_ligand_ml_row(
+        smiles="CCO",
+        ligand_id=ligand.id,
+        uniprot_id=_PANEL_ACCESSIONS[0],
+        gene_name=MOCK_SECONDARY_PHARMA_PANEL[0][1],
+    )
+    df = job.get_results(
+        {
+            "executionId": job.id,
+            "tool": {"key": _CFG["tool_key"], "version": "1"},
+            "jobOutputs": {"ligand_ml_predictions": [only_row]},
+        }
+    )
+
+    assert len(df) == 1, "reading the index first would have returned the full panel"
+    assert df["uniprot_id"].tolist() == [_PANEL_ACCESSIONS[0]]
+
+
+def test_secondary_pharma_get_results_ligand_ml_falls_back_to_explorer(
+    client: DeepOriginClient,
+) -> None:
+    """A run whose payload no longer carries rows still reads from the index."""
+    _assert_tool_available(client)
+    ligand = Ligand.from_smiles("CCO")
+    job = SecondaryPharmacology(ligands=[ligand], method="ligand-ml", client=client)
+    job.run()
+
+    df = job.get_results(
+        {
+            "executionId": job.id,
+            "tool": {"key": _CFG["tool_key"], "version": "1"},
+            "jobOutputs": {"ligand_ml_predictions": []},
+        }
+    )
+
+    assert len(df) == len(_PANEL_ACCESSIONS)
+    assert set(df["method"]) == {"ligand-ml"}
+    assert "p_affinity" not in df.columns
+    assert "id" not in df.columns, "the index's row key is not part of this output"
