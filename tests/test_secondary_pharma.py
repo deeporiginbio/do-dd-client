@@ -1580,6 +1580,28 @@ def test_secondary_pharma_fetch_results_unsynced_ligand_returns_empty_frame(
         assert col in df.columns
 
 
+def test_secondary_pharma_run_waits_for_result_ingestion(
+    client: DeepOriginClient,
+) -> None:
+    """``run()`` waits for ingestion before returning.
+
+    Without it, a caller who runs and then calls :meth:`fetch_results` reads the
+    index before the rows land. The mock indexes synchronously, so the race
+    cannot be reproduced here -- this only pins that the wait is still called.
+    """
+    _assert_tool_available(client)
+    job = SecondaryPharmacology(
+        ligands=[Ligand.from_smiles("CCCCCO")], method="ligand-ml", client=client
+    )
+
+    with patch.object(
+        SecondaryPharmacology, "_wait_for_result_ingestion", autospec=True
+    ) as waited:
+        job.run()
+
+    assert waited.call_count == 1
+
+
 # --- ligand-ml get_results() source precedence -----------------------------------
 
 

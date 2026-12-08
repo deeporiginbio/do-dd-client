@@ -1221,12 +1221,12 @@ class SecondaryPharmacology(
                 message=(f"Execution {self.id!r} ended in {self.status!r} state."),
             )
 
-        if not _execution_outputs_dict(dto).get("ligand_ml_predictions"):
-            # Above INLINE_LIGAND_CAP the tool indexes its rows instead of
-            # returning them, so the read below comes from the index and the
-            # rows arrive in chunks. Wait, as Docking.run does, or a run that
-            # out-paced ingestion would return a partial panel as if complete.
-            self._wait_for_result_ingestion()
+        # Unconditional, as in ``Docking.run``. Above INLINE_LIGAND_CAP the tool
+        # indexes its rows instead of returning them, so the read below depends
+        # on ingestion having finished. Below the cap the payload answers that
+        # read, but a caller who then asks :meth:`fetch_results` is querying the
+        # index, and a dev run showed it empty when nothing waited.
+        self._wait_for_result_ingestion()
         return self.get_results(dto)
 
     def _start_impl(self, *, approve_amount: int | None = None, **kwargs: Any) -> None:
