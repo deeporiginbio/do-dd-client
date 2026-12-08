@@ -356,6 +356,63 @@ def _download_protected_panel_file(
     return str(dest)
 
 
+def _explorer_rows(
+    exec_id: str | None,
+    *,
+    client: DeepOriginClient,
+    result_type: str,
+) -> list[dict[str, Any]]:
+    """Read one execution's rows from result-explorer.
+
+    Args:
+        exec_id: Platform execution ID, or ``None`` for no indexed source.
+        client: API client.
+        result_type: Catalog base entity, e.g. ``panelpose``.
+
+    Returns:
+        Flattened row dicts, or an empty list when ``exec_id`` is ``None``.
+    """
+    if exec_id is None:
+        return []
+    return _rows_from_records(
+        client.results.get(
+            compute_job_id=exec_id,
+            result_type=result_type,
+            limit=None,
+        )
+    )
+
+
+def _job_output_rows(
+    exec_id: str | None,
+    *,
+    client: DeepOriginClient,
+    outputs_key: str,
+    dto: dict[str, Any] | None,
+) -> list[dict[str, Any]]:
+    """Read one execution's rows from its ``jobOutputs``.
+
+    Args:
+        exec_id: Platform execution ID, used to fetch the payload when ``dto``
+            is ``None``.
+        client: API client.
+        outputs_key: ``jobOutputs`` key, e.g. ``panel_poses``.
+        dto: Execution payload, if one is already at hand.
+
+    Returns:
+        Row dicts as published, or an empty list when neither a payload nor an
+        id is available.
+    """
+    if dto is None:
+        if exec_id is None:
+            return []
+        dto = client.executions.get(exec_id)  # ty:ignore[unresolved-attribute]
+    raw = _execution_outputs_dict(dto).get(outputs_key)
+    if not isinstance(raw, list):
+        return []
+    return [dict(item) for item in raw if isinstance(item, dict)]
+
+
 def _load_execution_rows(
     exec_id: str | None,
     *,
@@ -392,43 +449,30 @@ def _load_execution_rows(
     Raises:
         DeepOriginException: If no rows could be loaded from either source.
     """
-    errors: list[str] = []
-
-    def from_explorer() -> list[dict[str, Any]]:
-        if exec_id is None:
-            return []
-        return _rows_from_records(
-            client.results.get(
-                compute_job_id=exec_id,
-                result_type=result_type,
-                limit=None,
-            )
-        )
-
-    def from_outputs() -> list[dict[str, Any]]:
-        nonlocal dto
-        if dto is None:
-            if exec_id is None:
-                return []
-            dto = client.executions.get(exec_id)  # ty:ignore[unresolved-attribute]
-        raw = _execution_outputs_dict(dto).get(outputs_key)
-        if not isinstance(raw, list):
-            return []
-        return [dict(item) for item in raw if isinstance(item, dict)]
-
-    explorer = (from_explorer, f"result-explorer returned zero {result_type} rows")
-    outputs = (from_outputs, f"jobOutputs.{outputs_key} is empty")
+    explorer = (
+        "result-explorer",
+        lambda: _explorer_rows(exec_id, client=client, result_type=result_type),
+        f"returned zero {result_type} rows",
+    )
+    outputs = (
+        "jobOutputs",
+        lambda: _job_output_rows(
+            exec_id, client=client, outputs_key=outputs_key, dto=dto
+        ),
+        f".{outputs_key} is empty",
+    )
     sources = (outputs, explorer) if prefer_outputs else (explorer, outputs)
 
-    for load, empty_message in sources:
+    errors: list[str] = []
+    for label, load, empty_suffix in sources:
         try:
             rows = load()
         except Exception as exc:
-            errors.append(f"{load.__name__}: {exc}")
+            errors.append(f"{label}: {exc}")
             continue
         if rows:
             return rows
-        errors.append(empty_message)
+        errors.append(f"{label}{empty_suffix}")
 
     detail = "; ".join(errors)
     where = f"execution {exec_id!r}" if exec_id is not None else "the supplied payload"
