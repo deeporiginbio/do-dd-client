@@ -1216,13 +1216,7 @@ class SecondaryPharmacology(
         self._ensure_method("ligand-ml", alternative_call="start")
         self._validate_effort()
         self._ensure_uniprots_for_run()
-        if quote or (approve_amount is not None and approve_amount <= 0):
-            raise ValueError(
-                "SecondaryPharmacology is not billed, so it cannot be quoted. "
-                "The platform runs the submission instead of pricing it, which "
-                "would score the full panel without the caller approving it. "
-                "Call run() without quote/approve_amount to run it."
-            )
+        self._reject_quote(quote=quote, approve_amount=approve_amount, call="run")
 
         # Rows published for an unregistered ligand carry no id, so the tool
         # never indexes them and fetch_results can never reach them.
@@ -1245,9 +1239,31 @@ class SecondaryPharmacology(
         self._wait_for_result_ingestion()
         return self.get_results(dto)
 
+    def _reject_quote(
+        self,
+        *,
+        quote: bool = False,
+        approve_amount: int | None,
+        call: str,
+    ) -> None:
+        """Refuse a quote request on either entry point.
+
+        ``start`` has already folded its own ``quote=True`` into
+        :data:`QUOTE_APPROVE_AMOUNT` by the time it reaches ``_start_impl``,
+        so both arrive here as a non-positive amount.
+        """
+        if quote or (approve_amount is not None and approve_amount <= 0):
+            raise ValueError(
+                "SecondaryPharmacology is not billed, so it cannot be quoted. "
+                "The platform runs the submission instead of pricing it, which "
+                "would score the full panel without the caller approving it. "
+                f"Call {call}() without quote/approve_amount to run it."
+            )
+
     def _start_impl(self, *, approve_amount: int | None = None, **kwargs: Any) -> None:
         """Submit the docking path as a persisted async execution."""
         self._ensure_method("docking", alternative_call="run")
+        self._reject_quote(approve_amount=approve_amount, call="start")
         self._validate_effort()
         self._ensure_uniprots_for_run()
         self._ensure_platform_inputs()

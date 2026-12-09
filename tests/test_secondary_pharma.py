@@ -259,6 +259,30 @@ def test_secondary_pharma_start_rejects_ligand_ml_method(
         job.start()
 
 
+@pytest.mark.parametrize(
+    "quote_kwargs",
+    [{"quote": True}, {"approve_amount": QUOTE_APPROVE_AMOUNT}, {"approve_amount": 0}],
+    ids=["quote-true", "quote-sentinel", "zero-amount"],
+)
+def test_secondary_pharma_start_quote_raises(
+    client: DeepOriginClient, quote_kwargs: dict[str, Any]
+) -> None:
+    """The docking path refuses a quote the same way ``run()`` does.
+
+    Billing is skipped for the tool, not for one method, so a docking quote
+    would run the full docking panel -- the more expensive of the two paths.
+    """
+    _assert_tool_available(client)
+    ligand = Ligand.from_smiles("CCO")
+    job = SecondaryPharmacology(ligands=[ligand], method="docking", client=client)
+
+    with pytest.raises(ValueError, match="not billed"):
+        job.start(**quote_kwargs)
+
+    assert job.id is None
+    assert ligand.id is None
+
+
 def test_secondary_pharma_watch_rejects_ligand_ml_method(
     client: DeepOriginClient,
 ) -> None:
