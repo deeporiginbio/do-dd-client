@@ -600,31 +600,27 @@ def test_secondary_pharma_run_ligand_ml_self_test_uses_full_panel(
 
 @pytest.mark.parametrize(
     "quote_kwargs",
-    [{"quote": True}, {"approve_amount": QUOTE_APPROVE_AMOUNT}],
-    ids=["quote-true", "quote-sentinel"],
+    [{"quote": True}, {"approve_amount": QUOTE_APPROVE_AMOUNT}, {"approve_amount": 0}],
+    ids=["quote-true", "quote-sentinel", "zero-amount"],
 )
-def test_secondary_pharma_run_quote_runs_and_registers(
+def test_secondary_pharma_run_quote_raises(
     client: DeepOriginClient, quote_kwargs: dict[str, Any]
 ) -> None:
-    """Asking for a quote still runs, and the ligands are registered either way.
+    """A quote request raises instead of submitting.
 
-    This tool's billing is skipped, and the platform runs a skipped-billing
-    submission immediately whatever amount it was given, so ``run()`` follows the
-    status it gets back rather than the amount it sent. Registering regardless is
-    what keeps the rows reachable: published against an unregistered ligand they
-    carry no id and are never indexed.
+    This tool is not billed, so the platform would run the submission rather
+    than price it -- scoring the whole panel for a caller who only asked what
+    it would cost.
     """
     _assert_tool_available(client)
     ligand = Ligand.from_smiles("CCO")
-    assert ligand.id is None
     job = SecondaryPharmacology(ligands=[ligand], method="ligand-ml", client=client)
 
-    df = job.run(**quote_kwargs)
+    with pytest.raises(ValueError, match="not billed"):
+        job.run(**quote_kwargs)
 
-    assert job.status == "Completed"
-    assert ligand.id is not None
-    assert not df.empty
-    assert not SecondaryPharmacology.fetch_results(ligand, client=client).empty
+    # Nothing was submitted, so nothing was registered.
+    assert ligand.id is None
 
 
 def test_secondary_pharma_get_results_ligand_ml_missing_rows_raises(

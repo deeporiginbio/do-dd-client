@@ -1189,53 +1189,49 @@ class SecondaryPharmacology(
         *,
         quote: bool = False,
         approve_amount: int | None = None,
-    ) -> pd.DataFrame | SecondaryPharmacology:
+    ) -> pd.DataFrame:
         """Execute the ligand-ml path synchronously and return predictions.
 
         Valid only when :attr:`method` is ``"ligand-ml"``; use :meth:`start`
         for the docking path.
 
-        With ``quote=True`` (or ``approve_amount=0``), asks the platform to
-        price the submission rather than charge for it. Whether it is priced or
-        simply run is the platform's decision -- a tool whose billing is skipped
-        runs it immediately and returns results. The ligands are registered
-        either way, so whatever happens the rows stay reachable.
+        This tool is not billed, so there is nothing to quote: asking for one
+        raises rather than running a panel the caller never approved.
 
         Args:
-            quote: Shorthand for ``approve_amount=0``.
-            approve_amount: Spend cap forwarded as ``approveAmount``.
+            quote: Rejected -- see above.
+            approve_amount: Spend cap forwarded as ``approveAmount``. A
+                non-positive value reads as a quote request and is rejected.
 
         Returns:
-            A :class:`pandas.DataFrame` of ligand-ml predictions, or ``self``
-            when the platform parked the submission as ``Quoted``.
+            A :class:`pandas.DataFrame` of ligand-ml predictions.
 
         Raises:
-            ValueError: If :attr:`method` is not ``"ligand-ml"``, or if
-                ``uniprots`` was mutated in place into an invalid selection.
+            ValueError: If :attr:`method` is not ``"ligand-ml"``, if a quote
+                was requested, or if ``uniprots`` was mutated in place into an
+                invalid selection.
             DeepOriginException: If ``effort`` is outside 1-5, or the
                 execution did not complete successfully.
         """
         self._ensure_method("ligand-ml", alternative_call="start")
         self._validate_effort()
         self._ensure_uniprots_for_run()
-        resolved_amount = 0 if quote else approve_amount
-        # run() returns the results, so it always submits synchronously. The
-        # amount says what to spend, not how to wait.
-        # Register the ligands whatever the amount says. Whether a submission is
-        # priced or run is the platform's decision, and rows published for an
-        # unregistered ligand carry no id, so the tool never indexes them and
-        # fetch_results can never reach them.
+        if quote or (approve_amount is not None and approve_amount <= 0):
+            raise ValueError(
+                "SecondaryPharmacology is not billed, so it cannot be quoted. "
+                "The platform runs the submission instead of pricing it, which "
+                "would score the full panel without the caller approving it. "
+                "Call run() without quote/approve_amount to run it."
+            )
+
+        # Rows published for an unregistered ligand carry no id, so the tool
+        # never indexes them and fetch_results can never reach them.
         self._ensure_platform_inputs()
         dto = self._create_execution(
-            data=self._make_payload(approve_amount=resolved_amount, sync=True),
+            # run() returns the results, so it always submits synchronously.
+            data=self._make_payload(approve_amount=approve_amount, sync=True),
         )
         self.update_from_dto(dto)
-
-        # Branch on what came back, not on what was asked for: a tool whose
-        # billing is skipped runs the submission immediately however it was
-        # priced, and returns results rather than a quote.
-        if self.status == "Quoted":
-            return self
 
         if not is_success_status(self.status):
             raise DeepOriginException(
@@ -1350,7 +1346,7 @@ class SecondaryPharmacology(
             return pd.DataFrame(columns=list(_FETCH_COLUMNS))
 
         df = pd.concat(frames, ignore_index=True, sort=False)
-        df = df.drop(columns=["p_affinity"], errors="ignore")
+        df = df.drop(columns=["p_affinity", "id"], errors="ignore")
         if latest and "measured_at" in df.columns:
             # A row with no timestamp loses to one that has it, rather than
             # sorting last and winning by accident.
