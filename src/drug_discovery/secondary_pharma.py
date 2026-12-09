@@ -207,11 +207,11 @@ _RESULT_TYPE_BY_METHOD = {
     "ligand-ml": _LIGAND_ML_RESULT_TYPE,
 }
 
-# Both methods are read back as one table, so the shared keys lead and each
 # Record-level fields that say which run wrote a row. Selected and carried only
 # by fetch_results, which spans executions; a per-execution read already knows.
 _PROVENANCE_FIELDS: tuple[str, ...] = ("measured_at", "compute_job_id", "tool_version")
 
+# Both methods are read back as one table, so the shared keys lead and each
 # method's own fields follow. Every field either method publishes is listed, so
 # the frame has the same columns however many methods answered -- a column the
 # answering method does not produce reads as NaN rather than being absent.
@@ -1218,7 +1218,7 @@ class SecondaryPharmacology(
         self._ensure_uniprots_for_run()
         resolved_amount = 0 if quote else approve_amount
         sync = resolved_amount is None
-        if resolved_amount != 0:
+        if resolved_amount is None or resolved_amount > 0:
             self._ensure_platform_inputs()
         dto = self._create_execution(
             data=self._make_payload(approve_amount=resolved_amount, sync=sync),
@@ -1303,9 +1303,10 @@ class SecondaryPharmacology(
         carries ``measured_at``, ``compute_job_id`` and ``tool_version``, so a
         caller can rank or group them another way.
 
-        A run submitted as a quote and confirmed later is not reachable here:
-        its stored inputs carry SMILES with no platform id, and the tool indexes
-        only rows that have one.
+        A ligand-ml run submitted as a quote and confirmed later is not
+        reachable here: that path skips registering its ligands, so its stored
+        inputs carry SMILES with no platform id and the tool indexes only rows
+        that have one. Docking registers its ligands either way.
 
         Args:
             ligands: A ligand, list, or :class:`LigandSet`.

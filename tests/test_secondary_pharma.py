@@ -40,7 +40,7 @@ from deeporigin.platform.constants import (
     is_success_status,
 )
 from deeporigin.plots import WHITE_RED_HAZARD_PALETTE
-from deeporigin.utils.constants import INLINE_LIGAND_CAP
+from deeporigin.utils.constants import INLINE_LIGAND_CAP, QUOTE_APPROVE_AMOUNT
 from tests.conftest import check_tool_exists
 from tests.mock_server.routers.tools import (
     MOCK_SECONDARY_PHARMA_PANEL,
@@ -610,6 +610,25 @@ def test_secondary_pharma_run_quote_true(client: DeepOriginClient) -> None:
     assert ligand.id is None
     assert job.estimate is not None
     assert job.status == "Quoted"
+
+
+def test_secondary_pharma_run_quote_sentinel_does_not_register_ligands(
+    client: DeepOriginClient,
+) -> None:
+    """``approve_amount=-1`` is a quote, so it must not run a billed ligand sync.
+
+    ``run(quote=True)`` resolves to 0, but -1 is the SDK-wide quote value and is
+    what :meth:`start` documents, so both have to skip registration.
+    """
+    _assert_tool_available(client)
+    ligand = Ligand.from_smiles("CCO")
+    assert ligand.id is None
+    job = SecondaryPharmacology(ligands=[ligand], method="ligand-ml", client=client)
+
+    with pytest.raises(DeepOriginException):
+        job.run(approve_amount=QUOTE_APPROVE_AMOUNT)
+
+    assert ligand.id is None
 
 
 def test_secondary_pharma_get_results_ligand_ml_missing_rows_raises(
@@ -1672,6 +1691,35 @@ def test_secondary_pharma_fetch_results_latest_wins(
 
     assert not history.empty
     assert len(history) == 2 * len(latest)
+    assert not latest.duplicated(subset=keys).any()
+    assert sorted(latest["measured_at"]) == sorted(
+        history.groupby(keys)["measured_at"].max()
+    )
+
+
+def test_secondary_pharma_fetch_results_latest_wins_on_docking(
+    client: DeepOriginClient,
+) -> None:
+    """Docking rows dedupe to the newest run too, not just ligand-ml ones.
+
+    The two paths publish through different mock builders, so a ``measured_at``
+    on one is no evidence for the other: without it the ``latest`` filter has no
+    column to rank by and skips itself, returning the whole history instead.
+    """
+    first = _completed_docking_job(client)
+    _completed_docking_job(client)  # same SMILES, so the same ligand runs twice
+    ligand = first.ligands[0]
+
+    keys = ["method", "ligand_id", "uniprot_id"]
+    history = SecondaryPharmacology.fetch_results(
+        ligand, method="docking", latest=False, client=client
+    )
+    latest = SecondaryPharmacology.fetch_results(
+        ligand, method="docking", client=client
+    )
+
+    assert "measured_at" in latest.columns
+    assert len(history) > len(latest)
     assert not latest.duplicated(subset=keys).any()
     assert sorted(latest["measured_at"]) == sorted(
         history.groupby(keys)["measured_at"].max()

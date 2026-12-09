@@ -2911,6 +2911,7 @@ def create_tools_router(
                 "result_type": result_type,
                 "data": data,
                 "compute_job_id": execution_id,
+                "measured_at": datetime.now(timezone.utc).isoformat(),
                 **extra,
             }
             if project_id is not None:
