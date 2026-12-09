@@ -19,7 +19,7 @@ import hashlib
 import json
 from pathlib import Path
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 import uuid
 
@@ -598,40 +598,33 @@ def test_secondary_pharma_run_ligand_ml_self_test_uses_full_panel(
     assert set(df["uniprot_id"]) == set(_PANEL_ACCESSIONS)
 
 
-def test_secondary_pharma_run_quote_true(client: DeepOriginClient) -> None:
-    """``run(quote=True)`` returns the job with an estimate; ligands are unchanged."""
-    _assert_tool_available(client)
-    ligand = Ligand.from_smiles("CCO")
-    assert ligand.id is None
-    job = SecondaryPharmacology(ligands=[ligand], method="ligand-ml", client=client)
-    result = job.run(quote=True)
-
-    assert result is job
-    assert ligand.id is None
-    assert job.estimate is not None
-    assert job.status == "Quoted"
-
-
-def test_secondary_pharma_run_quote_sentinel_does_not_register_ligands(
-    client: DeepOriginClient,
+@pytest.mark.parametrize(
+    "quote_kwargs",
+    [{"quote": True}, {"approve_amount": QUOTE_APPROVE_AMOUNT}],
+    ids=["quote-true", "quote-sentinel"],
+)
+def test_secondary_pharma_run_quote_runs_and_registers(
+    client: DeepOriginClient, quote_kwargs: dict[str, Any]
 ) -> None:
-    """``approve_amount=-1`` is a quote on both sides: no sync, and no raise.
+    """Asking for a quote still runs, and the ligands are registered either way.
 
-    ``run(quote=True)`` resolves to 0, but -1 is the SDK-wide quote value and is
-    what :meth:`start` documents, so it has to skip registration and come back
-    quoted rather than as a run that failed.
+    This tool's billing is skipped, and the platform runs a skipped-billing
+    submission immediately whatever amount it was given, so ``run()`` follows the
+    status it gets back rather than the amount it sent. Registering regardless is
+    what keeps the rows reachable: published against an unregistered ligand they
+    carry no id and are never indexed.
     """
     _assert_tool_available(client)
     ligand = Ligand.from_smiles("CCO")
     assert ligand.id is None
     job = SecondaryPharmacology(ligands=[ligand], method="ligand-ml", client=client)
 
-    result = job.run(approve_amount=QUOTE_APPROVE_AMOUNT)
+    df = job.run(**quote_kwargs)
 
-    assert result is job
-    assert job.status == "Quoted"
-    assert job.estimate is not None
-    assert ligand.id is None
+    assert job.status == "Completed"
+    assert ligand.id is not None
+    assert not df.empty
+    assert not SecondaryPharmacology.fetch_results(ligand, client=client).empty
 
 
 def test_secondary_pharma_get_results_ligand_ml_missing_rows_raises(

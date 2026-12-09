@@ -4247,24 +4247,19 @@ def create_tools_router(
                 tool_version=tool_version,
                 body=body,
             )
-            if quote_only:
-                execution["status"] = "Quoted"
-                execution["jobOutputs"] = None
-                execution["approveAmount"] = 0
-                execution["startedAt"] = None
-                execution["completedAt"] = None
-                execution["progressReport"] = None
+            # No quote branch: the tool is registered with billingCode __SKIP,
+            # and the create handler runs a skipped-billing submission straight
+            # away whatever approveAmount says, so it never parks as Quoted.
             executions[execution["executionId"]] = execution
-            if not quote_only:
-                # As on dev, a served run's rows also reach result-explorer, so
-                # fetch_results() can read them back across executions.
-                _inject_result_explorer_records_from_outputs(
-                    tool_key=tool_key,
-                    tool_version=tool_version,
-                    execution_id=execution["executionId"],
-                    job_outputs=execution.get("jobOutputs"),
-                )
-                _defer_results_until_ingested(execution)
+            # As on dev, a served run's rows also reach result-explorer, so
+            # fetch_results() can read them back across executions.
+            _inject_result_explorer_records_from_outputs(
+                tool_key=tool_key,
+                tool_version=tool_version,
+                execution_id=execution["executionId"],
+                job_outputs=execution.get("jobOutputs"),
+            )
+            _defer_results_until_ingested(execution)
             return _normalize_execution(execution)
         if tool_key == "deeporigin.secondary-pharma" and inputs.get("methods") == [
             "docking"

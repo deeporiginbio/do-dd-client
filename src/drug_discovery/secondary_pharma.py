@@ -1218,18 +1218,20 @@ class SecondaryPharmacology(
         self._ensure_uniprots_for_run()
         resolved_amount = 0 if quote else approve_amount
         sync = resolved_amount is None
-        # 0 is this class's own quote value and -1 the SDK-wide sentinel. One
-        # predicate for both sides: a quote neither registers ligands nor counts
-        # as a finished run.
-        is_quote = resolved_amount is not None and resolved_amount <= 0
-        if not is_quote:
-            self._ensure_platform_inputs()
+        # Register the ligands whatever the amount says. Whether a submission is
+        # priced or run is the platform's decision, and rows published for an
+        # unregistered ligand carry no id, so the tool never indexes them and
+        # fetch_results can never reach them.
+        self._ensure_platform_inputs()
         dto = self._create_execution(
             data=self._make_payload(approve_amount=resolved_amount, sync=sync),
         )
         self.update_from_dto(dto)
 
-        if is_quote:
+        # Branch on what came back, not on what was asked for: a tool whose
+        # billing is skipped runs the submission immediately however it was
+        # priced, and returns results rather than a quote.
+        if self.status == "Quoted":
             return self
 
         if not is_success_status(self.status):
@@ -1306,11 +1308,6 @@ class SecondaryPharmacology(
         ``measured_at``; pass ``latest=False`` for the full history. Every row
         carries ``measured_at``, ``compute_job_id`` and ``tool_version``, so a
         caller can rank or group them another way.
-
-        A ligand-ml run submitted as a quote and confirmed later is not
-        reachable here: that path skips registering its ligands, so its stored
-        inputs carry SMILES with no platform id and the tool indexes only rows
-        that have one. Docking registers its ligands either way.
 
         Args:
             ligands: A ligand, list, or :class:`LigandSet`.
