@@ -1195,9 +1195,11 @@ class SecondaryPharmacology(
         Valid only when :attr:`method` is ``"ligand-ml"``; use :meth:`start`
         for the docking path.
 
-        With ``quote=True`` (or ``approve_amount=0``), requests a cost
-        estimate only, updates execution fields from the platform DTO, and
-        returns ``self`` without running inference.
+        With ``quote=True`` (or ``approve_amount=0``), asks the platform to
+        price the submission rather than charge for it. Whether it is priced or
+        simply run is the platform's decision -- a tool whose billing is skipped
+        runs it immediately and returns results. The ligands are registered
+        either way, so whatever happens the rows stay reachable.
 
         Args:
             quote: Shorthand for ``approve_amount=0``.
@@ -1205,7 +1207,7 @@ class SecondaryPharmacology(
 
         Returns:
             A :class:`pandas.DataFrame` of ligand-ml predictions, or ``self``
-            when quoting.
+            when the platform parked the submission as ``Quoted``.
 
         Raises:
             ValueError: If :attr:`method` is not ``"ligand-ml"``, or if
@@ -1217,14 +1219,15 @@ class SecondaryPharmacology(
         self._validate_effort()
         self._ensure_uniprots_for_run()
         resolved_amount = 0 if quote else approve_amount
-        sync = resolved_amount is None
+        # run() returns the results, so it always submits synchronously. The
+        # amount says what to spend, not how to wait.
         # Register the ligands whatever the amount says. Whether a submission is
         # priced or run is the platform's decision, and rows published for an
         # unregistered ligand carry no id, so the tool never indexes them and
         # fetch_results can never reach them.
         self._ensure_platform_inputs()
         dto = self._create_execution(
-            data=self._make_payload(approve_amount=resolved_amount, sync=sync),
+            data=self._make_payload(approve_amount=resolved_amount, sync=True),
         )
         self.update_from_dto(dto)
 
