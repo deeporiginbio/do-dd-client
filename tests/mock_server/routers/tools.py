@@ -4263,6 +4263,7 @@ def create_tools_router(
                     execution_id=execution["executionId"],
                     job_outputs=execution.get("jobOutputs"),
                 )
+                _defer_results_until_ingested(execution)
             return _normalize_execution(execution)
         if tool_key == "deeporigin.secondary-pharma" and inputs.get("methods") == [
             "docking"

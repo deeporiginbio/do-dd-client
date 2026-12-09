@@ -1583,23 +1583,16 @@ def test_secondary_pharma_fetch_results_unsynced_ligand_returns_empty_frame(
 def test_secondary_pharma_run_waits_for_result_ingestion(
     client: DeepOriginClient,
 ) -> None:
-    """``run()`` waits for ingestion before returning.
+    """A ligand's rows are readable by :meth:`fetch_results` as soon as run() returns.
 
-    Without it, a caller who runs and then calls :meth:`fetch_results` reads the
-    index before the rows land. The mock indexes synchronously, so the race
-    cannot be reproduced here -- this only pins that the wait is still called.
+    The mock hides a sync run's rows until an ingestion wait has seen the run
+    complete, as dev does, so this fails if ``run()`` stops waiting.
     """
     _assert_tool_available(client)
-    job = SecondaryPharmacology(
-        ligands=[Ligand.from_smiles("CCCCCO")], method="ligand-ml", client=client
-    )
+    ligand = Ligand.from_smiles("CCCCCO")
+    SecondaryPharmacology(ligands=[ligand], method="ligand-ml", client=client).run()
 
-    with patch.object(
-        SecondaryPharmacology, "_wait_for_result_ingestion", autospec=True
-    ) as waited:
-        job.run()
-
-    assert waited.call_count == 1
+    assert not SecondaryPharmacology.fetch_results(ligand, client=client).empty
 
 
 # --- ligand-ml get_results() source precedence -----------------------------------

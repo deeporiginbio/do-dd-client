@@ -143,7 +143,7 @@ over `batch_size`. Ignored on the ligand-ml path.
 ## All of a ligand's results
 
 `get_results()` returns one execution's rows. To gather everything the panel
-has on a ligand, whichever run produced it, ask by ligand instead:
+has on a ligand, whichever run produced it, ask by ligand instead.
 
 Results are looked up by the ligand's platform id, so pass a ligand the
 platform already knows -- one you have run, or one loaded back by id:

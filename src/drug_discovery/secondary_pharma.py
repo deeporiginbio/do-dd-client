@@ -13,10 +13,9 @@ The tool schema has no ``inputs.sync`` field (unlike ``deeporigin.docking``), so
 rows: ligand-ml prefers the run's ``jobOutputs``, docking the result explorer,
 and each falls back to the other. :meth:`fetch_results` instead reads every
 stored result for a ligand, across all the runs that produced them. For the
-docked poses
-themselves, use :meth:`get_poses`; each pose carries the path of its verified
-panel receptor in ``pose.props["receptor_local_path"]`` when the run recorded
-one. :meth:`show_panel_pose` shows one in its pocket.
+docked poses themselves, use :meth:`get_poses`; each pose carries the path of
+its verified panel receptor in ``pose.props["receptor_local_path"]`` when the
+run recorded one. :meth:`show_panel_pose` shows one in its pocket.
 
 Usage::
 
@@ -209,6 +208,10 @@ _RESULT_TYPE_BY_METHOD = {
 }
 
 # Both methods are read back as one table, so the shared keys lead and each
+# Record-level fields that say which run wrote a row. Selected and carried only
+# by fetch_results, which spans executions; a per-execution read already knows.
+_PROVENANCE_FIELDS: tuple[str, ...] = ("measured_at", "compute_job_id", "tool_version")
+
 # method's own fields follow. Every field either method publishes is listed, so
 # the frame has the same columns however many methods answered -- a column the
 # answering method does not produce reads as NaN rather than being absent.
@@ -237,15 +240,8 @@ _FETCH_COLUMNS: tuple[str, ...] = (
     "box_size_y",
     "box_size_z",
     # Which run wrote the row (fetch_results only).
-    "measured_at",
-    "compute_job_id",
-    "tool_version",
+    *_PROVENANCE_FIELDS,
 )
-
-
-# Record-level fields that say which run wrote a row. Selected and carried only
-# by fetch_results, which spans executions; a per-execution read already knows.
-_PROVENANCE_FIELDS: tuple[str, ...] = ("measured_at", "compute_job_id", "tool_version")
 
 
 def _rows_from_records(
@@ -1238,11 +1234,9 @@ class SecondaryPharmacology(
                 message=(f"Execution {self.id!r} ended in {self.status!r} state."),
             )
 
-        # Unconditional, as in ``Docking.run``. Above INLINE_LIGAND_CAP the tool
-        # indexes its rows instead of returning them, so the read below depends
-        # on ingestion having finished. Below the cap the payload answers that
-        # read, but a caller who then asks :meth:`fetch_results` is querying the
-        # index, and a dev run showed it empty when nothing waited.
+        # Rows reach the index asynchronously, and fetch_results reads only the
+        # index, so a caller who runs and then fetches needs this. Unconditional,
+        # as in ``Docking.run``.
         self._wait_for_result_ingestion()
         return self.get_results(dto)
 
@@ -1308,6 +1302,10 @@ class SecondaryPharmacology(
         ``measured_at``; pass ``latest=False`` for the full history. Every row
         carries ``measured_at``, ``compute_job_id`` and ``tool_version``, so a
         caller can rank or group them another way.
+
+        A run submitted as a quote and confirmed later is not reachable here:
+        its stored inputs carry SMILES with no platform id, and the tool indexes
+        only rows that have one.
 
         Args:
             ligands: A ligand, list, or :class:`LigandSet`.
