@@ -1218,14 +1218,18 @@ class SecondaryPharmacology(
         self._ensure_uniprots_for_run()
         resolved_amount = 0 if quote else approve_amount
         sync = resolved_amount is None
-        if resolved_amount is None or resolved_amount > 0:
+        # 0 is this class's own quote value and -1 the SDK-wide sentinel. One
+        # predicate for both sides: a quote neither registers ligands nor counts
+        # as a finished run.
+        is_quote = resolved_amount is not None and resolved_amount <= 0
+        if not is_quote:
             self._ensure_platform_inputs()
         dto = self._create_execution(
             data=self._make_payload(approve_amount=resolved_amount, sync=sync),
         )
         self.update_from_dto(dto)
 
-        if quote or resolved_amount == 0:
+        if is_quote:
             return self
 
         if not is_success_status(self.status):

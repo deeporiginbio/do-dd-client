@@ -615,19 +615,22 @@ def test_secondary_pharma_run_quote_true(client: DeepOriginClient) -> None:
 def test_secondary_pharma_run_quote_sentinel_does_not_register_ligands(
     client: DeepOriginClient,
 ) -> None:
-    """``approve_amount=-1`` is a quote, so it must not run a billed ligand sync.
+    """``approve_amount=-1`` is a quote on both sides: no sync, and no raise.
 
     ``run(quote=True)`` resolves to 0, but -1 is the SDK-wide quote value and is
-    what :meth:`start` documents, so both have to skip registration.
+    what :meth:`start` documents, so it has to skip registration and come back
+    quoted rather than as a run that failed.
     """
     _assert_tool_available(client)
     ligand = Ligand.from_smiles("CCO")
     assert ligand.id is None
     job = SecondaryPharmacology(ligands=[ligand], method="ligand-ml", client=client)
 
-    with pytest.raises(DeepOriginException):
-        job.run(approve_amount=QUOTE_APPROVE_AMOUNT)
+    result = job.run(approve_amount=QUOTE_APPROVE_AMOUNT)
 
+    assert result is job
+    assert job.status == "Quoted"
+    assert job.estimate is not None
     assert ligand.id is None
 
 
