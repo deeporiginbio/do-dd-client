@@ -9,12 +9,13 @@ mutually exclusive scoring methods, chosen at construction:
 
 The tool schema has no ``inputs.sync`` field (unlike ``deeporigin.docking``), so
 ``method`` alone decides the execution mode. :meth:`get_results` returns a
-:class:`pandas.DataFrame` either way, but reads from different places: ligand-ml
-results come back in the run's ``jobOutputs``, while docking results are only in
-result-explorer (``jobOutputs`` is empty for an async run). For the docked poses
-themselves, use :meth:`get_poses`; each pose carries the path of its verified
-panel receptor in ``pose.props["receptor_local_path"]`` when the run recorded
-one. :meth:`show_panel_pose` shows one in its pocket.
+:class:`pandas.DataFrame` either way, reading whichever source holds that run's
+rows: ligand-ml prefers the run's ``jobOutputs``, docking the result explorer,
+and each falls back to the other. :meth:`fetch_results` instead reads every
+stored result for a ligand, across all the runs that produced them. For the
+docked poses themselves, use :meth:`get_poses`; each pose carries the path of
+its verified panel receptor in ``pose.props["receptor_local_path"]`` when the
+run recorded one. :meth:`show_panel_pose` shows one in its pocket.
 
 Usage::
 
@@ -55,13 +56,22 @@ from deeporigin.drug_discovery.ligand_list_file import (
     ligands_from_rows,
     ligands_input,
 )
+from deeporigin.drug_discovery.ligand_results import (
+    fetch_result_records,
+    normalize_ligands,
+    platform_ligand_ids,
+    resolve_client,
+)
 from deeporigin.drug_discovery.notebook_watch_mixin import NotebookWatchMixin
 from deeporigin.drug_discovery.structures.ligand import Ligand, LigandSet
 from deeporigin.drug_discovery.structures.pose import Pose, PoseSet
 from deeporigin.exceptions import DeepOriginException
 from deeporigin.platform.client import DeepOriginClient
 from deeporigin.platform.constants import TOOL_KEYS_AND_VERSIONS, is_success_status
-from deeporigin.utils.constants import INLINE_LIGAND_CAP
+from deeporigin.utils.constants import (
+    INLINE_LIGAND_CAP,
+    SECONDARY_PHARMA_RESULT_EXPLORER_PAGE_SIZE,
+)
 
 _UNIPROTS_ENUM_MISSING = (
     "SecondaryPharmacology tool definition is missing a non-empty uniprots enum "
@@ -190,6 +200,85 @@ def _ligands_from_inputs(
 # for PreparedSystem, "abferesult" for ABFEResult, "metabolismsite" for
 # MetabolismSite) -- confirmed there rather than assumed here.
 _PANEL_POSE_RESULT_TYPE = "panelpose"
+_LIGAND_ML_RESULT_TYPE = "ligandmlprediction"
+
+_RESULT_TYPE_BY_METHOD = {
+    "docking": _PANEL_POSE_RESULT_TYPE,
+    "ligand-ml": _LIGAND_ML_RESULT_TYPE,
+}
+
+# Record-level fields that say which run wrote a row. Selected and carried only
+# by fetch_results, which spans executions; a per-execution read already knows.
+_PROVENANCE_FIELDS: tuple[str, ...] = ("measured_at", "compute_job_id", "tool_version")
+
+# Both methods are read back as one table, so the shared keys lead and each
+# method's own fields follow. Every field either method publishes is listed, so
+# the frame has the same columns however many methods answered -- a column the
+# answering method does not produce reads as NaN rather than being absent.
+_FETCH_COLUMNS: tuple[str, ...] = (
+    # Shared.
+    "method",
+    "ligand_id",
+    "ligand_smiles",
+    "uniprot_id",
+    "gene_name",
+    "type",
+    # Ligand-ml.
+    "p_active",
+    # Docking.
+    "pose_score",
+    "binding_energy",
+    "best_pose",
+    "panel_version",
+    "effort",
+    "file_path",
+    "receptor_file_path",
+    "structure_sha256",
+    "pdb_id",
+    "pocket_center",
+    "box_size_x",
+    "box_size_y",
+    "box_size_z",
+    # Which run wrote the row (fetch_results only).
+    *_PROVENANCE_FIELDS,
+)
+
+
+def _rows_from_records(
+    response: Any,
+    *,
+    carry: tuple[str, ...] = (),
+) -> list[dict[str, Any]]:
+    """Flatten a result-explorer response into row dicts.
+
+    Each record nests the tool's row under ``data``; the record's own ``id`` is
+    carried onto the row so a caller can trace it back.
+
+    Args:
+        response: Return value of :meth:`deeporigin.platform.results.Results.get`.
+        carry: Record-level field names to copy onto each row.
+
+    Returns:
+        One dict per record that carried a ``data`` object.
+    """
+    records = response.get("data") if isinstance(response, dict) else None
+    if not isinstance(records, list):
+        return []
+    rows: list[dict[str, Any]] = []
+    for rec in records:
+        if not isinstance(rec, dict):
+            continue
+        data = rec.get("data")
+        if not isinstance(data, dict):
+            continue
+        row = dict(data)
+        if rec.get("id") is not None:
+            row["id"] = str(rec["id"])
+        for field in carry:
+            if rec.get(field) is not None:
+                row[field] = rec[field]
+        rows.append(row)
+    return rows
 
 
 def _validate_panel_file_path(panel_file: str) -> str:
@@ -295,77 +384,169 @@ def _download_protected_panel_file(
     return str(dest)
 
 
+def _explorer_rows(
+    exec_id: str | None,
+    *,
+    client: DeepOriginClient,
+    result_type: str,
+) -> list[dict[str, Any]]:
+    """Read one execution's rows from result-explorer.
+
+    Args:
+        exec_id: Platform execution ID, or ``None`` for no indexed source.
+        client: API client.
+        result_type: Catalog base entity, e.g. ``panelpose``.
+
+    Returns:
+        Flattened row dicts, or an empty list when ``exec_id`` is ``None``.
+    """
+    if exec_id is None:
+        return []
+    return _rows_from_records(
+        client.results.get(
+            compute_job_id=exec_id,
+            result_type=result_type,
+            limit=None,
+        )
+    )
+
+
+def _job_output_rows(
+    exec_id: str | None,
+    *,
+    client: DeepOriginClient,
+    outputs_key: str,
+    dto: dict[str, Any] | None,
+) -> list[dict[str, Any]]:
+    """Read one execution's rows from its ``jobOutputs``.
+
+    Args:
+        exec_id: Platform execution ID, used to fetch the payload when ``dto``
+            is ``None``.
+        client: API client.
+        outputs_key: ``jobOutputs`` key, e.g. ``panel_poses``.
+        dto: Execution payload, if one is already at hand.
+
+    Returns:
+        Row dicts as published, or an empty list when neither a payload nor an
+        id is available.
+    """
+    if dto is None:
+        if exec_id is None:
+            return []
+        dto = client.executions.get(exec_id)  # ty:ignore[unresolved-attribute]
+    raw = _execution_outputs_dict(dto).get(outputs_key)
+    if not isinstance(raw, list):
+        return []
+    return [dict(item) for item in raw if isinstance(item, dict)]
+
+
+def _load_execution_rows(
+    exec_id: str | None,
+    *,
+    client: DeepOriginClient,
+    result_type: str,
+    outputs_key: str,
+    dto: dict[str, Any] | None = None,
+    prefer_outputs: bool = False,
+) -> list[dict[str, Any]]:
+    """Load one execution's rows, from result-explorer or ``jobOutputs``.
+
+    Whichever source is tried first, the other is the fallback, so a run is
+    readable as long as either holds its rows.
+
+    Docking leads with result-explorer: it is an async Argo workflow, which
+    usually persists rows only there (mirroring
+    :func:`~deeporigin.drug_discovery.docking_common.load_docking_poses_from_execution`).
+    Ligand-ml leads with ``jobOutputs`` (``prefer_outputs``): it is served
+    synchronously, so the response carries every row before indexing has
+    necessarily caught up, and reading the index first could return a partial set.
+
+    Args:
+        exec_id: Platform execution ID, or ``None`` to read ``dto`` alone.
+        client: API client.
+        result_type: Catalog base entity, e.g. ``panelpose``.
+        outputs_key: Matching ``jobOutputs`` key, e.g. ``panel_poses``.
+        dto: Optional execution payload. Saves a GET when ``jobOutputs`` is read.
+        prefer_outputs: Read ``jobOutputs`` before result-explorer.
+
+    Returns:
+        Flattened row dicts (each result-explorer record's nested ``data``
+        merged with its ``id``; ``jobOutputs`` rows as published).
+
+    Raises:
+        DeepOriginException: If no rows could be loaded from either source.
+    """
+    explorer = (
+        "result-explorer",
+        lambda: _explorer_rows(exec_id, client=client, result_type=result_type),
+        f" returned zero {result_type} rows",
+    )
+    outputs = (
+        "jobOutputs",
+        lambda: _job_output_rows(
+            exec_id, client=client, outputs_key=outputs_key, dto=dto
+        ),
+        f".{outputs_key} is empty",
+    )
+    if exec_id is None:
+        # Nothing to query the index by, so it is not a source here and must
+        # not appear in the failure message as though it had been consulted.
+        sources = (outputs,)
+    elif prefer_outputs:
+        sources = (outputs, explorer)
+    else:
+        sources = (explorer, outputs)
+
+    errors: list[str] = []
+    for label, load, empty_suffix in sources:
+        try:
+            rows = load()
+        except Exception as exc:
+            errors.append(f"{label}: {exc}")
+            continue
+        if rows:
+            return rows
+        errors.append(f"{label}{empty_suffix}")
+
+    detail = "; ".join(errors)
+    where = f"execution {exec_id!r}" if exec_id is not None else "the supplied payload"
+    raise DeepOriginException(
+        title="SecondaryPharmacology results missing",
+        message=f"No {outputs_key} rows could be loaded for {where}. {detail}.",
+    )
+
+
 def _load_panel_pose_rows(
     exec_id: str,
     *,
     client: DeepOriginClient,
     dto: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """Load ``panel_poses`` rows from result-explorer, falling back to ``jobOutputs``.
+    """Load this execution's ``panel_poses`` rows."""
+    return _load_execution_rows(
+        exec_id,
+        client=client,
+        result_type=_PANEL_POSE_RESULT_TYPE,
+        outputs_key="panel_poses",
+        dto=dto,
+    )
 
-    Mirrors :func:`~deeporigin.drug_discovery.docking_common.load_docking_poses_from_execution`'s
-    shape: the docking path is an async Argo workflow, which usually persists
-    rows only in result-explorer, not in a polled execution's ``jobOutputs``.
 
-    Args:
-        exec_id: Platform execution ID.
-        client: API client.
-        dto: Optional execution payload, consulted only if result-explorer
-            has no rows yet (avoids an extra GET when one is already at hand).
-
-    Returns:
-        Flattened ``panel_poses`` row dicts (each result-explorer record's
-        nested ``data`` merged with its ``id``).
-
-    Raises:
-        DeepOriginException: If no rows could be loaded from either source.
-    """
-    errors: list[str] = []
-
-    try:
-        response = client.results.get(
-            compute_job_id=exec_id,
-            result_type=_PANEL_POSE_RESULT_TYPE,
-            limit=None,
-        )
-        records = [rec for rec in response.get("data", []) if isinstance(rec, dict)]
-        rows: list[dict[str, Any]] = []
-        for rec in records:
-            data = rec.get("data")
-            if not isinstance(data, dict):
-                continue
-            row = dict(data)
-            if rec.get("id") is not None:
-                row["id"] = str(rec["id"])
-            rows.append(row)
-        if rows:
-            return rows
-        errors.append("result-explorer returned zero panelpose rows")
-    except Exception as exc:
-        errors.append(f"result-explorer: {exc}")
-
-    try:
-        if dto is None:
-            dto = client.executions.get(exec_id)  # ty:ignore[unresolved-attribute]
-        outputs = _execution_outputs_dict(dto)
-        raw = outputs.get("panel_poses")
-        rows = (
-            [dict(item) for item in raw if isinstance(item, dict)]
-            if isinstance(raw, list)
-            else []
-        )
-        if rows:
-            return rows
-        errors.append("jobOutputs.panel_poses is empty")
-    except Exception as exc:
-        errors.append(f"jobOutputs: {exc}")
-
-    detail = "; ".join(errors)
-    raise DeepOriginException(
-        title="SecondaryPharmacology results missing",
-        message=(
-            f"No panel_poses rows could be loaded for execution {exec_id!r}. {detail}."
-        ),
+def _load_ligand_ml_rows(
+    exec_id: str | None,
+    *,
+    client: DeepOriginClient,
+    dto: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Load this execution's ``ligand_ml_predictions`` rows, ``jobOutputs`` first."""
+    return _load_execution_rows(
+        exec_id,
+        client=client,
+        result_type=_LIGAND_ML_RESULT_TYPE,
+        outputs_key="ligand_ml_predictions",
+        dto=dto,
+        prefer_outputs=True,
     )
 
 
@@ -908,12 +1089,15 @@ class SecondaryPharmacology(
     def _ensure_platform_inputs(self) -> None:
         """Sync ligands to the data platform so every row has a persisted id.
 
-        Docking always needs persisted ligand ids (as in
-        ``Docking._ensure_platform_inputs``), and so does any batch above
+        Every submitting path needs them: docking (as in
+        ``Docking._ensure_platform_inputs``), any batch above
         :data:`~deeporigin.utils.constants.INLINE_LIGAND_CAP` (a Ligand list
-        file). Small ligand-ml batches score straight from SMILES and backfill
-        ids afterwards; see :meth:`_backfill_ligand_ids`.
+        file), and ligand-ml, whose result rows reach the index only when they
+        carry a ligand id. A row published without one is returned over HTTP
+        but never indexed, so :meth:`fetch_results` could never find it.
         """
+        if not self._ligands:
+            return
         LigandSet(ligands=self._ligands).sync(lazy=True, client=self.client)
 
     def _validate_effort(self) -> None:
@@ -1005,42 +1189,43 @@ class SecondaryPharmacology(
         *,
         quote: bool = False,
         approve_amount: int | None = None,
-    ) -> pd.DataFrame | SecondaryPharmacology:
+    ) -> pd.DataFrame:
         """Execute the ligand-ml path synchronously and return predictions.
 
         Valid only when :attr:`method` is ``"ligand-ml"``; use :meth:`start`
         for the docking path.
 
-        With ``quote=True`` (or ``approve_amount=0``), requests a cost
-        estimate only, updates execution fields from the platform DTO, and
-        returns ``self`` without running inference.
+        This tool is not billed, so there is nothing to quote: asking for one
+        raises rather than running a panel the caller never approved.
 
         Args:
-            quote: Shorthand for ``approve_amount=0``.
-            approve_amount: Spend cap forwarded as ``approveAmount``.
+            quote: Rejected -- see above.
+            approve_amount: Spend cap forwarded as ``approveAmount``. A
+                non-positive value reads as a quote request and is rejected.
 
         Returns:
-            A :class:`pandas.DataFrame` of ligand-ml predictions, or ``self``
-            when quoting.
+            A :class:`pandas.DataFrame` of ligand-ml predictions.
 
         Raises:
-            ValueError: If :attr:`method` is not ``"ligand-ml"``, or if
-                ``uniprots`` was mutated in place into an invalid selection.
+            ValueError: If :attr:`method` is not ``"ligand-ml"``, if a quote
+                was requested, or if ``uniprots`` was mutated in place into an
+                invalid selection.
             DeepOriginException: If ``effort`` is outside 1-5, or the
                 execution did not complete successfully.
         """
         self._ensure_method("ligand-ml", alternative_call="start")
         self._validate_effort()
         self._ensure_uniprots_for_run()
-        resolved_amount = 0 if quote else approve_amount
-        sync = resolved_amount is None
+        self._reject_quote(quote=quote, approve_amount=approve_amount, call="run")
+
+        # Rows published for an unregistered ligand carry no id, so the tool
+        # never indexes them and fetch_results can never reach them.
+        self._ensure_platform_inputs()
         dto = self._create_execution(
-            data=self._make_payload(approve_amount=resolved_amount, sync=sync),
+            # Echoed for the from_dto round trip; method decides the mode.
+            data=self._make_payload(approve_amount=approve_amount, sync=True),
         )
         self.update_from_dto(dto)
-
-        if quote or resolved_amount == 0:
-            return self
 
         if not is_success_status(self.status):
             raise DeepOriginException(
@@ -1048,11 +1233,37 @@ class SecondaryPharmacology(
                 message=(f"Execution {self.id!r} ended in {self.status!r} state."),
             )
 
+        # Rows reach the index asynchronously, and fetch_results reads only the
+        # index, so a caller who runs and then fetches needs this. Unconditional,
+        # as in ``Docking.run``.
+        self._wait_for_result_ingestion()
         return self.get_results(dto)
+
+    def _reject_quote(
+        self,
+        *,
+        quote: bool = False,
+        approve_amount: int | None,
+        call: str,
+    ) -> None:
+        """Refuse a quote request on either entry point.
+
+        ``start`` has already folded its own ``quote=True`` into
+        :data:`QUOTE_APPROVE_AMOUNT` by the time it reaches ``_start_impl``,
+        so both arrive here as a non-positive amount.
+        """
+        if quote or (approve_amount is not None and approve_amount <= 0):
+            raise ValueError(
+                "SecondaryPharmacology is not billed, so it cannot be quoted. "
+                "The platform runs the submission instead of pricing it, which "
+                "would score the full panel without the caller approving it. "
+                f"Call {call}() without quote, or with a positive approve_amount."
+            )
 
     def _start_impl(self, *, approve_amount: int | None = None, **kwargs: Any) -> None:
         """Submit the docking path as a persisted async execution."""
         self._ensure_method("docking", alternative_call="run")
+        self._reject_quote(approve_amount=approve_amount, call="start")
         self._validate_effort()
         self._ensure_uniprots_for_run()
         self._ensure_platform_inputs()
@@ -1083,24 +1294,110 @@ class SecondaryPharmacology(
         self._ensure_method("docking", alternative_call="run")
         return await super().watch(interval=interval, blocking=blocking)
 
+    @classmethod
+    @beartype
+    def fetch_results(
+        cls,
+        ligands: Ligand | list[Ligand] | LigandSet,
+        *,
+        method: Literal["ligand-ml", "docking"] | None = None,
+        latest: bool = True,
+        client: DeepOriginClient | None = None,
+    ) -> pd.DataFrame:
+        """Load indexed panel results for *ligands* from any past execution.
+
+        Queries the data platform by platform ``ligand_id``, so a result another
+        run produced is returned too. Does not start an execution. Ligands with
+        no platform id contribute no filter keys, and rows that were never
+        indexed are omitted, so a partial or empty table is a valid answer.
+
+        Only rows carrying a platform ``ligand_id`` are indexed, so
+        :meth:`run` and :meth:`start` sync their ligands before submitting. Rows
+        published by an older client that did not are returned by
+        :meth:`get_results`, which backfills the id from the echoed SMILES, but
+        stay unreachable here.
+
+        Results are kept rather than replaced, so a ligand run twice has two rows
+        for each panel member. By default only the newest of each
+        ``(method, ligand_id, uniprot_id)`` is returned, ranked on
+        ``measured_at``; pass ``latest=False`` for the full history. Every row
+        carries ``measured_at``, ``compute_job_id`` and ``tool_version``, so a
+        caller can rank or group them another way.
+
+        Args:
+            ligands: A ligand, list, or :class:`LigandSet`.
+            method: Restrict to one method. Both are returned when omitted.
+            latest: Keep only the newest row per ligand and panel member.
+            client: Optional API client. Uses the default if not provided.
+
+        Returns:
+            Both methods in one table, with a leading ``method`` column and the
+            shared panel keys first. A column one method does not produce is
+            ``NaN`` on the other's rows. The platform's unused ``p_affinity`` is
+            dropped, as in :meth:`get_results`.
+        """
+        resolved = resolve_client(client)
+        ligand_list = normalize_ligands(ligands)
+        ligand_ids = platform_ligand_ids(ligand_list)
+        methods = [method] if method is not None else list(_RESULT_TYPE_BY_METHOD)
+
+        frames: list[pd.DataFrame] = []
+        for name in methods:
+            records = fetch_result_records(
+                resolved,
+                ligand_ids=ligand_ids,
+                tool_key=cls.tool_key,
+                result_type=_RESULT_TYPE_BY_METHOD[name],
+                page_size=SECONDARY_PHARMA_RESULT_EXPLORER_PAGE_SIZE,
+                select=["id", "data", *_PROVENANCE_FIELDS],
+            )
+            rows = _rows_from_records({"data": records}, carry=_PROVENANCE_FIELDS)
+            if not rows:
+                continue
+            frame = pd.DataFrame(rows)
+            frame.insert(0, "method", name)
+            frames.append(frame)
+
+        if not frames:
+            return pd.DataFrame(columns=list(_FETCH_COLUMNS))
+
+        df = pd.concat(frames, ignore_index=True, sort=False)
+        df = df.drop(columns=["p_affinity", "id"], errors="ignore")
+        if latest and "measured_at" in df.columns:
+            # A row with no timestamp loses to one that has it, rather than
+            # sorting last and winning by accident.
+            df = (
+                df.sort_values("measured_at", na_position="first")
+                .drop_duplicates(
+                    subset=["method", "ligand_id", "uniprot_id"], keep="last"
+                )
+                .reset_index(drop=True)
+            )
+        # Reindex rather than intersect, so a one-method answer has the same
+        # columns as a two-method one and the caller can read either.
+        extra = [col for col in df.columns if col not in _FETCH_COLUMNS]
+        return df.reindex(columns=list(_FETCH_COLUMNS) + extra)
+
     @beartype
     def get_results(self, dto: dict[str, Any] | None = None) -> pd.DataFrame:
         """Return this execution's results as a :class:`pandas.DataFrame`.
 
-        Ligand-ml results are read from the run's ``jobOutputs`` (like
-        :meth:`Admet.get_results <deeporigin.drug_discovery.admet.Admet.get_results>`).
-        Docking is an async workflow, so its rows are read from result-explorer, falling
-        back to ``jobOutputs`` (see :func:`_load_panel_pose_rows`). Docking rows include
-        ``pose_score``, ``binding_energy`` and ``file_path``; every row has a ``method``
-        column.
+        Docking reads result-explorer first and ligand-ml reads ``jobOutputs``
+        first, each falling back to the other (see :func:`_load_execution_rows`).
+        Docking rows include ``pose_score``, ``binding_energy`` and ``file_path``;
+        every row has a ``method`` column.
 
-        The ligand-ml path drops the platform's unused ``p_affinity`` column. Each row
-        sets exactly one of ``p_active`` / ``p_affinity``, so a ``NaN`` ``p_active`` is
-        that omission, not missing data.
+        This returns one execution's rows. To read a ligand's results across every
+        run that produced them, use :meth:`fetch_results`.
+
+        The ligand-ml path drops ``p_affinity``. Each row sets exactly one of
+        ``p_active`` / ``p_affinity``, and every current panel member scores by
+        classification, so a ``NaN`` ``p_active`` is that omission, not missing
+        data.
 
         Args:
-            dto: Optional execution payload. Ligand-ml reads it instead of making an
-                extra GET; docking consults it only if result-explorer has no rows yet.
+            dto: Optional execution payload. Ligand-ml reads it first; docking
+                consults it only if result-explorer has no rows yet.
 
         Returns:
             A DataFrame of ``ligand_ml_predictions`` or ``panel_poses`` rows.
@@ -1111,21 +1408,14 @@ class SecondaryPharmacology(
             DeepOriginException: If no rows could be loaded.
         """
         if self._method == "ligand-ml":
-            if dto is None:
-                exec_id = self._ensure_id()
-                dto = self.client.executions.get(exec_id)  # ty:ignore[unresolved-attribute]
-            outputs = _execution_outputs_dict(dto)
-            rows = outputs.get("ligand_ml_predictions")
-            if not isinstance(rows, list) or not rows:
-                raise DeepOriginException(
-                    title="SecondaryPharmacology results missing",
-                    message=(
-                        f"Execution {self.id!r} returned no "
-                        "'ligand_ml_predictions' rows in jobOutputs."
-                    ),
-                )
-            df = pd.DataFrame([row for row in rows if isinstance(row, dict)])
-            df = df.drop(columns=["p_affinity"], errors="ignore")
+            exec_id = getattr(self, "_id", None)
+            if exec_id is None and dto is None:
+                self._ensure_id()
+            rows = _load_ligand_ml_rows(exec_id, client=self.client, dto=dto)
+            df = pd.DataFrame(rows)
+            # ``id`` is the result row's own key, present only when the rows came
+            # from the explorer fallback; dropping it keeps the columns stable.
+            df = df.drop(columns=["p_affinity", "id"], errors="ignore")
             df = self._backfill_ligand_ids(df)
             df.insert(0, "method", self._method)
             return df

@@ -140,6 +140,49 @@ lower it for more parallelism, raise it to reduce per-batch overhead. A
 single target's pairs always stay in one batch, even if that pushes it
 over `batch_size`. Ignored on the ligand-ml path.
 
+## All of a ligand's results
+
+`get_results()` returns one execution's rows. To gather everything the panel
+has on a ligand, whichever run produced it, ask by ligand instead.
+
+Results are looked up by the ligand's platform id, so pass a ligand the
+platform already knows -- one you have run, or one loaded back by id:
+
+```{.python notest}
+from deeporigin.drug_discovery import LigandSet, SecondaryPharmacology
+
+ligands = LigandSet.from_ids(["<ligandId>"], download=False)
+
+# Both methods in one table, with a leading `method` column:
+df = SecondaryPharmacology.fetch_results(ligands)
+
+# Or just one of them:
+ml = SecondaryPharmacology.fetch_results(ligands, method="ligand-ml")
+poses = SecondaryPharmacology.fetch_results(ligands, method="docking")
+```
+
+Accepts a `Ligand`, a list, or a `LigandSet`, and starts no execution. A ligand
+built from SMILES in this session has no id yet and comes back as an empty
+table -- `run()` and `start()` register their ligands, so a ligand you have run
+works from then on, in this session or a later one.
+
+The columns are the same whichever method answered: a method that produced no
+rows leaves its own columns empty rather than dropping them, so `pose_score`
+and `p_active` are always there to read.
+
+Results are kept, not replaced, so a ligand run twice has two sets of rows.
+Only the newer of each ligand and panel member is returned, so a repeated run
+reads as one table rather than two. Pass `latest=False` for the full history:
+
+```{.python notest}
+history = SecondaryPharmacology.fetch_results(ligands, latest=False)
+```
+
+Every row says which run wrote it -- `measured_at`, `compute_job_id` and
+`tool_version` -- so a history can be ranked or grouped another way. Docking
+rows also carry `panel_version`, which tells runs from different panels apart;
+ligand-ml rows do not record a panel version.
+
 ## Working with existing runs
 
 ```{.python notest}

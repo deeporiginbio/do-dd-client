@@ -2841,6 +2841,28 @@ def create_tools_router(
                     results.append(record)
             return
 
+        # Secondary pharma publishes a different result type per method, which
+        # output_key_map's one-entry-per-tool shape cannot express. A ligand-ml
+        # run carries no panel_poses, so this runs before the lookup below
+        # returns early on the missing key.
+        if tool_key == "deeporigin.secondary-pharma":
+            predictions = job_outputs.get("ligand_ml_predictions")
+            for item in predictions if isinstance(predictions, list) else []:
+                if not isinstance(item, dict):
+                    continue
+                ml_record: dict[str, Any] = {
+                    "id": "08" + str(uuid.uuid4()).replace("-", "").upper()[:11],
+                    "tool_key": tool_key,
+                    "tool_version": tool_version,
+                    "result_type": "ligandmlprediction",
+                    "data": dict(item),
+                    "compute_job_id": execution_id,
+                    "measured_at": datetime.now(timezone.utc).isoformat(),
+                }
+                if project_id is not None:
+                    ml_record["project_id"] = project_id
+                results.append(ml_record)
+
         output_key_map: dict[str, tuple[str, str]] = {
             "deeporigin.pocketfinder": ("pockets", "pocket"),
             "deeporigin.pocket-finder": ("pockets", "pocket"),
@@ -2889,6 +2911,7 @@ def create_tools_router(
                 "result_type": result_type,
                 "data": data,
                 "compute_job_id": execution_id,
+                "measured_at": datetime.now(timezone.utc).isoformat(),
                 **extra,
             }
             if project_id is not None:
@@ -4224,14 +4247,19 @@ def create_tools_router(
                 tool_version=tool_version,
                 body=body,
             )
-            if quote_only:
-                execution["status"] = "Quoted"
-                execution["jobOutputs"] = None
-                execution["approveAmount"] = 0
-                execution["startedAt"] = None
-                execution["completedAt"] = None
-                execution["progressReport"] = None
+            # No quote branch: the tool is registered with billingCode __SKIP,
+            # and the create handler runs a skipped-billing submission straight
+            # away whatever approveAmount says, so it never parks as Quoted.
             executions[execution["executionId"]] = execution
+            # As on dev, a served run's rows also reach result-explorer, so
+            # fetch_results() can read them back across executions.
+            _inject_result_explorer_records_from_outputs(
+                tool_key=tool_key,
+                tool_version=tool_version,
+                execution_id=execution["executionId"],
+                job_outputs=execution.get("jobOutputs"),
+            )
+            _defer_results_until_ingested(execution)
             return _normalize_execution(execution)
         if tool_key == "deeporigin.secondary-pharma" and inputs.get("methods") == [
             "docking"

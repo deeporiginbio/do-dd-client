@@ -19,7 +19,7 @@ import hashlib
 import json
 from pathlib import Path
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 import uuid
 
@@ -40,7 +40,7 @@ from deeporigin.platform.constants import (
     is_success_status,
 )
 from deeporigin.plots import WHITE_RED_HAZARD_PALETTE
-from deeporigin.utils.constants import INLINE_LIGAND_CAP
+from deeporigin.utils.constants import INLINE_LIGAND_CAP, QUOTE_APPROVE_AMOUNT
 from tests.conftest import check_tool_exists
 from tests.mock_server.routers.tools import (
     MOCK_SECONDARY_PHARMA_PANEL,
@@ -259,6 +259,30 @@ def test_secondary_pharma_start_rejects_ligand_ml_method(
         job.start()
 
 
+@pytest.mark.parametrize(
+    "quote_kwargs",
+    [{"quote": True}, {"approve_amount": QUOTE_APPROVE_AMOUNT}, {"approve_amount": 0}],
+    ids=["quote-true", "quote-sentinel", "zero-amount"],
+)
+def test_secondary_pharma_start_quote_raises(
+    client: DeepOriginClient, quote_kwargs: dict[str, Any]
+) -> None:
+    """The docking path refuses a quote the same way ``run()`` does.
+
+    Billing is skipped for the tool, not for one method, so a docking quote
+    would run the full docking panel -- the more expensive of the two paths.
+    """
+    _assert_tool_available(client)
+    ligand = Ligand.from_smiles("CCO")
+    job = SecondaryPharmacology(ligands=[ligand], method="docking", client=client)
+
+    with pytest.raises(ValueError, match="not billed"):
+        job.start(**quote_kwargs)
+
+    assert job.id is None
+    assert ligand.id is None
+
+
 def test_secondary_pharma_watch_rejects_ligand_ml_method(
     client: DeepOriginClient,
 ) -> None:
@@ -466,7 +490,7 @@ def test_secondary_pharma_make_inputs_ligand_ml_above_cap_uses_synced_file(
 def test_secondary_pharma_ensure_platform_inputs_syncs_ligands(
     client: DeepOriginClient,
 ) -> None:
-    """``_ensure_platform_inputs`` (docking-only) syncs ligands to the platform."""
+    """``_ensure_platform_inputs`` syncs ligands to the platform."""
     _assert_tool_available(client)
     ligand = Ligand.from_smiles("CCO")
     assert ligand.id is None
@@ -598,18 +622,29 @@ def test_secondary_pharma_run_ligand_ml_self_test_uses_full_panel(
     assert set(df["uniprot_id"]) == set(_PANEL_ACCESSIONS)
 
 
-def test_secondary_pharma_run_quote_true(client: DeepOriginClient) -> None:
-    """``run(quote=True)`` returns the job with an estimate; ligands are unchanged."""
+@pytest.mark.parametrize(
+    "quote_kwargs",
+    [{"quote": True}, {"approve_amount": QUOTE_APPROVE_AMOUNT}, {"approve_amount": 0}],
+    ids=["quote-true", "quote-sentinel", "zero-amount"],
+)
+def test_secondary_pharma_run_quote_raises(
+    client: DeepOriginClient, quote_kwargs: dict[str, Any]
+) -> None:
+    """A quote request raises instead of submitting.
+
+    This tool is not billed, so the platform would run the submission rather
+    than price it -- scoring the whole panel for a caller who only asked what
+    it would cost.
+    """
     _assert_tool_available(client)
     ligand = Ligand.from_smiles("CCO")
-    assert ligand.id is None
     job = SecondaryPharmacology(ligands=[ligand], method="ligand-ml", client=client)
-    result = job.run(quote=True)
 
-    assert result is job
+    with pytest.raises(ValueError, match="not billed"):
+        job.run(**quote_kwargs)
+
+    # Nothing was submitted, so nothing was registered.
     assert ligand.id is None
-    assert job.estimate is not None
-    assert job.status == "Quoted"
 
 
 def test_secondary_pharma_get_results_ligand_ml_missing_rows_raises(
@@ -1494,3 +1529,214 @@ def test_secondary_pharma_plot_docking_heatmap_metric_choice(
         # around, guaranteed.
         assert "pose_score value(s)" in out
         assert f"({narrow_clim[0]}, {narrow_clim[1]})" in out
+
+
+# --- fetch_results (reads across executions) -------------------------------------
+
+
+def test_secondary_pharma_fetch_results_ligand_ml_reads_indexed_rows(
+    client: DeepOriginClient,
+) -> None:
+    """``fetch_results`` reads a past ligand-ml run's rows back by ligand id.
+
+    Uses its own SMILES: the result store is shared across this module's runs
+    and ligands dedupe by canonical SMILES, so a shared one would make this
+    cross-execution count depend on test order. The ligand is deliberately not
+    synced by hand -- ``run()`` must do it, or the published rows carry no
+    ``ligand_id`` and nothing is findable here afterwards.
+
+    The row-count assertion is what guards that sync: ``get_results`` backfills
+    ``ligand.id`` from the echoed SMILES whether or not the run synced, so the
+    id alone proves nothing.
+    """
+    _assert_tool_available(client)
+    ligand = Ligand.from_smiles("CCCCO")
+    SecondaryPharmacology(ligands=[ligand], method="ligand-ml", client=client).run()
+    assert ligand.id is not None
+
+    df = SecondaryPharmacology.fetch_results(ligand, method="ligand-ml", client=client)
+
+    assert len(df) == len(_PANEL_ACCESSIONS)
+    assert set(df["method"]) == {"ligand-ml"}
+    assert set(df["ligand_id"]) == {ligand.id}
+    assert set(df["uniprot_id"]) == set(_PANEL_ACCESSIONS)
+    assert "p_affinity" not in df.columns
+    assert df.columns[0] == "method"
+    # A one-method answer carries the other method's columns as NaN, so a
+    # caller can read the same names whatever came back. Covers the docking
+    # detail fields too, not just its headline scores.
+    for col in (
+        "pose_score",
+        "binding_energy",
+        "best_pose",
+        "panel_version",
+        "file_path",
+        "receptor_file_path",
+        "structure_sha256",
+        "pdb_id",
+        "pocket_center",
+        "effort",
+        "box_size_x",
+    ):
+        assert col in df.columns, f"{col} missing from a ligand-ml-only answer"
+        assert df[col].isna().all()
+
+
+def test_secondary_pharma_fetch_results_spans_methods(
+    client: DeepOriginClient,
+) -> None:
+    """With no ``method``, one table carries both methods' rows for a ligand."""
+    docking_job = _completed_docking_job(client)
+    ligand = docking_job.ligands[0]
+    SecondaryPharmacology(ligands=[ligand], method="ligand-ml", client=client).run()
+    assert ligand.id is not None
+
+    df = SecondaryPharmacology.fetch_results(ligand, client=client)
+
+    assert set(df["method"]) == {"docking", "ligand-ml"}
+    assert set(df["ligand_id"]) == {ligand.id}
+    # Each method keeps its own measurements; the other method's are absent.
+    assert df.loc[df["method"] == "ligand-ml", "pose_score"].isna().all()
+    assert df.loc[df["method"] == "docking", "pose_score"].notna().all()
+
+
+def test_secondary_pharma_fetch_results_unsynced_ligand_returns_empty_frame(
+    client: DeepOriginClient,
+) -> None:
+    """A ligand with no platform id contributes no filter keys, so the table is empty."""
+    _assert_tool_available(client)
+
+    df = SecondaryPharmacology.fetch_results(
+        Ligand.from_smiles("CCOCCN"), client=client
+    )
+
+    assert df.empty
+    for col in ("method", "ligand_id", "uniprot_id"):
+        assert col in df.columns
+
+
+def test_secondary_pharma_run_waits_for_result_ingestion(
+    client: DeepOriginClient,
+) -> None:
+    """A ligand's rows are readable by :meth:`fetch_results` as soon as run() returns.
+
+    The mock hides a sync run's rows until an ingestion wait has seen the run
+    complete, as dev does, so this fails if ``run()`` stops waiting.
+    """
+    _assert_tool_available(client)
+    ligand = Ligand.from_smiles("CCCCCO")
+    SecondaryPharmacology(ligands=[ligand], method="ligand-ml", client=client).run()
+
+    assert not SecondaryPharmacology.fetch_results(ligand, client=client).empty
+
+
+# --- ligand-ml get_results() source precedence -----------------------------------
+
+
+def test_secondary_pharma_get_results_ligand_ml_prefers_job_outputs(
+    client: DeepOriginClient,
+) -> None:
+    """A supplied payload's rows win over the indexed copy.
+
+    Ligand-ml is served, so its response carries every row before indexing has
+    necessarily caught up; reading the index first could silently truncate.
+    """
+    _assert_tool_available(client)
+    ligand = Ligand.from_smiles("CCO")
+    job = SecondaryPharmacology(ligands=[ligand], method="ligand-ml", client=client)
+    job.run()
+
+    # One row, distinguishable from the whole panel the index now holds.
+    only_row = _synthesize_secondary_pharma_ligand_ml_row(
+        smiles="CCO",
+        ligand_id=ligand.id,
+        uniprot_id=_PANEL_ACCESSIONS[0],
+        gene_name=MOCK_SECONDARY_PHARMA_PANEL[0][1],
+    )
+    df = job.get_results(
+        {
+            "executionId": job.id,
+            "tool": {"key": _CFG["tool_key"], "version": "1"},
+            "jobOutputs": {"ligand_ml_predictions": [only_row]},
+        }
+    )
+
+    assert len(df) == 1, "reading the index first would have returned the full panel"
+    assert df["uniprot_id"].tolist() == [_PANEL_ACCESSIONS[0]]
+
+
+def test_secondary_pharma_get_results_ligand_ml_falls_back_to_explorer(
+    client: DeepOriginClient,
+) -> None:
+    """A run whose payload no longer carries rows still reads from the index."""
+    _assert_tool_available(client)
+    ligand = Ligand.from_smiles("CCO")
+    job = SecondaryPharmacology(ligands=[ligand], method="ligand-ml", client=client)
+    job.run()
+
+    df = job.get_results(
+        {
+            "executionId": job.id,
+            "tool": {"key": _CFG["tool_key"], "version": "1"},
+            "jobOutputs": {"ligand_ml_predictions": []},
+        }
+    )
+
+    assert len(df) == len(_PANEL_ACCESSIONS)
+    assert set(df["method"]) == {"ligand-ml"}
+    assert "p_affinity" not in df.columns
+    assert "id" not in df.columns, "the index's row key is not part of this output"
+
+
+def test_secondary_pharma_fetch_results_latest_wins(
+    client: DeepOriginClient,
+) -> None:
+    """Running a ligand twice returns one row per panel member, the newer one.
+
+    Results accumulate rather than replace, so without ``latest`` the caller
+    gets a row per run per panel member.
+    """
+    _assert_tool_available(client)
+    ligand = Ligand.from_smiles("CCCCCCO")
+    for _ in range(2):
+        SecondaryPharmacology(ligands=[ligand], method="ligand-ml", client=client).run()
+
+    keys = ["method", "ligand_id", "uniprot_id"]
+    history = SecondaryPharmacology.fetch_results(ligand, latest=False, client=client)
+    latest = SecondaryPharmacology.fetch_results(ligand, client=client)
+
+    assert not history.empty
+    assert len(history) == 2 * len(latest)
+    assert not latest.duplicated(subset=keys).any()
+    assert sorted(latest["measured_at"]) == sorted(
+        history.groupby(keys)["measured_at"].max()
+    )
+
+
+def test_secondary_pharma_fetch_results_latest_wins_on_docking(
+    client: DeepOriginClient,
+) -> None:
+    """Docking rows dedupe to the newest run too, not just ligand-ml ones.
+
+    The two paths publish through different mock builders, so a ``measured_at``
+    on one is no evidence for the other: without it the ``latest`` filter has no
+    column to rank by and skips itself, returning the whole history instead.
+    """
+    first = _completed_docking_job(client)
+    _completed_docking_job(client)  # same SMILES, so the same ligand runs twice
+    ligand = first.ligands[0]
+
+    keys = ["method", "ligand_id", "uniprot_id"]
+    history = SecondaryPharmacology.fetch_results(
+        ligand, method="docking", latest=False, client=client
+    )
+    latest = SecondaryPharmacology.fetch_results(
+        ligand, method="docking", client=client
+    )
+
+    assert "measured_at" in latest.columns
+    assert len(history) > len(latest)
+    assert not latest.duplicated(subset=keys).any()
+    assert sorted(latest["measured_at"]) == sorted(
+        history.groupby(keys)["measured_at"].max()
+    )
