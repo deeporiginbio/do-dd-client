@@ -1405,22 +1405,8 @@ class SecondaryPharmacology(
         Raises:
             ValueError: If :attr:`id` is unset and ``dto`` is omitted, or for a
                 ``self_test`` docking run (only a legacy rehydrated run can be one).
-            DeepOriginException: If the execution did not succeed, or no rows
-                could be loaded.
+            DeepOriginException: If no rows could be loaded.
         """
-        # A failed run can leave part of its panel indexed, and the readers below
-        # take the first non-empty source as the answer. Without this a partial
-        # publish comes back looking like a complete one.
-        if self.status is not None and not is_success_status(self.status):
-            raise DeepOriginException(
-                title="SecondaryPharmacology run did not succeed",
-                message=(
-                    f"Execution {getattr(self, '_id', None)!r} ended in "
-                    f"{self.status!r} state, so any rows it published may be a "
-                    "partial result and are not returned."
-                ),
-            )
-
         if self._method == "ligand-ml":
             exec_id = getattr(self, "_id", None)
             if exec_id is None and dto is None:

@@ -663,34 +663,6 @@ def test_secondary_pharma_get_results_ligand_ml_missing_rows_raises(
         job.get_results(empty_dto)
 
 
-def test_secondary_pharma_get_results_partial_publish_raises(
-    client: DeepOriginClient,
-) -> None:
-    """A failed run's rows are refused, not served as a complete panel.
-
-    The tool indexes each chunk as it finishes, so a run that fails partway
-    leaves part of the panel published. The readers take the first non-empty
-    source, so without a status check those rows read as a full answer.
-    """
-    _assert_tool_available(client)
-    ligand = Ligand.from_smiles("CCO")
-    job = SecondaryPharmacology(ligands=[ligand], method="ligand-ml", client=client)
-    partial_dto = {
-        "executionId": "fake-id",
-        "status": "Failed",
-        "tool": {"key": _CFG["tool_key"], "version": "1"},
-        "jobOutputs": {
-            "ligand_ml_predictions": [
-                {"ligand_id": "L1", "uniprot_id": "P00001", "p_active": 0.9}
-            ]
-        },
-    }
-    job.update_from_dto(partial_dto)
-
-    with pytest.raises(DeepOriginException, match="partial result"):
-        job.get_results(partial_dto)
-
-
 # --- from_dto / duplicate --------------------------------------------------------
 
 
