@@ -1222,7 +1222,7 @@ class SecondaryPharmacology(
         # never indexes them and fetch_results can never reach them.
         self._ensure_platform_inputs()
         dto = self._create_execution(
-            # run() returns the results, so it always submits synchronously.
+            # Echoed for the from_dto round trip; method decides the mode.
             data=self._make_payload(approve_amount=approve_amount, sync=True),
         )
         self.update_from_dto(dto)
@@ -1257,7 +1257,7 @@ class SecondaryPharmacology(
                 "SecondaryPharmacology is not billed, so it cannot be quoted. "
                 "The platform runs the submission instead of pricing it, which "
                 "would score the full panel without the caller approving it. "
-                f"Call {call}() without quote/approve_amount to run it."
+                f"Call {call}() without quote, or with a positive approve_amount."
             )
 
     def _start_impl(self, *, approve_amount: int | None = None, **kwargs: Any) -> None:
@@ -1390,9 +1390,10 @@ class SecondaryPharmacology(
         This returns one execution's rows. To read a ligand's results across every
         run that produced them, use :meth:`fetch_results`.
 
-        The ligand-ml path drops the platform's unused ``p_affinity`` column. Each row
-        sets exactly one of ``p_active`` / ``p_affinity``, so a ``NaN`` ``p_active`` is
-        that omission, not missing data.
+        The ligand-ml path drops ``p_affinity``. Each row sets exactly one of
+        ``p_active`` / ``p_affinity``, and every current panel member scores by
+        classification, so a ``NaN`` ``p_active`` is that omission, not missing
+        data.
 
         Args:
             dto: Optional execution payload. Ligand-ml reads it first; docking
@@ -1404,8 +1405,22 @@ class SecondaryPharmacology(
         Raises:
             ValueError: If :attr:`id` is unset and ``dto`` is omitted, or for a
                 ``self_test`` docking run (only a legacy rehydrated run can be one).
-            DeepOriginException: If no rows could be loaded.
+            DeepOriginException: If the execution did not succeed, or no rows
+                could be loaded.
         """
+        # A failed run can leave part of its panel indexed, and the readers below
+        # take the first non-empty source as the answer. Without this a partial
+        # publish comes back looking like a complete one.
+        if self.status is not None and not is_success_status(self.status):
+            raise DeepOriginException(
+                title="SecondaryPharmacology run did not succeed",
+                message=(
+                    f"Execution {getattr(self, '_id', None)!r} ended in "
+                    f"{self.status!r} state, so any rows it published may be a "
+                    "partial result and are not returned."
+                ),
+            )
+
         if self._method == "ligand-ml":
             exec_id = getattr(self, "_id", None)
             if exec_id is None and dto is None:
