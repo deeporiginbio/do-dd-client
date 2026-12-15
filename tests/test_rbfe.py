@@ -254,8 +254,8 @@ def test_rbfe_rejects_ligands_as_poses() -> None:
         RBFE(protein=protein, poses=ligands)
 
 
-def test_rbfe_rejects_prepared_systems_without_poses() -> None:
-    """Prepared systems built from Ligands fail before submission."""
+def test_rbfe_rejects_prepared_system_missing_pose2() -> None:
+    """A prepared system with pose1_id but no pose2_id fails before submission."""
     ps = PreparedSystem(
         binding_xml_path="b.xml",
         solvation_xml_path="s.xml",

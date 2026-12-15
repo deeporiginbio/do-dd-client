@@ -45,7 +45,7 @@ def test_constructor_pin_reaches_execution_create(client: DeepOriginClient) -> N
     if client.env != "local":
         pytest.skip("execution create check requires the local mock server.")
     job.run(quote=True)
-    assert job.tool_version == "2.0.0-1"
+    assert job.dto["tool"]["version"] == "2.0.0-1"
 
 
 def test_molprops_constructor_pin_reaches_execution_create(

@@ -184,6 +184,14 @@ class Molprops(Execution, SyncExecutableMixin):
         """Configure a molprops run for one or more ligands.
 
         Args:
+            ligands: Ligands to compute properties for (at least one).
+            props: Properties to compute, as a list. Mutually exclusive with
+                ``properties``.
+            properties: Properties to compute, as a set. When neither is
+                given, the default property set is computed.
+            batch_size: Ligands per request; ``None`` sends all ligands in one
+                request.
+            client: Optional API client. Uses the default if not provided.
             tool_version: Platform tool version. Defaults to the pinned major
                 version in :data:`TOOL_KEYS_AND_VERSIONS`.
         """

@@ -477,6 +477,11 @@ class Admet(
         on inline runs, which never fan out. ``None`` uses the tool default.
 
         Args:
+            ligands: Ligands to predict, or ``[]`` for every ligand in the
+                client's project.
+            method: Prediction method. Defaults to ``"togo"``.
+            batch_size: Ligands per workflow pod on file and project runs.
+            client: Optional API client. Uses the default if not provided.
             tool_version: Platform tool version. Defaults to the pinned major
                 version in :data:`TOOL_KEYS_AND_VERSIONS`.
 

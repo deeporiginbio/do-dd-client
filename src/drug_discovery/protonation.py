@@ -53,6 +53,13 @@ class Protonation(Execution, SyncExecutableMixin):
         one :class:`Ligand` before calling the executions API.
 
         Args:
+            smiles: SMILES of the ligand to protonate.
+            ligand: Ligand to protonate.
+            ligands: A LigandSet holding exactly one ligand.
+            ph: pH to predict protonation states at. Defaults to 7.4.
+            filter_percentage: Percentage threshold for filtering the predicted
+                protonation states. Defaults to 1.0.
+            client: Optional API client. Uses the default if not provided.
             tool_version: Platform tool version. Defaults to the pinned major
                 version in :data:`TOOL_KEYS_AND_VERSIONS`.
         """
