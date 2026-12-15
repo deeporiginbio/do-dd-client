@@ -12,6 +12,7 @@ import pytest
 
 from deeporigin.drug_discovery.abfe import (
     ABFE,
+    _abfe_anchor_from_results,
     _abfe_default_name_from_entities,
     _abfe_merged_result_data,
     _abfe_merged_result_data_for_execution,
@@ -31,6 +32,7 @@ from deeporigin.drug_discovery.structures.ligand import Ligand
 from deeporigin.drug_discovery.structures.pose import Pose
 from deeporigin.drug_discovery.structures.prepared_system import PreparedSystem
 from deeporigin.drug_discovery.structures.protein import Protein
+from deeporigin.exceptions import DeepOriginException
 from deeporigin.platform.client import DeepOriginClient
 from deeporigin.platform.constants import TOOL_KEYS_AND_VERSIONS
 
@@ -41,6 +43,7 @@ def test_abfe_start_quote_populates_estimate_lv0(client: DeepOriginClient) -> No
         binding_xml_path="path/binding.xml",
         solvation_xml_path="path/solvation.xml",
         system_pdb_path="path/system.pdb",
+        pose1_id="pose-1",
     )
     abfe = ABFE(prepared_system=prepared_system, name="Test ABFE", client=client)
 
@@ -58,6 +61,7 @@ def test_abfe_start_rejects_non_none_status_lv0(client: DeepOriginClient):
         binding_xml_path="path/binding.xml",
         solvation_xml_path="path/solvation.xml",
         system_pdb_path="path/system.pdb",
+        pose1_id="pose-1",
     )
     abfe = ABFE(prepared_system=prepared_system)
 
@@ -96,6 +100,7 @@ def test_abfe_abfe_only_build_params() -> None:
         binding_xml_path="testing/a.xml",
         solvation_xml_path="testing/b.xml",
         system_pdb_path="testing/c.pdb",
+        pose1_id="pose-1",
         protein_id="prot-1",
         ligand1_id="lig-1",
     )
@@ -113,6 +118,7 @@ def test_abfe_mutually_exclusive_inputs() -> None:
         binding_xml_path="a.xml",
         solvation_xml_path="b.xml",
         system_pdb_path="c.pdb",
+        pose1_id="pose-1",
     )
     protein = Protein(name="p", id="prot-1", remote_path="testing/brd.pdb")
     pose = Pose(
@@ -185,22 +191,153 @@ def test_abfe_from_dto_requires_steps(client: DeepOriginClient) -> None:
         ABFE.from_dto(fake_dto, client=client)
 
 
-def test_abfe_from_dto_rejects_system_prep_only_steps(
+def test_abfe_from_dto_rehydrates_system_prep_only_steps(
     client: DeepOriginClient,
 ) -> None:
-    """from_dto rejects legacy steps=['system-prep'] executions."""
+    """from_dto keeps steps=['system-prep'] runs and their pose."""
     fake_dto = {
         "executionId": "exec-prep",
         "status": "Succeeded",
-        "tool": {"key": "deeporigin.abfe-end-to-end", "version": "0.1.0"},
+        "tool": {"key": "deeporigin.abfe-end-to-end", "version": "3.0.0"},
         "userInputs": {
             "steps": ["system-prep"],
             "protein": {"id": "prot-1", "file_path": "testing/brd.pdb"},
-            "ligand1": {"id": "lig-1", "file_path": "testing/lig1.sdf"},
+            "pose1": {"id": "pose-1", "file_path": "testing/p1.sdf"},
         },
     }
-    with pytest.raises(ValueError, match="Legacy steps=\\['system-prep'\\]"):
-        ABFE.from_dto(fake_dto, client=client)
+    abfe = ABFE.from_dto(fake_dto, client=client)
+    assert abfe.steps == ["system-prep"]
+    assert abfe.pose1 is not None
+    assert abfe.pose1.id == "pose-1"
+
+
+def _abfe_combined(**kwargs) -> ABFE:
+    """ABFE in protein + pose mode with a fixed name (no entity lookups)."""
+    return ABFE(
+        protein=Protein(name="p", id="prot-1", remote_path="testing/brd.pdb"),
+        pose=Pose(ligand_id="lig-1", id="pose-1", remote_path="testing/p1.sdf"),
+        name="test",
+        **kwargs,
+    )
+
+
+def test_abfe_explicit_system_prep_only_steps() -> None:
+    """steps=["system-prep"] sends pose1 and no FEP blocks."""
+    params = _abfe_combined(steps=["system-prep"])._build_params()
+    assert params["steps"] == ["system-prep"]
+    assert params["pose1"] == {"id": "pose-1", "file_path": "testing/p1.sdf"}
+    assert params["add_H_atoms"] is True
+    assert "binding" not in params
+
+
+def test_abfe_rejects_unsupported_steps() -> None:
+    """Explicit steps must be one of the tool's plans."""
+    with pytest.raises(ValueError, match="Unsupported steps"):
+        _abfe_combined(steps=["abfe", "system-prep"])
+
+
+def test_abfe_results_dataframe_has_pose_std_and_result_id() -> None:
+    """The summary row carries pose1_id, std, and the ABFE result record id."""
+    abfe_tool_key = TOOL_KEYS_AND_VERSIONS["abfe"]["tool_key"]
+    response = {
+        "data": [
+            {
+                "id": "PREP-ROW",
+                "tool_key": abfe_tool_key,
+                "data": {"binding_xml_file_path": "x.xml"},
+            },
+            {
+                "id": "ABFE-ROW",
+                "tool_key": abfe_tool_key,
+                "data": {
+                    "protein_id": "prot-1",
+                    "pose1_id": "pose-1",
+                    "ligand1_id": "lig-1",
+                    "total": -8.5,
+                    "std": 0.4,
+                    "unit": "kcal/mol",
+                },
+            },
+        ]
+    }
+    df = _abfe_results_dataframe(response, tool_key=abfe_tool_key)
+    assert df is not None
+    assert list(df.columns[:6]) == [
+        "protein_id",
+        "pose1_id",
+        "ligand1_id",
+        "total",
+        "std",
+        "unit",
+    ]
+    assert df.iloc[0]["result_id"] == "ABFE-ROW"
+
+
+def _abfe_result_frame(**data) -> pd.DataFrame | None:
+    """Results frame built from one ABFE result row, as get_results() builds it."""
+    abfe_tool_key = TOOL_KEYS_AND_VERSIONS["abfe"]["tool_key"]
+    response = {"data": [{"id": "ABFE-ROW", "tool_key": abfe_tool_key, "data": data}]}
+    return _abfe_results_dataframe(response, tool_key=abfe_tool_key)
+
+
+def test_abfe_anchor_from_results() -> None:
+    """The anchor copies total, std and the result id onto the pose."""
+    df = _abfe_result_frame(pose1_id="pose-1", total=-8.5, std=0.4, unit="kcal/mol")
+    assert _abfe_anchor_from_results(df) == {
+        "pose_id": "pose-1",
+        "dG": -8.5,
+        "std": 0.4,
+        "abfe_result_id": "ABFE-ROW",
+    }
+
+
+def test_abfe_anchor_falls_back_to_prepared_system_pose() -> None:
+    """Without pose1_id on the result, the prepared system's pose is used."""
+    df = _abfe_result_frame(total=-7.0)
+    anchor = _abfe_anchor_from_results(df, fallback_pose_id="pose-ps")
+    assert anchor["pose_id"] == "pose-ps"
+    assert anchor["dG"] == pytest.approx(-7.0)
+
+
+def test_abfe_to_anchor_rejects_prep_only_run() -> None:
+    """A prepare-only run has no ABFE result to anchor from."""
+    with pytest.raises(DeepOriginException, match="only prepares the system"):
+        _abfe_combined(steps=["system-prep"]).to_anchor()
+
+
+def _combined_run_dto(pose_input_key: str) -> dict:
+    """A finished combined ABFE run whose stored pose input uses *pose_input_key*."""
+    return {
+        "executionId": "exec-combined",
+        "status": "Succeeded",
+        "tool": {"key": "deeporigin.abfe-end-to-end", "version": "2.0.42"},
+        "userInputs": {
+            "steps": ["system-prep", "abfe"],
+            "protein": {"id": "prot-1", "file_path": "testing/brd.pdb"},
+            pose_input_key: {"id": "x-1", "file_path": "testing/p1.sdf"},
+        },
+    }
+
+
+def test_abfe_anchor_fallback_uses_run_pose(client: DeepOriginClient) -> None:
+    """A combined run that sent pose1 anchors on that pose when results lack it."""
+    abfe = ABFE.from_dto(_combined_run_dto("pose1"), client=client)
+    assert abfe._anchor_fallback_pose_id() == "x-1"
+
+
+def test_abfe_anchor_fallback_skips_ligand_runs(client: DeepOriginClient) -> None:
+    """A pre-3.0 run that sent ligand1 has no pose id to anchor on."""
+    abfe = ABFE.from_dto(_combined_run_dto("ligand1"), client=client)
+    assert abfe._anchor_fallback_pose_id() is None
+
+
+def test_abfe_rejects_prepared_system_without_pose() -> None:
+    """A prepared system built from a Ligand fails before submission."""
+    ps = PreparedSystem(
+        binding_xml_path="b.xml", solvation_xml_path="s.xml", system_pdb_path=""
+    )
+    with pytest.raises(ValueError, match="prepare it again from a Pose"):
+        ABFE(prepared_system=ps)
 
 
 def test_pose_from_tool_input_rehydrates_pose_ref() -> None:
@@ -332,8 +469,8 @@ def test_abfe_from_dto_rehydrates_prepared_system_lv0(client: DeepOriginClient):
     assert params.repeats == 2
     assert params.binding_n_windows == 24
     assert params.solvation_n_windows == 16
-    assert params.binding_steps == 100000
-    assert params.solvation_steps == 50000
+    assert params.binding_prod_ns == pytest.approx(0.2)
+    assert params.solvation_prod_ns == pytest.approx(0.1)
 
     assert "abfe" in repr(abfe)
 
@@ -344,6 +481,7 @@ def test_abfe_from_id_repr_without_prepared_system_lv0(client: DeepOriginClient)
         binding_xml_path="b.xml",
         solvation_xml_path="s.xml",
         system_pdb_path="p.pdb",
+        pose1_id="pose-1",
     )
     abfe = ABFE(prepared_system=ps)
     del abfe.prepared_system
@@ -357,6 +495,7 @@ def test_abfe_duplicate_lv0(client: DeepOriginClient):
         binding_xml_path="path/binding.xml",
         solvation_xml_path="path/solvation.xml",
         system_pdb_path="path/system.pdb",
+        pose1_id="pose-1",
         protein_id="prot-1",
         ligand1_id="lig-1",
     )
@@ -501,6 +640,7 @@ def test_abfe_prepared_system_does_not_auto_name(client: DeepOriginClient):
         binding_xml_path="path/binding.xml",
         solvation_xml_path="path/solvation.xml",
         system_pdb_path="path/system.pdb",
+        pose1_id="pose-1",
         protein_id="prot-1",
         ligand1_id="lig-1",
     )
@@ -534,6 +674,7 @@ def test_abfe_accepts_explicit_name_override_lv0():
         binding_xml_path="path/binding.xml",
         solvation_xml_path="path/solvation.xml",
         system_pdb_path="path/system.pdb",
+        pose1_id="pose-1",
         protein_id="prot-1",
         ligand1_id="lig-1",
     )
@@ -582,6 +723,7 @@ def test_abfe_remote_system_pdb_path_from_prepared_system_binding_xml() -> None:
         binding_xml_path="tool-runs/uuid/bsm_system.xml",
         solvation_xml_path="tool-runs/uuid/solv.xml",
         system_pdb_path="",
+        pose1_id="pose-1",
     )
     assert _abfe_remote_system_pdb_path_from_prepared_system(ps) == (
         "tool-runs/uuid/system.pdb"
@@ -881,6 +1023,7 @@ def test_abfe_get_results_returns_abfe_row(monkeypatch: pytest.MonkeyPatch) -> N
         binding_xml_path="path/binding.xml",
         solvation_xml_path="path/solvation.xml",
         system_pdb_path="path/system.pdb",
+        pose1_id="pose-1",
     )
     abfe = ABFE(prepared_system=prepared_system)
     abfe._id = "exec-123"

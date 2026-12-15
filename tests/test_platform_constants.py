@@ -75,6 +75,7 @@ def test_watch_stops_when_status_is_completed(
         binding_xml_path="b.xml",
         solvation_xml_path="s.xml",
         system_pdb_path="p.pdb",
+        pose1_id="pose-1",
     )
     running = {
         "executionId": "exec-1",

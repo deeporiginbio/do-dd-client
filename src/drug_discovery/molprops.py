@@ -101,6 +101,7 @@ def run_molprops_combined(
     properties: set[str],
     client: DeepOriginClient,
     quote: bool = False,
+    tool_version: str = TOOL_KEYS_AND_VERSIONS["mol_props"]["tool_version"],
 ) -> tuple[list[dict], dict]:
     """Issue one combined-tool execution and return ``(rows, raw_dto)``.
 
@@ -119,7 +120,7 @@ def run_molprops_combined(
 
     raw = client.executions.create(  # ty:ignore[unresolved-attribute]
         tool_key=TOOL_KEYS_AND_VERSIONS["mol_props"]["tool_key"],
-        tool_version=TOOL_KEYS_AND_VERSIONS["mol_props"]["tool_version"],
+        tool_version=tool_version,
         data=body,
     )
     rows = [] if quote else _execution_outputs_as_rows(raw)
@@ -168,7 +169,6 @@ class Molprops(Execution, SyncExecutableMixin):
     """
 
     tool_key: str = TOOL_KEYS_AND_VERSIONS["mol_props"]["tool_key"]
-    tool_version: str = TOOL_KEYS_AND_VERSIONS["mol_props"]["tool_version"]
 
     @beartype
     def __init__(
@@ -179,9 +179,24 @@ class Molprops(Execution, SyncExecutableMixin):
         properties: set[str] | None = None,
         batch_size: int | None = None,
         client: DeepOriginClient | None = None,
+        tool_version: str = TOOL_KEYS_AND_VERSIONS["mol_props"]["tool_version"],
     ) -> None:
-        """Configure a molprops run for one or more ligands."""
+        """Configure a molprops run for one or more ligands.
+
+        Args:
+            ligands: Ligands to compute properties for (at least one).
+            props: Properties to compute, as a list. Mutually exclusive with
+                ``properties``.
+            properties: Properties to compute, as a set. When neither is
+                given, the default property set is computed.
+            batch_size: Ligands per request; ``None`` sends all ligands in one
+                request.
+            client: Optional API client. Uses the default if not provided.
+            tool_version: Platform tool version. Defaults to the pinned major
+                version in :data:`TOOL_KEYS_AND_VERSIONS`.
+        """
         super().__init__(client=client)
+        self.tool_version = tool_version
         if isinstance(ligands, LigandSet):
             self._ligands: list[Ligand] = list(ligands.ligands)
         else:
@@ -258,6 +273,7 @@ class Molprops(Execution, SyncExecutableMixin):
                 properties=self._properties,
                 client=self.client,
                 quote=True,
+                tool_version=self.tool_version,
             )
             self.update_from_dto(raw)
             return self
@@ -278,6 +294,7 @@ class Molprops(Execution, SyncExecutableMixin):
                     ligand_set=LigandSet(ligands=batch_ligands),
                     properties=self._properties,
                     client=self.client,
+                    tool_version=self.tool_version,
                 )
                 merged.extend(batch_rows)
                 raw_responses.append(batch_raw)

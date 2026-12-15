@@ -495,6 +495,21 @@ def test_prepared_system_from_result_hydrates_paths(
     assert ps.system_pdb_path
 
 
+def test_prepared_system_from_id(client, registered_protein: "Protein"):
+    """PreparedSystem.from_id loads one prepared system by its result id."""
+    from deeporigin.drug_discovery.structures.prepared_system import PreparedSystem
+
+    first = PreparedSystem.from_result(protein_id=registered_protein.id, client=client)[
+        0
+    ]
+    assert first.id is not None
+    loaded = PreparedSystem.from_id(first.id, client=client)
+    assert loaded.id == first.id
+    assert loaded.binding_xml_path == first.binding_xml_path
+    with pytest.raises(ValueError, match="No prepared-system result found"):
+        PreparedSystem.from_id("not-a-real-id", client=client)
+
+
 def test_get_abfe_results(client):
     """Test get_abfe_results returns ABFE results with expected shape."""
     response = client.results.get_abfe_results()

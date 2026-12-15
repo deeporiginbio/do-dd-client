@@ -14,6 +14,7 @@ def _abfe_with_id() -> ABFE:
         binding_xml_path="b.xml",
         solvation_xml_path="s.xml",
         system_pdb_path="p.pdb",
+        pose1_id="pose-1",
     )
     abfe = ABFE(prepared_system=ps)
     abfe._id = "exec-1"

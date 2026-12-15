@@ -455,7 +455,6 @@ class Admet(
     """
 
     tool_key: str = TOOL_KEYS_AND_VERSIONS["admet"]["tool_key"]
-    tool_version: str = TOOL_KEYS_AND_VERSIONS["admet"]["tool_version"]
 
     @beartype
     def __init__(
@@ -465,6 +464,7 @@ class Admet(
         method: Literal["maplight", "togo"] = "togo",
         batch_size: int | None = None,
         client: DeepOriginClient | None = None,
+        tool_version: str = TOOL_KEYS_AND_VERSIONS["admet"]["tool_version"],
     ) -> None:
         """Configure an ADMET prediction run.
 
@@ -476,6 +476,15 @@ class Admet(
         and project runs; a smaller value fans out to more pods. It is ignored
         on inline runs, which never fan out. ``None`` uses the tool default.
 
+        Args:
+            ligands: Ligands to predict, or ``[]`` for every ligand in the
+                client's project.
+            method: Prediction method. Defaults to ``"togo"``.
+            batch_size: Ligands per workflow pod on file and project runs.
+            client: Optional API client. Uses the default if not provided.
+            tool_version: Platform tool version. Defaults to the pinned major
+                version in :data:`TOOL_KEYS_AND_VERSIONS`.
+
         Raises:
             ValueError: If ``batch_size`` is below the tool minimum (50).
         """
@@ -484,6 +493,7 @@ class Admet(
                 f"batch_size must be at least {ADMET_MIN_BATCH_SIZE} (got {batch_size})."
             )
         super().__init__(client=client)
+        self.tool_version = tool_version
         if isinstance(ligands, LigandSet):
             self._ligands: list[Ligand] = list(ligands.ligands)
         else:
@@ -914,7 +924,8 @@ class Admet(
         resolved = resolve_client(client)
         if properties is not None:
             definition = resolved.tools.get(  # ty:ignore[unresolved-attribute]
-                tool_key=cls.tool_key, tool_version=cls.tool_version
+                tool_key=cls.tool_key,
+                tool_version=TOOL_KEYS_AND_VERSIONS["admet"]["tool_version"],
             )
             properties = _validate_admet_properties(
                 properties, allowed=frozenset(_endpoints_from_definition(definition))

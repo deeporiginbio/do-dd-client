@@ -33,7 +33,6 @@ class Protonation(Execution, SyncExecutableMixin):
     """Run ligand protonation through the platform tools API (sync)."""
 
     tool_key: str = TOOL_KEYS_AND_VERSIONS["protonation"]["tool_key"]
-    tool_version: str = TOOL_KEYS_AND_VERSIONS["protonation"]["tool_version"]
     ligands: LigandSet
 
     @beartype
@@ -46,11 +45,23 @@ class Protonation(Execution, SyncExecutableMixin):
         ph: number = 7.4,
         filter_percentage: number = 1.0,
         client: DeepOriginClient | None = None,
+        tool_version: str = TOOL_KEYS_AND_VERSIONS["protonation"]["tool_version"],
     ) -> None:
         """Create a protonation job from exactly one of ``smiles``, ``ligand``, or ``ligands``.
 
         Each form is normalized to :attr:`ligands` as a :class:`LigandSet` with exactly
         one :class:`Ligand` before calling the executions API.
+
+        Args:
+            smiles: SMILES of the ligand to protonate.
+            ligand: Ligand to protonate.
+            ligands: A LigandSet holding exactly one ligand.
+            ph: pH to predict protonation states at. Defaults to 7.4.
+            filter_percentage: Percentage threshold for filtering the predicted
+                protonation states. Defaults to 1.0.
+            client: Optional API client. Uses the default if not provided.
+            tool_version: Platform tool version. Defaults to the pinned major
+                version in :data:`TOOL_KEYS_AND_VERSIONS`.
         """
         provided = sum(x is not None for x in (smiles, ligand, ligands))
         if provided != 1:
@@ -81,6 +92,7 @@ class Protonation(Execution, SyncExecutableMixin):
         self._input_smiles = first.smiles
 
         super().__init__(client=client)
+        self.tool_version = tool_version
         self._ph = ph
         self._filter_percentage = float(filter_percentage)
         self._responses: list[dict] = []
