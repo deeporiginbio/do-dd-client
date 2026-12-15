@@ -7,7 +7,7 @@ import inspect
 import pytest
 
 import deeporigin.drug_discovery as dd
-from deeporigin.drug_discovery import Konnektor, Pose
+from deeporigin.drug_discovery import Konnektor, Ligand, Molprops, Pose
 from deeporigin.drug_discovery.execution import Execution
 from deeporigin.platform.client import DeepOriginClient
 from deeporigin.platform.constants import TOOL_KEYS_AND_VERSIONS
@@ -46,3 +46,19 @@ def test_constructor_pin_reaches_execution_create(client: DeepOriginClient) -> N
         pytest.skip("execution create check requires the local mock server.")
     job.run(quote=True)
     assert job.tool_version == "2.0.0-1"
+
+
+def test_molprops_constructor_pin_reaches_execution_create(
+    client: DeepOriginClient,
+) -> None:
+    """Molprops sends its constructor pin, not the default major."""
+    if client.env != "local":
+        pytest.skip("execution create check requires the local mock server.")
+    job = Molprops(
+        ligands=[Ligand.from_smiles("CCO")],
+        props=["logp"],
+        client=client,
+        tool_version="3.0.0-1",
+    )
+    job.run(quote=True)
+    assert job.dto["tool"]["version"] == "3.0.0-1"

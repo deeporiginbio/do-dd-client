@@ -254,6 +254,20 @@ def test_rbfe_rejects_ligands_as_poses() -> None:
         RBFE(protein=protein, poses=ligands)
 
 
+def test_rbfe_rejects_prepared_systems_without_poses() -> None:
+    """Prepared systems built from Ligands fail before submission."""
+    ps = PreparedSystem(
+        binding_xml_path="b.xml",
+        solvation_xml_path="s.xml",
+        system_pdb_path="p.pdb",
+        pose1_id="pose-1",
+    )
+    with pytest.raises(
+        ValueError, match=r"prepared_systems\[0\] has no pose1_id/pose2_id"
+    ):
+        RBFE(prepared_systems=[ps])
+
+
 def test_rbfe_rejects_unsupported_steps() -> None:
     """Explicit steps must be one of the tool's plans."""
     protein = Protein(name="p", id="prot-1", remote_path="testing/brd.pdb")
@@ -394,6 +408,8 @@ def test_rbfe_rbfe_steps_build_params() -> None:
         binding_xml_path="testing/a.xml",
         solvation_xml_path="testing/b.xml",
         system_pdb_path="testing/c.pdb",
+        pose1_id="pose-1",
+        pose2_id="pose-2",
         protein_id="prot-1",
         ligand1_id="lig-1",
         ligand2_id="lig-2",
@@ -913,6 +929,8 @@ def test_rbfe_get_results_returns_dataframe(
                 binding_xml_path="b.xml",
                 solvation_xml_path="s.xml",
                 system_pdb_path="p.pdb",
+                pose1_id="pose-1",
+                pose2_id="pose-2",
             )
         ],
         client=client,
@@ -954,6 +972,8 @@ def _sample_prepared_system(
         binding_xml_path="b.xml",
         solvation_xml_path="s.xml",
         system_pdb_path="p.pdb",
+        pose1_id="pose-1",
+        pose2_id="pose-2",
         ligand1_id=ligand1_id,
         ligand2_id=ligand2_id,
     )

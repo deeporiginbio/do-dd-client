@@ -661,6 +661,10 @@ def _abfe_anchor_from_results(
         raise DeepOriginException(
             title="No pose id on ABFE result",
             message="This ABFE result does not name the pose it was run on.",
+            fix=(
+                "Runs made before ABFE 3 on a Ligand or a prepared system have no "
+                "pose id; run ABFE on a Pose to anchor RBFE."
+            ),
         )
     anchor: dict[str, Any] = {"pose_id": str(pose_id), "dG": float(row["total"])}
     if "std" in df.columns and not pd.isna(row["std"]):
@@ -759,6 +763,7 @@ class ABFE(Execution, AsyncExecutableMixin, NotebookWatchMixin):
         if pose is not None and pose1 is not None:
             raise ValueError("Provide only one of pose or pose1, not both.")
         self.pose1 = pose if pose is not None else pose1
+        self._pose1_from_ligand = False
         self.prepared_system = prepared_system
         self._params = params if params is not None else ABFEParams()
         self.add_h_atoms = add_h_atoms
@@ -770,7 +775,7 @@ class ABFE(Execution, AsyncExecutableMixin, NotebookWatchMixin):
         self._post_init()
 
     def _post_init(self) -> None:
-        """Infer platform ``steps`` from constructor inputs and validate."""
+        """Resolve platform ``steps`` (explicit or inferred from the inputs) and validate."""
         has_prep = self.prepared_system is not None
         has_combined = self.protein is not None and self.pose1 is not None
         mode_count = sum([has_prep, has_combined])
@@ -850,6 +855,10 @@ class ABFE(Execution, AsyncExecutableMixin, NotebookWatchMixin):
 
         instance.protein = None
         instance.pose1 = None
+        # Pre-3.0 runs may store `ligand1`; its id is a Ligand id, not a Pose id.
+        instance._pose1_from_ligand = "pose1" not in inputs and bool(
+            inputs.get("ligand1")
+        )
         instance.prepared_system = None
         instance.add_h_atoms = bool(inputs.get("add_H_atoms", True))
         instance.protonate_protein = bool(inputs.get("protonate_protein", False))
@@ -928,6 +937,11 @@ class ABFE(Execution, AsyncExecutableMixin, NotebookWatchMixin):
                 raise ValueError(f"pose/pose1 is required for steps={self.steps!r}.")
         if self.steps == ["abfe"] and self.prepared_system is None:
             raise ValueError("prepared_system is required for steps=['abfe'].")
+        if self.steps == ["abfe"] and self.prepared_system.pose1_id is None:
+            raise ValueError(
+                "prepared_system has no pose1_id (it was prepared from a Ligand); "
+                "prepare it again from a Pose."
+            )
 
     def _ensure_synced_inputs(self) -> None:
         """Sync protein and pose before submission."""
@@ -1042,13 +1056,16 @@ class ABFE(Execution, AsyncExecutableMixin, NotebookWatchMixin):
                 fix="Run ABFE on its prepared system, then call to_anchor() on that run.",
             )
         return _abfe_anchor_from_results(
-            self.get_results(),
-            fallback_pose_id=(
-                self.prepared_system.pose1_id
-                if self.prepared_system is not None
-                else None
-            ),
+            self.get_results(), fallback_pose_id=self._anchor_fallback_pose_id()
         )
+
+    def _anchor_fallback_pose_id(self) -> str | None:
+        """Pose id for an anchor whose result row names none (pre-3.0 runs)."""
+        if self.prepared_system is not None and self.prepared_system.pose1_id:
+            return self.prepared_system.pose1_id
+        if self.pose1 is not None and not self._pose1_from_ligand:
+            return self.pose1.id
+        return None
 
     @beartype
     def get_prepared_system(

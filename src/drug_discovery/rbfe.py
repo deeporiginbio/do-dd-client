@@ -267,7 +267,7 @@ class RBFE(Execution, AsyncExecutableMixin, NotebookWatchMixin):
         self._post_init()
 
     def _post_init(self) -> None:
-        """Infer platform ``steps`` from constructor inputs and validate."""
+        """Resolve platform ``steps`` (explicit or inferred from the inputs) and validate."""
         has_poses = bool(self.poses)
         has_pairs = bool(self.pairs)
         has_prep = bool(self.prepared_systems)
@@ -483,6 +483,13 @@ class RBFE(Execution, AsyncExecutableMixin, NotebookWatchMixin):
             self._validate_system_prep_inputs()
         if self._uses_prepared_systems() and not self.prepared_systems:
             raise ValueError(f"prepared_systems is required for steps={self.steps!r}.")
+        if self._uses_prepared_systems():
+            for n, ps in enumerate(self.prepared_systems):
+                if ps.pose1_id is None or ps.pose2_id is None:
+                    raise ValueError(
+                        f"prepared_systems[{n}] has no pose1_id/pose2_id (it was "
+                        "prepared from Ligands); prepare it again from Poses."
+                    )
         if "cycle-closure" in self.steps:
             self._validate_cycle_closure_inputs()
 

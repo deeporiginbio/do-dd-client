@@ -21,7 +21,7 @@ Exactly one of `poses`, `pairs`, or `prepared_systems` must be provided.
 Pass `exp_abfe` and/or `fep_abfe` to `RBFE(...)` to append the `cycle-closure`
 step automatically. At least one anchor is required: `{"pose_id", "dG", "std"?,
 "abfe_result_id"?}`, where `pose_id` is a pose in the network.
-`ABFE.to_anchor()` builds one from an ABFE run. See
+`ABFE.to_anchor()` builds one from an absolute binding free energy (ABFE) run. See
 [RBFE cycle-closure workflow notebook](../../notebooks/clean/rbfe-6-cycle-closure-workflow.ipynb).
 
 For Konnektor mode, pass one pose per ligand; each pose must be registered
