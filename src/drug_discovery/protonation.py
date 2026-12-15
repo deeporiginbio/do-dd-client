@@ -51,6 +51,10 @@ class Protonation(Execution, SyncExecutableMixin):
 
         Each form is normalized to :attr:`ligands` as a :class:`LigandSet` with exactly
         one :class:`Ligand` before calling the executions API.
+
+        Args:
+            tool_version: Platform tool version. Defaults to the pinned major
+                version in :data:`TOOL_KEYS_AND_VERSIONS`.
         """
         provided = sum(x is not None for x in (smiles, ligand, ligands))
         if provided != 1:

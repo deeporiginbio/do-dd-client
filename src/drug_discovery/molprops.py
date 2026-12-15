@@ -181,7 +181,12 @@ class Molprops(Execution, SyncExecutableMixin):
         client: DeepOriginClient | None = None,
         tool_version: str = TOOL_KEYS_AND_VERSIONS["mol_props"]["tool_version"],
     ) -> None:
-        """Configure a molprops run for one or more ligands."""
+        """Configure a molprops run for one or more ligands.
+
+        Args:
+            tool_version: Platform tool version. Defaults to the pinned major
+                version in :data:`TOOL_KEYS_AND_VERSIONS`.
+        """
         super().__init__(client=client)
         self.tool_version = tool_version
         if isinstance(ligands, LigandSet):

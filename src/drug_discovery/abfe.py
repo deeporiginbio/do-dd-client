@@ -763,7 +763,6 @@ class ABFE(Execution, AsyncExecutableMixin, NotebookWatchMixin):
         if pose is not None and pose1 is not None:
             raise ValueError("Provide only one of pose or pose1, not both.")
         self.pose1 = pose if pose is not None else pose1
-        self._pose1_from_ligand = False
         self.prepared_system = prepared_system
         self._params = params if params is not None else ABFEParams()
         self.add_h_atoms = add_h_atoms
@@ -855,10 +854,6 @@ class ABFE(Execution, AsyncExecutableMixin, NotebookWatchMixin):
 
         instance.protein = None
         instance.pose1 = None
-        # Pre-3.0 runs may store `ligand1`; its id is a Ligand id, not a Pose id.
-        instance._pose1_from_ligand = "pose1" not in inputs and bool(
-            inputs.get("ligand1")
-        )
         instance.prepared_system = None
         instance.add_h_atoms = bool(inputs.get("add_H_atoms", True))
         instance.protonate_protein = bool(inputs.get("protonate_protein", False))
@@ -878,9 +873,15 @@ class ABFE(Execution, AsyncExecutableMixin, NotebookWatchMixin):
                     client=instance.client,
                 )
 
-            pose_input = inputs.get("pose1") or inputs.get("ligand1") or {}
-            if pose_input:
-                instance.pose1 = _pose_from_tool_input(pose_input)
+            if inputs.get("pose1"):
+                instance.pose1 = _pose_from_tool_input(inputs["pose1"])
+            elif isinstance(inputs.get("ligand1"), dict):
+                # Pre-3.0 runs sent a Ligand: keep it as the pose's parent, no pose id.
+                ligand_ref = inputs["ligand1"]
+                instance.pose1 = Pose(
+                    ligand_id=str(ligand_ref.get("id") or ""),
+                    remote_path=ligand_ref.get("file_path"),
+                )
 
         if instance.steps == ["abfe"]:
             prepared_system_input = inputs.get("prepared_system", {})
@@ -939,8 +940,8 @@ class ABFE(Execution, AsyncExecutableMixin, NotebookWatchMixin):
             raise ValueError("prepared_system is required for steps=['abfe'].")
         if self.steps == ["abfe"] and self.prepared_system.pose1_id is None:
             raise ValueError(
-                "prepared_system has no pose1_id (it was prepared from a Ligand); "
-                "prepare it again from a Pose."
+                "prepared_system has no pose1_id (prepared from a Ligand, or by "
+                "ABFE before 3.0); prepare it again from a Pose."
             )
 
     def _ensure_synced_inputs(self) -> None:
@@ -1040,7 +1041,7 @@ class ABFE(Execution, AsyncExecutableMixin, NotebookWatchMixin):
         """Return this run's result as an RBFE ``fep_abfe`` anchor.
 
         The anchor pins the pose's absolute dG:
-        ``{"pose_id", "dG", "std", "abfe_result_id"}``, with ``dG`` taken from
+        ``{"pose_id", "dG", "std"?, "abfe_result_id"?}``, with ``dG`` taken from
         the ABFE ``total``.
 
         Returns:
@@ -1063,7 +1064,7 @@ class ABFE(Execution, AsyncExecutableMixin, NotebookWatchMixin):
         """Pose id for an anchor whose result row names none (pre-3.0 runs)."""
         if self.prepared_system is not None and self.prepared_system.pose1_id:
             return self.prepared_system.pose1_id
-        if self.pose1 is not None and not self._pose1_from_ligand:
+        if self.pose1 is not None:
             return self.pose1.id
         return None
 

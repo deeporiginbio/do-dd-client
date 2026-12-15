@@ -34,6 +34,7 @@ def test_show_without_id_renders_pending_card(mock_display):
         binding_xml_path="b.xml",
         solvation_xml_path="s.xml",
         system_pdb_path="p.pdb",
+        pose1_id="pose-1",
     )
     abfe = ABFE(prepared_system=ps)
     assert abfe.id is None
@@ -49,6 +50,7 @@ def test_watch_loop_raises_without_id():
         binding_xml_path="b.xml",
         solvation_xml_path="s.xml",
         system_pdb_path="p.pdb",
+        pose1_id="pose-1",
     )
     abfe = ABFE(prepared_system=ps)
 
@@ -64,6 +66,7 @@ def test_watch_loop_terminal_immediately(mock_update_display, mock_display):
         binding_xml_path="b.xml",
         solvation_xml_path="s.xml",
         system_pdb_path="p.pdb",
+        pose1_id="pose-1",
     )
     dto = _minimal_dto(status="Completed")
     mock_client = MagicMock()
@@ -90,6 +93,7 @@ def test_watch_loop_polls_until_terminal(mock_update_display, mock_display):
         binding_xml_path="b.xml",
         solvation_xml_path="s.xml",
         system_pdb_path="p.pdb",
+        pose1_id="pose-1",
     )
     running = _minimal_dto(status="Running")
     succeeded = _minimal_dto(status="Completed")
@@ -116,6 +120,7 @@ def test_stop_watching_does_not_raise_when_idle():
         binding_xml_path="b.xml",
         solvation_xml_path="s.xml",
         system_pdb_path="p.pdb",
+        pose1_id="pose-1",
     )
     abfe = ABFE(prepared_system=ps)
     abfe.stop_watching()
@@ -132,6 +137,7 @@ def test_watch_loop_raises_when_dto_missing_after_sync(
         binding_xml_path="b.xml",
         solvation_xml_path="s.xml",
         system_pdb_path="p.pdb",
+        pose1_id="pose-1",
     )
     mock_client = MagicMock()
     mock_client.executions.get.return_value = None
@@ -153,6 +159,7 @@ def test_watch_returns_task_without_blocking_watch_loop():
             binding_xml_path="b.xml",
             solvation_xml_path="s.xml",
             system_pdb_path="p.pdb",
+            pose1_id="pose-1",
         )
         abfe = ABFE(prepared_system=ps)
         abfe._id = "exec-1"

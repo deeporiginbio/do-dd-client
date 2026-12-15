@@ -487,8 +487,9 @@ class RBFE(Execution, AsyncExecutableMixin, NotebookWatchMixin):
             for n, ps in enumerate(self.prepared_systems):
                 if ps.pose1_id is None or ps.pose2_id is None:
                     raise ValueError(
-                        f"prepared_systems[{n}] has no pose1_id/pose2_id (it was "
-                        "prepared from Ligands); prepare it again from Poses."
+                        f"prepared_systems[{n}] has no pose1_id/pose2_id (prepared "
+                        "from Ligands, or by RBFE before 3.0); prepare it again from "
+                        "Poses."
                     )
         if "cycle-closure" in self.steps:
             self._validate_cycle_closure_inputs()

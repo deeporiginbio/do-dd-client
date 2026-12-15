@@ -476,6 +476,10 @@ class Admet(
         and project runs; a smaller value fans out to more pods. It is ignored
         on inline runs, which never fan out. ``None`` uses the tool default.
 
+        Args:
+            tool_version: Platform tool version. Defaults to the pinned major
+                version in :data:`TOOL_KEYS_AND_VERSIONS`.
+
         Raises:
             ValueError: If ``batch_size`` is below the tool minimum (50).
         """
