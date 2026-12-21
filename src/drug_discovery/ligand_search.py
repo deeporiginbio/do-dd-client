@@ -1,0 +1,552 @@
+"""LigandSearch -- find purchasable analogues of a query molecule.
+
+Backed by the platform tool ``deeporigin.ligand-search``. A
+:class:`LigandSearch` is configured with a query molecule and the libraries to
+search, then executed with a blocking :meth:`run` or an asynchronous
+:meth:`start`. Either way, results are retrieved with :meth:`get_results` as a
+:class:`pandas.DataFrame`.
+
+Each library has one way to be searched, so there is no search-mode input:
+
+- ``enamine_real_synthons`` searches Enamine REAL combinatorial space by cutting
+  the query at breakable bonds and reconstructing candidates from compatible
+  synthons. It is scored by the selected ``fingerprint`` (``MCS`` or ``ECFP4``)
+  and keeps hits at or above ``threshold``.
+- ``onepot`` runs Onepot's own similarity search and takes neither input.
+
+Selecting both searches each in one execution and ranks all hits together by
+score, best first, whichever library they came from. ``limit`` is applied once,
+after that merge, so one library can fill it.
+
+The tool writes hits to a CSV in file storage and returns a single pointer row
+naming it; :meth:`get_results` downloads and parses that CSV for you, and
+:meth:`download_results` saves it without parsing.
+
+Usage::
+
+    from deeporigin.drug_discovery import Ligand, LigandSearch
+
+    query = Ligand.from_smiles("CC(=O)Nc1ccc(O)cc1")
+
+    search = LigandSearch(query=query, limit=500)
+    hits = search.run()
+
+    # Asynchronous, for a slow search
+    search = LigandSearch(query=query, fingerprint="MCS")
+    search.start()
+    search.watch()
+    hits = search.get_results()
+
+Searching ``onepot`` sends the query structure to Onepot, a third party. It is
+never selected by default; pass it explicitly to opt in::
+
+    hits = LigandSearch(
+        query=query,
+        libraries=["enamine_real_synthons", "onepot"],
+    ).run()
+"""
+
+from __future__ import annotations
+
+import os
+import tempfile
+from typing import Any, Self
+
+from beartype import beartype
+import pandas as pd
+
+from deeporigin.drug_discovery.execution import Execution
+from deeporigin.drug_discovery.execution_mixins import (
+    AsyncExecutableMixin,
+    SyncExecutableMixin,
+)
+from deeporigin.drug_discovery.notebook_watch_mixin import NotebookWatchMixin
+from deeporigin.drug_discovery.structures.ligand import Ligand
+from deeporigin.exceptions import DeepOriginException
+from deeporigin.platform.client import DeepOriginClient
+from deeporigin.platform.constants import TOOL_KEYS_AND_VERSIONS, is_success_status
+from deeporigin.utils.constants import (
+    LIGAND_SEARCH_DEFAULT_FINGERPRINT,
+    LIGAND_SEARCH_DEFAULT_LIBRARIES,
+    LIGAND_SEARCH_DEFAULT_LIMIT,
+    LIGAND_SEARCH_DEFAULT_THRESHOLD,
+    LIGAND_SEARCH_FINGERPRINTS,
+    LIGAND_SEARCH_LIBRARIES,
+    LIGAND_SEARCH_LIMIT_MAX,
+    LIGAND_SEARCH_LIMIT_MIN,
+    LIGAND_SEARCH_MAX_LIBRARIES,
+    LIGAND_SEARCH_RESULTS_CSV_COLUMNS,
+    LIGAND_SEARCH_THIRD_PARTY_LIBRARIES,
+    LIGAND_SEARCH_THRESHOLD_MAX,
+    LIGAND_SEARCH_THRESHOLD_MIN,
+)
+
+
+class LigandSearch(
+    Execution,
+    SyncExecutableMixin,
+    AsyncExecutableMixin,
+    NotebookWatchMixin,
+):
+    """Search purchasable compound libraries for analogues of a query molecule.
+
+    Configure the instance with a query
+    :class:`~deeporigin.drug_discovery.structures.ligand.Ligand` and the
+    libraries to search, then call :meth:`run` for a blocking execution or
+    :meth:`start` for an asynchronous one. :meth:`get_results` returns the hits
+    as a :class:`pandas.DataFrame` in either case.
+
+    Attributes:
+        query: Query molecule. Its ``smiles`` is sent inline; its ``id`` (when
+            set) is echoed back as ``query_ligand_id`` in the results.
+        libraries: Libraries searched by this instance.
+        fingerprint: Similarity method used for ``enamine_real_synthons``.
+        threshold: Minimum similarity score a hit must reach.
+        limit: Maximum hits returned, applied once after merging every library.
+        cap_hit: Whether the last run hit ``limit`` and the CSV is truncated, or
+            ``None`` before results have been read.
+        row_count: Number of hit rows in the results CSV, or ``None`` before
+            results have been read.
+        search_mode: What the run actually searched, as reported by the tool, or
+            ``None`` before results have been read.
+    """
+
+    tool_key: str = TOOL_KEYS_AND_VERSIONS["ligand_search"]["tool_key"]
+
+    @beartype
+    def __init__(
+        self,
+        *,
+        query: Ligand,
+        libraries: list[str] | None = None,
+        fingerprint: str = LIGAND_SEARCH_DEFAULT_FINGERPRINT,
+        threshold: float = LIGAND_SEARCH_DEFAULT_THRESHOLD,
+        limit: int = LIGAND_SEARCH_DEFAULT_LIMIT,
+        tool_version: str = TOOL_KEYS_AND_VERSIONS["ligand_search"]["tool_version"],
+        client: DeepOriginClient | None = None,
+    ) -> None:
+        """Configure a ligand search for a single query molecule.
+
+        Args:
+            query: Query molecule. Must have a SMILES string.
+            libraries: Libraries to search; one or both of
+                :data:`~deeporigin.utils.constants.LIGAND_SEARCH_LIBRARIES`.
+                Defaults to ``enamine_real_synthons`` alone. Including
+                ``onepot`` sends the query structure to a third party, so it is
+                never added for you.
+            fingerprint: Similarity method for ``enamine_real_synthons``, one of
+                :data:`~deeporigin.utils.constants.LIGAND_SEARCH_FINGERPRINTS`.
+                Ignored by ``onepot``, which uses its own method.
+            threshold: Minimum similarity score, between 0 and 1.
+            limit: Maximum hits to return, between
+                :data:`~deeporigin.utils.constants.LIGAND_SEARCH_LIMIT_MIN` and
+                :data:`~deeporigin.utils.constants.LIGAND_SEARCH_LIMIT_MAX`.
+                Applied once, after hits from every library are merged and
+                ranked together.
+            tool_version: Platform tool version to run. Settable so callers can
+                pin or upgrade independently of the SDK release.
+            client: Optional API client. Uses the default if not provided.
+
+        Raises:
+            ValueError: If the query has no SMILES, a library or fingerprint is
+                unknown, or a numeric bound is exceeded.
+        """
+        super().__init__(client=client)
+        self.tool_version = tool_version
+        self._query = query
+        self._libraries = (
+            list(LIGAND_SEARCH_DEFAULT_LIBRARIES)
+            if libraries is None
+            else list(libraries)
+        )
+        self._fingerprint = fingerprint
+        self._threshold = threshold
+        self._limit = limit
+        self._cap_hit: bool | None = None
+        self._row_count: int | None = None
+        self._search_mode: str | None = None
+        self._results_csv_path: str | None = None
+        self._validate()
+
+    def _validate(self) -> None:
+        """Validate the configured inputs.
+
+        Raises:
+            ValueError: If any input is invalid.
+        """
+        if not self._query.smiles:
+            raise ValueError(
+                "LigandSearch requires a query ligand with a SMILES string."
+            )
+
+        self._validate_libraries()
+
+        if self._fingerprint not in LIGAND_SEARCH_FINGERPRINTS:
+            raise ValueError(
+                f"Unknown fingerprint {self._fingerprint!r}. "
+                f"Allowed: {sorted(LIGAND_SEARCH_FINGERPRINTS)}"
+            )
+        if not (
+            LIGAND_SEARCH_THRESHOLD_MIN
+            <= self._threshold
+            <= LIGAND_SEARCH_THRESHOLD_MAX
+        ):
+            raise ValueError(
+                f"threshold must be between {LIGAND_SEARCH_THRESHOLD_MIN} and "
+                f"{LIGAND_SEARCH_THRESHOLD_MAX}, got {self._threshold}."
+            )
+        if not (LIGAND_SEARCH_LIMIT_MIN <= self._limit <= LIGAND_SEARCH_LIMIT_MAX):
+            raise ValueError(
+                f"limit must be between {LIGAND_SEARCH_LIMIT_MIN} and "
+                f"{LIGAND_SEARCH_LIMIT_MAX}, got {self._limit}."
+            )
+
+    def _validate_libraries(self) -> None:
+        """Validate the requested libraries.
+
+        Raises:
+            ValueError: If the list is empty, too long, contains a duplicate, or
+                names a library that does not exist.
+        """
+        if not self._libraries:
+            raise ValueError(
+                f"libraries must name at least one of {sorted(LIGAND_SEARCH_LIBRARIES)}."
+            )
+        if len(self._libraries) > LIGAND_SEARCH_MAX_LIBRARIES:
+            raise ValueError(
+                f"At most {LIGAND_SEARCH_MAX_LIBRARIES} libraries may be searched "
+                f"at once, got {len(self._libraries)}."
+            )
+        if len(set(self._libraries)) != len(self._libraries):
+            raise ValueError(f"libraries contains duplicates: {self._libraries}.")
+        unknown = sorted(set(self._libraries) - LIGAND_SEARCH_LIBRARIES)
+        if unknown:
+            raise ValueError(
+                f"Unknown libraries {unknown}. "
+                f"Allowed: {sorted(LIGAND_SEARCH_LIBRARIES)}"
+            )
+
+    @property
+    def query(self) -> Ligand:
+        """Query molecule searched for analogues (read-only)."""
+        return self._query
+
+    @property
+    def libraries(self) -> list[str]:
+        """Libraries this search covers (read-only)."""
+        return list(self._libraries)
+
+    @property
+    def fingerprint(self) -> str:
+        """Similarity method used for ``enamine_real_synthons`` (read-only)."""
+        return self._fingerprint
+
+    @property
+    def threshold(self) -> float:
+        """Minimum similarity score a hit must reach (read-only)."""
+        return self._threshold
+
+    @property
+    def limit(self) -> int:
+        """Maximum hits returned, applied after merging libraries (read-only)."""
+        return self._limit
+
+    @property
+    def sends_query_to_third_party(self) -> bool:
+        """Whether this search sends the query structure outside Deep Origin.
+
+        ``True`` when any selected library is served by a third party, such as
+        ``onepot``.
+        """
+        return bool(set(self._libraries) & LIGAND_SEARCH_THIRD_PARTY_LIBRARIES)
+
+    @property
+    def cap_hit(self) -> bool | None:
+        """Whether the results CSV was truncated at :attr:`limit`.
+
+        ``None`` until results have been read.
+        """
+        return self._cap_hit
+
+    @property
+    def row_count(self) -> int | None:
+        """Number of hit rows in the results CSV, or ``None`` before results are read."""
+        return self._row_count
+
+    @property
+    def search_mode(self) -> str | None:
+        """What the run searched, as reported by the tool.
+
+        The REAL method (``MCS`` or ``ECFP4``) when ``enamine_real_synthons`` was
+        searched, otherwise ``ONEPOT``. ``None`` until results have been read.
+        """
+        return self._search_mode
+
+    @property
+    def results_csv_path(self) -> str | None:
+        """Remote path of the results CSV, or ``None`` before results are read."""
+        return self._results_csv_path
+
+    def __repr__(self) -> str:
+        """Return a concise summary of this LigandSearch."""
+        parts = [f"LigandSearch libraries={self._libraries!r}"]
+        if self._query.id is not None:
+            parts.append(f"query_id={self._query.id!r}")
+        if self.id:
+            parts.append(f"id={self.id!r}")
+        status = getattr(self, "status", None)
+        if status:
+            parts.append(f"status={status!r}")
+        return f"<{' '.join(parts)}>"
+
+    def _make_payload(
+        self,
+        *,
+        approve_amount: int | None = None,
+        sync: bool = True,
+    ) -> dict[str, Any]:
+        """Build the POST body for ``executions.create``.
+
+        The ligand search input schema forbids unknown properties, so ``sync`` is
+        sent as a top-level body field rather than inside ``inputs``.
+
+        Args:
+            approve_amount: Spend cap forwarded as ``approveAmount`` when set.
+            sync: ``True`` for blocking (direct) execution.
+
+        Returns:
+            Payload dict for ``executions.create``.
+        """
+        query_input: dict[str, Any] = {"smiles": self._query.smiles}
+        if self._query.id is not None:
+            query_input["ligand_id"] = self._query.id
+
+        inputs: dict[str, Any] = {
+            "query": query_input,
+            "libraries": list(self._libraries),
+            "fingerprint": self._fingerprint,
+            "threshold": self._threshold,
+            "limit": self._limit,
+        }
+
+        payload: dict[str, Any] = {
+            "inputs": inputs,
+            "outputs": {},
+            "metadata": {},
+            "sync": sync,
+        }
+        if approve_amount is not None:
+            payload["approveAmount"] = approve_amount
+        return payload
+
+    @beartype
+    def run(self) -> pd.DataFrame:
+        """Execute the search synchronously (blocking) and return a DataFrame.
+
+        Submits one synchronous execution (``sync=True``), applies the response
+        via :meth:`~deeporigin.drug_discovery.execution.Execution.update_from_dto`,
+        and returns results via :meth:`get_results`.
+
+        Returns:
+            A :class:`pandas.DataFrame` of hits, with the columns in
+            :data:`~deeporigin.utils.constants.LIGAND_SEARCH_RESULTS_CSV_COLUMNS`.
+
+        Raises:
+            DeepOriginException: If the execution did not complete successfully
+                or no results could be parsed.
+        """
+        dto = self._create_execution(data=self._make_payload(sync=True))
+        self.update_from_dto(dto)
+
+        if not is_success_status(self.status):
+            raise DeepOriginException(
+                title="Ligand search did not complete",
+                message=(
+                    f"Ligand search execution ended in {self.status!r} state "
+                    f"(execution id {self.id!r})."
+                ),
+            )
+
+        return self.get_results(dto)
+
+    def _start_impl(self, *, approve_amount: int | None = None, **kwargs: Any) -> None:
+        """Submit the search as a persisted async execution."""
+        payload = self._make_payload(approve_amount=approve_amount, sync=False)
+        execution_dto = self._create_execution(data=payload)
+        self._id = execution_dto.get("executionId")
+        self.status = execution_dto.get("status")
+
+    @beartype
+    def get_results(self, dto: dict[str, Any] | None = None) -> pd.DataFrame:
+        """Return this execution's hits as a :class:`pandas.DataFrame`.
+
+        Reads ``jobOutputs`` from ``dto`` (or fetches it via
+        ``client.executions.get`` when omitted, e.g. after
+        :meth:`~deeporigin.drug_discovery.execution.Execution.from_id`), then
+        downloads and parses the results CSV it points at.
+
+        Also populates :attr:`cap_hit`, :attr:`row_count`, :attr:`search_mode`
+        and :attr:`results_csv_path`.
+
+        Args:
+            dto: Optional execution payload from ``executions.create`` /
+                ``executions.get``. Passing it avoids an extra GET.
+
+        Returns:
+            A DataFrame of hits, best score first.
+
+        Raises:
+            ValueError: If :attr:`id` is unset.
+            DeepOriginException: If no results could be parsed.
+        """
+        job_outputs = self._job_outputs(dto)
+        pointer = self._results_pointer(job_outputs)
+
+        self._search_mode = pointer.get("search_mode")
+        self._cap_hit = bool(pointer.get("cap_hit", False))
+        row_count = pointer.get("row_count")
+        self._row_count = int(row_count) if row_count is not None else None
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            local_path = os.path.join(tmpdir, "results.csv")
+            self.client.files.download(
+                remote_path=self._results_csv_path,
+                local_path=local_path,
+            )
+            df = pd.read_csv(local_path)
+
+        return self._order_columns(df)
+
+    @beartype
+    def download_results(self, local_path: str) -> str:
+        """Download the raw results CSV without parsing it.
+
+        Useful when the hit list is large enough that you would rather read it
+        in chunks, or keep it on disk.
+
+        Args:
+            local_path: Where to write the CSV.
+
+        Returns:
+            ``local_path``.
+
+        Raises:
+            ValueError: If :attr:`id` is unset.
+            DeepOriginException: If the execution has no results CSV.
+        """
+        pointer = self._results_pointer(self._job_outputs(None))
+        self._search_mode = pointer.get("search_mode")
+        self._cap_hit = bool(pointer.get("cap_hit", False))
+        row_count = pointer.get("row_count")
+        self._row_count = int(row_count) if row_count is not None else None
+
+        self.client.files.download(
+            remote_path=self._results_csv_path,
+            local_path=local_path,
+        )
+        return local_path
+
+    def _job_outputs(self, dto: dict[str, Any] | None) -> dict[str, Any]:
+        """Return ``jobOutputs`` for this execution, fetching the DTO if needed."""
+        exec_id = self._ensure_id()
+        if dto is None:
+            dto = self.client.executions.get(exec_id)  # ty:ignore[unresolved-attribute]
+        job_outputs = dto.get("jobOutputs") if isinstance(dto, dict) else None
+        if not isinstance(job_outputs, dict):
+            job_outputs = {}
+        return job_outputs
+
+    def _results_pointer(self, job_outputs: dict[str, Any]) -> dict[str, Any]:
+        """Return the single pointer row naming the results CSV.
+
+        The tool publishes exactly one row in ``similarity_search_results``; the
+        hits themselves are only in the CSV it names.
+
+        Raises:
+            DeepOriginException: If the pointer row or its ``csv_file_path`` is
+                missing.
+        """
+        rows = [
+            row
+            for row in (job_outputs.get("similarity_search_results") or [])
+            if isinstance(row, dict)
+        ]
+        if not rows:
+            raise DeepOriginException(
+                title="No ligand search results",
+                message="The execution returned no similarity_search_results.",
+            )
+        pointer = rows[0]
+        csv_path = pointer.get("csv_file_path")
+        if not csv_path:
+            raise DeepOriginException(
+                title="No results CSV",
+                message="similarity_search_results is missing csv_file_path.",
+            )
+        self._results_csv_path = str(csv_path)
+        return pointer
+
+    @staticmethod
+    def _order_columns(df: pd.DataFrame) -> pd.DataFrame:
+        """Return ``df`` with known columns in their documented order.
+
+        Columns the CSV does not carry are skipped, and any column not in the
+        documented set is kept at the end rather than dropped, so a newer tool
+        version never loses data here.
+        """
+        ordered = [c for c in LIGAND_SEARCH_RESULTS_CSV_COLUMNS if c in df.columns]
+        extra = [c for c in df.columns if c not in ordered]
+        return df[ordered + extra]
+
+    @classmethod
+    def from_dto(
+        cls,
+        dto: dict[str, Any],
+        *,
+        client: DeepOriginClient | None = None,
+    ) -> Self:
+        """Construct a ``LigandSearch`` from a tools execution DTO.
+
+        Rehydrates the query molecule and search parameters from ``userInputs``
+        (falling back to ``inputs`` for older payloads).
+
+        Args:
+            dto: Execution payload (same shape as ``client.executions.get``).
+            client: Optional API client. Uses the default if not provided.
+
+        Returns:
+            A ``LigandSearch`` with ``id``, pricing fields, and domain inputs set.
+
+        Raises:
+            ValueError: If the stored inputs have no query SMILES.
+        """
+        instance = super().from_dto(dto, client=client)
+        inputs: dict[str, Any] = dto.get("userInputs") or dto.get("inputs") or {}
+
+        query_in = inputs.get("query") or {}
+        smiles = query_in.get("smiles")
+        if not smiles:
+            raise ValueError(
+                "Cannot rehydrate LigandSearch: stored inputs have no query SMILES."
+            )
+        query = Ligand.from_smiles(str(smiles))
+        if query_in.get("ligand_id") is not None:
+            query.id = str(query_in["ligand_id"])
+
+        libraries = inputs.get("libraries")
+        instance._query = query
+        instance._libraries = (
+            list(libraries) if libraries else list(LIGAND_SEARCH_DEFAULT_LIBRARIES)
+        )
+        instance._fingerprint = str(
+            inputs.get("fingerprint") or LIGAND_SEARCH_DEFAULT_FINGERPRINT
+        )
+        instance._threshold = float(
+            inputs.get("threshold", LIGAND_SEARCH_DEFAULT_THRESHOLD)
+        )
+        instance._limit = int(inputs.get("limit", LIGAND_SEARCH_DEFAULT_LIMIT))
+        instance._cap_hit = None
+        instance._row_count = None
+        instance._search_mode = None
+        instance._results_csv_path = None
+        return instance
