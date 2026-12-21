@@ -45,6 +45,8 @@ __all__ = [
     "UniprotDiscovery",
     "UniprotDiscoveryCandidate",
     "SecondaryPharmacology",
+    "Panel",
+    "PanelSelection",
 ]
 
 DATA_DIR = files("deeporigin.data")
@@ -83,6 +85,11 @@ _LAZY_IMPORTS = {
     "SecondaryPharmacology": (
         "deeporigin.drug_discovery.secondary_pharma",
         "SecondaryPharmacology",
+    ),
+    "Panel": ("deeporigin.drug_discovery.secondary_pharma", "Panel"),
+    "PanelSelection": (
+        "deeporigin.drug_discovery.secondary_pharma",
+        "PanelSelection",
     ),
     "Protonation": ("deeporigin.drug_discovery.protonation", "Protonation"),
     "Konnektor": ("deeporigin.drug_discovery.konnektor", "Konnektor"),

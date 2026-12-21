@@ -158,6 +158,18 @@ MOCK_SECONDARY_PHARMA_PANEL: tuple[tuple[str, str, str], ...] = (
     ("P15056", "BRAF", "2FB8"),
     ("P12931", "SRC", "1YOM"),
 )
+# Per-member catalog metadata ``members.json`` carries beside the columns above.
+# SRC has no ligand-ML booster, so method filters have something to exclude.
+MOCK_SECONDARY_PHARMA_PANEL_TYPES: dict[str, str] = {
+    "P00533": "Enzyme (kinase)",
+    "P15056": "Enzyme (kinase)",
+    "P12931": "Membrane receptor",
+}
+MOCK_SECONDARY_PHARMA_PANEL_METHODS: dict[str, list[str]] = {
+    "P00533": ["docking", "ligand-ml"],
+    "P15056": ["docking", "ligand-ml"],
+    "P12931": ["docking"],
+}
 
 # Baked self_test ligand (gefitinib), matching the real tool's description.
 _MOCK_SECONDARY_PHARMA_SELF_TEST_SMILES = (
@@ -3549,6 +3561,7 @@ def create_tools_router(
                                 accession: gene
                                 for accession, gene, _ in MOCK_SECONDARY_PHARMA_PANEL
                             },
+                            "x-panel-version": MOCK_SECONDARY_PHARMA_PANEL_VERSION,
                         }
                     }
                 },

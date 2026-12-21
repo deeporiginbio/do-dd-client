@@ -355,9 +355,11 @@ class MockServer:
             {
                 "chains": ["A"],
                 "gene_name": gene,
+                "methods": tools.MOCK_SECONDARY_PHARMA_PANEL_METHODS[accession],
                 "path": f"protected/panels/{version}/{pdb_id}.pdb",
                 "pdb_id": pdb_id,
                 "sha256": hashlib.sha256(pdb_id.encode()).hexdigest(),
+                "type": tools.MOCK_SECONDARY_PHARMA_PANEL_TYPES[accession],
                 "uniprot_id": accession,
             }
             for accession, gene, pdb_id in tools.MOCK_SECONDARY_PHARMA_PANEL

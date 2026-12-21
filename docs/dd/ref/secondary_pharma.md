@@ -7,6 +7,9 @@ path (`method="ligand-ml"`, use `run()`) or an async docking workflow
 [tool guide](../tools/secondary-pharma.md) for the full explanation of why
 these are separate execution modes on one class.
 
+`Panel` lists the panel's members and `PanelSelection` is a set of them to pass
+as `uniprots`. A member's family (`type`) comes from the panel's own catalog.
+
 ::: src.drug_discovery.secondary_pharma
     options:
       docstring_style: google

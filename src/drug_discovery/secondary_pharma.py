@@ -35,6 +35,7 @@ Usage::
 from __future__ import annotations
 
 from asyncio import Task
+from collections.abc import Iterable, Iterator
 import hashlib
 import json
 import os
@@ -80,6 +81,44 @@ _UNIPROTS_ENUM_MISSING = (
 
 #: Row count for :meth:`SecondaryPharmacology.get_panel`'s default preview.
 _PANEL_PREVIEW_ROWS = 10
+
+#: Columns of a panel member, in :meth:`PanelSelection.to_frame` order.
+_MEMBER_COLUMNS: tuple[str, ...] = (
+    "uniprot_id",
+    "gene_name",
+    "type",
+    "pdb_id",
+    "receptor_file_path",
+    "methods",
+)
+
+#: Gene names shown by ``repr(PanelSelection)`` before it elides the rest.
+_SELECTION_PREVIEW_MEMBERS = 5
+
+#: Panel versions whose cached catalog was already fetched again in this process
+#: because it listed no member ``type``, so a version published without it costs
+#: one extra download, not one per call.
+_CATALOGS_REFRESHED: set[str] = set()
+
+
+def _member_record(member: dict[str, Any]) -> dict[str, Any]:
+    """Return one panel member with every column of ``_MEMBER_COLUMNS``.
+
+    Args:
+        member: A member as the tool definition or ``members.json`` lists it.
+
+    Returns:
+        The member with ``None`` (``[]`` for ``methods``) where its source records
+        nothing.
+    """
+    return {
+        "uniprot_id": member["uniprot_id"],
+        "gene_name": member.get("gene_name") or member["uniprot_id"],
+        "type": member.get("type"),
+        "pdb_id": member.get("pdb_id"),
+        "receptor_file_path": member.get("path"),
+        "methods": list(member.get("methods") or []),
+    }
 
 
 def _uniprots_from_definition(definition: dict[str, Any]) -> list[str]:
@@ -646,8 +685,11 @@ def _panel_members_for_version(
         client: API client (needs read access to the protected org).
         panel_version: The panel's ``volume_key``.
 
+    A cached copy that lists no member ``type`` predates that field, so it is
+    fetched again once per process.
+
     Returns:
-        One ``{"uniprot_id", "gene_name"}`` record per member.
+        One record per member, with the columns of ``_MEMBER_COLUMNS``.
 
     Raises:
         DeepOriginException: If the catalog can't be loaded or isn't a non-empty
@@ -674,15 +716,15 @@ def _panel_members_for_version(
             members = json.loads(Path(local).read_text())["members"]
             if not members:
                 raise ValueError("the catalog lists no members")
-            return [
-                {
-                    "uniprot_id": member["uniprot_id"],
-                    "gene_name": member.get("gene_name") or member["uniprot_id"],
-                }
-                for member in members
-            ]
+            records = [_member_record(member) for member in members]
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
             error = exc
+            continue
+        stale = all(record["type"] is None for record in records)
+        if lazy and stale and panel_version not in _CATALOGS_REFRESHED:
+            _CATALOGS_REFRESHED.add(panel_version)
+            continue
+        return records
     raise DeepOriginException(
         title="Panel catalog unreadable",
         message=f"{remote} is not a valid panel catalog: {error}",
@@ -778,6 +820,345 @@ def _secondary_pharma_default_name(
     return f"SecondaryPharma ({method}): {target} vs {panel}"
 
 
+def _panel_members(
+    client: DeepOriginClient, *, version: str | None, tool_version: str
+) -> list[dict[str, Any]]:
+    """Return the members of a panel version, or of the panel a tool version scores.
+
+    With no ``version``, membership and order come from the tool definition's
+    ``uniprots`` enum. Family, structure and method metadata come from the catalog
+    of the panel version the definition names (``x-panel-version``); a tool version
+    that names none yields accessions and gene names only.
+
+    Args:
+        client: API client.
+        version: An immutable panel version, or ``None`` for the current panel.
+        tool_version: Platform tool version to read when ``version`` is ``None``.
+
+    Returns:
+        One record per member, with the columns of ``_MEMBER_COLUMNS``.
+
+    Raises:
+        DeepOriginException: If a named panel version's catalog can't be loaded.
+    """
+    if version is not None:
+        return _panel_members_for_version(client, version)
+    if client.tools is None:
+        raise RuntimeError("DeepOriginClient has no tools API")
+    definition = client.tools.get(
+        tool_key=TOOL_KEYS_AND_VERSIONS["secondary_pharma"]["tool_key"],
+        tool_version=tool_version,
+    )
+    members = [_member_record(member) for member in _panel_from_definition(definition)]
+    named = definition["inputs"]["properties"]["uniprots"].get("x-panel-version")
+    if not isinstance(named, str) or not named:
+        return members
+    catalog = {
+        record["uniprot_id"]: record
+        for record in _panel_members_for_version(client, named)
+    }
+    return [catalog.get(member["uniprot_id"], member) for member in members]
+
+
+class PanelSelection:
+    """An ordered set of panel members that composes with ``|``, ``-`` and ``&``.
+
+    Returned by :class:`Panel`. Pass one as ``uniprots=`` to
+    :class:`SecondaryPharmacology`, or read its accessions from :attr:`uniprots`.
+    A selection is a fixed list of members: it does not follow later panel changes.
+
+    Each member has ``uniprot_id``, ``gene_name``, ``type`` (its family),
+    ``pdb_id``, ``receptor_file_path`` and ``methods`` (the scoring methods that
+    cover it). The last four are ``None`` or empty when the panel catalog does not
+    record them.
+    """
+
+    def __init__(self, members: Iterable[dict[str, Any]] = ()) -> None:
+        """Hold ``members`` in order, keeping the first of any repeated accession.
+
+        Args:
+            members: Member records, each with at least ``uniprot_id``.
+        """
+        self._members: dict[str, dict[str, Any]] = {}
+        for member in members:
+            self._members.setdefault(member["uniprot_id"], dict(member))
+
+    @property
+    def uniprots(self) -> list[str]:
+        """UniProt accessions of the selected members, in order."""
+        return list(self._members)
+
+    def to_frame(self) -> pd.DataFrame:
+        """Return the selection as a table, one row per member.
+
+        Returns:
+            A :class:`pandas.DataFrame` with ``uniprot_id``, ``gene_name``, ``type``,
+            ``pdb_id``, ``receptor_file_path`` and ``methods``.
+        """
+        return pd.DataFrame(list(self._members.values()), columns=list(_MEMBER_COLUMNS))
+
+    def __or__(self, other: PanelSelection) -> PanelSelection:
+        """Members of either selection: this one's first, then the other's new ones."""
+        if not isinstance(other, PanelSelection):
+            return NotImplemented
+        return PanelSelection([*self, *other])
+
+    def __sub__(self, other: PanelSelection) -> PanelSelection:
+        """Members of this selection that are not in ``other``."""
+        if not isinstance(other, PanelSelection):
+            return NotImplemented
+        return PanelSelection(m for m in self if m["uniprot_id"] not in other._members)
+
+    def __and__(self, other: PanelSelection) -> PanelSelection:
+        """Members of this selection that are also in ``other``."""
+        if not isinstance(other, PanelSelection):
+            return NotImplemented
+        return PanelSelection(m for m in self if m["uniprot_id"] in other._members)
+
+    def __len__(self) -> int:
+        """Number of selected members."""
+        return len(self._members)
+
+    def __iter__(self) -> Iterator[dict[str, Any]]:
+        """Iterate over a copy of each member record, in order."""
+        return (dict(member) for member in self._members.values())
+
+    def __repr__(self) -> str:
+        """Member count and the first few gene names."""
+        names = [member["gene_name"] for member in self._members.values()]
+        preview = ", ".join(names[:_SELECTION_PREVIEW_MEMBERS])
+        if len(names) > _SELECTION_PREVIEW_MEMBERS:
+            preview += ", ..."
+        noun = "member" if len(names) == 1 else "members"
+        return f"PanelSelection({len(names)} {noun}{': ' if names else ''}{preview})"
+
+    def _repr_html_(self) -> str:
+        """Render as a table in Jupyter."""
+        return self.to_frame()._repr_html_()
+
+
+class Panel:
+    """The secondary-pharmacology panel: its members, their families and methods.
+
+    Every method reads the current panel by default. Pass ``version`` (for example
+    a result row's ``panel_version``) to read exactly the panel a run used. Member
+    families and methods come from the panel's own catalog, not from platform
+    proteins.
+
+    Usage::
+
+        from deeporigin.drug_discovery import Panel, SecondaryPharmacology
+
+        Panel.families()
+        selection = Panel.search(family="kinase") - Panel.get("EGFR")
+        job = SecondaryPharmacology(
+            ligands=[ligand], method="ligand-ml", uniprots=selection
+        )
+    """
+
+    @classmethod
+    def list(
+        cls,
+        version: str | None = None,
+        *,
+        tool_version: str = TOOL_KEYS_AND_VERSIONS["secondary_pharma"]["tool_version"],
+        client: DeepOriginClient | None = None,
+    ) -> PanelSelection:
+        """Return every member of the panel.
+
+        Args:
+            version: An immutable panel version to read instead of the current panel.
+            tool_version: Platform tool version whose panel is the current one
+                (ignored when ``version`` is given).
+            client: Optional API client. Uses the default if not provided.
+
+        Returns:
+            All members, in panel order.
+
+        Raises:
+            DeepOriginException: If ``version`` is malformed or its catalog can't be
+                loaded.
+        """
+        if client is None:
+            client = DeepOriginClient()
+        return PanelSelection(
+            _panel_members(client, version=version, tool_version=tool_version)
+        )
+
+    @classmethod
+    def search(
+        cls,
+        query: str | None = None,
+        *,
+        family: str | None = None,
+        method: Literal["docking", "ligand-ml"] | None = None,
+        version: str | None = None,
+        tool_version: str = TOOL_KEYS_AND_VERSIONS["secondary_pharma"]["tool_version"],
+        client: DeepOriginClient | None = None,
+    ) -> PanelSelection:
+        """Return the members matching every filter given.
+
+        Text matches ignore case and match anywhere in the value, so
+        ``family="kinase"`` selects ``Enzyme (kinase)``.
+
+        Args:
+            query: Text to find in the accession, gene name or family.
+            family: Text to find in the family (``type``).
+            method: Keep only members this scoring method covers.
+            version: An immutable panel version to read instead of the current panel.
+            tool_version: Platform tool version whose panel is the current one
+                (ignored when ``version`` is given).
+            client: Optional API client. Uses the default if not provided.
+
+        Returns:
+            The matching members, in panel order. Empty when nothing matches.
+
+        Raises:
+            DeepOriginException: If ``family`` or ``method`` is given and the panel
+                catalog records none, or the catalog can't be loaded.
+        """
+        selection = cls.list(version, tool_version=tool_version, client=client)
+        members = [member for member in selection]
+        if family is not None:
+            _require_member_metadata(members, "type")
+            members = [m for m in members if _contains(m["type"], family)]
+        if method is not None:
+            _require_member_metadata(members, "methods")
+            members = [m for m in members if method in m["methods"]]
+        if query is not None:
+            members = [
+                m
+                for m in members
+                if any(
+                    _contains(m[column], query)
+                    for column in ("uniprot_id", "gene_name", "type")
+                )
+            ]
+        return PanelSelection(members)
+
+    @classmethod
+    def families(
+        cls,
+        *,
+        version: str | None = None,
+        tool_version: str = TOOL_KEYS_AND_VERSIONS["secondary_pharma"]["tool_version"],
+        client: DeepOriginClient | None = None,
+    ) -> pd.DataFrame:
+        """Return each family in the panel with its member count.
+
+        Args:
+            version: An immutable panel version to read instead of the current panel.
+            tool_version: Platform tool version whose panel is the current one
+                (ignored when ``version`` is given).
+            client: Optional API client. Uses the default if not provided.
+
+        Returns:
+            A :class:`pandas.DataFrame` with ``type`` and ``members``, largest
+            family first.
+
+        Raises:
+            DeepOriginException: If the panel catalog records no family, or can't be
+                loaded.
+        """
+        selection = cls.list(version, tool_version=tool_version, client=client)
+        members = [member for member in selection]
+        _require_member_metadata(members, "type")
+        counts: dict[str, int] = {}
+        for member in members:
+            if member["type"]:
+                counts[member["type"]] = counts.get(member["type"], 0) + 1
+        ordered = sorted(counts.items(), key=lambda item: (-item[1], item[0]))
+        return pd.DataFrame(ordered, columns=["type", "members"])
+
+    @classmethod
+    def get(
+        cls,
+        member: str,
+        *,
+        version: str | None = None,
+        tool_version: str = TOOL_KEYS_AND_VERSIONS["secondary_pharma"]["tool_version"],
+        client: DeepOriginClient | None = None,
+    ) -> PanelSelection:
+        """Return one member by UniProt accession or gene name.
+
+        Args:
+            member: A UniProt accession (``"P00533"``) or gene name (``"EGFR"``),
+                in any case. The panel records no other aliases.
+            version: An immutable panel version to read instead of the current panel.
+            tool_version: Platform tool version whose panel is the current one
+                (ignored when ``version`` is given).
+            client: Optional API client. Uses the default if not provided.
+
+        Returns:
+            A selection holding that one member.
+
+        Raises:
+            DeepOriginException: If no member has that accession or gene name, or
+                the catalog can't be loaded.
+        """
+        wanted = member.strip().casefold()
+        selection = cls.list(version, tool_version=tool_version, client=client)
+        found = [
+            m
+            for m in selection
+            if wanted in (m["uniprot_id"].casefold(), m["gene_name"].casefold())
+        ]
+        if not found:
+            raise DeepOriginException(
+                title="Unknown panel member",
+                message=(
+                    f"No panel member has the accession or gene name {member!r}. "
+                    "Panel.search() finds members by partial name."
+                ),
+            )
+        return PanelSelection(found)
+
+
+def _contains(value: str | None, text: str) -> bool:
+    """Whether ``text`` occurs in ``value``, ignoring case."""
+    return value is not None and text.strip().casefold() in value.casefold()
+
+
+def _require_member_metadata(members: list[dict[str, Any]], column: str) -> None:
+    """Raise if no member records ``column``, so a filter on it can't match nothing silently.
+
+    Args:
+        members: Panel member records.
+        column: ``"type"`` or ``"methods"``.
+
+    Raises:
+        DeepOriginException: If every member's ``column`` is empty.
+    """
+    if any(member[column] for member in members):
+        return
+    what = "family" if column == "type" else "scoring methods"
+    raise DeepOriginException(
+        title="Panel metadata unavailable",
+        message=(
+            f"This panel's catalog does not record each member's {what}. "
+            "Panel.list() still returns its members."
+        ),
+    )
+
+
+def _selected_uniprots(
+    uniprots: list[str] | PanelSelection | None,
+) -> list[str] | None:
+    """Return the accessions of a ``uniprots`` argument given as a list or selection.
+
+    Raises:
+        ValueError: If a selection is empty. An empty list means the whole panel,
+            and a set expression that matched nothing must not widen to that.
+    """
+    if not isinstance(uniprots, PanelSelection):
+        return uniprots
+    if not uniprots:
+        raise ValueError(
+            "The panel selection is empty. Pass uniprots=None for the whole panel."
+        )
+    return uniprots.uniprots
+
+
 class SecondaryPharmacology(
     Execution, SyncExecutableMixin, AsyncExecutableMixin, NotebookWatchMixin
 ):
@@ -808,7 +1189,7 @@ class SecondaryPharmacology(
         *,
         ligands: list[Ligand] | LigandSet | None = None,
         method: Literal["docking", "ligand-ml"] | None = None,
-        uniprots: list[str] | None = None,
+        uniprots: list[str] | PanelSelection | None = None,
         effort: int = 1,
         batch_size: int = 30,
         self_test: bool = False,
@@ -822,8 +1203,10 @@ class SecondaryPharmacology(
             ligands: Ligands to score. Required unless ``self_test=True``.
             method: ``"docking"`` (async, use :meth:`start`) or ``"ligand-ml"``
                 (served, use :meth:`run`). No default -- pick deliberately.
-            uniprots: Panel accessions to restrict to. Validated against the
-                live tool definition. ``None`` or empty scores the whole panel.
+            uniprots: Panel accessions to restrict to, as a list or a
+                :class:`PanelSelection` from :class:`Panel`. Validated against the
+                live tool definition. ``None`` or an empty list scores the whole
+                panel; an empty selection is an error.
             effort: Docking effort level (1-5). Ignored on the ligand-ml path.
             batch_size: Panel cells (ligand x target) packed per docking leaf
                 (default 30, matching the platform's own default) -- a soft
@@ -876,6 +1259,7 @@ class SecondaryPharmacology(
                 "result is ever produced -- use method='ligand-ml' instead."
             )
 
+        uniprots = _selected_uniprots(uniprots)
         super().__init__(client=client)
         self.tool_version = tool_version
         self.effort = effort
@@ -936,8 +1320,9 @@ class SecondaryPharmacology(
         return self._uniprots
 
     @uniprots.setter
-    def uniprots(self, value: list[str] | None) -> None:
+    def uniprots(self, value: list[str] | PanelSelection | None) -> None:
         """Replace the draft accession list, or clear it with ``None``."""
+        value = _selected_uniprots(value)
         if getattr(self, "_id", None) is not None:
             raise AttributeError(
                 "cannot assign to 'uniprots': execution id is already set"
