@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import copy
 import hashlib
 import json
 from pathlib import Path
@@ -52,7 +51,10 @@ from tests.mock_server.routers.tools import (
     MOCK_SECONDARY_PHARMA_PANEL_VERSION,
     MOCK_SECONDARY_PHARMA_POSE_SDF_PATH,
     MOCK_SECONDARY_PHARMA_RECEPTOR_PDB_PATH,
+    MOCK_SECONDARY_PHARMA_TOOL_VERSION_MALFORMED_PANEL,
+    MOCK_SECONDARY_PHARMA_TOOL_VERSION_UNPUBLISHED_PANEL,
     MOCK_SECONDARY_PHARMA_TOOL_VERSION_WITHOUT_PANEL_VERSION,
+    MOCK_SECONDARY_PHARMA_UNPUBLISHED_PANEL_VERSION,
     _synthesize_secondary_pharma_ligand_ml_row,
 )
 
@@ -1936,23 +1938,41 @@ def test_a_tool_version_that_does_not_describe_its_panel_lists_names_only(
 
 
 def test_a_malformed_panel_description_lists_names_only(
-    client: DeepOriginClient, monkeypatch: pytest.MonkeyPatch
+    client: DeepOriginClient,
 ) -> None:
     """Annotations of the wrong type are ignored rather than raising a raw error."""
-    real_get = client.tools.get
-
-    def get(**kwargs: Any) -> dict[str, Any]:
-        definition = copy.deepcopy(real_get(**kwargs))
-        schema = definition["inputs"]["properties"]["uniprots"]
-        schema["x-panel-version"] = 7
-        schema["x-panel-members"] = ["P00533"]
-        return definition
-
-    monkeypatch.setattr(client.tools, "get", get)
-    frame = Panel.list(client=client).to_frame()
+    frame = Panel.list(
+        tool_version=MOCK_SECONDARY_PHARMA_TOOL_VERSION_MALFORMED_PANEL, client=client
+    ).to_frame()
     assert list(frame["uniprot_id"]) == _PANEL_ACCESSIONS
     assert frame["type"].isna().all()
     assert frame["pdb_id"].isna().all()
+
+
+def test_the_current_panel_lists_without_structures_when_its_catalog_is_missing(
+    client: DeepOriginClient,
+) -> None:
+    """Family and methods need the tool definition only, not the panel catalog."""
+    kw = {
+        "tool_version": MOCK_SECONDARY_PHARMA_TOOL_VERSION_UNPUBLISHED_PANEL,
+        "client": client,
+    }
+    assert Panel.families(**kw)["members"].sum() == len(_PANEL_ACCESSIONS)
+    kinases = Panel.search(family="kinase", **kw)
+    assert kinases.uniprots == [_EGFR, _BRAF]
+    assert kinases.to_frame()["pdb_id"].isna().all()
+    with pytest.raises(DeepOriginException, match="Panel catalog unavailable"):
+        Panel.list(MOCK_SECONDARY_PHARMA_UNPUBLISHED_PANEL_VERSION, **kw)
+
+
+def test_selections_share_no_member_data(client: DeepOriginClient) -> None:
+    """Changing a record read from one selection leaves every selection as it was."""
+    first = Panel.list(client=client)
+    second = first | PanelSelection()
+    next(iter(first))["methods"].append("changed")
+    first.to_frame()["methods"].iloc[0].append("changed")
+    assert next(iter(first))["methods"] == ["docking", "ligand-ml"]
+    assert next(iter(second))["methods"] == ["docking", "ligand-ml"]
 
 
 def test_filters_that_match_nothing_give_an_empty_selection(

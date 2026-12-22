@@ -187,6 +187,11 @@ MOCK_SECONDARY_PHARMA_POSE_SDF_PATH = "testing/mock-secondary-pharma-pose.sdf"
 MOCK_SECONDARY_PHARMA_PANEL_VERSION = "mock-panel-v1"
 # A tool version registered before the definition described its panel.
 MOCK_SECONDARY_PHARMA_TOOL_VERSION_WITHOUT_PANEL_VERSION = "3.0.10"
+# A tool version whose panel annotations are of the wrong type.
+MOCK_SECONDARY_PHARMA_TOOL_VERSION_MALFORMED_PANEL = "3.0.9"
+# A tool version that names a panel version with no published catalog.
+MOCK_SECONDARY_PHARMA_TOOL_VERSION_UNPUBLISHED_PANEL = "3.0.8"
+MOCK_SECONDARY_PHARMA_UNPUBLISHED_PANEL_VERSION = "mock-panel-unpublished"
 MOCK_SECONDARY_PHARMA_RECEPTOR_PDB_PATH = (
     f"protected/panels/{MOCK_SECONDARY_PHARMA_PANEL_VERSION}/mock/mock-receptor.pdb"
 )
@@ -3571,7 +3576,18 @@ def create_tools_router(
                                 if tool_version
                                 == MOCK_SECONDARY_PHARMA_TOOL_VERSION_WITHOUT_PANEL_VERSION
                                 else {
-                                    "x-panel-version": MOCK_SECONDARY_PHARMA_PANEL_VERSION,
+                                    "x-panel-version": 7,
+                                    "x-panel-members": ["P00533"],
+                                }
+                                if tool_version
+                                == MOCK_SECONDARY_PHARMA_TOOL_VERSION_MALFORMED_PANEL
+                                else {
+                                    "x-panel-version": (
+                                        MOCK_SECONDARY_PHARMA_UNPUBLISHED_PANEL_VERSION
+                                        if tool_version
+                                        == MOCK_SECONDARY_PHARMA_TOOL_VERSION_UNPUBLISHED_PANEL
+                                        else MOCK_SECONDARY_PHARMA_PANEL_VERSION
+                                    ),
                                     "x-panel-members": {
                                         accession: {
                                             "methods": MOCK_SECONDARY_PHARMA_PANEL_METHODS[

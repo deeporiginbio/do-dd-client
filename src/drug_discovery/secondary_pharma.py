@@ -36,6 +36,7 @@ from __future__ import annotations
 
 from asyncio import Task
 from collections.abc import Iterable, Iterator
+import contextlib
 import hashlib
 import json
 import os
@@ -826,7 +827,8 @@ def _panel_members(
         One record per member, with the columns of ``_MEMBER_COLUMNS``.
 
     Raises:
-        DeepOriginException: If a panel version's catalog can't be loaded.
+        DeepOriginException: If ``version`` is given and its catalog can't be
+            loaded. The current panel lists without structures instead.
     """
     if client.tools is None:
         raise RuntimeError("DeepOriginClient has no tools API")
@@ -844,11 +846,14 @@ def _panel_members(
 
     if version is None:
         members = _panel_from_definition(definition)
-        structures = (
-            {m["uniprot_id"]: m for m in _panel_members_for_version(client, named)}
-            if named
-            else {}
-        )
+        structures = {}
+        if named:
+            # Structures are an extra here: the definition alone lists the panel.
+            with contextlib.suppress(DeepOriginException):
+                structures = {
+                    m["uniprot_id"]: m
+                    for m in _panel_members_for_version(client, named)
+                }
     else:
         members = _panel_members_for_version(client, version)
         structures = {m["uniprot_id"]: m for m in members}
@@ -867,6 +872,14 @@ def _panel_members(
         )
         for member in members
     ]
+
+
+def _copy_member(member: dict[str, Any]) -> dict[str, Any]:
+    """Return a copy of a member record that shares no list with the original."""
+    copied = dict(member)
+    if "methods" in copied:
+        copied["methods"] = list(copied["methods"] or [])
+    return copied
 
 
 class PanelSelection:
@@ -890,7 +903,7 @@ class PanelSelection:
         """
         self._members: dict[str, dict[str, Any]] = {}
         for member in members:
-            self._members.setdefault(member["uniprot_id"], dict(member))
+            self._members.setdefault(member["uniprot_id"], _copy_member(member))
 
     @property
     def uniprots(self) -> list[str]:
@@ -904,7 +917,7 @@ class PanelSelection:
             A :class:`pandas.DataFrame` with ``uniprot_id``, ``gene_name``, ``type``,
             ``pdb_id``, ``receptor_file_path`` and ``methods``.
         """
-        return pd.DataFrame(list(self._members.values()), columns=list(_MEMBER_COLUMNS))
+        return pd.DataFrame(list(self), columns=list(_MEMBER_COLUMNS))
 
     def __or__(self, other: PanelSelection) -> PanelSelection:
         """Members of either selection: this one's first, then the other's new ones."""
@@ -936,7 +949,7 @@ class PanelSelection:
 
     def __iter__(self) -> Iterator[dict[str, Any]]:
         """Iterate over a copy of each member record, in order."""
-        return (dict(member) for member in self._members.values())
+        return (_copy_member(member) for member in self._members.values())
 
     def __repr__(self) -> str:
         """Member count and the first few gene names."""
