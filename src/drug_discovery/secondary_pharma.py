@@ -45,6 +45,7 @@ import tempfile
 from typing import Any, Literal, Self
 
 from beartype import beartype
+import httpx
 import pandas as pd
 
 from deeporigin.drug_discovery.execution import Execution, _execution_outputs_dict
@@ -675,7 +676,7 @@ def _panel_version_from_rows(rows: list[dict[str, Any]]) -> str | None:
 
 def _panel_members_for_version(
     client: DeepOriginClient, panel_version: str
-) -> list[dict[str, str]]:
+) -> list[dict[str, Any]]:
     """Load an immutable panel version's members from the protected catalog.
 
     Reads ``protected/panels/<panel_version>/members.json``. Versions never change,
@@ -686,7 +687,7 @@ def _panel_members_for_version(
         panel_version: The panel's ``volume_key``.
 
     A cached copy that lists no member ``type`` predates that field, so it is
-    fetched again once per process.
+    fetched again once per process. If that fetch fails, the cached copy is used.
 
     Returns:
         One record per member, with the columns of ``_MEMBER_COLUMNS``.
@@ -703,26 +704,42 @@ def _panel_members_for_version(
                 "digits, '.', '_' or '-'."
             ),
         )
+    from deeporigin.utils.env import _ensure_do_folder
+
     remote = f"protected/panels/{panel_version}/members.json"
+    try:
+        was_cached = (_ensure_do_folder() / remote).is_file()
+    except OSError:
+        was_cached = False
+    cached: list[dict[str, Any]] | None = None
     for lazy in (True, False):
         try:
             local = _download_protected_panel_file(client, remote, lazy=lazy)
         except DeepOriginException as exc:
+            if cached is not None:
+                return cached
             raise DeepOriginException(
                 title="Panel catalog unavailable",
                 message=f"Could not load {remote}: {exc}",
             ) from exc
+        except httpx.HTTPError:
+            if cached is not None:
+                return cached
+            raise
         try:
             members = json.loads(Path(local).read_text())["members"]
             if not members:
                 raise ValueError("the catalog lists no members")
             records = [_member_record(member) for member in members]
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            if cached is not None:
+                return cached
             error = exc
             continue
-        stale = all(record["type"] is None for record in records)
-        if lazy and stale and panel_version not in _CATALOGS_REFRESHED:
+        untyped = all(record["type"] is None for record in records)
+        if lazy and was_cached and untyped and panel_version not in _CATALOGS_REFRESHED:
             _CATALOGS_REFRESHED.add(panel_version)
+            cached = records
             continue
         return records
     raise DeepOriginException(
@@ -915,6 +932,12 @@ class PanelSelection:
             return NotImplemented
         return PanelSelection(m for m in self if m["uniprot_id"] in other._members)
 
+    def __contains__(self, member: object) -> bool:
+        """Whether a UniProt accession, or a member record, is in the selection."""
+        if isinstance(member, dict):
+            member = member.get("uniprot_id")
+        return member in self._members
+
     def __len__(self) -> int:
         """Number of selected members."""
         return len(self._members)
@@ -1021,9 +1044,11 @@ class Panel:
         members = [member for member in selection]
         if family is not None:
             _require_member_metadata(members, "type")
-            members = [m for m in members if _contains(m["type"], family)]
         if method is not None:
             _require_member_metadata(members, "methods")
+        if family is not None:
+            members = [m for m in members if _contains(m["type"], family)]
+        if method is not None:
             members = [m for m in members if method in m["methods"]]
         if query is not None:
             members = [

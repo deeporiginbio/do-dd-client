@@ -182,6 +182,8 @@ _MOCK_SECONDARY_PHARMA_SELF_TEST_SMILES = (
 # something real to fetch.
 MOCK_SECONDARY_PHARMA_POSE_SDF_PATH = "testing/mock-secondary-pharma-pose.sdf"
 MOCK_SECONDARY_PHARMA_PANEL_VERSION = "mock-panel-v1"
+# A tool version registered before the definition named its panel version.
+MOCK_SECONDARY_PHARMA_TOOL_VERSION_WITHOUT_PANEL_VERSION = "3.0.10"
 MOCK_SECONDARY_PHARMA_RECEPTOR_PDB_PATH = (
     f"protected/panels/{MOCK_SECONDARY_PHARMA_PANEL_VERSION}/mock/mock-receptor.pdb"
 )
@@ -3561,7 +3563,14 @@ def create_tools_router(
                                 accession: gene
                                 for accession, gene, _ in MOCK_SECONDARY_PHARMA_PANEL
                             },
-                            "x-panel-version": MOCK_SECONDARY_PHARMA_PANEL_VERSION,
+                            **(
+                                {}
+                                if tool_version
+                                == MOCK_SECONDARY_PHARMA_TOOL_VERSION_WITHOUT_PANEL_VERSION
+                                else {
+                                    "x-panel-version": MOCK_SECONDARY_PHARMA_PANEL_VERSION
+                                }
+                            ),
                         }
                     }
                 },

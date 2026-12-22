@@ -73,6 +73,11 @@ job = SecondaryPharmacology(
 )
 ```
 
+Passing `self_test=True` instead of `ligands` scores a test ligand
+against the full panel using ML method, for checking scoring end to end.
+
+`job.plot()` renders a heatmap of ligand × target, colored by score.
+
 ## Choosing panel members
 
 `Panel` lists the panel with each member's family (`type`), structure and the
@@ -110,11 +115,6 @@ Pass `version=` (a result row's `panel_version`) to any `Panel` call to read
 the exact panel a run used.
 
 Members are found by accession or gene name; the panel has no other aliases.
-
-Passing `self_test=True` instead of `ligands` scores a test ligand
-against the full panel using ML method, for checking scoring end to end.
-
-`job.plot()` renders a heatmap of ligand × target, colored by score.
 
 ## Docking
 

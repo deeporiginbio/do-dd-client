@@ -51,6 +51,7 @@ from tests.mock_server.routers.tools import (
     MOCK_SECONDARY_PHARMA_PANEL_VERSION,
     MOCK_SECONDARY_PHARMA_POSE_SDF_PATH,
     MOCK_SECONDARY_PHARMA_RECEPTOR_PDB_PATH,
+    MOCK_SECONDARY_PHARMA_TOOL_VERSION_WITHOUT_PANEL_VERSION,
     _synthesize_secondary_pharma_ligand_ml_row,
 )
 
@@ -1897,39 +1898,82 @@ def test_a_cached_catalog_without_type_is_fetched_again(
     assert "type" in json.loads(cached.read_text())["members"][0]
 
 
+def _write_untyped_catalog(client: DeepOriginClient, version: str, *, publish: bool):
+    """Cache (and optionally publish) a catalog from before ``type`` and ``methods``."""
+    from deeporigin.utils.env import _ensure_do_folder
+
+    body = json.dumps(
+        {
+            "members": [
+                {"uniprot_id": accession, "gene_name": gene, "pdb_id": pdb}
+                for accession, gene, pdb in MOCK_SECONDARY_PHARMA_PANEL
+            ]
+        }
+    ).encode()
+    remote = f"protected/panels/{version}/members.json"
+    if publish:
+        client._put(f"/files/{remote}", files={"file": ("members.json", body)})
+    cached = _ensure_do_folder() / remote
+    cached.parent.mkdir(parents=True, exist_ok=True)
+    cached.write_bytes(body)
+
+
 def test_a_catalog_published_without_type_is_listed_but_has_no_families(
     client: DeepOriginClient,
 ) -> None:
-    """Members still list; a family filter says the catalog records none."""
+    """Members still list; a family or method filter says the catalog records none."""
+    version = "mock-panel-untyped"
+    _write_untyped_catalog(client, version, publish=True)
+
+    assert Panel.list(version, client=client).uniprots == _PANEL_ACCESSIONS
+    with pytest.raises(DeepOriginException, match="does not record"):
+        Panel.families(version=version, client=client)
+    with pytest.raises(DeepOriginException, match="does not record"):
+        Panel.search(family="kinase", version=version, client=client)
+    with pytest.raises(DeepOriginException, match="does not record"):
+        Panel.search(method="docking", version=version, client=client)
+
+
+def test_a_failed_refresh_of_an_untyped_cached_catalog_keeps_the_cached_members(
+    client: DeepOriginClient,
+) -> None:
+    """A cached catalog stays usable when fetching a newer copy fails."""
     from deeporigin.drug_discovery import secondary_pharma
 
-    bare = [
-        {"uniprot_id": accession, "gene_name": gene, "pdb_id": pdb}
-        for accession, gene, pdb in MOCK_SECONDARY_PHARMA_PANEL
-    ]
-    with patch.object(
-        secondary_pharma,
-        "_panel_members_for_version",
-        return_value=[secondary_pharma._member_record(member) for member in bare],
-    ):
-        assert Panel.list(client=client).uniprots == _PANEL_ACCESSIONS
-        with pytest.raises(DeepOriginException, match="does not record"):
-            Panel.families(client=client)
-        with pytest.raises(DeepOriginException, match="does not record"):
-            Panel.search(family="kinase", client=client)
-        with pytest.raises(DeepOriginException, match="does not record"):
-            Panel.search(method="docking", client=client)
+    version = "mock-panel-cached-only"
+    _write_untyped_catalog(client, version, publish=False)
+    secondary_pharma._CATALOGS_REFRESHED.discard(version)
+
+    panel = SecondaryPharmacology.get_panel(
+        panel_version=version, full=True, client=client
+    )
+    assert list(panel["uniprot_id"]) == _PANEL_ACCESSIONS
 
 
 def test_a_tool_version_that_names_no_panel_version_lists_names_only(
     client: DeepOriginClient,
 ) -> None:
     """Tool versions from before ``x-panel-version`` still list their members."""
-    definition = client.tools.get(
-        tool_key=_CFG["tool_key"], tool_version=_CFG["tool_version"]
-    )
-    del definition["inputs"]["properties"]["uniprots"]["x-panel-version"]
-    with patch.object(client.tools, "get", return_value=definition):
-        frame = Panel.list(client=client).to_frame()
+    frame = Panel.list(
+        tool_version=MOCK_SECONDARY_PHARMA_TOOL_VERSION_WITHOUT_PANEL_VERSION,
+        client=client,
+    ).to_frame()
     assert list(frame["uniprot_id"]) == _PANEL_ACCESSIONS
     assert frame["type"].isna().all()
+
+
+def test_filters_that_match_nothing_give_an_empty_selection(
+    client: DeepOriginClient,
+) -> None:
+    """A family nobody has, combined with a method, is empty, not an error."""
+    assert (
+        len(Panel.search(family="no such family", method="docking", client=client)) == 0
+    )
+
+
+def test_panel_selection_membership_is_by_accession(client: DeepOriginClient) -> None:
+    """``in`` answers for an accession and for a member record."""
+    kinases = Panel.search(family="kinase", client=client)
+    assert _EGFR in kinases
+    assert _SRC not in kinases
+    assert next(iter(kinases)) in kinases
