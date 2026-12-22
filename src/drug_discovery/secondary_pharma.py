@@ -45,7 +45,6 @@ import tempfile
 from typing import Any, Literal, Self
 
 from beartype import beartype
-import httpx
 import pandas as pd
 
 from deeporigin.drug_discovery.execution import Execution, _execution_outputs_dict
@@ -95,11 +94,6 @@ _MEMBER_COLUMNS: tuple[str, ...] = (
 
 #: Gene names shown by ``repr(PanelSelection)`` before it elides the rest.
 _SELECTION_PREVIEW_MEMBERS = 5
-
-#: Panel versions whose cached catalog was already fetched again in this process
-#: because it listed no member ``type``, so a version published without it costs
-#: one extra download, not one per call.
-_CATALOGS_REFRESHED: set[str] = set()
 
 
 def _member_record(member: dict[str, Any]) -> dict[str, Any]:
@@ -686,9 +680,6 @@ def _panel_members_for_version(
         client: API client (needs read access to the protected org).
         panel_version: The panel's ``volume_key``.
 
-    A cached copy that lists no member ``type`` predates that field, so it is
-    fetched again once per process. If that fetch fails, the cached copy is used.
-
     Returns:
         One record per member, with the columns of ``_MEMBER_COLUMNS``.
 
@@ -704,44 +695,22 @@ def _panel_members_for_version(
                 "digits, '.', '_' or '-'."
             ),
         )
-    from deeporigin.utils.env import _ensure_do_folder
-
     remote = f"protected/panels/{panel_version}/members.json"
-    try:
-        was_cached = (_ensure_do_folder() / remote).is_file()
-    except OSError:
-        was_cached = False
-    cached: list[dict[str, Any]] | None = None
     for lazy in (True, False):
         try:
             local = _download_protected_panel_file(client, remote, lazy=lazy)
         except DeepOriginException as exc:
-            if cached is not None:
-                return cached
             raise DeepOriginException(
                 title="Panel catalog unavailable",
                 message=f"Could not load {remote}: {exc}",
             ) from exc
-        except httpx.HTTPError:
-            if cached is not None:
-                return cached
-            raise
         try:
             members = json.loads(Path(local).read_text())["members"]
             if not members:
                 raise ValueError("the catalog lists no members")
-            records = [_member_record(member) for member in members]
+            return [_member_record(member) for member in members]
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
-            if cached is not None:
-                return cached
             error = exc
-            continue
-        untyped = all(record["type"] is None for record in records)
-        if lazy and was_cached and untyped and panel_version not in _CATALOGS_REFRESHED:
-            _CATALOGS_REFRESHED.add(panel_version)
-            cached = records
-            continue
-        return records
     raise DeepOriginException(
         title="Panel catalog unreadable",
         message=f"{remote} is not a valid panel catalog: {error}",
@@ -842,39 +811,58 @@ def _panel_members(
 ) -> list[dict[str, Any]]:
     """Return the members of a panel version, or of the panel a tool version scores.
 
-    With no ``version``, membership and order come from the tool definition's
-    ``uniprots`` enum. Family, structure and method metadata come from the catalog
-    of the panel version the definition names (``x-panel-version``); a tool version
-    that names none yields accessions and gene names only.
+    The tool definition's ``uniprots`` input lists the current panel: its members,
+    the panel version it scores (``x-panel-version``) and each member's family and
+    methods (``x-panel-members``). A panel version's own catalog lists its
+    structures. So a member's family and methods are known for the panel version
+    the tool definition names, and its structure for any published version.
 
     Args:
         client: API client.
         version: An immutable panel version, or ``None`` for the current panel.
-        tool_version: Platform tool version to read when ``version`` is ``None``.
+        tool_version: Platform tool version whose definition is read.
 
     Returns:
         One record per member, with the columns of ``_MEMBER_COLUMNS``.
 
     Raises:
-        DeepOriginException: If a named panel version's catalog can't be loaded.
+        DeepOriginException: If a panel version's catalog can't be loaded.
     """
-    if version is not None:
-        return _panel_members_for_version(client, version)
     if client.tools is None:
         raise RuntimeError("DeepOriginClient has no tools API")
     definition = client.tools.get(
         tool_key=TOOL_KEYS_AND_VERSIONS["secondary_pharma"]["tool_key"],
         tool_version=tool_version,
     )
-    members = [_member_record(member) for member in _panel_from_definition(definition)]
-    named = definition["inputs"]["properties"]["uniprots"].get("x-panel-version")
-    if not isinstance(named, str) or not named:
-        return members
-    catalog = {
-        record["uniprot_id"]: record
-        for record in _panel_members_for_version(client, named)
-    }
-    return [catalog.get(member["uniprot_id"], member) for member in members]
+    uniprots_schema = definition["inputs"]["properties"]["uniprots"]
+    described = uniprots_schema.get("x-panel-members") or {}
+    named = uniprots_schema.get("x-panel-version") or None
+
+    if version is None:
+        members = _panel_from_definition(definition)
+        structures = (
+            {m["uniprot_id"]: m for m in _panel_members_for_version(client, named)}
+            if named
+            else {}
+        )
+    else:
+        members = _panel_members_for_version(client, version)
+        structures = {m["uniprot_id"]: m for m in members}
+        if version != named:
+            described = {}
+    return [
+        _member_record(
+            {
+                **structures.get(member["uniprot_id"], {}),
+                **member,
+                **described.get(member["uniprot_id"], {}),
+                "path": structures.get(member["uniprot_id"], {}).get(
+                    "receptor_file_path"
+                ),
+            }
+        )
+        for member in members
+    ]
 
 
 class PanelSelection:
@@ -886,8 +874,8 @@ class PanelSelection:
 
     Each member has ``uniprot_id``, ``gene_name``, ``type`` (its family),
     ``pdb_id``, ``receptor_file_path`` and ``methods`` (the scoring methods that
-    cover it). The last four are ``None`` or empty when the panel catalog does not
-    record them.
+    cover it). ``type`` and ``methods`` are known for the current panel; they are
+    ``None`` and empty for an earlier panel version.
     """
 
     def __init__(self, members: Iterable[dict[str, Any]] = ()) -> None:
@@ -965,8 +953,8 @@ class Panel:
 
     Every method reads the current panel by default. Pass ``version`` (for example
     a result row's ``panel_version``) to read exactly the panel a run used. Member
-    families and methods come from the panel's own catalog, not from platform
-    proteins.
+    families and methods come from the tool's own panel, not from platform
+    proteins, and are known for the current panel only.
 
     Usage::
 
@@ -1037,8 +1025,8 @@ class Panel:
             The matching members, in panel order. Empty when nothing matches.
 
         Raises:
-            DeepOriginException: If ``family`` or ``method`` is given and the panel
-                catalog records none, or the catalog can't be loaded.
+            DeepOriginException: If ``family`` or ``method`` is given and is not
+                recorded for that panel, or the catalog can't be loaded.
         """
         selection = cls.list(version, tool_version=tool_version, client=client)
         members = [member for member in selection]
@@ -1082,8 +1070,8 @@ class Panel:
             family first.
 
         Raises:
-            DeepOriginException: If the panel catalog records no family, or can't be
-                loaded.
+            DeepOriginException: If families are not recorded for that panel, or
+                its catalog can't be loaded.
         """
         selection = cls.list(version, tool_version=tool_version, client=client)
         members = [member for member in selection]
@@ -1160,8 +1148,9 @@ def _require_member_metadata(members: list[dict[str, Any]], column: str) -> None
     raise DeepOriginException(
         title="Panel metadata unavailable",
         message=(
-            f"This panel's catalog does not record each member's {what}. "
-            "Panel.list() still returns its members."
+            f"Each member's {what} is not recorded for this panel: it is known "
+            "for the current panel of a recent tool version. Panel.list() still "
+            "returns the members."
         ),
     )
 

@@ -81,7 +81,7 @@ against the full panel using ML method, for checking scoring end to end.
 ## Choosing panel members
 
 `Panel` lists the panel with each member's family (`type`), structure and the
-methods that cover it. The family comes from the panel's own catalog, not from
+methods that cover it. The family comes from the tool's own panel, not from
 the proteins in your project.
 
 ```{.python notest}
@@ -112,7 +112,8 @@ job = SecondaryPharmacology(
 `selection.uniprots` is the accession list and `selection.to_frame()` the
 table. A selection is a fixed list: it does not change when the panel does.
 Pass `version=` (a result row's `panel_version`) to any `Panel` call to read
-the exact panel a run used.
+the exact panel a run used. Family and methods are available for the current
+panel; an earlier version lists its members and structures.
 
 Members are found by accession or gene name; the panel has no other aliases.
 

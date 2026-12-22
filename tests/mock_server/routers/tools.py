@@ -158,7 +158,7 @@ MOCK_SECONDARY_PHARMA_PANEL: tuple[tuple[str, str, str], ...] = (
     ("P15056", "BRAF", "2FB8"),
     ("P12931", "SRC", "1YOM"),
 )
-# Per-member catalog metadata ``members.json`` carries beside the columns above.
+# Per-member metadata the tool definition records (``x-panel-members``).
 # SRC has no ligand-ML booster, so method filters have something to exclude.
 MOCK_SECONDARY_PHARMA_PANEL_TYPES: dict[str, str] = {
     "P00533": "Enzyme (kinase)",
@@ -182,7 +182,7 @@ _MOCK_SECONDARY_PHARMA_SELF_TEST_SMILES = (
 # something real to fetch.
 MOCK_SECONDARY_PHARMA_POSE_SDF_PATH = "testing/mock-secondary-pharma-pose.sdf"
 MOCK_SECONDARY_PHARMA_PANEL_VERSION = "mock-panel-v1"
-# A tool version registered before the definition named its panel version.
+# A tool version registered before the definition described its panel.
 MOCK_SECONDARY_PHARMA_TOOL_VERSION_WITHOUT_PANEL_VERSION = "3.0.10"
 MOCK_SECONDARY_PHARMA_RECEPTOR_PDB_PATH = (
     f"protected/panels/{MOCK_SECONDARY_PHARMA_PANEL_VERSION}/mock/mock-receptor.pdb"
@@ -3568,7 +3568,18 @@ def create_tools_router(
                                 if tool_version
                                 == MOCK_SECONDARY_PHARMA_TOOL_VERSION_WITHOUT_PANEL_VERSION
                                 else {
-                                    "x-panel-version": MOCK_SECONDARY_PHARMA_PANEL_VERSION
+                                    "x-panel-version": MOCK_SECONDARY_PHARMA_PANEL_VERSION,
+                                    "x-panel-members": {
+                                        accession: {
+                                            "methods": MOCK_SECONDARY_PHARMA_PANEL_METHODS[
+                                                accession
+                                            ],
+                                            "type": MOCK_SECONDARY_PHARMA_PANEL_TYPES[
+                                                accession
+                                            ],
+                                        }
+                                        for accession, _, _ in MOCK_SECONDARY_PHARMA_PANEL
+                                    },
                                 }
                             ),
                         }
