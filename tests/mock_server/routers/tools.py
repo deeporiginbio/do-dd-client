@@ -192,6 +192,8 @@ MOCK_SECONDARY_PHARMA_TOOL_VERSION_MALFORMED_PANEL = "3.0.9"
 # A tool version that names a panel version with no published catalog.
 MOCK_SECONDARY_PHARMA_TOOL_VERSION_UNPUBLISHED_PANEL = "3.0.8"
 MOCK_SECONDARY_PHARMA_UNPUBLISHED_PANEL_VERSION = "mock-panel-unpublished"
+# A tool version that is not registered.
+MOCK_SECONDARY_PHARMA_TOOL_VERSION_UNREGISTERED = "3.0.7"
 MOCK_SECONDARY_PHARMA_RECEPTOR_PDB_PATH = (
     f"protected/panels/{MOCK_SECONDARY_PHARMA_PANEL_VERSION}/mock/mock-receptor.pdb"
 )
@@ -3523,7 +3525,10 @@ def create_tools_router(
     @router.get("/tools/protected/tools/{tool_key}/{tool_version}/definitions")
     def get_tool_by_key_and_version(tool_key: str, tool_version: str) -> dict[str, Any]:
         """Get a single tool definition by key and version."""
-        if tool_key == "nonexistent-tool":
+        if tool_key == "nonexistent-tool" or (
+            tool_key == "deeporigin.secondary-pharma"
+            and tool_version == MOCK_SECONDARY_PHARMA_TOOL_VERSION_UNREGISTERED
+        ):
             raise HTTPException(status_code=404, detail="Tool not found")
         enabled = tool_key != "disabled-tool"
         if tool_key == "deeporigin.admet-properties":

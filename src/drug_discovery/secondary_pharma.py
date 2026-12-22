@@ -828,15 +828,25 @@ def _panel_members(
 
     Raises:
         DeepOriginException: If ``version`` is given and its catalog can't be
-            loaded. The current panel lists without structures instead.
+            loaded, or it is not and the tool definition can't be. Each read
+            otherwise does without the source it can't reach: the current panel
+            lists without structures, a panel version without family and methods.
     """
-    if client.tools is None:
-        raise RuntimeError("DeepOriginClient has no tools API")
-    definition = client.tools.get(
-        tool_key=TOOL_KEYS_AND_VERSIONS["secondary_pharma"]["tool_key"],
-        tool_version=tool_version,
+    definition: dict[str, Any] | None = None
+    try:
+        if client.tools is None:
+            raise RuntimeError("DeepOriginClient has no tools API")
+        definition = client.tools.get(
+            tool_key=TOOL_KEYS_AND_VERSIONS["secondary_pharma"]["tool_key"],
+            tool_version=tool_version,
+        )
+    except (DeepOriginException, RuntimeError):
+        # A panel version's catalog lists its members without the definition.
+        if version is None:
+            raise
+    uniprots_schema = (
+        definition["inputs"]["properties"]["uniprots"] if definition else {}
     )
-    uniprots_schema = definition["inputs"]["properties"]["uniprots"]
     described = uniprots_schema.get("x-panel-members")
     if not isinstance(described, dict):
         described = {}

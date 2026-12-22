@@ -53,6 +53,7 @@ from tests.mock_server.routers.tools import (
     MOCK_SECONDARY_PHARMA_RECEPTOR_PDB_PATH,
     MOCK_SECONDARY_PHARMA_TOOL_VERSION_MALFORMED_PANEL,
     MOCK_SECONDARY_PHARMA_TOOL_VERSION_UNPUBLISHED_PANEL,
+    MOCK_SECONDARY_PHARMA_TOOL_VERSION_UNREGISTERED,
     MOCK_SECONDARY_PHARMA_TOOL_VERSION_WITHOUT_PANEL_VERSION,
     MOCK_SECONDARY_PHARMA_UNPUBLISHED_PANEL_VERSION,
     _synthesize_secondary_pharma_ligand_ml_row,
@@ -1963,6 +1964,24 @@ def test_the_current_panel_lists_without_structures_when_its_catalog_is_missing(
     assert kinases.to_frame()["pdb_id"].isna().all()
     with pytest.raises(DeepOriginException, match="Panel catalog unavailable"):
         Panel.list(MOCK_SECONDARY_PHARMA_UNPUBLISHED_PANEL_VERSION, **kw)
+
+
+def test_a_panel_version_lists_when_the_tool_definition_cannot_be_read(
+    client: DeepOriginClient,
+) -> None:
+    """A panel version's own catalog is enough to list its members and structures."""
+    kw = {
+        "tool_version": MOCK_SECONDARY_PHARMA_TOOL_VERSION_UNREGISTERED,
+        "client": client,
+    }
+    with pytest.raises(DeepOriginException):
+        Panel.list(**kw)
+    frame = Panel.list(MOCK_SECONDARY_PHARMA_PANEL_VERSION, **kw).to_frame()
+    assert list(frame["uniprot_id"]) == _PANEL_ACCESSIONS
+    assert frame["pdb_id"].notna().all()
+    assert frame["type"].isna().all()
+    with pytest.raises(DeepOriginException, match="not recorded"):
+        Panel.families(version=MOCK_SECONDARY_PHARMA_PANEL_VERSION, **kw)
 
 
 def test_selections_share_no_member_data(client: DeepOriginClient) -> None:
