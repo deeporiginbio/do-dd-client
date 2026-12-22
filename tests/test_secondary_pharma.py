@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import copy
 import hashlib
 import json
 from pathlib import Path
@@ -120,7 +121,7 @@ def test_secondary_pharma_panel_default_truncates_full_does_not(
 ) -> None:
     """A panel larger than the preview size is truncated by default, not with ``full=True``.
 
-    Runs against the mock server's real (3-member) panel -- the only patch is
+    Runs against the mock server's real (4-member) panel -- the only patch is
     the module's own preview-size constant, an internal tuning knob, not
     simulated platform behavior. `client.tools.get()` is never replaced.
     """
@@ -132,7 +133,7 @@ def test_secondary_pharma_panel_default_truncates_full_does_not(
     preview = SecondaryPharmacology.get_panel(client=client)
     assert len(preview) == 2
     assert list(preview["uniprot_id"]) == _PANEL_ACCESSIONS[:2]
-    assert "2 of 3" in capsys.readouterr().out
+    assert "2 of 4" in capsys.readouterr().out
 
     full = SecondaryPharmacology.get_panel(full=True, client=client)
     assert len(full) == len(_PANEL_ACCESSIONS)
@@ -1749,7 +1750,7 @@ def test_secondary_pharma_fetch_results_latest_wins_on_docking(
 
 # Panel catalog and PanelSelection. The mock panel is EGFR and BRAF (kinases, both
 # methods) and SRC (membrane receptor, docking only).
-_EGFR, _BRAF, _SRC = _PANEL_ACCESSIONS
+_EGFR, _BRAF, _SRC, _CYP1A2 = _PANEL_ACCESSIONS
 
 
 def test_get_panel_keeps_its_two_columns_on_both_paths(
@@ -1837,6 +1838,7 @@ def test_panel_families_agree_on_the_current_and_versioned_paths(
     )
     assert current.to_dict("records") == [
         {"type": "Enzyme (kinase)", "members": 2},
+        {"type": "Enzyme (CYP)", "members": 1},
         {"type": "Membrane receptor", "members": 1},
     ]
     assert current.equals(versioned)
@@ -1846,7 +1848,11 @@ def test_panel_search_filters_by_method_query_and_family(
     client: DeepOriginClient,
 ) -> None:
     """Each filter narrows the panel; together they intersect."""
-    assert Panel.search(method="ligand-ml", client=client).uniprots == [_EGFR, _BRAF]
+    assert Panel.search(method="ligand-ml", client=client).uniprots == [
+        _EGFR,
+        _BRAF,
+        _CYP1A2,
+    ]
     assert Panel.search(method="docking", client=client).uniprots == _PANEL_ACCESSIONS
     assert Panel.search("braf", client=client).uniprots == [_BRAF]
     assert Panel.search("p00", client=client).uniprots == [_EGFR]
@@ -1870,11 +1876,16 @@ def test_panel_selection_renders_as_a_preview_and_as_a_table(
 ) -> None:
     """A plain REPL shows a count and preview; Jupyter shows the table."""
     selection = Panel.list(client=client)
-    assert repr(selection) == "PanelSelection(3 members: EGFR, BRAF, SRC)"
+    assert repr(selection) == "PanelSelection(4 members: EGFR, BRAF, SRC, CYP1A2)"
     assert repr(PanelSelection()) == "PanelSelection(0 members)"
     html = selection._repr_html_()
     assert "<table" in html and "Enzyme (kinase)" in html
-    assert [member["gene_name"] for member in selection] == ["EGFR", "BRAF", "SRC"]
+    assert [member["gene_name"] for member in selection] == [
+        "EGFR",
+        "BRAF",
+        "SRC",
+        "CYP1A2",
+    ]
 
 
 def test_an_earlier_panel_version_lists_members_and_structures_only(
@@ -1922,6 +1933,26 @@ def test_a_tool_version_that_does_not_describe_its_panel_lists_names_only(
     assert frame["pdb_id"].isna().all()
     with pytest.raises(DeepOriginException, match="not recorded"):
         Panel.families(tool_version=old, client=client)
+
+
+def test_a_malformed_panel_description_lists_names_only(
+    client: DeepOriginClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Annotations of the wrong type are ignored rather than raising a raw error."""
+    real_get = client.tools.get
+
+    def get(**kwargs: Any) -> dict[str, Any]:
+        definition = copy.deepcopy(real_get(**kwargs))
+        schema = definition["inputs"]["properties"]["uniprots"]
+        schema["x-panel-version"] = 7
+        schema["x-panel-members"] = ["P00533"]
+        return definition
+
+    monkeypatch.setattr(client.tools, "get", get)
+    frame = Panel.list(client=client).to_frame()
+    assert list(frame["uniprot_id"]) == _PANEL_ACCESSIONS
+    assert frame["type"].isna().all()
+    assert frame["pdb_id"].isna().all()
 
 
 def test_filters_that_match_nothing_give_an_empty_selection(

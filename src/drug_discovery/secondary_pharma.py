@@ -835,8 +835,12 @@ def _panel_members(
         tool_version=tool_version,
     )
     uniprots_schema = definition["inputs"]["properties"]["uniprots"]
-    described = uniprots_schema.get("x-panel-members") or {}
-    named = uniprots_schema.get("x-panel-version") or None
+    described = uniprots_schema.get("x-panel-members")
+    if not isinstance(described, dict):
+        described = {}
+    named = uniprots_schema.get("x-panel-version")
+    if not isinstance(named, str) or not named:
+        named = None
 
     if version is None:
         members = _panel_from_definition(definition)
@@ -979,8 +983,9 @@ class Panel:
 
         Args:
             version: An immutable panel version to read instead of the current panel.
-            tool_version: Platform tool version whose panel is the current one
-                (ignored when ``version`` is given).
+            tool_version: Platform tool version whose panel is the current one.
+                With ``version``, family and methods are filled in when that
+                is the panel version this tool version scores.
             client: Optional API client. Uses the default if not provided.
 
         Returns:
@@ -1017,8 +1022,9 @@ class Panel:
             family: Text to find in the family (``type``).
             method: Keep only members this scoring method covers.
             version: An immutable panel version to read instead of the current panel.
-            tool_version: Platform tool version whose panel is the current one
-                (ignored when ``version`` is given).
+            tool_version: Platform tool version whose panel is the current one.
+                With ``version``, family and methods are filled in when that
+                is the panel version this tool version scores.
             client: Optional API client. Uses the default if not provided.
 
         Returns:
@@ -1061,8 +1067,9 @@ class Panel:
 
         Args:
             version: An immutable panel version to read instead of the current panel.
-            tool_version: Platform tool version whose panel is the current one
-                (ignored when ``version`` is given).
+            tool_version: Platform tool version whose panel is the current one.
+                With ``version``, family and methods are filled in when that
+                is the panel version this tool version scores.
             client: Optional API client. Uses the default if not provided.
 
         Returns:
@@ -1098,8 +1105,9 @@ class Panel:
             member: A UniProt accession (``"P00533"``) or gene name (``"EGFR"``),
                 in any case. The panel records no other aliases.
             version: An immutable panel version to read instead of the current panel.
-            tool_version: Platform tool version whose panel is the current one
-                (ignored when ``version`` is given).
+            tool_version: Platform tool version whose panel is the current one.
+                With ``version``, family and methods are filled in when that
+                is the panel version this tool version scores.
             client: Optional API client. Uses the default if not provided.
 
         Returns:
