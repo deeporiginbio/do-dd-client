@@ -95,6 +95,7 @@ _MEMBER_COLUMNS: tuple[str, ...] = (
 
 #: Gene names shown by ``repr(PanelSelection)`` before it elides the rest.
 _SELECTION_PREVIEW_MEMBERS = 5
+_NO_TOOLS_API = "DeepOriginClient has no tools API"
 
 
 def _member_record(member: dict[str, Any]) -> dict[str, Any]:
@@ -835,7 +836,7 @@ def _panel_members(
     definition: dict[str, Any] | None = None
     try:
         if client.tools is None:
-            raise RuntimeError("DeepOriginClient has no tools API")
+            raise RuntimeError(_NO_TOOLS_API)
         definition = client.tools.get(
             tool_key=TOOL_KEYS_AND_VERSIONS["secondary_pharma"]["tool_key"],
             tool_version=tool_version,
@@ -1058,7 +1059,7 @@ class Panel:
                 recorded for that panel, or the catalog can't be loaded.
         """
         selection = cls.list(version, tool_version=tool_version, client=client)
-        members = [member for member in selection]
+        members = list(selection)
         if family is not None:
             _require_member_metadata(members, "type")
         if method is not None:
@@ -1104,7 +1105,7 @@ class Panel:
                 its catalog can't be loaded.
         """
         selection = cls.list(version, tool_version=tool_version, client=client)
-        members = [member for member in selection]
+        members = list(selection)
         _require_member_metadata(members, "type")
         counts: dict[str, int] = {}
         for member in members:
@@ -1456,7 +1457,7 @@ class SecondaryPharmacology(
             members = _panel_members_for_version(client, panel_version)
         else:
             if client.tools is None:
-                raise RuntimeError("DeepOriginClient has no tools API")
+                raise RuntimeError(_NO_TOOLS_API)
             definition = client.tools.get(
                 tool_key=cls.tool_key, tool_version=tool_version
             )
@@ -1473,7 +1474,7 @@ class SecondaryPharmacology(
     def _fetch_definition_uniprots(self) -> list[str]:
         """Return panel accessions from the live secondary-pharma tool definition."""
         if self.client.tools is None:
-            raise RuntimeError("DeepOriginClient has no tools API")
+            raise RuntimeError(_NO_TOOLS_API)
         definition = self.client.tools.get(
             tool_key=self.tool_key,
             tool_version=self.tool_version,
