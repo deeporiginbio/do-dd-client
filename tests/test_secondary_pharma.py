@@ -1740,3 +1740,108 @@ def test_secondary_pharma_fetch_results_latest_wins_on_docking(
     assert sorted(latest["measured_at"]) == sorted(
         history.groupby(keys)["measured_at"].max()
     )
+
+
+def test_secondary_pharma_pose_by_accession_gene_ligand_and_id(
+    client: DeepOriginClient,
+) -> None:
+    """Every way of naming the pair returns its pose with the verified receptor."""
+    job = _completed_docking_job(client)
+    ligand = job.ligands[0]
+    accession, gene, _pdb = MOCK_SECONDARY_PHARMA_PANEL[0]
+    rebuilt = Ligand.from_smiles(ligand.smiles)
+    assert rebuilt.id is None
+
+    found = [
+        job.pose(ligand, accession),
+        job.pose(ligand, gene),
+        job.pose(ligand.id, accession),
+        job.pose(rebuilt, gene),
+    ]
+    for poses in found:
+        assert isinstance(poses, PoseSet)
+        assert len(poses) == 1
+        pose = poses[0]
+        assert pose.ligand_id == ligand.id
+        assert pose.best_pose is True
+        assert pose.local_path is not None
+        assert Path(pose.props["receptor_local_path"]).is_file()
+    assert len({p[0].binding_energy for p in found}) == 1
+
+
+def test_secondary_pharma_pose_names_the_missing_pair(
+    client: DeepOriginClient,
+) -> None:
+    """A pair with no pose raises with the ligand and protein named."""
+    job = _completed_docking_job(client)
+    ligand = job.ligands[0]
+    with pytest.raises(ValueError, match=f"{ligand.id}.*NOT-A-GENE"):
+        job.pose(ligand, "NOT-A-GENE")
+    with pytest.raises(ValueError, match="No panel poses"):
+        job.pose(Ligand.from_smiles("CCCCN"), MOCK_SECONDARY_PHARMA_PANEL[0][1])
+
+
+def test_secondary_pharma_pose_returns_every_pose_of_the_pair(
+    client: DeepOriginClient,
+) -> None:
+    """Several poses for a pair all come back, each carrying its ``best_pose`` flag."""
+    job = _completed_docking_job(client)
+    ligand = job.ligands[0]
+    accession, _gene, _pdb = MOCK_SECONDARY_PHARMA_PANEL[0]
+
+    def _add_runner_up(rows: list[dict]) -> None:
+        source = next(row for row in rows if row["uniprot_id"] == accession)
+        rows.append({**source, "best_pose": False})
+
+    with _with_mutated_rows(_add_runner_up):
+        poses = job.pose(ligand, accession)
+
+    assert [p.best_pose for p in poses] == [True, False]
+    assert all(Path(p.props["receptor_local_path"]).is_file() for p in poses)
+
+
+def test_secondary_pharma_pose_rejects_unsafe_receptor_path(
+    client: DeepOriginClient,
+) -> None:
+    """``pose()`` routes receptor paths through the same check as ``get_poses()``."""
+    job = _completed_docking_job(client)
+
+    def _bad_path(rows: list[dict]) -> None:
+        for row in rows:
+            row["receptor_file_path"] = "protected/../secrets/x.pdb"
+
+    with (
+        _with_mutated_rows(_bad_path),
+        patch.object(PoseSet, "download", side_effect=AssertionError("downloaded")),
+    ):
+        with pytest.raises(DeepOriginException, match="Invalid panel file path"):
+            job.pose(job.ligands[0], MOCK_SECONDARY_PHARMA_PANEL[0][0])
+
+
+def test_secondary_pharma_pose_reads_rows_once_per_finished_run(
+    client: DeepOriginClient,
+) -> None:
+    """Ten lookups read the result rows once; an explicit ``dto`` reads them again."""
+    job = _completed_docking_job(client)
+    ligand = job.ligands[0]
+    reads: list[int] = []
+
+    with _with_mutated_rows(lambda rows: reads.append(len(rows))):
+        for _ in range(10):
+            for _accession, gene, _pdb in MOCK_SECONDARY_PHARMA_PANEL:
+                job.pose(ligand, gene)
+        assert len(reads) == 1
+        job.pose(ligand, MOCK_SECONDARY_PHARMA_PANEL[0][1], dto=job.dto)
+        assert len(reads) == 2
+
+
+def test_secondary_pharma_pose_rejects_ligand_ml_method(
+    client: DeepOriginClient,
+) -> None:
+    """``pose()`` is docking only."""
+    _assert_tool_available(client)
+    job = SecondaryPharmacology(
+        ligands=[Ligand.from_smiles("CCO")], method="ligand-ml", client=client
+    )
+    with pytest.raises(ValueError, match="get_results\\("):
+        job.pose(job.ligands[0], "EGFR")
