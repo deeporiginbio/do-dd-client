@@ -112,6 +112,17 @@ if "receptor_local_path" in poses[0].props:
 If a downloaded protein file doesn't match the one the run used, `get_poses()`
 raises an error instead of handing you the wrong structure.
 
+To get the poses for one ligand and target without downloading the whole run,
+use `job.pose()`. Name the target by gene name or UniProt accession. It returns
+a `PoseSet` of that pair's poses, each with its verified receptor in
+`props["receptor_local_path"]`, and `pose.best_pose` marks the best one. If a gene
+name matches several targets, pass the accession instead.
+
+```{.python notest}
+poses = job.pose(ligand, "EGFR")
+best = next(p for p in poses if p.best_pose)
+```
+
 To look at a docked pose in its target's pocket, use `job.show_panel_pose()` in
 a notebook. Name the target by gene name or UniProt accession, and the ligand
 with `ligand=` or `ligand_id=`. It opens an interactive 3D view:

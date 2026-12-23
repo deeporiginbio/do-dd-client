@@ -67,7 +67,11 @@ from deeporigin.drug_discovery.structures.ligand import Ligand, LigandSet
 from deeporigin.drug_discovery.structures.pose import Pose, PoseSet
 from deeporigin.exceptions import DeepOriginException
 from deeporigin.platform.client import DeepOriginClient
-from deeporigin.platform.constants import TOOL_KEYS_AND_VERSIONS, is_success_status
+from deeporigin.platform.constants import (
+    TERMINAL_STATES,
+    TOOL_KEYS_AND_VERSIONS,
+    is_success_status,
+)
 from deeporigin.utils.constants import (
     INLINE_LIGAND_CAP,
     SECONDARY_PHARMA_RESULT_EXPLORER_PAGE_SIZE,
@@ -605,6 +609,22 @@ def _panel_pose_lookup_hint(*, match_count: int, who_key: str) -> str:
     return hint
 
 
+def _ligand_match_key(
+    *, ligand_id: str | None, ligand: Ligand | None
+) -> tuple[str, str]:
+    """Return the row column and value that identify a ligand.
+
+    Raises:
+        ValueError: If neither an id nor a SMILES is at hand.
+    """
+    ligand_id = ligand_id or (ligand.id if ligand is not None else None)
+    if ligand_id is not None:
+        return "ligand_id", ligand_id
+    if ligand is not None and ligand.smiles:
+        return "ligand_smiles", ligand.smiles
+    raise ValueError("Provide ligand_id or a ligand with an id or SMILES.")
+
+
 def _panel_version_from_rows(rows: list[dict[str, Any]]) -> str | None:
     """The panel version a run's result rows were docked against, if they name one.
 
@@ -887,6 +907,7 @@ class SecondaryPharmacology(
         allowed = self._fetch_definition_uniprots()
         self._allowed_uniprots: frozenset[str] | None = frozenset(allowed)
         self._panel_version: str | None = None
+        self._lookup_rows: tuple[str, list[dict[str, Any]]] | None = None
         self._uniprots: list[str] | tuple[str, ...] | None = (
             _validate_uniprots(uniprots, allowed=self._allowed_uniprots)
             if uniprots
@@ -1558,7 +1579,26 @@ class SecondaryPharmacology(
                 "poses are published for it (get_results() has nothing to "
                 "return either, for the same reason)."
             )
-        rows = self._load_rows(dto)
+        return self._poses_with_receptors(
+            self._load_rows(dto), verify=verify_receptor_digest
+        )
+
+    def _poses_with_receptors(
+        self, rows: list[dict[str, Any]], *, verify: bool
+    ) -> PoseSet:
+        """Download the poses in ``rows``, each with its panel receptor.
+
+        Args:
+            rows: Panel-pose rows.
+            verify: Check each receptor against its row's ``structure_sha256``.
+
+        Returns:
+            One pose per row, in row order.
+
+        Raises:
+            DeepOriginException: If a ``receptor_file_path`` is unsafe, or a
+                receptor fails digest verification.
+        """
         # Refuse an unsafe receptor path before downloading anything.
         receptor_remotes: list[str | None] = []
         for row in rows:
@@ -1584,10 +1624,98 @@ class SecondaryPharmacology(
                     self.client,
                     receptor_remote,
                     row,
-                    verify=verify_receptor_digest,
+                    verify=verify,
                 )
             pose.props["receptor_local_path"] = receptors[key]
         return poses
+
+    @beartype
+    def pose(
+        self,
+        ligand: Ligand | str,
+        protein: str,
+        *,
+        dto: dict[str, Any] | None = None,
+    ) -> PoseSet:
+        """Return the docked poses for one ligand and panel target.
+
+        Docking only. Each pose is downloaded with the receptor it was docked into,
+        which is checked against its recorded checksum; the receptor's local path is
+        in ``pose.props["receptor_local_path"]``. ``pose.best_pose`` is the run's flag
+        for the best pose, so ``[p for p in poses if p.best_pose]`` picks it.
+        Once the run has finished, its result rows are read on the first call and
+        reused by later ones.
+
+        Like the poses from :meth:`get_poses`, these are panel poses with no pose
+        result id, so they can't be passed to ABFE or RBFE.
+
+        Args:
+            ligand: A ligand, or its platform ligand id. A ligand without an id is
+                matched on its SMILES.
+            protein: UniProt accession or gene name, matched against this run's
+                results.
+            dto: Optional execution payload for loading pose rows.
+
+        Returns:
+            A :class:`PoseSet` with every pose the run published for the pair.
+
+        Raises:
+            ValueError: If :attr:`method` is not ``"docking"``, this is a
+                ``self_test`` run, the pair has no pose, or the match is ambiguous
+                (several ligands share a SMILES, or ``protein`` names several
+                targets).
+            DeepOriginException: If a ``receptor_file_path`` is unsafe, digest
+                verification fails, or a download fails.
+        """
+        self._ensure_method("docking", alternative_call="get_results")
+        if self._self_test:
+            raise ValueError(
+                "pose() is not available for self_test runs: no panel poses are "
+                "published for the baked test ligand."
+            )
+        who_key, who = (
+            ("ligand_id", ligand)
+            if isinstance(ligand, str)
+            else _ligand_match_key(ligand_id=None, ligand=ligand)
+        )
+        matches = [
+            row
+            for row in self._rows_for_lookup(dto)
+            if row.get(who_key) == who
+            and protein in (row.get("uniprot_id"), row.get("gene_name"))
+        ]
+        pair = f"{who_key}={who!r} and protein={protein!r}"
+        if not matches:
+            hint = _panel_pose_lookup_hint(match_count=0, who_key=who_key)
+            raise ValueError(f"No panel poses for {pair}. {hint}")
+        if len({row.get("ligand_id") for row in matches}) > 1:
+            hint = _panel_pose_lookup_hint(match_count=len(matches), who_key=who_key)
+            raise ValueError(f"{len(matches)} panel poses for {pair}. {hint}")
+        targets = sorted({str(row.get("uniprot_id")) for row in matches})
+        if len(targets) > 1:
+            raise ValueError(
+                f"protein={protein!r} matches several targets "
+                f"({', '.join(targets)}). Pass the UniProt accession as protein."
+            )
+        return self._poses_with_receptors(matches, verify=True)
+
+    def _rows_for_lookup(self, dto: dict[str, Any] | None) -> list[dict[str, Any]]:
+        """Return result rows, reusing them once the run has finished.
+
+        A run still in progress is read every time, as is an explicit ``dto``.
+        """
+        exec_id = self._ensure_id()
+        if dto is None and self._lookup_rows is not None:
+            cached_id, rows = self._lookup_rows
+            if cached_id == exec_id:
+                return rows
+        # Read before loading: a run that finishes mid-load must not cache rows
+        # that were read while it was still running.
+        finished = dto is None and self.status in TERMINAL_STATES
+        rows = self._load_rows(dto)
+        if finished:
+            self._lookup_rows = (exec_id, rows)
+        return rows
 
     def _panel_pose_row(
         self,
@@ -1630,13 +1758,7 @@ class SecondaryPharmacology(
             )
         ):
             raise ValueError("ligand_id does not match ligand.id.")
-        ligand_id = ligand_id or (ligand.id if ligand is not None else None)
-        if ligand_id is not None:
-            who_key, who = "ligand_id", ligand_id
-        elif ligand is not None and ligand.smiles:
-            who_key, who = "ligand_smiles", ligand.smiles
-        else:
-            raise ValueError("Provide ligand_id or a ligand with an id or SMILES.")
+        who_key, who = _ligand_match_key(ligand_id=ligand_id, ligand=ligand)
         column, wanted = (
             ("uniprot_id", uniprot_id)
             if uniprot_id is not None
@@ -1841,6 +1963,7 @@ class SecondaryPharmacology(
         )
         instance._allowed_uniprots = None
         instance._panel_version = None
+        instance._lookup_rows = None
 
         meta = execution.get("metadata") or {}
         raw_batch = execution.get("batchSize")
@@ -1863,6 +1986,7 @@ class SecondaryPharmacology(
         """
         new = super().duplicate(client=client)
         new._panel_version = None
+        new._lookup_rows = None
         if isinstance(getattr(new, "_uniprots", None), tuple):
             new._uniprots = list(new._uniprots)
         if getattr(new, "_allowed_uniprots", None) is None:

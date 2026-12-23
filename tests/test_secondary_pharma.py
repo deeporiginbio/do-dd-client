@@ -1740,3 +1740,210 @@ def test_secondary_pharma_fetch_results_latest_wins_on_docking(
     assert sorted(latest["measured_at"]) == sorted(
         history.groupby(keys)["measured_at"].max()
     )
+
+
+def test_secondary_pharma_pose_by_accession_gene_ligand_and_id(
+    client: DeepOriginClient,
+) -> None:
+    """Every way of naming the pair returns its pose with the verified receptor."""
+    job = _completed_docking_job(client)
+    ligand = job.ligands[0]
+    accession, gene, _pdb = MOCK_SECONDARY_PHARMA_PANEL[0]
+    rebuilt = Ligand.from_smiles(ligand.smiles)
+    assert rebuilt.id is None
+
+    found = [
+        job.pose(ligand, accession),
+        job.pose(ligand, gene),
+        job.pose(ligand.id, accession),
+        job.pose(rebuilt, gene),
+    ]
+    for poses in found:
+        assert isinstance(poses, PoseSet)
+        assert len(poses) == 1
+        pose = poses[0]
+        assert pose.ligand_id == ligand.id
+        assert pose.best_pose is True
+        assert pose.local_path is not None
+        assert Path(pose.props["receptor_local_path"]).is_file()
+    assert len({p[0].binding_energy for p in found}) == 1
+
+
+def test_secondary_pharma_pose_names_the_missing_pair(
+    client: DeepOriginClient,
+) -> None:
+    """A pair with no pose raises with the ligand and protein named."""
+    job = _completed_docking_job(client)
+    ligand = job.ligands[0]
+    with pytest.raises(ValueError, match=f"{ligand.id}.*NOT-A-GENE"):
+        job.pose(ligand, "NOT-A-GENE")
+    with pytest.raises(ValueError, match="No panel poses"):
+        job.pose(Ligand.from_smiles("CCCCN"), MOCK_SECONDARY_PHARMA_PANEL[0][1])
+
+
+def test_secondary_pharma_pose_returns_every_pose_of_the_pair(
+    client: DeepOriginClient,
+) -> None:
+    """Several poses for a pair all come back, each carrying its ``best_pose`` flag."""
+    job = _completed_docking_job(client)
+    ligand = job.ligands[0]
+    accession, _gene, _pdb = MOCK_SECONDARY_PHARMA_PANEL[0]
+
+    def _add_runner_up(rows: list[dict]) -> None:
+        source = next(row for row in rows if row["uniprot_id"] == accession)
+        rows.append({**source, "best_pose": False})
+
+    with _with_mutated_rows(_add_runner_up):
+        poses = job.pose(ligand, accession)
+
+    assert [p.best_pose for p in poses] == [True, False]
+    assert all(Path(p.props["receptor_local_path"]).is_file() for p in poses)
+
+
+def test_secondary_pharma_pose_rejects_unsafe_receptor_path(
+    client: DeepOriginClient,
+) -> None:
+    """``pose()`` routes receptor paths through the same check as ``get_poses()``."""
+    job = _completed_docking_job(client)
+
+    def _bad_path(rows: list[dict]) -> None:
+        for row in rows:
+            row["receptor_file_path"] = "protected/../secrets/x.pdb"
+
+    with (
+        _with_mutated_rows(_bad_path),
+        patch.object(PoseSet, "download", side_effect=AssertionError("downloaded")),
+    ):
+        with pytest.raises(DeepOriginException, match="Invalid panel file path"):
+            job.pose(job.ligands[0], MOCK_SECONDARY_PHARMA_PANEL[0][0])
+
+
+def test_secondary_pharma_pose_reads_rows_once_per_finished_run(
+    client: DeepOriginClient,
+) -> None:
+    """Ten lookups read the result rows once; an explicit ``dto`` reads them again."""
+    job = _completed_docking_job(client)
+    ligand = job.ligands[0]
+    reads: list[int] = []
+
+    with _with_mutated_rows(lambda rows: reads.append(len(rows))):
+        for _ in range(10):
+            for _accession, gene, _pdb in MOCK_SECONDARY_PHARMA_PANEL:
+                job.pose(ligand, gene)
+        assert len(reads) == 1
+        job.pose(ligand, MOCK_SECONDARY_PHARMA_PANEL[0][1], dto=job.dto)
+        assert len(reads) == 2
+
+
+def test_secondary_pharma_pose_rejects_ligand_ml_method(
+    client: DeepOriginClient,
+) -> None:
+    """``pose()`` is docking only."""
+    _assert_tool_available(client)
+    job = SecondaryPharmacology(
+        ligands=[Ligand.from_smiles("CCO")], method="ligand-ml", client=client
+    )
+    with pytest.raises(ValueError, match="get_results\\("):
+        job.pose(job.ligands[0], "EGFR")
+
+
+def test_secondary_pharma_pose_rejects_receptor_digest_mismatch(
+    client: DeepOriginClient,
+) -> None:
+    """``pose()`` always verifies the receptor against ``structure_sha256``."""
+    job = _completed_docking_job(client)
+
+    def _bad_digest(rows: list[dict]) -> None:
+        for row in rows:
+            row["structure_sha256"] = "0" * 64
+
+    with _with_mutated_rows(_bad_digest):
+        with pytest.raises(DeepOriginException, match="digest mismatch"):
+            job.pose(job.ligands[0], MOCK_SECONDARY_PHARMA_PANEL[0][0])
+
+
+def test_secondary_pharma_pose_does_not_cache_a_run_in_progress(
+    client: DeepOriginClient,
+) -> None:
+    """Rows are reused only once the run has finished."""
+    job = _completed_docking_job(client)
+    ligand = job.ligands[0]
+    gene = MOCK_SECONDARY_PHARMA_PANEL[0][1]
+    finished_status = job.status
+    reads: list[int] = []
+
+    with _with_mutated_rows(lambda rows: reads.append(len(rows))):
+        job.status = "Running"
+        job.pose(ligand, gene)
+        job.pose(ligand, gene)
+        assert len(reads) == 2, "an unfinished run is read every time"
+        job.status = finished_status
+        job.pose(ligand, gene)
+        job.pose(ligand, gene)
+        assert len(reads) == 3, "a finished run is read once, then reused"
+
+
+def test_secondary_pharma_pose_refuses_a_protein_that_names_several_targets(
+    client: DeepOriginClient,
+) -> None:
+    """A gene name shared by two accessions is an error; the accession still works."""
+    job = _completed_docking_job(client)
+    ligand = job.ligands[0]
+    accession, gene, _pdb = MOCK_SECONDARY_PHARMA_PANEL[0]
+
+    def _share_gene(rows: list[dict]) -> None:
+        source = next(row for row in rows if row["uniprot_id"] == accession)
+        rows.append({**source, "uniprot_id": "P00000"})
+
+    with _with_mutated_rows(_share_gene):
+        with pytest.raises(ValueError, match="several targets.*P00000"):
+            job.pose(ligand, gene)
+        assert len(job.pose(ligand, accession)) == 1
+        assert len(job.pose(ligand, "P00000")) == 1
+
+
+def test_secondary_pharma_pose_ambiguous_smiles_points_at_ligand_id(
+    client: DeepOriginClient,
+) -> None:
+    """Two ligands with one SMILES can't be told apart without an id."""
+    job = _completed_docking_job(client)
+    synced = job.ligands[0]
+    gene = MOCK_SECONDARY_PHARMA_PANEL[0][1]
+
+    def _twin(rows: list[dict]) -> None:
+        source = next(row for row in rows if row["gene_name"] == gene)
+        rows.append({**source, "ligand_id": "TWIN"})
+
+    with _with_mutated_rows(_twin):
+        with pytest.raises(ValueError, match="Pass ligand_id from get_results"):
+            job.pose(Ligand.from_smiles(synced.smiles), gene)
+        assert len(job.pose(synced.id, gene)) == 1
+
+
+def test_secondary_pharma_pose_rejects_self_test(client: DeepOriginClient) -> None:
+    """A legacy self_test docking run publishes no panel poses, so ``pose()`` says so."""
+    job = SecondaryPharmacology.from_dto(
+        _hand_built_docking_dto(self_test=True), client=client
+    )
+    with pytest.raises(ValueError, match="self_test"):
+        job.pose("L1", "EGFR")
+
+
+def test_secondary_pharma_pose_reloaded_and_duplicated_runs_start_uncached(
+    client: DeepOriginClient,
+) -> None:
+    """A reloaded run reads its rows afresh; a duplicate has no run to read from."""
+    job = _completed_docking_job(client)
+    ligand_id = job.ligands[0].id
+    gene = MOCK_SECONDARY_PHARMA_PANEL[0][1]
+    job.pose(ligand_id, gene)
+    reads: list[int] = []
+
+    reloaded = SecondaryPharmacology.from_dto(job.dto, client=client)
+    with _with_mutated_rows(lambda rows: reads.append(len(rows))):
+        reloaded.pose(ligand_id, gene)
+        reloaded.pose(ligand_id, gene)
+    assert len(reads) == 1
+
+    with pytest.raises(ValueError, match="no execution ID"):
+        job.duplicate().pose(ligand_id, gene)
