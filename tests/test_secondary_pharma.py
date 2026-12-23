@@ -29,6 +29,8 @@ import pytest
 from deeporigin.drug_discovery import (
     BRD_DATA_DIR,
     Ligand,
+    Panel,
+    PanelSelection,
     SecondaryPharmacology,
 )
 from deeporigin.drug_discovery.ligand_list_file import ligand_rows_from_inputs
@@ -44,9 +46,16 @@ from deeporigin.utils.constants import INLINE_LIGAND_CAP, QUOTE_APPROVE_AMOUNT
 from tests.conftest import check_tool_exists
 from tests.mock_server.routers.tools import (
     MOCK_SECONDARY_PHARMA_PANEL,
+    MOCK_SECONDARY_PHARMA_PANEL_METHODS,
+    MOCK_SECONDARY_PHARMA_PANEL_TYPES,
     MOCK_SECONDARY_PHARMA_PANEL_VERSION,
     MOCK_SECONDARY_PHARMA_POSE_SDF_PATH,
     MOCK_SECONDARY_PHARMA_RECEPTOR_PDB_PATH,
+    MOCK_SECONDARY_PHARMA_TOOL_VERSION_MALFORMED_PANEL,
+    MOCK_SECONDARY_PHARMA_TOOL_VERSION_UNPUBLISHED_PANEL,
+    MOCK_SECONDARY_PHARMA_TOOL_VERSION_UNREGISTERED,
+    MOCK_SECONDARY_PHARMA_TOOL_VERSION_WITHOUT_PANEL_VERSION,
+    MOCK_SECONDARY_PHARMA_UNPUBLISHED_PANEL_VERSION,
     _synthesize_secondary_pharma_ligand_ml_row,
 )
 
@@ -115,7 +124,7 @@ def test_secondary_pharma_panel_default_truncates_full_does_not(
 ) -> None:
     """A panel larger than the preview size is truncated by default, not with ``full=True``.
 
-    Runs against the mock server's real (3-member) panel -- the only patch is
+    Runs against the mock server's real (4-member) panel -- the only patch is
     the module's own preview-size constant, an internal tuning knob, not
     simulated platform behavior. `client.tools.get()` is never replaced.
     """
@@ -127,7 +136,7 @@ def test_secondary_pharma_panel_default_truncates_full_does_not(
     preview = SecondaryPharmacology.get_panel(client=client)
     assert len(preview) == 2
     assert list(preview["uniprot_id"]) == _PANEL_ACCESSIONS[:2]
-    assert "2 of 3" in capsys.readouterr().out
+    assert "2 of 4" in capsys.readouterr().out
 
     full = SecondaryPharmacology.get_panel(full=True, client=client)
     assert len(full) == len(_PANEL_ACCESSIONS)
@@ -1740,3 +1749,263 @@ def test_secondary_pharma_fetch_results_latest_wins_on_docking(
     assert sorted(latest["measured_at"]) == sorted(
         history.groupby(keys)["measured_at"].max()
     )
+
+
+# Panel catalog and PanelSelection. The mock panel is EGFR and BRAF (kinases, both
+# methods) and SRC (membrane receptor, docking only).
+_EGFR, _BRAF, _SRC, _CYP1A2 = _PANEL_ACCESSIONS
+
+
+def test_get_panel_keeps_its_two_columns_on_both_paths(
+    client: DeepOriginClient,
+) -> None:
+    """The catalog's extra member metadata does not leak into ``get_panel()``."""
+    current = SecondaryPharmacology.get_panel(full=True, client=client)
+    versioned = SecondaryPharmacology.get_panel(
+        panel_version=MOCK_SECONDARY_PHARMA_PANEL_VERSION, full=True, client=client
+    )
+    assert list(current.columns) == ["uniprot_id", "gene_name"]
+    assert current.to_csv() == versioned.to_csv()
+
+
+def test_panel_selection_composes_and_is_accepted_as_uniprots(
+    client: DeepOriginClient,
+) -> None:
+    """Every kinase except EGFR, plus SRC, gives the same inputs as its accessions."""
+    selection = Panel.search(family="kinase", client=client) - Panel.get(
+        "EGFR", client=client
+    ) | Panel.get("src", client=client)
+    assert selection.uniprots == [_BRAF, _SRC]
+
+    ligand = Ligand.from_smiles("CCO")
+    from_selection = SecondaryPharmacology(
+        ligands=[ligand], method="docking", uniprots=selection, client=client
+    )
+    from_list = SecondaryPharmacology(
+        ligands=[ligand], method="docking", uniprots=[_BRAF, _SRC], client=client
+    )
+    assert from_selection._make_inputs() == from_list._make_inputs()
+
+    from_list.uniprots = Panel.get(_EGFR, client=client)
+    assert from_list.uniprots == [_EGFR]
+
+
+def test_an_empty_panel_selection_is_not_the_whole_panel(
+    client: DeepOriginClient,
+) -> None:
+    """A set expression that matched nothing must not widen to every member."""
+    nothing = Panel.get("EGFR", client=client) - Panel.get("EGFR", client=client)
+    assert len(nothing) == 0
+    with pytest.raises(ValueError, match="selection is empty"):
+        SecondaryPharmacology(
+            ligands=[Ligand.from_smiles("CCO")],
+            method="docking",
+            uniprots=nothing,
+            client=client,
+        )
+
+
+def test_panel_list_matches_the_catalog_of_that_version(
+    client: DeepOriginClient,
+) -> None:
+    """``Panel.list(version=...)`` returns that version's members and metadata."""
+    frame = Panel.list(MOCK_SECONDARY_PHARMA_PANEL_VERSION, client=client).to_frame()
+    assert list(frame.columns) == [
+        "uniprot_id",
+        "gene_name",
+        "type",
+        "pdb_id",
+        "receptor_file_path",
+        "methods",
+    ]
+    assert list(frame["uniprot_id"]) == _PANEL_ACCESSIONS
+    assert list(frame["pdb_id"]) == [pdb for _, _, pdb in MOCK_SECONDARY_PHARMA_PANEL]
+    assert list(frame["type"]) == [
+        MOCK_SECONDARY_PHARMA_PANEL_TYPES[a] for a in _PANEL_ACCESSIONS
+    ]
+    assert list(frame["methods"]) == [
+        MOCK_SECONDARY_PHARMA_PANEL_METHODS[a] for a in _PANEL_ACCESSIONS
+    ]
+    assert frame["receptor_file_path"][0] == (
+        f"protected/panels/{MOCK_SECONDARY_PHARMA_PANEL_VERSION}/1M17.pdb"
+    )
+
+
+def test_panel_families_agree_on_the_current_and_versioned_paths(
+    client: DeepOriginClient,
+) -> None:
+    """Family counts are the same whether the panel is named or current."""
+    current = Panel.families(client=client)
+    versioned = Panel.families(
+        version=MOCK_SECONDARY_PHARMA_PANEL_VERSION, client=client
+    )
+    assert current.to_dict("records") == [
+        {"type": "Enzyme (kinase)", "members": 2},
+        {"type": "Enzyme (CYP)", "members": 1},
+        {"type": "Membrane receptor", "members": 1},
+    ]
+    assert current.equals(versioned)
+
+
+def test_panel_search_filters_by_method_query_and_family(
+    client: DeepOriginClient,
+) -> None:
+    """Each filter narrows the panel; together they intersect."""
+    assert Panel.search(method="ligand-ml", client=client).uniprots == [
+        _EGFR,
+        _BRAF,
+        _CYP1A2,
+    ]
+    assert Panel.search(method="docking", client=client).uniprots == _PANEL_ACCESSIONS
+    assert Panel.search("braf", client=client).uniprots == [_BRAF]
+    assert Panel.search("p00", client=client).uniprots == [_EGFR]
+    assert Panel.search("receptor", client=client).uniprots == [_SRC]
+    assert Panel.search("r", family="kinase", client=client).uniprots == [_EGFR, _BRAF]
+    assert len(Panel.search("no such member", client=client)) == 0
+    assert (
+        Panel.search(family="kinase", client=client)
+        & Panel.search(method="docking", client=client)
+    ).uniprots == [_EGFR, _BRAF]
+
+
+def test_panel_get_rejects_an_unknown_member(client: DeepOriginClient) -> None:
+    """A name the panel does not hold is an error, not an empty selection."""
+    with pytest.raises(DeepOriginException, match="No panel member"):
+        Panel.get("hERG", client=client)
+
+
+def test_panel_selection_renders_as_a_preview_and_as_a_table(
+    client: DeepOriginClient,
+) -> None:
+    """A plain REPL shows a count and preview; Jupyter shows the table."""
+    selection = Panel.list(client=client)
+    assert repr(selection) == "PanelSelection(4 members: EGFR, BRAF, SRC, CYP1A2)"
+    assert repr(PanelSelection()) == "PanelSelection(0 members)"
+    html = selection._repr_html_()
+    assert "<table" in html and "Enzyme (kinase)" in html
+    assert [member["gene_name"] for member in selection] == [
+        "EGFR",
+        "BRAF",
+        "SRC",
+        "CYP1A2",
+    ]
+
+
+def test_an_earlier_panel_version_lists_members_and_structures_only(
+    client: DeepOriginClient,
+) -> None:
+    """Family and methods are known for the panel the tool definition names."""
+    version = "mock-panel-v0"
+    body = json.dumps(
+        {
+            "members": [
+                {
+                    "uniprot_id": _EGFR,
+                    "gene_name": "EGFR",
+                    "pdb_id": "1M17",
+                    "path": f"protected/panels/{version}/1M17.pdb",
+                }
+            ]
+        }
+    ).encode()
+    client._put(
+        f"/files/protected/panels/{version}/members.json",
+        files={"file": ("members.json", body)},
+    )
+
+    frame = Panel.list(version, client=client).to_frame()
+    assert list(frame["uniprot_id"]) == [_EGFR]
+    assert list(frame["pdb_id"]) == ["1M17"]
+    assert frame["type"].isna().all()
+    with pytest.raises(DeepOriginException, match="not recorded"):
+        Panel.families(version=version, client=client)
+    with pytest.raises(DeepOriginException, match="not recorded"):
+        Panel.search(family="kinase", version=version, client=client)
+    with pytest.raises(DeepOriginException, match="not recorded"):
+        Panel.search(method="docking", version=version, client=client)
+
+
+def test_a_tool_version_that_does_not_describe_its_panel_lists_names_only(
+    client: DeepOriginClient,
+) -> None:
+    """Tool versions from before ``x-panel-members`` still list their members."""
+    old = MOCK_SECONDARY_PHARMA_TOOL_VERSION_WITHOUT_PANEL_VERSION
+    frame = Panel.list(tool_version=old, client=client).to_frame()
+    assert list(frame["uniprot_id"]) == _PANEL_ACCESSIONS
+    assert frame["type"].isna().all()
+    assert frame["pdb_id"].isna().all()
+    with pytest.raises(DeepOriginException, match="not recorded"):
+        Panel.families(tool_version=old, client=client)
+
+
+def test_a_malformed_panel_description_lists_names_only(
+    client: DeepOriginClient,
+) -> None:
+    """Annotations of the wrong type are ignored rather than raising a raw error."""
+    frame = Panel.list(
+        tool_version=MOCK_SECONDARY_PHARMA_TOOL_VERSION_MALFORMED_PANEL, client=client
+    ).to_frame()
+    assert list(frame["uniprot_id"]) == _PANEL_ACCESSIONS
+    assert frame["type"].isna().all()
+    assert frame["pdb_id"].isna().all()
+
+
+def test_the_current_panel_lists_without_structures_when_its_catalog_is_missing(
+    client: DeepOriginClient,
+) -> None:
+    """Family and methods need the tool definition only, not the panel catalog."""
+    kw = {
+        "tool_version": MOCK_SECONDARY_PHARMA_TOOL_VERSION_UNPUBLISHED_PANEL,
+        "client": client,
+    }
+    assert Panel.families(**kw)["members"].sum() == len(_PANEL_ACCESSIONS)
+    kinases = Panel.search(family="kinase", **kw)
+    assert kinases.uniprots == [_EGFR, _BRAF]
+    assert kinases.to_frame()["pdb_id"].isna().all()
+    with pytest.raises(DeepOriginException, match="Panel catalog unavailable"):
+        Panel.list(MOCK_SECONDARY_PHARMA_UNPUBLISHED_PANEL_VERSION, **kw)
+
+
+def test_a_panel_version_lists_when_the_tool_definition_cannot_be_read(
+    client: DeepOriginClient,
+) -> None:
+    """A panel version's own catalog is enough to list its members and structures."""
+    kw = {
+        "tool_version": MOCK_SECONDARY_PHARMA_TOOL_VERSION_UNREGISTERED,
+        "client": client,
+    }
+    with pytest.raises(DeepOriginException):
+        Panel.list(**kw)
+    frame = Panel.list(MOCK_SECONDARY_PHARMA_PANEL_VERSION, **kw).to_frame()
+    assert list(frame["uniprot_id"]) == _PANEL_ACCESSIONS
+    assert frame["pdb_id"].notna().all()
+    assert frame["type"].isna().all()
+    with pytest.raises(DeepOriginException, match="not recorded"):
+        Panel.families(version=MOCK_SECONDARY_PHARMA_PANEL_VERSION, **kw)
+
+
+def test_selections_share_no_member_data(client: DeepOriginClient) -> None:
+    """Changing a record read from one selection leaves every selection as it was."""
+    first = Panel.list(client=client)
+    second = first | PanelSelection()
+    next(iter(first))["methods"].append("changed")
+    first.to_frame()["methods"].iloc[0].append("changed")
+    assert next(iter(first))["methods"] == ["docking", "ligand-ml"]
+    assert next(iter(second))["methods"] == ["docking", "ligand-ml"]
+
+
+def test_filters_that_match_nothing_give_an_empty_selection(
+    client: DeepOriginClient,
+) -> None:
+    """A family nobody has, combined with a method, is empty, not an error."""
+    assert (
+        len(Panel.search(family="no such family", method="docking", client=client)) == 0
+    )
+
+
+def test_panel_selection_membership_is_by_accession(client: DeepOriginClient) -> None:
+    """``in`` answers for an accession and for a member record."""
+    kinases = Panel.search(family="kinase", client=client)
+    assert _EGFR in kinases
+    assert _SRC not in kinases
+    assert next(iter(kinases)) in kinases

@@ -78,6 +78,45 @@ against the full panel using ML method, for checking scoring end to end.
 
 `job.plot()` renders a heatmap of ligand × target, colored by score.
 
+## Choosing panel members
+
+`Panel` lists the panel with each member's family (`type`), structure and the
+methods that cover it. The family comes from the tool's own panel, not from
+the proteins in your project.
+
+```{.python notest}
+from deeporigin.drug_discovery import Panel
+
+Panel.list()                      # every member
+Panel.families()                  # each family with its member count
+Panel.search("CYP")               # by accession, gene name or family
+Panel.search(family="kinase")     # one family
+Panel.search(method="ligand-ml")  # members a method covers
+Panel.get("EGFR")                 # one member, by gene name or accession
+```
+
+Each call returns a `PanelSelection`, which shows as a table in a notebook.
+Combine selections with `|` (either), `-` (without) and `&` (both), then pass
+the result as `uniprots`:
+
+```{.python notest}
+selection = Panel.search(family="kinase") - Panel.get("EGFR") | Panel.get("CYP1A2")
+
+job = SecondaryPharmacology(
+    ligands=[ligand],
+    method="ligand-ml",
+    uniprots=selection,
+)
+```
+
+`selection.uniprots` is the accession list and `selection.to_frame()` the
+table. A selection is a fixed list: it does not change when the panel does.
+Pass `version=` (a result row's `panel_version`) to any `Panel` call to read
+the exact panel a run used. Family and methods are available for the current
+panel; an earlier version lists its members and structures.
+
+Members are found by accession or gene name; the panel has no other aliases.
+
 ## Docking
 
 ```{.python notest}
