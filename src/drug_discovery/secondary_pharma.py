@@ -1641,8 +1641,8 @@ class SecondaryPharmacology(
 
         Docking only. Each pose is downloaded with the receptor it was docked into,
         which is checked against its recorded checksum; the receptor's local path is
-        in ``pose.props["receptor_local_path"]``. Every pose carries its
-        ``best_pose`` flag, so ``[p for p in poses if p.best_pose]`` picks the best.
+        in ``pose.props["receptor_local_path"]``. ``pose.best_pose`` is the run's flag
+        for the best pose, so ``[p for p in poses if p.best_pose]`` picks it.
         Once the run has finished, its result rows are read on the first call and
         reused by later ones.
 
@@ -1661,7 +1661,9 @@ class SecondaryPharmacology(
 
         Raises:
             ValueError: If :attr:`method` is not ``"docking"``, this is a
-                ``self_test`` run, the pair has no pose, or the match is ambiguous.
+                ``self_test`` run, the pair has no pose, or the match is ambiguous
+                (several ligands share a SMILES, or ``protein`` names several
+                targets).
             DeepOriginException: If a ``receptor_file_path`` is unsafe, digest
                 verification fails, or a download fails.
         """
@@ -1689,6 +1691,12 @@ class SecondaryPharmacology(
         if len({row.get("ligand_id") for row in matches}) > 1:
             hint = _panel_pose_lookup_hint(match_count=len(matches), who_key=who_key)
             raise ValueError(f"{len(matches)} panel poses for {pair}. {hint}")
+        targets = sorted({str(row.get("uniprot_id")) for row in matches})
+        if len(targets) > 1:
+            raise ValueError(
+                f"protein={protein!r} matches several targets "
+                f"({', '.join(targets)}). Pass the UniProt accession as protein."
+            )
         return self._poses_with_receptors(matches, verify=True)
 
     def _rows_for_lookup(self, dto: dict[str, Any] | None) -> list[dict[str, Any]]:
@@ -1701,8 +1709,11 @@ class SecondaryPharmacology(
             cached_id, rows = self._lookup_rows
             if cached_id == exec_id:
                 return rows
+        # Read before loading: a run that finishes mid-load must not cache rows
+        # that were read while it was still running.
+        finished = dto is None and self.status in TERMINAL_STATES
         rows = self._load_rows(dto)
-        if dto is None and self.status in TERMINAL_STATES:
+        if finished:
             self._lookup_rows = (exec_id, rows)
         return rows
 
