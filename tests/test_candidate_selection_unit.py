@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import warnings
+
 import pandas as pd
 import pytest
+from rdkit import Chem
 
 from deeporigin.drug_discovery.candidate_selection import (
     PropertyFilter,
@@ -188,7 +191,8 @@ def test_sources_are_unioned_across_duplicates() -> None:
 
 def test_unparsable_rows_are_dropped_by_default() -> None:
     """A structure RDKit cannot read does not reach the budget."""
-    out = deduplicate(_pool([_ASPIRIN, "not a molecule"]))
+    with pytest.warns(UserWarning, match="1 of 2"):
+        out = deduplicate(_pool([_ASPIRIN, "not a molecule"]))
     assert len(out) == 1
 
 
@@ -409,7 +413,8 @@ def test_asking_for_more_than_the_pool_returns_the_pool() -> None:
 def test_diversity_pick_skips_unparsable_rows() -> None:
     """A structure RDKit cannot read is not eligible."""
     pool = _pool([_ASPIRIN, "not a molecule", _CAFFEINE])
-    assert len(pick_diverse(pool, 5)) == 2
+    with pytest.warns(UserWarning, match="1 of 3"):
+        assert len(pick_diverse(pool, 5)) == 2
 
 
 def test_diversity_pick_of_zero_is_empty() -> None:
@@ -724,3 +729,396 @@ def test_unfilled_score_share_is_handed_to_diversity_and_labelled_so():
 def test_default_shares_are_read_only():
     with pytest.raises(TypeError):
         DEFAULT_BUDGET_SHARES["score"] = 1.0
+
+
+# --- review round 1 ---------------------------------------------------------
+
+# Enantiomer pairs whose RDKit canonical tautomer is a planar form with no
+# stereocentre, so tautomer canonicalization would merge them.
+_PLANAR_TAUTOMER_PAIRS = {
+    "5-methylhydantoin": ("C[C@H]1NC(=O)NC1=O", "C[C@@H]1NC(=O)NC1=O"),
+    "3-methyloxindole": ("C[C@H]1C(=O)Nc2ccccc12", "C[C@@H]1C(=O)Nc2ccccc12"),
+    "lorazepam": (
+        "O=C1Nc2ccc(Cl)cc2C(c2ccccc2Cl)=N[C@H]1O",
+        "O=C1Nc2ccc(Cl)cc2C(c2ccccc2Cl)=N[C@@H]1O",
+    ),
+}
+
+
+@pytest.mark.parametrize("pair", sorted(_PLANAR_TAUTOMER_PAIRS))
+def test_tautomer_canonicalization_never_merges_enantiomers(pair: str) -> None:
+    """A scaffold whose canonical tautomer is planar must not merge its enantiomers."""
+    first, second = _PLANAR_TAUTOMER_PAIRS[pair]
+    assert normalize_structure(first, canonical_tautomer=True) != normalize_structure(
+        second, canonical_tautomer=True
+    )
+    out = deduplicate(_pool([first, second]), canonical_tautomer=True)
+    assert len(out) == 2
+
+
+def test_tautomer_canonicalization_still_merges_tautomers_without_stereo() -> None:
+    """The stereo guard does not switch tautomer merging off in general."""
+    assert normalize_structure(
+        "Oc1ccccn1", canonical_tautomer=True
+    ) == normalize_structure("O=c1cccc[nH]1", canonical_tautomer=True)
+
+
+def test_enhanced_stereo_is_part_of_the_key() -> None:
+    """A racemate or relative configuration is not the pure enantiomer."""
+    pure = normalize_structure("C[C@H](N)C(=O)O")
+    racemate = normalize_structure("C[C@H](N)C(=O)O |&1:1|")
+    relative = normalize_structure("C[C@H](N)C(=O)O |o1:1|")
+    assert len({pure, racemate, relative}) == 3
+    # A racemate is the same whichever enantiomer it was drawn from.
+    assert racemate == normalize_structure("C[C@@H](N)C(=O)O |&1:1|")
+    # A plain absolute annotation says nothing a bare structure does not.
+    assert normalize_structure("C[C@H](N)C(=O)O |a:1|") == pure
+    rows = ["C[C@H](N)C(=O)O", "C[C@H](N)C(=O)O |&1:1|", "C[C@@H](N)C(=O)O"]
+    assert len(deduplicate(_pool(rows))) == 3
+
+
+def test_oversized_structure_is_unusable_rather_than_crashing() -> None:
+    """A very long chain overflows RDKit's writer; it is refused up front."""
+    assert normalize_structure("C" * 5001) is None
+    assert normalize_structure("C" * 50) is not None
+    with pytest.warns(UserWarning, match="too large"):
+        assert deduplicate(_pool(["C" * 5001, "CCO"]))["smiles"].tolist() == ["CCO"]
+
+
+# -- eligibility: one rule everywhere ------------------------------------------
+
+
+def test_empty_string_is_not_a_compound_anywhere() -> None:
+    """An empty SMILES parses to an empty molecule; it must never take a slot."""
+    pool = _pool(["", "CCO", "CCN", "CCC", "CCCC", _BENZENE], score=[0, 5, 4, 3, 2, 1])
+    with pytest.warns(UserWarning, match="1 of 6"):
+        picked = pick_diverse(pool, 2, seed=1)
+    assert "" not in set(picked["smiles"])
+    with pytest.warns(UserWarning, match="1 of 6"):
+        batch = select_batch(pool, 3, score_column="score", seed=1)
+    assert "" not in set(batch["smiles"])
+    assert normalize_structure("") is None
+    with pytest.warns(UserWarning, match="1 of 6"):
+        assert len(deduplicate(pool)) == 5
+
+
+def test_empty_string_can_be_kept_when_unparsable_rows_are_kept() -> None:
+    """With drop_unparsable off an empty row is eligible only as a fill."""
+    pool = _pool(["", "CCO"])
+    out = select_batch(pool, 2, drop_unparsable=False)
+    assert len(out) == 2
+
+
+def test_excluded_rows_are_reported_not_silent() -> None:
+    """Sources whose structure columns differ must not vanish without a signal."""
+    search = pd.DataFrame({"smiles": ["CCO", "CCN"], "similarity": [0.9, 0.8]})
+    enum = pd.DataFrame({"SMILES": ["CCC", _BENZENE], "similarity": [0.5, 0.4]})
+    pool = merge_candidates({"search": search, "enumeration": enum})
+    with pytest.warns(UserWarning, match="2 of 4 rows have no usable structure"):
+        out = deduplicate(pool, score_column="similarity")
+    assert len(out) == 2
+    with pytest.warns(UserWarning, match="2 of 4 rows have no usable structure"):
+        select_batch(pool, 3)
+
+
+def test_clean_pool_raises_no_warning() -> None:
+    """The warning is only for excluded rows."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        pool = _varied_pool()
+        deduplicate(pool)
+        pick_diverse(pool, 3)
+        select_batch(pool, 5, score_column="score", group_column="grp")
+
+
+# -- seed range ----------------------------------------------------------------
+
+
+def test_seed_above_the_picker_limit_is_rejected_up_front() -> None:
+    """RDKit's seed is a signed 32-bit int; fail clearly, whatever the pool size."""
+    pool = _varied_pool()
+    with pytest.raises(ValueError, match="at most"):
+        select_batch(pool, 4, seed=2**31)
+    with pytest.raises(ValueError, match="at most"):
+        select_batch(pool, len(pool) + 5, seed=2**40)
+    with pytest.raises(ValueError, match="at most"):
+        pick_diverse(pool, 3, seed=2**32)
+    assert len(select_batch(pool, 4, seed=2**31 - 1)) == 4
+
+
+def test_seed_changes_the_diversity_pick() -> None:
+    """Without a score to anchor on, the seed is what starts the pick."""
+    pool = _varied_pool()
+    picks = {tuple(pick_diverse(pool, 3, seed=seed)["smiles"]) for seed in range(8)}
+    assert len(picks) > 1
+
+
+# -- diversity anchor ------------------------------------------------------------
+
+
+@pytest.mark.parametrize("higher_is_better", [True, False])
+def test_best_scoring_compound_always_anchors_the_diversity_pick(
+    higher_is_better: bool,
+) -> None:
+    """Whatever the seed, the best-scoring compound is in the pick."""
+    pool = _varied_pool()
+    best = "CCCC"
+    pool["score"] = 1.0 if higher_is_better else 100.0
+    pool.loc[pool["smiles"] == best, "score"] = 100.0 if higher_is_better else 1.0
+    for seed in range(6):
+        out = pick_diverse(
+            pool, 3, score_column="score", higher_is_better=higher_is_better, seed=seed
+        )
+        assert best in set(out["smiles"])
+
+
+# -- deduplicate: provenance and caller columns -----------------------------------
+
+
+def test_deduplicate_is_idempotent_and_keeps_provenance() -> None:
+    """Re-running on its own output must not reset the counts or sources."""
+    first = deduplicate(
+        pd.DataFrame({"smiles": ["CCO", "OCC"], "source": ["search", "enum"]})
+    )
+    assert first[DUPLICATE_COUNT_COLUMN].tolist() == [2]
+    again = deduplicate(first)
+    assert again[DUPLICATE_COUNT_COLUMN].tolist() == [2]
+    assert again[SOURCES_COLUMN].tolist() == [["enum", "search"]]
+
+
+def test_deduplicate_accumulates_across_a_later_merge() -> None:
+    """Merging new hits into a deduplicated pool adds to it."""
+    first = deduplicate(
+        pd.DataFrame({"smiles": ["CCO", "OCC"], "source": ["search", "enum"]})
+    )
+    new = pd.DataFrame({"smiles": ["C(C)O", "CCN"], "source": ["library", "library"]})
+    out = deduplicate(merge_candidates([first, new]))
+    ethanol = out[out[STRUCTURE_KEY_COLUMN] == "CCO"].iloc[0]
+    assert ethanol[DUPLICATE_COUNT_COLUMN] == 3
+    assert ethanol[SOURCES_COLUMN] == ["enum", "library", "search"]
+    assert out[out[STRUCTURE_KEY_COLUMN] == "CCN"].iloc[0][DUPLICATE_COUNT_COLUMN] == 1
+
+
+def test_deduplicate_rejects_a_count_or_sources_column_it_cannot_accumulate() -> None:
+    """A column of the same name holding something else is refused, not clobbered."""
+    with pytest.raises(ValueError, match=DUPLICATE_COUNT_COLUMN):
+        deduplicate(_pool(["CCO"], **{DUPLICATE_COUNT_COLUMN: [0]}))
+    with pytest.raises(TypeError, match=SOURCES_COLUMN):
+        deduplicate(_pool(["CCO"], **{SOURCES_COLUMN: ["x"]}))
+
+
+def test_deduplicate_leaves_a_user_column_named_score_alone() -> None:
+    """The internal sort must not use, then drop, a caller's column."""
+    pool = _pool(["CCO", "OCC"], affinity=[1.0, 2.0], _score=[7, 8])
+    out = deduplicate(pool, score_column="affinity")
+    assert out["_score"].tolist() == [8]
+    assert out["affinity"].tolist() == [2.0]
+
+
+def test_a_missing_score_never_beats_a_present_one() -> None:
+    """NaN-scored rows sort last whichever way better points."""
+    for higher_is_better in (True, False):
+        pool = _pool(
+            ["CCO", "OCC", "C(C)O"], score=[float("nan"), 3.0, 2.0], tag=list("abc")
+        )
+        out = deduplicate(pool, score_column="score", higher_is_better=higher_is_better)
+        assert out["tag"].tolist() == (["b"] if higher_is_better else ["c"])
+
+
+def test_equal_scores_keep_the_first_row() -> None:
+    """Ties between duplicates are broken by row order, stably."""
+    pool = _pool(["CCO", "OCC"], score=[1.0, 1.0], tag=["first", "second"])
+    assert deduplicate(pool, score_column="score")["tag"].tolist() == ["first"]
+
+
+def test_carbon_free_rows_are_excluded_unless_asked_otherwise() -> None:
+    """A bare ion is not a candidate compound, but can be kept on request."""
+    with pytest.warns(UserWarning, match="without carbon"):
+        assert deduplicate(_pool(["[Na+]", "CCO"]))["smiles"].tolist() == ["CCO"]
+    kept = deduplicate(_pool(["[Na+]", "CCO"]), require_carbon=False)
+    assert len(kept) == 2
+
+
+# -- select_batch: how a share is handed on, ties, order --------------------------
+
+
+def test_unused_coverage_share_goes_to_the_best_scores_not_to_a_fill() -> None:
+    """With no group column the coverage share must not become an arbitrary fill."""
+    pool = _big_pool(40)
+    out = select_batch(pool, 10, score_column="score", seed=0)
+    counts = out[SELECTED_BY_COLUMN].value_counts().to_dict()
+    assert counts == {"score": 7, "diversity": 3}
+    by_score = out[out[SELECTED_BY_COLUMN] == "score"]
+    assert set(by_score["score"]) >= set(sorted(pool["score"])[-5:])
+
+
+def test_fill_is_only_for_true_exhaustion() -> None:
+    """Every row a strategy could still take is taken by it, never by a fill."""
+    pool = _pool(["CCO", "CCN", "bad one", "also bad"], score=[2.0, 1.0, 5.0, 4.0])
+    out = select_batch(pool, 3, score_column="score", drop_unparsable=False)
+    by_row = dict(zip(out["smiles"], out[SELECTED_BY_COLUMN], strict=True))
+    assert by_row["bad one"] == "score"
+    assert by_row["also bad"] == "score"
+
+
+def _tied_pool() -> pd.DataFrame:
+    """Return a pool with many tied scores and one group column."""
+    pool = _varied_pool()
+    pool["score"] = [float(i // 4) for i in range(len(pool))]
+    pool["id"] = [f"id{i}" for i in range(len(pool))]
+    return pool
+
+
+@pytest.mark.parametrize("row_order", range(6))
+def test_selection_is_identical_for_every_row_order(row_order: int) -> None:
+    """The whole batch, strategy labels included, is independent of row order."""
+    pool = _tied_pool()
+    kwargs = {"score_column": "score", "group_column": "grp", "seed": 5}
+    expected = select_batch(pool, 8, **kwargs)
+    shuffled = pool.sample(frac=1, random_state=row_order)
+    out = select_batch(shuffled, 8, **kwargs)
+    assert sorted(zip(out["id"], out[SELECTED_BY_COLUMN], strict=True)) == sorted(
+        zip(expected["id"], expected[SELECTED_BY_COLUMN], strict=True)
+    )
+
+
+@pytest.mark.parametrize("row_order", range(4))
+def test_diversity_pick_is_identical_for_every_row_order(row_order: int) -> None:
+    """pick_diverse picks the same compounds whatever order they arrive in."""
+    pool = _tied_pool()
+    expected = pick_diverse(pool, 5, seed=2)
+    out = pick_diverse(pool.sample(frac=1, random_state=row_order), 5, seed=2)
+    assert set(out["id"]) == set(expected["id"])
+
+
+def test_ties_in_score_are_broken_by_structure_not_by_position() -> None:
+    """Equal scores pick the same compounds in any order, not the first rows."""
+    pool = _pool(["CCO", "CCN", "CCC", "CCCC", _BENZENE], tag=list("abcde"))
+    pool["score"] = 1.0
+    forward = select_batch(pool, 2, score_column="score", shares={"score": 1.0})
+    backward = select_batch(
+        pool.iloc[::-1], 2, score_column="score", shares={"score": 1.0}
+    )
+    assert set(forward["smiles"]) == set(backward["smiles"])
+
+
+def test_a_respelled_structure_is_selected_alike() -> None:
+    """Two spellings of one pool give the same batch, by structure."""
+    pool = _varied_pool()
+    respelled = pool.copy()
+    respelled["smiles"] = [
+        Chem.MolToRandomSmilesVect(Chem.MolFromSmiles(s), 1, randomSeed=i + 1)[0]
+        for i, s in enumerate(pool["smiles"])
+    ]
+    assert list(respelled["smiles"]) != list(pool["smiles"])
+
+    def canonical(frame: pd.DataFrame) -> set[str]:
+        return {Chem.CanonSmiles(s) for s in frame["smiles"]}
+
+    for seed in (0, 1, 2):
+        kwargs = {"score_column": "score", "group_column": "grp", "seed": seed}
+        assert canonical(select_batch(pool, 6, **kwargs)) == canonical(
+            select_batch(respelled, 6, **kwargs)
+        )
+        assert canonical(pick_diverse(pool, 5, seed=seed)) == canonical(
+            pick_diverse(respelled, 5, seed=seed)
+        )
+
+
+def test_coverage_visits_the_best_group_first_whatever_its_name_or_structure() -> None:
+    """With one slot, the group holding the best score wins."""
+    df = pd.DataFrame(
+        {
+            "smiles": ["CCC", "CCCC", "CCS"],
+            "score": [1.0, 2.0, 100.0],
+            "grp": ["x", "y", "z"],
+        }
+    )
+    out = select_batch(
+        df, 1, score_column="score", group_column="grp", shares={"coverage": 1.0}
+    )
+    assert out["grp"].tolist() == ["z"]
+
+
+def test_coverage_with_lower_is_better_visits_the_lowest_first() -> None:
+    """The group order follows the direction of the score."""
+    df = pd.DataFrame(
+        {
+            "smiles": ["CCC", "CCCC", "CCS"],
+            "score": [100.0, 50.0, 1.0],
+            "grp": ["x", "y", "z"],
+        }
+    )
+    out = select_batch(
+        df,
+        1,
+        score_column="score",
+        higher_is_better=False,
+        group_column="grp",
+        shares={"coverage": 1.0},
+    )
+    assert out["grp"].tolist() == ["z"]
+
+
+def test_rows_without_a_group_are_not_eligible_for_coverage() -> None:
+    """A null group is not a group."""
+    df = pd.DataFrame(
+        {
+            "smiles": ["CCC", "CCCC", "CCS"],
+            "score": [1.0, 2.0, 3.0],
+            "grp": [None, "y", None],
+        }
+    )
+    out = select_batch(
+        df, 3, score_column="score", group_column="grp", shares={"coverage": 1.0}
+    )
+    assert out.set_index("smiles")[SELECTED_BY_COLUMN]["CCCC"] == "all"
+    picked = select_batch(
+        df, 2, score_column="score", group_column="grp", shares={"coverage": 1.0}
+    )
+    by_row = picked.set_index("smiles")[SELECTED_BY_COLUMN]
+    assert by_row["CCCC"] == "coverage"
+    assert by_row["CCS"] != "coverage"
+
+
+def test_equal_scores_are_taken_in_structure_order() -> None:
+    """The stable tie-break picks the first structures, not arbitrary ones."""
+    pool = _pool(["CCS", "CCC", "CCO", "CCN"], score=[1.0, 1.0, 1.0, 1.0])
+    out = select_batch(pool, 2, score_column="score", shares={"score": 1.0})
+    assert set(out["smiles"]) == {"CCC", "CCN"}
+
+
+def test_strategy_column_collision_is_refused() -> None:
+    """An existing column of that name is never overwritten."""
+    with pytest.raises(ValueError, match="already a column"):
+        select_batch(_pool(["CCO"], selected_by=["mine"]), 1)
+
+
+def test_budget_equal_to_the_pool_takes_everything_as_all() -> None:
+    """A pool no larger than the budget is returned whole, labelled all."""
+    pool = _varied_pool(6)
+    out = select_batch(pool, len(pool), score_column="score")
+    assert set(out[SELECTED_BY_COLUMN]) == {"all"}
+    assert len(out) == len(pool)
+    assert set(select_batch(pool, len(pool) - 1)[SELECTED_BY_COLUMN]) != {"all"}
+
+
+def test_unparsable_rows_are_excluded_from_a_batch_by_default() -> None:
+    """select_batch never gives an unparsable row a slot unless asked."""
+    pool = _pool(["CCO", "garbage", "CCN"], score=[1.0, 9.0, 2.0])
+    with pytest.warns(UserWarning, match="1 of 3"):
+        out = select_batch(pool, 3, score_column="score")
+    assert set(out["smiles"]) == {"CCO", "CCN"}
+    kept = select_batch(pool, 3, score_column="score", drop_unparsable=False)
+    assert set(kept["smiles"]) == {"CCO", "garbage", "CCN"}
+
+
+def test_a_long_run_of_tied_scores_is_taken_in_structure_order() -> None:
+    """The tie-break is stable at any size, not just on a handful of rows."""
+    chains = ["C" * length for length in range(1, 41)]
+    pool = _pool(chains[::-1], score=1.0)
+    out = select_batch(pool, 10, score_column="score", shares={"score": 1.0})
+    assert sorted(out["smiles"], key=len) == chains[:10]
+
+    duplicates = _pool(["CCO", "OCC"] * 20, score=1.0, tag=list(range(40)))
+    assert deduplicate(duplicates, score_column="score")["tag"].tolist() == [0]

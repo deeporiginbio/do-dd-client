@@ -16,7 +16,7 @@ The steps are independent and usable alone:
   between the best-scoring compounds, a structurally diverse spread, and
   coverage of the distinct groups present.
 
-Three deliberate design choices, each because the alternative hides information
+Four deliberate design choices, each because the alternative hides information
 from whoever reads the output:
 
 **Missing properties are never dropped silently.** :func:`filter_by_properties`
@@ -28,8 +28,13 @@ and hands on any share a strategy could not fill, so an unfillable share is
 visible in the output rather than absorbed.
 
 **Selection is repeatable.** The same pool and seed give the same batch, and the
-batch does not depend on the order the rows arrive in. Pools built from a dict,
-a set or an unordered query therefore select identically.
+batch does not depend on the order the rows arrive in, or on how a structure
+happens to be spelled. Pools built from a dict, a set or an unordered query
+therefore select identically.
+
+**Nothing is dropped without a trace.** Rows with no usable structure are left
+out with a warning that counts them, and a deduplicated pool keeps how many rows
+and which sources each compound stands for.
 
 Usage::
 
@@ -52,10 +57,11 @@ Usage::
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 import math
 from typing import Any, Literal
+import warnings
 
 from beartype import beartype
 import numpy as np
@@ -70,6 +76,8 @@ from deeporigin.utils.constants import (
     CANDIDATE_DEFAULT_BUDGET_SHARES,
     CANDIDATE_DEFAULT_SEED,
     CANDIDATE_DUPLICATE_COUNT_COLUMN,
+    CANDIDATE_MAX_ATOMS,
+    CANDIDATE_MAX_SEED,
     CANDIDATE_MORGAN_BITS,
     CANDIDATE_MORGAN_RADIUS,
     CANDIDATE_SELECTED_BY_COLUMN,
@@ -80,6 +88,10 @@ from deeporigin.utils.constants import (
 
 #: What to do with a compound whose filtered property has no value.
 MissingValuePolicy = Literal["drop", "keep", "error"]
+
+#: What makes a structure unusable, for the warning about excluded rows.
+_UNUSABLE = "missing, unparsable, empty or too large"
+_UNUSABLE_WITH_CARBON = "missing, unparsable, empty, too large or without carbon"
 
 #: Any whole number, including the numpy integers pandas hands back.
 _Int = int | np.integer
@@ -189,7 +201,10 @@ def normalize_structure(
 
     Stereochemistry is always preserved, as are isotopes: ``[13CH4]`` and
     ``C`` are different keys. Unspecified stereochemistry is not the same as
-    specified stereochemistry.
+    specified stereochemistry. A CXSMILES enhanced-stereo annotation (a racemate
+    or a relative configuration, ``|&1:1|`` or ``|o1:1|``) is part of the key, so
+    it never merges with a pure enantiomer; a plain absolute annotation
+    (``|a:1|``) is the same compound as no annotation.
 
     This differs from :func:`deeporigin.drug_discovery.chemistry.canonicalize_smiles`,
     which only round-trips one structure and raises on invalid input; this
@@ -209,14 +224,22 @@ def normalize_structure(
         canonical_tautomer: Map to a canonical tautomer. Off by default: it is
             markedly slower, and whether two tautomers should count as one
             compound depends on what the caller is going to do with them.
-            Stereochemistry is retained.
+            RDKit's canonical tautomer of some scaffolds (5-substituted
+            hydantoins, 3-substituted oxindoles, 3-acyl tetramic acids,
+            3-hydroxy-benzodiazepinones) is a planar form with no stereocentre.
+            Where the canonical tautomer would lose any specified stereo, the
+            tautomer is left as written, so enantiomers are never merged; those
+            compounds just do not get tautomer merging.
         require_carbon: Return ``None`` for a structure with no carbon atom,
             such as a bare counter-ion or an inorganic species, which should
             not take a slot in a pool of candidate compounds.
 
     Returns:
         The normalized canonical SMILES, or ``None`` if the structure could not
-        be parsed, survived normalization empty, or contains no carbon while
+        be parsed, has more than
+        :data:`~deeporigin.utils.constants.CANDIDATE_MAX_ATOMS` atoms (RDKit
+        crashes the whole process, uncatchably, on far larger chains),
+        survived normalization empty, or contains no carbon while
         ``require_carbon`` is set.
     """
     with rdBase.BlockLogs():
@@ -239,7 +262,7 @@ def _normalize_inner(
 ) -> str | None:
     """Do the normalization. The caller suppresses RDKit's logs around this."""
     try:
-        mol = Chem.MolFromSmiles(smiles)
+        mol = _parse_eligible(smiles)
         if mol is None:
             return None
         mol = rdMolStandardize.Cleanup(mol)
@@ -248,12 +271,12 @@ def _normalize_inner(
         if neutralize:
             mol = _uncharger().uncharge(mol)
         if canonical_tautomer:
-            mol = _tautomer_enumerator().Canonicalize(mol)
+            mol = _canonical_tautomer_keeping_stereo(mol)
         if mol is None or mol.GetNumAtoms() == 0:
             return None
         if require_carbon and not any(a.GetAtomicNum() == 6 for a in mol.GetAtoms()):
             return None
-        return Chem.MolToSmiles(mol, canonical=True)
+        return _write_smiles(mol)
     except (
         ValueError,
         RuntimeError,
@@ -261,6 +284,67 @@ def _normalize_inner(
         Chem.KekulizeException,
     ):
         return None
+
+
+def _parse_eligible(value: Any) -> Chem.Mol | None:
+    """Parse ``value``, or return ``None`` if it is not a usable structure.
+
+    The one definition of "usable" shared by every function in this module: a
+    string that RDKit parses to a molecule with at least one atom, and no more
+    than :data:`~deeporigin.utils.constants.CANDIDATE_MAX_ATOMS`. An empty
+    string parses to an empty molecule rather than failing, so it is checked
+    for explicitly. The caller suppresses RDKit's logs around this.
+    """
+    if not isinstance(value, str):
+        return None
+    mol = Chem.MolFromSmiles(value)
+    if mol is None or not 0 < mol.GetNumAtoms() <= CANDIDATE_MAX_ATOMS:
+        return None
+    return mol
+
+
+def _stereo_signature(mol: Chem.Mol) -> tuple[int, int, int]:
+    """Count the specified stereo a molecule carries.
+
+    Returns the number of specified stereocentres, specified double-bond
+    geometries, and enhanced-stereo groups other than plain absolute ones.
+    """
+    centres = Chem.FindMolChiralCenters(
+        mol, includeUnassigned=False, useLegacyImplementation=False
+    )
+    bonds = sum(
+        1 for bond in mol.GetBonds() if bond.GetStereo() != Chem.BondStereo.STEREONONE
+    )
+    return len(centres), bonds, _relative_stereo_group_count(mol)
+
+
+def _relative_stereo_group_count(mol: Chem.Mol) -> int:
+    """Count enhanced-stereo groups that are not plain absolute stereo."""
+    absolute = Chem.StereoGroupType.STEREO_ABSOLUTE
+    return sum(1 for group in mol.GetStereoGroups() if group.GetGroupType() != absolute)
+
+
+def _canonical_tautomer_keeping_stereo(mol: Chem.Mol) -> Chem.Mol:
+    """Return the canonical tautomer, unless that would lose specified stereo.
+
+    RDKit's canonical tautomer of some chiral scaffolds is a planar enol or
+    aromatic form with no stereocentre, which would map both enantiomers to one
+    key. Turning RDKit's own stereo removal off does not prevent that, so the
+    stereo is counted before and after, and the molecule is left as it was when
+    any would be lost. That keeps two compounds apart that might be one, which
+    costs a slot; the alternative silently deletes a real candidate.
+    """
+    canonical = _tautomer_enumerator().Canonicalize(mol)
+    if canonical is None or _stereo_signature(canonical) != _stereo_signature(mol):
+        return mol
+    return canonical
+
+
+def _write_smiles(mol: Chem.Mol) -> str:
+    """Write the canonical SMILES, with enhanced stereo when the molecule has it."""
+    if _relative_stereo_group_count(mol):
+        return Chem.MolToCXSmiles(mol)
+    return Chem.MolToSmiles(mol, canonical=True)
 
 
 @beartype
@@ -328,6 +412,16 @@ def deduplicate(
     into it and the set of sources it was seen in, so a compound found by two
     independent routes stays visible as such.
 
+    The count and sources accumulate: running this on its own output, or on a
+    merge of an earlier result with new hits, sums the counts and unions the
+    sources instead of resetting them. A row with no count stands for itself.
+    The structure key is always recomputed. A column of your own named
+    ``structure_key`` is overwritten; the frame is otherwise left untouched.
+
+    Rows with no usable structure are excluded with a :class:`UserWarning` that
+    says how many, so a mistake such as a source whose structure column is
+    spelled differently does not silently empty the pool.
+
     Args:
         df: Candidate pool.
         smiles_column: Column holding each row's structure.
@@ -351,6 +445,9 @@ def deduplicate(
 
     Raises:
         KeyError: If ``smiles_column`` or ``score_column`` is not a column.
+        ValueError: If an existing ``duplicate_count`` column is not whole
+            numbers of at least 1.
+        TypeError: If an existing ``sources`` column is not lists of names.
     """
     _require_columns(df, [smiles_column] + ([score_column] if score_column else []))
 
@@ -372,56 +469,150 @@ def deduplicate(
     )
 
     if drop_unparsable:
-        work = work[work[CANDIDATE_STRUCTURE_KEY_COLUMN].notna()].copy()
+        usable = work[CANDIDATE_STRUCTURE_KEY_COLUMN].notna()
+        _warn_excluded(
+            int((~usable).sum()),
+            len(work),
+            smiles_column,
+            "deduplicate",
+            _UNUSABLE_WITH_CARBON if require_carbon else _UNUSABLE,
+        )
+        work = work[usable].copy()
 
     # Every row gets a group id. A row with no structure key is its own group, so
     # two unparsable rows are never collapsed into each other.
-    group = pd.Series(
+    group = np.array(
         [
             key if isinstance(key, str) else f"\x00unparsed:{position}"
-            for position, key in zip(
-                work.index, work[CANDIDATE_STRUCTURE_KEY_COLUMN], strict=True
-            )
+            for position, key in enumerate(work[CANDIDATE_STRUCTURE_KEY_COLUMN])
         ],
-        index=work.index,
-        dtype="object",
+        dtype=object,
     )
 
-    counts = group.map(group.value_counts())
+    # A pool that is already deduplicated, or that merges one with new hits,
+    # carries counts and sources of its own. Fold them in rather than reset them.
+    row_counts = _prior_counts(work)
+    row_sources = _row_sources(work, source_column)
+    counts_by_group: dict[str, int] = {}
+    sources_by_group: dict[str, set[str]] = {}
+    for position, key in enumerate(group):
+        counts_by_group[key] = counts_by_group.get(key, 0) + int(row_counts[position])
+        sources_by_group.setdefault(key, set()).update(row_sources[position])
 
-    if source_column in work.columns:
-        sources_by_group = work.groupby(group, sort=False)[source_column].agg(
-            lambda values: sorted({v for v in values if isinstance(v, str)})
+    best_first = _best_first_positions(
+        work, score_column, higher_is_better=higher_is_better
+    )
+    seen: set[str] = set()
+    survivors: list[int] = []
+    for position in best_first:
+        if group[position] not in seen:
+            seen.add(group[position])
+            survivors.append(int(position))
+    survivors.sort()
+
+    out = work.iloc[survivors].copy()
+    out[CANDIDATE_DUPLICATE_COUNT_COLUMN] = np.array(
+        [counts_by_group[group[position]] for position in survivors], dtype="int64"
+    )
+    out[CANDIDATE_SOURCES_COLUMN] = [
+        sorted(sources_by_group[group[position]]) for position in survivors
+    ]
+    return out.reset_index(drop=True)
+
+
+def _warn_excluded(
+    excluded: int, total: int, column: str, caller: str, what: str
+) -> None:
+    """Warn that rows with no usable structure were left out.
+
+    Rows are never dropped without a trace. A pool built from sources whose
+    structure columns differ in name or case ends up with nulls where the
+    structures should be, and every one of those rows would otherwise vanish
+    without a signal.
+    """
+    if excluded:
+        warnings.warn(
+            f"{caller}: {excluded} of {total} rows have no usable structure in "
+            f"column {column!r} ({what}) and were excluded. Check that every "
+            "source names its structure column the same way.",
+            UserWarning,
+            stacklevel=4,
         )
-    else:
-        sources_by_group = None
 
+
+def _prior_counts(work: pd.DataFrame) -> np.ndarray:
+    """Return how many original rows each row already stands for.
+
+    Rows from a frame that was deduplicated before carry a count; a row with
+    none, such as a fresh hit merged in afterwards, stands for itself.
+
+    Raises:
+        ValueError: If the existing count column is not numeric or holds a value
+            below one.
+    """
+    if CANDIDATE_DUPLICATE_COUNT_COLUMN not in work.columns:
+        return np.ones(len(work), dtype="int64")
+    counts = pd.to_numeric(work[CANDIDATE_DUPLICATE_COUNT_COLUMN], errors="raise")
+    counts = counts.fillna(1).to_numpy(dtype="float64")
+    if (counts < 1).any() or (counts != np.floor(counts)).any():
+        raise ValueError(
+            f"Column {CANDIDATE_DUPLICATE_COUNT_COLUMN!r} already exists and holds "
+            "values that are not whole numbers of at least 1, so it cannot be "
+            "accumulated. Drop or rename it."
+        )
+    return counts.astype("int64")
+
+
+def _row_sources(work: pd.DataFrame, source_column: str) -> list[set[str]]:
+    """Return the sources each row stands for: its own plus any it carries.
+
+    Raises:
+        TypeError: If an existing sources column holds anything but lists of
+            names or nulls.
+    """
+    own = (
+        work[source_column].to_numpy(dtype=object)
+        if source_column in work.columns
+        else np.full(len(work), None, dtype=object)
+    )
+    carried = (
+        work[CANDIDATE_SOURCES_COLUMN].to_numpy(dtype=object)
+        if CANDIDATE_SOURCES_COLUMN in work.columns
+        else np.full(len(work), None, dtype=object)
+    )
+    rows: list[set[str]] = []
+    for mine, earlier in zip(own, carried, strict=True):
+        names = {mine} if isinstance(mine, str) else set()
+        if isinstance(earlier, list | tuple | set | np.ndarray):
+            names.update(v for v in earlier if isinstance(v, str))
+        elif earlier is not None and not (
+            isinstance(earlier, float) and math.isnan(earlier)
+        ):
+            raise TypeError(
+                f"Column {CANDIDATE_SOURCES_COLUMN!r} already exists and holds "
+                f"{type(earlier).__name__} values rather than lists of source "
+                "names, so it cannot be accumulated. Drop or rename it."
+            )
+        rows.append(names)
+    return rows
+
+
+def _best_first_positions(
+    work: pd.DataFrame, score_column: str | None, *, higher_is_better: bool
+) -> np.ndarray:
+    """Return row positions best first; ties and missing scores keep row order.
+
+    Without a score column this is just row order. A row with no score sorts
+    after every row that has one. Sorting positions, rather than adding a helper
+    column to the frame, leaves every caller column untouched.
+    """
     if score_column is None:
-        ranked = work
-    else:
-        scores = pd.to_numeric(work[score_column], errors="coerce")
-        ranked = work.assign(_score=scores).sort_values(
-            "_score",
-            ascending=not higher_is_better,
-            kind="mergesort",
-            na_position="last",
-        )
-    survivors = ranked[~group.loc[ranked.index].duplicated(keep="first")].drop(
-        columns=["_score"], errors="ignore"
+        return np.arange(len(work))
+    scores = pd.to_numeric(work[score_column], errors="coerce").to_numpy(
+        dtype="float64"
     )
-
-    survivors = survivors.copy()
-    survivors[CANDIDATE_DUPLICATE_COUNT_COLUMN] = counts.loc[survivors.index].astype(
-        "int64"
-    )
-    if sources_by_group is not None:
-        survivors[CANDIDATE_SOURCES_COLUMN] = group.loc[survivors.index].map(
-            sources_by_group
-        )
-    else:
-        survivors[CANDIDATE_SOURCES_COLUMN] = [[] for _ in range(len(survivors))]
-
-    return survivors.sort_index().reset_index(drop=True)
+    keyed = -scores if higher_is_better else scores
+    return np.argsort(keyed, kind="stable")
 
 
 @beartype
@@ -471,6 +662,33 @@ def filter_by_properties(
         raise ValueError(f"max_failures must not be negative, got {max_failures}.")
     _require_columns(df, [f.column for f in filters])
 
+    numeric = _numeric_columns(df, filters)
+    if on_missing == "error":
+        _require_no_missing(numeric)
+
+    failure_count, reasons = _count_failures(
+        numeric, filters, len(df), drop_missing=on_missing == "drop"
+    )
+    kept = failure_count <= max_failures
+
+    if reason_column is not None:
+        out = df.copy()
+        out[reason_column] = [
+            "" if kept[position] else "; ".join(reasons[position])
+            for position in range(len(df))
+        ]
+        return out
+    return df.iloc[np.flatnonzero(kept)].copy()
+
+
+def _numeric_columns(
+    df: pd.DataFrame, filters: Sequence[PropertyFilter]
+) -> dict[str, np.ndarray]:
+    """Return each filtered column as floats, with nulls as NaN.
+
+    Raises:
+        TypeError: If a filtered column is not numeric.
+    """
     numeric: dict[str, np.ndarray] = {}
     for property_filter in filters:
         column = property_filter.column
@@ -483,48 +701,50 @@ def filter_by_properties(
                 f"Column {column!r} is not numeric, so it cannot be filtered on."
             ) from error
         numeric[column] = converted.to_numpy(dtype="float64", na_value=np.nan)
+    return numeric
 
-    if on_missing == "error":
-        for column, values in numeric.items():
-            if np.isnan(values).any():
-                raise ValueError(
-                    f"{column!r} is missing for at least one compound and "
-                    "on_missing is 'error'."
-                )
 
-    size = len(df)
+def _require_no_missing(numeric: Mapping[str, np.ndarray]) -> None:
+    """Raise if any filtered column has a missing value.
+
+    Raises:
+        ValueError: Naming the first column with a missing value.
+    """
+    for column, values in numeric.items():
+        if np.isnan(values).any():
+            raise ValueError(
+                f"{column!r} is missing for at least one compound and "
+                "on_missing is 'error'."
+            )
+
+
+def _count_failures(
+    numeric: Mapping[str, np.ndarray],
+    filters: Sequence[PropertyFilter],
+    size: int,
+    *,
+    drop_missing: bool,
+) -> tuple[np.ndarray, list[list[str]]]:
+    """Return how many filters each row fails, and why, in filter order."""
     failure_count = np.zeros(size, dtype="int64")
     reasons: list[list[str]] = [[] for _ in range(size)]
 
     with np.errstate(invalid="ignore"):
         for property_filter in filters:
             values = numeric[property_filter.column]
-            missing = np.isnan(values)
             failed = np.zeros(size, dtype=bool)
             if property_filter.minimum is not None:
                 failed |= values < property_filter.minimum
             if property_filter.maximum is not None:
                 failed |= values > property_filter.maximum
-            missing_fails = (
-                missing if on_missing == "drop" else np.zeros(size, dtype=bool)
-            )
+            missing = np.isnan(values) if drop_missing else np.zeros(size, dtype=bool)
 
-            failure_count += failed.astype("int64") + missing_fails.astype("int64")
+            failure_count += failed.astype("int64") + missing.astype("int64")
             for position in np.flatnonzero(failed):
                 reasons[position].append(f"failed {property_filter.describe()}")
-            for position in np.flatnonzero(missing_fails):
+            for position in np.flatnonzero(missing):
                 reasons[position].append(f"missing {property_filter.column}")
-
-    kept = failure_count <= max_failures
-
-    if reason_column is not None:
-        out = df.copy()
-        out[reason_column] = [
-            "" if kept[position] else "; ".join(reasons[position])
-            for position in range(size)
-        ]
-        return out
-    return df.iloc[np.flatnonzero(kept)].copy()
+    return failure_count, reasons
 
 
 @beartype
@@ -595,11 +815,18 @@ def pick_diverse(
 
     The pick is repeatable: the same pool and seed give the same subset, and the
     subset does not depend on the order of the rows, because compounds are
-    considered in structure order. With ``score_column`` the best-scoring
+    considered in canonical-SMILES order, so a structure respelled differently
+    is picked alike. Rows that are the same structure written the same way are
+    interchangeable to the picker and fall back to row position, so
+    :func:`deduplicate` first if they differ in other columns. With ``score_column`` the best-scoring
     compound is always the first pick, so the seed only breaks ties between
     equally spread choices rather than deciding where the pick starts.
 
-    Rows whose structure cannot be parsed are not eligible. Cost grows with the
+    Rows whose structure is missing, empty, cannot be parsed, or is too large
+    (:data:`~deeporigin.utils.constants.CANDIDATE_MAX_ATOMS`) are not eligible,
+    and a :class:`UserWarning` says how many were left out. A bare ion or
+    solvent such as ``[Na+]`` is eligible, and as an outlier MaxMin picks it
+    early, so deduplicate or filter first. Cost grows with the
     pool size times ``count``; expect minutes, not seconds, for a six-figure pool.
 
     Args:
@@ -610,8 +837,9 @@ def pick_diverse(
         score_column: Column to anchor the first pick on. ``None`` leaves the
             starting point to the seed.
         higher_is_better: Whether a larger score is better.
-        seed: Seed for the picker. Must not be negative, because RDKit treats a
-            negative seed as 'random' and the pick would stop being repeatable.
+        seed: Seed for the picker, from 0 to 2**31 - 1. A negative seed is
+            rejected because RDKit treats it as 'random' and the pick would stop
+            being repeatable; a larger one overflows RDKit's 32-bit seed.
         radius: Morgan fingerprint radius.
         n_bits: Morgan fingerprint length.
 
@@ -620,52 +848,59 @@ def pick_diverse(
 
     Raises:
         KeyError: If a named column is not in the frame.
-        ValueError: If ``count`` or ``seed`` is negative.
+        ValueError: If ``count`` is negative or ``seed`` is outside 0 to 2**31 - 1.
     """
     count = int(count)
     seed = int(seed)
     _require_columns(df, [smiles_column] + ([score_column] if score_column else []))
     if count < 0:
         raise ValueError(f"count must not be negative, got {count}.")
-    _require_nonnegative_seed(seed)
+    _require_valid_seed(seed)
+
+    positions, excluded = _diverse_positions(
+        df,
+        count,
+        smiles_column=smiles_column,
+        score_column=score_column,
+        higher_is_better=higher_is_better,
+        seed=seed,
+        radius=radius,
+        n_bits=n_bits,
+    )
+    _warn_excluded(excluded, len(df), smiles_column, "pick_diverse", _UNUSABLE)
+    return df.iloc[positions].copy()
+
+
+def _diverse_positions(
+    df: pd.DataFrame,
+    count: int,
+    *,
+    smiles_column: str,
+    score_column: str | None,
+    higher_is_better: bool,
+    seed: int,
+    radius: int,
+    n_bits: int,
+) -> tuple[list[int], int]:
+    """Return the sorted row positions MaxMin picks, and how many rows were ineligible."""
     if count == 0 or df.empty:
-        return df.iloc[0:0].copy()
+        return [], 0
 
     generator = rdFingerprintGenerator.GetMorganGenerator(radius=radius, fpSize=n_bits)
     smiles_values = df[smiles_column].to_numpy(dtype=object)
-
-    positions: list[int] = []
-    fingerprints = []
     with rdBase.BlockLogs():
-        for position in _stable_positions(smiles_values):
-            value = smiles_values[position]
-            if not isinstance(value, str):
-                continue
-            mol = Chem.MolFromSmiles(value)
-            if mol is None:
-                continue
-            positions.append(position)
-            fingerprints.append(generator.GetFingerprint(mol))
+        positions, fingerprints, unparsed = _parse_in_structure_order(
+            smiles_values, generator
+        )
 
     if not fingerprints:
-        return df.iloc[0:0].copy()
+        return [], len(unparsed)
     if count >= len(fingerprints):
-        return df.iloc[sorted(positions)].copy()
+        return sorted(positions), len(unparsed)
 
-    first_picks: list[int] = []
-    if score_column is not None:
-        scores = pd.to_numeric(df[score_column], errors="coerce").to_numpy(
-            dtype="float64"
-        )
-        scored = [
-            (index, scores[position])
-            for index, position in enumerate(positions)
-            if not np.isnan(scores[position])
-        ]
-        if scored:
-            choose = max if higher_is_better else min
-            first_picks = [choose(scored, key=lambda pair: pair[1])[0]]
-
+    first_picks = _anchor(
+        df, positions, score_column, higher_is_better=higher_is_better
+    )
     picked = rdSimDivPickers.MaxMinPicker().LazyBitVectorPick(
         fingerprints,
         len(fingerprints),
@@ -673,8 +908,30 @@ def pick_diverse(
         firstPicks=first_picks,
         seed=seed,
     )
-    chosen = sorted(positions[int(index)] for index in picked)
-    return df.iloc[chosen].copy()
+    return sorted(positions[int(index)] for index in picked), len(unparsed)
+
+
+def _anchor(
+    df: pd.DataFrame,
+    positions: Sequence[int],
+    score_column: str | None,
+    *,
+    higher_is_better: bool,
+) -> list[int]:
+    """Return the index, within ``positions``, of the best-scoring row, or none.
+
+    The result is a list because that is what the picker's ``firstPicks`` takes.
+    Among equal scores the first in structure order wins.
+    """
+    if score_column is None:
+        return []
+    scores = pd.to_numeric(df[score_column], errors="coerce").to_numpy(dtype="float64")[
+        list(positions)
+    ]
+    if np.isnan(scores).all():
+        return []
+    best = np.nanargmax(scores) if higher_is_better else np.nanargmin(scores)
+    return [int(best)]
 
 
 @beartype
@@ -709,16 +966,19 @@ def select_batch(
       they are exhausted. Rows with no group are not eligible for it.
 
     A strategy that cannot fill its share hands the remainder on in the order
-    score, diversity, coverage. This happens routinely: coverage does nothing
-    without ``group_column``, and both coverage and diversity run out when the
-    pool is small. If every strategy runs dry while budget remains, the rest is
-    taken in structure order and labelled ``fill``. A pool no larger than the
+    score, diversity, coverage, and what the last cannot fill goes round again
+    from score. This happens routinely: coverage does nothing without
+    ``group_column``, so by default its share goes to the best scores rather than
+    to an arbitrary pick. Only if every strategy runs dry while budget remains is
+    the rest taken in structure order and labelled ``fill``. A pool no larger than the
     budget is returned whole, labelled ``all``. Every row records which in
     ``strategy_column``, so a share that never filled is visible in the output.
 
     The result is repeatable and independent of row order: the same pool and
-    seed give the same batch, and ties in score are broken by structure rather
-    than by position.
+    seed give the same batch, and ties in score are broken by canonical SMILES
+    rather than by position, so a structure respelled differently ties alike.
+    Rows that are the same structure written the same way fall back to position,
+    so :func:`deduplicate` first if their other columns differ.
 
     Args:
         df: Candidate pool, already filtered.
@@ -732,12 +992,13 @@ def select_batch(
         shares: Split of the budget. Defaults to
             :data:`~deeporigin.utils.constants.CANDIDATE_DEFAULT_BUDGET_SHARES`
             (0.5 / 0.3 / 0.2).
-        seed: Seed for the diversity pick. Must not be negative.
+        seed: Seed for the diversity pick, from 0 to 2**31 - 1.
         strategy_column: Column to record which strategy took each row. Must
             not already be a column.
-        drop_unparsable: Exclude rows whose structure cannot be parsed. They
-            cannot be run through a calculation, so by default they never take
-            a slot.
+        drop_unparsable: Exclude rows whose structure is missing, empty, cannot
+            be parsed, or is too large. They cannot be run through a
+            calculation, so by default they never take a slot, and a
+            :class:`UserWarning` says how many were left out.
 
     Returns:
         The selected rows in input order and with their original index, with
@@ -746,14 +1007,14 @@ def select_batch(
 
     Raises:
         KeyError: If a named column is not in the frame.
-        ValueError: If ``budget`` or ``seed`` is negative, ``shares`` names an
-            unknown strategy, or ``strategy_column`` already exists.
+        ValueError: If ``budget`` is negative, ``seed`` is outside 0 to
+            2**31 - 1, ``shares`` names an unknown strategy, or ``strategy_column`` already exists.
     """
     budget = int(budget)
     seed = int(seed)
     if budget < 0:
         raise ValueError(f"budget must not be negative, got {budget}.")
-    _require_nonnegative_seed(seed)
+    _require_valid_seed(seed)
 
     needed = [smiles_column]
     if score_column is not None:
@@ -781,13 +1042,19 @@ def select_batch(
     # caller's own index is restored from `df` at the end.
     work = df.reset_index(drop=True)
 
-    if drop_unparsable:
-        eligible = _parsable_positions(work[smiles_column].to_numpy(dtype=object))
-        pool = work.iloc[eligible]
-    else:
-        pool = work
     # Fixed processing order, so ties and picks do not depend on row order.
-    pool = pool.iloc[_stable_positions(pool[smiles_column].to_numpy(dtype=object))]
+    with rdBase.BlockLogs():
+        parsable, _, unparsed = _parse_in_structure_order(
+            work[smiles_column].to_numpy(dtype=object)
+        )
+    if drop_unparsable:
+        _warn_excluded(
+            len(unparsed), len(work), smiles_column, "select_batch", _UNUSABLE
+        )
+        order = parsable
+    else:
+        order = parsable + unparsed
+    pool = work.iloc[order]
 
     if budget == 0 or pool.empty:
         taken: dict[int, str] = {}
@@ -811,6 +1078,65 @@ def select_batch(
     return selected
 
 
+@dataclass
+class _Selection:
+    """The state of one batch selection: what is left, and what has been taken."""
+
+    remaining: pd.DataFrame
+    score_column: str | None
+    higher_is_better: bool
+    group_column: str | None
+    smiles_column: str
+    seed: int
+    taken: dict[int, str] = field(default_factory=dict)
+
+    def run(self, strategy: str, quota: int) -> int:
+        """Take up to ``quota`` rows with ``strategy``; return how many were taken."""
+        if quota <= 0:
+            return 0
+        if strategy == "score":
+            labels = _pick_by_score(
+                self.remaining, quota, self.score_column, self.higher_is_better
+            )
+        elif strategy == "diversity":
+            labels = _pick_diverse_labels(
+                self.remaining,
+                quota,
+                smiles_column=self.smiles_column,
+                score_column=self.score_column,
+                higher_is_better=self.higher_is_better,
+                seed=self.seed,
+            )
+        else:
+            labels = _pick_for_coverage(
+                self.remaining,
+                quota,
+                self.group_column,
+                self.score_column,
+                self.higher_is_better,
+            )
+        for label in labels:
+            self.taken[int(label)] = strategy
+        self.remaining = self.remaining.drop(index=list(labels))
+        return len(labels)
+
+    def hand_on(self, carry: int) -> int:
+        """Offer ``carry`` unfilled slots to each strategy in turn, until placed.
+
+        Goes round again while any strategy still takes rows, so a share one
+        strategy cannot use reaches a strategy that has rows left. Returns what
+        is still unplaced, which is nonzero only when every strategy ran dry.
+        """
+        progressed = True
+        while carry > 0 and progressed:
+            progressed = False
+            for strategy in CANDIDATE_SELECTION_STRATEGIES:
+                took = self.run(strategy, carry)
+                carry -= took
+                progressed = progressed or took > 0
+        return carry
+
+
 def _split_budget(
     pool: pd.DataFrame,
     budget: int,
@@ -824,43 +1150,55 @@ def _split_budget(
 ) -> dict[int, str]:
     """Run the strategies over ``pool`` and return ``{row label: strategy}``."""
     quotas = allocate_budget(budget, shares)
-    remaining = pool
-    taken: dict[int, str] = {}
-    carry = 0
+    state = _Selection(
+        remaining=pool,
+        score_column=score_column,
+        higher_is_better=higher_is_better,
+        group_column=group_column,
+        smiles_column=smiles_column,
+        seed=seed,
+    )
 
+    # First pass: each strategy takes its own share plus whatever the one before
+    # it could not fill.
+    carry = 0
     for strategy in CANDIDATE_SELECTION_STRATEGIES:
         quota = quotas.get(strategy, 0) + carry
-        carry = 0
-        if quota <= 0:
-            continue
+        carry = quota - state.run(strategy, quota)
 
-        if strategy == "score":
-            labels = _pick_by_score(remaining, quota, score_column, higher_is_better)
-        elif strategy == "diversity":
-            labels = pick_diverse(
-                remaining,
-                quota,
-                smiles_column=smiles_column,
-                score_column=score_column,
-                higher_is_better=higher_is_better,
-                seed=seed,
-            ).index
-        else:
-            labels = _pick_for_coverage(
-                remaining, quota, group_column, score_column, higher_is_better
-            )
+    # Whatever the last strategy could not fill goes round again, so a share that
+    # one strategy cannot use (coverage with no group column, say) goes to a
+    # strategy that still has rows, not to an arbitrary fill.
+    carry = state.hand_on(carry)
 
-        for label in labels:
-            taken[int(label)] = strategy
-        carry = quota - len(labels)
-        remaining = remaining.drop(index=list(labels))
+    # Every strategy ran dry while budget remained. Fill from what is left, in
+    # structure order, and say so rather than pretending a strategy chose.
+    for label in list(state.remaining.index)[:carry]:
+        state.taken[int(label)] = "fill"
+    return state.taken
 
-    if carry > 0:
-        # Every strategy ran dry while budget remained. Fill from what is left,
-        # in structure order, and say so rather than pretending a strategy chose.
-        for label in list(remaining.index)[:carry]:
-            taken[int(label)] = "fill"
-    return taken
+
+def _pick_diverse_labels(
+    df: pd.DataFrame,
+    count: int,
+    *,
+    smiles_column: str,
+    score_column: str | None,
+    higher_is_better: bool,
+    seed: int,
+) -> pd.Index:
+    """Return the labels of the rows :func:`pick_diverse` would pick."""
+    positions, _ = _diverse_positions(
+        df,
+        count,
+        smiles_column=smiles_column,
+        score_column=score_column,
+        higher_is_better=higher_is_better,
+        seed=seed,
+        radius=CANDIDATE_MORGAN_RADIUS,
+        n_bits=CANDIDATE_MORGAN_BITS,
+    )
+    return df.index[positions]
 
 
 def _pick_by_score(
@@ -872,14 +1210,10 @@ def _pick_by_score(
     """Return the labels of the ``count`` best-scoring rows."""
     if score_column is None or df.empty or count <= 0:
         return pd.Index([])
-    scores = pd.to_numeric(df[score_column], errors="coerce")
-    scored = df[scores.notna()].assign(_score=scores[scores.notna()])
-    if scored.empty:
-        return pd.Index([])
-    ordered = scored.sort_values(
-        "_score", ascending=not higher_is_better, kind="mergesort"
-    )
-    return ordered.head(count).index
+    scores = pd.to_numeric(df[score_column], errors="coerce").to_numpy(dtype="float64")
+    ordered = _best_first_positions(df, score_column, higher_is_better=higher_is_better)
+    ordered = ordered[~np.isnan(scores[ordered])]
+    return df.index[ordered[:count]]
 
 
 def _pick_for_coverage(
@@ -903,71 +1237,86 @@ def _pick_for_coverage(
     if grouped.empty:
         return pd.Index([])
 
-    if score_column is not None:
-        scores = pd.to_numeric(grouped[score_column], errors="coerce")
-        grouped = grouped.assign(_score=scores).sort_values(
-            "_score",
-            ascending=not higher_is_better,
-            kind="mergesort",
-            na_position="last",
-        )
+    grouped = grouped.iloc[
+        _best_first_positions(grouped, score_column, higher_is_better=higher_is_better)
+    ]
 
     # Insertion order is the visiting order: best group first.
     queues: dict[Any, list[int]] = {}
     for label, group in zip(grouped.index, grouped[group_column], strict=True):
         queues.setdefault(group, []).append(int(label))
+    return pd.Index(_round_robin(queues.values(), count))
 
+
+def _round_robin(queues: Iterable[Sequence[int]], count: int) -> list[int]:
+    """Take one from each queue in turn until ``count`` are taken or all are empty."""
+    queues = list(queues)
     chosen: list[int] = []
-    while len(chosen) < count:
-        progressed = False
-        for queue in queues.values():
-            if not queue:
-                continue
-            chosen.append(queue.pop(0))
-            progressed = True
-            if len(chosen) == count:
-                break
-        if not progressed:
-            break
-    return pd.Index(chosen)
+    for depth in range(max((len(queue) for queue in queues), default=0)):
+        for queue in queues:
+            if depth < len(queue):
+                chosen.append(queue[depth])
+                if len(chosen) == count:
+                    return chosen
+    return chosen
 
 
-def _parsable_positions(values: np.ndarray) -> list[int]:
-    """Return the positions whose value is a SMILES string RDKit can parse."""
-    positions: list[int] = []
-    with rdBase.BlockLogs():
-        for position, value in enumerate(values):
-            if isinstance(value, str) and Chem.MolFromSmiles(value) is not None:
-                positions.append(position)
-    return positions
+def _parse_in_structure_order(
+    values: Sequence[Any], generator: Any = None
+) -> tuple[list[int], list[Any], list[int]]:
+    """Parse every value, and order the usable ones by structure.
 
+    Processing rows in structure order, rather than in the order they arrived, is
+    what makes selection independent of row order. The order is the canonical
+    SMILES, so two spellings of one structure sort and fingerprint alike, then
+    the SMILES as written, then the position. Only rows that are the same
+    structure written the same way fall back to position; deduplicate first if
+    their other columns differ. The caller suppresses RDKit's logs.
 
-def _stable_positions(values: Sequence[Any]) -> list[int]:
-    """Return positions ordered by structure string, then by position.
+    Args:
+        values: The structure column.
+        generator: A fingerprint generator, to fingerprint each usable row in the
+            same pass. ``None`` skips fingerprints.
 
-    Processing rows in this order, rather than in the order they arrived, is
-    what makes selection independent of row order. Non-string values sort last.
+    Returns:
+        The positions of the usable rows in structure order, their fingerprints
+        in the same order (empty with no ``generator``), and the positions of
+        the rows with no usable structure.
     """
-    return sorted(
-        range(len(values)),
-        key=lambda i: (
-            not isinstance(values[i], str),
-            values[i] if isinstance(values[i], str) else "",
-            i,
-        ),
+    keyed: list[tuple[str, str, int, Any]] = []
+    unparsed: list[int] = []
+    for position, value in enumerate(values):
+        mol = _parse_eligible(value)
+        if mol is None:
+            unparsed.append(position)
+            continue
+        fingerprint = generator.GetFingerprint(mol) if generator is not None else None
+        keyed.append((Chem.MolToSmiles(mol), value, position, fingerprint))
+    keyed.sort(key=lambda entry: entry[:3])
+    return (
+        [entry[2] for entry in keyed],
+        [entry[3] for entry in keyed] if generator is not None else [],
+        unparsed,
     )
 
 
-def _require_nonnegative_seed(seed: int) -> None:
-    """Raise if ``seed`` would make RDKit pick at random.
+def _require_valid_seed(seed: int) -> None:
+    """Raise if ``seed`` is outside what RDKit's picker accepts.
 
     Raises:
-        ValueError: If ``seed`` is negative.
+        ValueError: If ``seed`` is negative, which RDKit treats as 'random', or
+            above :data:`~deeporigin.utils.constants.CANDIDATE_MAX_SEED`, which
+            overflows its 32-bit seed.
     """
     if seed < 0:
         raise ValueError(
             f"seed must not be negative, got {seed}. RDKit treats a negative seed "
             "as 'random', which would make the pick unrepeatable."
+        )
+    if seed > CANDIDATE_MAX_SEED:
+        raise ValueError(
+            f"seed must be at most {CANDIDATE_MAX_SEED} (2**31 - 1), got {seed}. "
+            "RDKit's picker stores its seed in a signed 32-bit integer."
         )
 
 

@@ -544,11 +544,22 @@ CANDIDATE_SOURCES_COLUMN = "sources"
 """Column listing every source a deduplicated candidate was seen in."""
 
 CANDIDATE_DEFAULT_SEED = 0xF00D
-"""Default seed for the diversity pick. Must not be negative: RDKit treats a
-negative seed as 'random', which would break repeatability."""
+"""Default seed for the diversity pick. Seeds run from 0 to CANDIDATE_MAX_SEED:
+RDKit treats a negative seed as 'random', which would break repeatability."""
 
 CANDIDATE_MORGAN_RADIUS = 2
 """Morgan fingerprint radius used to measure structural diversity."""
 
 CANDIDATE_MORGAN_BITS = 2048
 """Morgan fingerprint length used to measure structural diversity."""
+
+CANDIDATE_MAX_SEED = 2**31 - 1
+"""Largest seed the diversity picker accepts. RDKit's MaxMin picker stores its seed
+in a signed 32-bit integer, so a larger one overflows and a negative one means
+'random'."""
+
+CANDIDATE_MAX_ATOMS = 5000
+"""Most atoms a structure may have to be normalized. RDKit's canonical SMILES
+writer recurses once per atom along a chain and crashes the whole process, which
+cannot be caught, somewhere above 15,000; nothing at this size is a candidate
+compound anyway."""
