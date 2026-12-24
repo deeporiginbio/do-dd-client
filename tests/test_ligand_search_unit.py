@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import inspect
+from pathlib import Path
+
 import pandas as pd
 import pytest
 
 from deeporigin.drug_discovery.ligand_search import LigandSearch
 from deeporigin.drug_discovery.structures.ligand import Ligand
-from deeporigin.exceptions import DeepOriginException
+from deeporigin.exceptions import DeepOriginException, PlatformRestrictionError
 from deeporigin.platform.constants import TOOL_KEYS_AND_VERSIONS
 from deeporigin.utils.constants import (
     LIGAND_SEARCH_DEFAULT_FINGERPRINT,
@@ -17,6 +20,7 @@ from deeporigin.utils.constants import (
     LIGAND_SEARCH_RESULTS_CSV_COLUMNS,
 )
 
+_RESTRICTION_CODE = "MASON.TOOL_EXECUTION.TIER_LIMIT_EXCEEDED"
 _QUERY_SMILES = "CC(=O)Nc1ccc(O)cc1"
 _TOOL_BLOCK = {
     "key": TOOL_KEYS_AND_VERSIONS["ligand_search"]["tool_key"],
@@ -67,13 +71,65 @@ def _result_row(**overrides) -> dict:
 # -- construction and defaults ------------------------------------------------
 
 
+# The expected values below are written as literals taken from the tool's input
+# schema, not imported from the SDK, so a default that drifts fails here instead
+# of passing against itself.
 def test_defaults_match_the_tool_defaults() -> None:
     """An unconfigured search uses the tool's own defaults."""
     search = LigandSearch(query=_query())
-    assert search.libraries == list(LIGAND_SEARCH_DEFAULT_LIBRARIES)
-    assert search.fingerprint == LIGAND_SEARCH_DEFAULT_FINGERPRINT
-    assert search.threshold == LIGAND_SEARCH_DEFAULT_THRESHOLD
-    assert search.limit == LIGAND_SEARCH_DEFAULT_LIMIT
+    assert search.libraries == ["enamine_real_synthons"]
+    assert search.fingerprint == "MCS"
+    assert search.threshold == 0.4
+    assert search.limit == 1000
+    inputs = search._make_payload()["inputs"]
+    assert (inputs["limit"], inputs["threshold"], inputs["fingerprint"]) == (
+        1000,
+        0.4,
+        "MCS",
+    )
+
+
+def test_defaults_constants_are_the_tool_defaults() -> None:
+    """The exported default constants carry the same literal values."""
+    assert LIGAND_SEARCH_DEFAULT_LIBRARIES == ("enamine_real_synthons",)
+    assert LIGAND_SEARCH_DEFAULT_FINGERPRINT == "MCS"
+    assert LIGAND_SEARCH_DEFAULT_THRESHOLD == 0.4
+    assert LIGAND_SEARCH_DEFAULT_LIMIT == 1000
+
+
+def test_tool_is_pinned_to_the_registered_version() -> None:
+    """The SDK targets the tool version it was written against."""
+    assert TOOL_KEYS_AND_VERSIONS["ligand_search"] == {
+        "tool_key": "deeporigin.ligand-search",
+        "tool_version": "3",
+    }
+
+
+def test_documented_csv_columns_are_the_tools_columns() -> None:
+    """The documented column list is the tool's own, in the tool's order."""
+    assert list(LIGAND_SEARCH_RESULTS_CSV_COLUMNS) == [
+        "row_id",
+        "smiles",
+        "inchikey",
+        "library",
+        "vendor_name",
+        "vendor_catalog_id",
+        "vendor_url",
+        "price_usd",
+        "supplier_risk",
+        "result_type",
+        "reaction_rules",
+        "score",
+        "score_is_lower_bound",
+        "match_size",
+        "vendor_molecular_weight",
+        "vendor_logp",
+        "vendor_tpsa",
+        "hbd",
+        "hba",
+        "rotatable_bonds",
+        "heavy_atoms",
+    ]
 
 
 def test_tool_key_is_registered() -> None:
@@ -471,3 +527,237 @@ def test_repr_names_the_libraries() -> None:
     assert "LigandSearch" in text
     assert "enamine_real_synthons" in text
     assert "lig-7" in text
+
+
+# -- what is sent, and how run() waits (recording client) ---------------------
+
+
+class _RecordingExecutions:
+    """Executions API double that records what the SDK sends it."""
+
+    def __init__(self, *, created: dict, finished: dict | None = None) -> None:
+        self.created = created
+        self.finished = finished or created
+        self.create_calls: list[dict] = []
+        self.wait_calls: list[dict] = []
+
+    def create(self, *, tool_key: str, tool_version: str, data: dict) -> dict:
+        self.create_calls.append(
+            {"tool_key": tool_key, "tool_version": tool_version, "data": data}
+        )
+        return self.created
+
+    def wait(self, executions: str, *, poll_interval: float, timeout) -> list[dict]:
+        self.wait_calls.append({"poll_interval": poll_interval, "timeout": timeout})
+        return [self.finished]
+
+    def get(self, execution_id: str) -> dict:
+        return self.finished
+
+
+class _CsvFiles:
+    """Files API double that writes a one-row results CSV."""
+
+    def download(self, *, remote_path: str, local_path: str) -> str:
+        Path(local_path).write_text("row_id,smiles,score\n1,CCO,0.9\n")
+        return local_path
+
+
+class _RecordingClient:
+    """Platform client double backed by :class:`_RecordingExecutions`."""
+
+    project_id = "p"
+
+    def __init__(self, executions: _RecordingExecutions) -> None:
+        self.executions = executions
+        self.files = _CsvFiles()
+
+
+def _search(client: _RecordingClient, **kwargs) -> LigandSearch:
+    """Build a search that talks to ``client`` (the constructor takes a real one)."""
+    search = LigandSearch(query=_query(), **kwargs)
+    search.client = client  # ty:ignore[invalid-assignment]
+    return search
+
+
+def _completed_dto() -> dict:
+    """A finished execution that carries its results summary."""
+    return {**_dto(), "jobOutputs": _summary()}
+
+
+def _recording_client(
+    *, created: dict | None = None, finished: dict | None = None
+) -> _RecordingClient:
+    """Build a client double; both responses default to a finished execution."""
+    return _RecordingClient(
+        _RecordingExecutions(
+            created=created or _completed_dto(),
+            finished=finished,
+        )
+    )
+
+
+def test_run_asks_for_a_blocking_create() -> None:
+    """run() posts sync=true; the platform decides whether it returns at once."""
+    client = _recording_client()
+    _search(client).run()
+    assert client.executions.create_calls[0]["data"]["sync"] is True
+
+
+def test_start_asks_for_a_persisted_create_without_a_spend_cap() -> None:
+    """start() posts sync=false and sets no spend cap unless asked."""
+    client = _recording_client()
+    _search(client).start()
+    data = client.executions.create_calls[0]["data"]
+    assert data["sync"] is False
+    assert "approveAmount" not in data
+
+
+def test_start_forwards_the_spend_cap() -> None:
+    """start(approve_amount=N) reaches the platform as approveAmount."""
+    client = _recording_client()
+    _search(client).start(approve_amount=25)
+    assert client.executions.create_calls[0]["data"]["approveAmount"] == 25
+
+
+def test_start_quote_forwards_a_quote_only_cap() -> None:
+    """start(quote=True) asks for a quote rather than a run."""
+    client = _recording_client()
+    _search(client).start(quote=True)
+    assert client.executions.create_calls[0]["data"]["approveAmount"] == -1
+
+
+def test_the_tool_version_argument_is_what_gets_posted() -> None:
+    """A pinned tool_version reaches the create call, and the default is the SDK's."""
+    pinned = _recording_client()
+    _search(pinned, tool_version="2").start()
+    assert pinned.executions.create_calls[0]["tool_version"] == "2"
+    assert pinned.executions.create_calls[0]["tool_key"] == "deeporigin.ligand-search"
+
+    default = _recording_client()
+    _search(default).start()
+    assert default.executions.create_calls[0]["tool_version"] == "3"
+
+
+def test_run_defaults_are_a_fifteen_minute_wait_polled_every_five_seconds() -> None:
+    """The documented wait defaults are what run() is declared with."""
+    params = inspect.signature(LigandSearch.run).parameters
+    assert params["timeout"].default == 900.0
+    assert params["poll_interval"].default == 5.0
+
+
+def test_run_waits_with_the_default_timeout_and_poll_interval() -> None:
+    """A queued run waits with the defaults, not with no timeout."""
+    running = {**_dto(), "status": "Running"}
+    client = _recording_client(created=running, finished=_completed_dto())
+    _search(client).run()
+    assert client.executions.wait_calls == [{"poll_interval": 5.0, "timeout": 900.0}]
+
+
+def test_run_forwards_its_timeout_and_poll_interval_to_the_wait() -> None:
+    """The caller's timeout and poll interval, ints included, reach the wait."""
+    running = {**_dto(), "status": "Running"}
+    client = _recording_client(created=running, finished=_completed_dto())
+    _search(client).run(timeout=600, poll_interval=1)
+    (call,) = client.executions.wait_calls
+    assert call == {"poll_interval": 1.0, "timeout": 600.0}
+    assert isinstance(call["poll_interval"], float)
+    assert isinstance(call["timeout"], float)
+
+
+def test_run_can_wait_without_a_timeout() -> None:
+    """timeout=None waits indefinitely."""
+    running = {**_dto(), "status": "Running"}
+    client = _recording_client(created=running, finished=_completed_dto())
+    _search(client).run(timeout=None)
+    assert client.executions.wait_calls[0]["timeout"] is None
+
+
+# -- platform restrictions and failure reasons -------------------------------
+
+
+def _restricted_dto(status: str) -> dict:
+    """An execution the platform stopped under a tier limit."""
+    return {
+        **_dto(),
+        "status": status,
+        "statusReason": {"code": _RESTRICTION_CODE, "message": "Search limit reached."},
+    }
+
+
+@pytest.mark.parametrize("status", ["Failed", "InsufficientFunds"])
+def test_get_results_raises_a_platform_restriction_for_a_restricted_run(
+    status: str,
+) -> None:
+    """A tier or billing stop is reported as a restriction, not a generic failure."""
+    dto = _restricted_dto(status)
+    search = LigandSearch.from_dto(dto, client=_recording_client())  # ty:ignore[invalid-argument-type]
+    with pytest.raises(PlatformRestrictionError, match="Search limit reached"):
+        search.get_results(dto)
+
+
+@pytest.mark.parametrize("status", ["Failed", "InsufficientFunds"])
+def test_run_raises_a_platform_restriction_for_a_restricted_create(
+    status: str,
+) -> None:
+    """run() surfaces a restriction the create call already reports."""
+    client = _recording_client(created=_restricted_dto(status))
+    with pytest.raises(PlatformRestrictionError):
+        _search(client).run()
+
+
+def test_a_structured_status_reason_reports_its_message() -> None:
+    """The reason's message is shown, not the dict it arrived in."""
+    dto = {
+        **_dto(),
+        "status": "Failed",
+        "statusReason": {"message": "index volume unavailable", "code": "X.Y"},
+    }
+    search = LigandSearch.from_dto(dto, client=_recording_client())  # ty:ignore[invalid-argument-type]
+    with pytest.raises(DeepOriginException) as caught:
+        search.get_results(dto)
+    assert not isinstance(caught.value, PlatformRestrictionError)
+    assert "index volume unavailable" in str(caught.value)
+    assert "{" not in str(caught.value)
+
+
+def test_the_unfinished_message_points_at_wait_first() -> None:
+    """The unfinished-run error names the call that works in a script."""
+    dto = {**_dto(), "status": "Running"}
+    search = LigandSearch.from_dto(dto, client=_recording_client())  # ty:ignore[invalid-argument-type]
+    with pytest.raises(DeepOriginException) as caught:
+        search.get_results(dto)
+    message = str(caught.value)
+    assert message.index("wait()") < message.index("watch(")
+    assert "await" in message
+
+
+def test_the_module_example_waits_before_reading_results() -> None:
+    """The asynchronous example in the module docstring does not read too early."""
+    from deeporigin.drug_discovery import ligand_search
+
+    doc = ligand_search.__doc__ or ""
+    example = doc[doc.index("# Asynchronous") :]
+    example = example[: example.index("\n\n")]
+    lines = [line.strip() for line in example.splitlines()]
+    assert "search.watch()" not in lines
+    assert (
+        lines.index("search.start()")
+        < lines.index("search.wait()")
+        < lines.index("hits = search.get_results()")
+    )
+
+
+# -- rehydrating unparseable stored SMILES -----------------------------------
+
+
+def test_from_dto_with_an_unparseable_stored_smiles_rehydrates_without_a_query() -> (
+    None
+):
+    """A stored SMILES RDKit cannot read does not stop the run being inspected."""
+    dto = _dto(query={"smiles": "C1CC", "ligand_id": "lig-7"})
+    search = LigandSearch.from_dto(dto, client=_recording_client())  # ty:ignore[invalid-argument-type]
+    assert search.query is None
+    assert search.id == "exec-1"
+    assert search.libraries == ["enamine_real_synthons", "onepot"]
+    assert search.limit == 300

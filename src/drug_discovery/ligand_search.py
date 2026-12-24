@@ -22,7 +22,9 @@ The tool writes hits to a CSV in file storage; :meth:`get_results` finds it,
 downloads it and parses it for you, and :meth:`download_results` saves it
 without parsing. A search over ``enamine_real_synthons`` runs as a queued job
 that can take a few minutes, so :meth:`run` waits for it (see its ``timeout``);
-for a long wait, use :meth:`start` and :meth:`watch` instead.
+for a long wait, use :meth:`start`, then
+:meth:`~deeporigin.drug_discovery.execution.Execution.wait` (or ``await``
+:meth:`watch` in a notebook).
 
 Usage::
 
@@ -36,8 +38,12 @@ Usage::
     # Asynchronous, for a slow search
     search = LigandSearch(query=query, fingerprint="MCS")
     search.start()
-    search.watch()
+    search.wait()
     hits = search.get_results()
+
+In a notebook, ``await search.watch(blocking=True)`` can replace
+``search.wait()``; ``watch`` is a coroutine, so calling it without ``await``
+does not wait for anything.
 
 Searching ``onepot`` sends the query structure to Onepot, a third party. It is
 never selected by default; pass it explicitly to opt in::
@@ -51,6 +57,7 @@ never selected by default; pass it explicitly to opt in::
 from __future__ import annotations
 
 import os
+from pathlib import Path
 import tempfile
 from typing import Any, Self
 
@@ -112,8 +119,9 @@ class LigandSearch(
     Attributes:
         query: Query molecule. Its ``smiles`` is sent inline; its ``id`` (when
             set) is echoed back as ``query_ligand_id`` in the results. ``None``
-            on an instance rehydrated from an execution that stored no query
-            SMILES (for example one created with a molblock only).
+            on an instance rehydrated from an execution that stored no usable
+            query SMILES (for example one created with a molblock only, or a
+            SMILES that cannot be parsed).
         libraries: Libraries searched by this instance.
         fingerprint: Similarity method used for ``enamine_real_synthons``.
         threshold: Minimum similarity score a hit must reach.
@@ -266,7 +274,7 @@ class LigandSearch(
         """Query molecule searched for analogues (read-only).
 
         ``None`` only on an instance rehydrated from an execution that stored no
-        query SMILES.
+        usable query SMILES.
         """
         return self._query
 
@@ -392,8 +400,8 @@ class LigandSearch(
     def run(
         self,
         *,
-        timeout: float | None = LIGAND_SEARCH_RUN_TIMEOUT_SECONDS,
-        poll_interval: float = LIGAND_SEARCH_POLL_INTERVAL_SECONDS,
+        timeout: float | int | None = LIGAND_SEARCH_RUN_TIMEOUT_SECONDS,
+        poll_interval: float | int = LIGAND_SEARCH_POLL_INTERVAL_SECONDS,
     ) -> pd.DataFrame:
         """Execute the search, wait for it to finish, and return a DataFrame.
 
@@ -424,7 +432,13 @@ class LigandSearch(
 
         if self.status not in TERMINAL_STATES:
             try:
-                dto = self.wait(poll_interval=poll_interval, timeout=timeout) or dto
+                dto = (
+                    self.wait(
+                        poll_interval=float(poll_interval),
+                        timeout=None if timeout is None else float(timeout),
+                    )
+                    or dto
+                )
             except TimeoutError as error:
                 raise DeepOriginException(
                     title="Ligand search is still running",
@@ -467,7 +481,8 @@ class LigandSearch(
                 title="Ligand search has not finished",
                 message=(
                     f"Ligand search execution {exec_id!r} is in {status!r} state. "
-                    "Call wait() or watch() before get_results()."
+                    "Call wait() before get_results() (in a notebook, "
+                    "await watch(blocking=True))."
                 ),
             )
         raise_for_platform_restriction(dto)
@@ -518,17 +533,18 @@ class LigandSearch(
         return self._order_columns(df)
 
     @beartype
-    def download_results(self, local_path: str) -> str:
+    def download_results(self, local_path: str | Path) -> str:
         """Download the raw results CSV without parsing it.
 
         Useful when the hit list is large enough that you would rather read it
         in chunks, or keep it on disk.
 
         Args:
-            local_path: Where to write the CSV.
+            local_path: Where to write the CSV, as a string or a
+                :class:`pathlib.Path`.
 
         Returns:
-            ``local_path``.
+            ``local_path``, as a string.
 
         Raises:
             ValueError: If :attr:`id` is unset.
@@ -541,7 +557,7 @@ class LigandSearch(
             remote_path=self._results_csv_path,
             local_path=local_path,
         )
-        return local_path
+        return str(local_path)
 
     def _load_results_pointer(self, dto: dict[str, Any] | None) -> None:
         """Locate this execution's results CSV and record its summary fields.
@@ -663,9 +679,9 @@ class LigandSearch(
         Rehydrates the query molecule and search parameters from ``userInputs``
         (falling back to ``inputs`` for older payloads). An execution that
         stored no query SMILES (for example one created with a molblock only, or
-        a self-test) is rehydrated with :attr:`query` set to ``None`` rather than
-        refused, so one such execution never breaks :meth:`list` or
-        :meth:`from_last_run`. Stored inputs are not re-validated: this is a
+        a self-test), or one that cannot be parsed, is rehydrated with
+        :attr:`query` set to ``None`` rather than refused, so one such execution
+        never breaks :meth:`list`, :meth:`from_id` or :meth:`from_last_run`. Stored inputs are not re-validated: this is a
         record of what ran.
 
         Args:
@@ -682,8 +698,13 @@ class LigandSearch(
         smiles = query_in.get("smiles")
         query: Ligand | None = None
         if smiles:
-            query = Ligand.from_smiles(str(smiles))
-            if query_in.get("ligand_id") is not None:
+            try:
+                query = Ligand.from_smiles(str(smiles))
+            except DeepOriginException:
+                # A SMILES this RDKit cannot read (stored by another client or
+                # version) is still a record worth inspecting.
+                query = None
+            if query is not None and query_in.get("ligand_id") is not None:
                 query.id = str(query_in["ligand_id"])
 
         libraries = inputs.get("libraries")

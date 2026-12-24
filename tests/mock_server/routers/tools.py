@@ -95,6 +95,34 @@ MOCK_LIGAND_SEARCH_FAIL_REASON = "Mock ligand search failed."
 MOCK_LIGAND_SEARCH_HITS_PER_LIBRARY = 30
 """Hits each searched library can return before ``threshold`` and ``limit`` apply."""
 
+MOCK_LIGAND_SEARCH_CSV_COLUMNS = (
+    "row_id",
+    "smiles",
+    "inchikey",
+    "library",
+    "vendor_name",
+    "vendor_catalog_id",
+    "vendor_url",
+    "price_usd",
+    "supplier_risk",
+    "result_type",
+    "reaction_rules",
+    "score",
+    "score_is_lower_bound",
+    "match_size",
+    "vendor_molecular_weight",
+    "vendor_logp",
+    "vendor_tpsa",
+    "hbd",
+    "hba",
+    "rotatable_bonds",
+    "heavy_atoms",
+)
+"""Columns of the mock results CSV, in the tool's order.
+
+Written out here rather than imported from the SDK, so a column the SDK renames
+or drops is caught by tests that compare the two."""
+
 MOCK_POSE_REJECTED_NAME = "mock-pose-rejected"
 """SDF record name whose pose the mock leaves out of result-explorer.
 
@@ -2857,7 +2885,6 @@ def create_tools_router(
             LIGAND_SEARCH_DEFAULT_FINGERPRINT,
             LIGAND_SEARCH_DEFAULT_LIBRARIES,
             LIGAND_SEARCH_DEFAULT_LIMIT,
-            LIGAND_SEARCH_RESULTS_CSV_COLUMNS,
         )
 
         libraries = list(inputs.get("libraries") or LIGAND_SEARCH_DEFAULT_LIBRARIES)
@@ -2870,13 +2897,11 @@ def create_tools_router(
         cap_hit = len(uncapped) > limit
 
         buffer = io.StringIO()
-        writer = csv.DictWriter(
-            buffer, fieldnames=list(LIGAND_SEARCH_RESULTS_CSV_COLUMNS)
-        )
+        writer = csv.DictWriter(buffer, fieldnames=list(MOCK_LIGAND_SEARCH_CSV_COLUMNS))
         writer.writeheader()
         for i, hit in enumerate(hits, start=1):
             writer.writerow(
-                {c: hit.get(c, "") for c in LIGAND_SEARCH_RESULTS_CSV_COLUMNS}
+                {c: hit.get(c, "") for c in MOCK_LIGAND_SEARCH_CSV_COLUMNS}
                 | {"row_id": i}
             )
 

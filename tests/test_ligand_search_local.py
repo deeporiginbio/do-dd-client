@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
+import textwrap
+import threading
 from typing import TYPE_CHECKING
 
 import pandas as pd
 import pytest
 
-from deeporigin.drug_discovery import Ligand, LigandSearch
+from deeporigin.drug_discovery import Ligand, LigandSearch, ligand_search
 from deeporigin.exceptions import DeepOriginException
 from deeporigin.platform.constants import TOOL_KEYS_AND_VERSIONS
 from deeporigin.utils.constants import LIGAND_SEARCH_RESULTS_CSV_COLUMNS
@@ -41,6 +44,29 @@ def _query(ligand_id: str | None = None) -> Ligand:
     if ligand_id is not None:
         lig.id = ligand_id
     return lig
+
+
+def _run_with_deadline(search: LigandSearch, *, seconds: float, **kwargs) -> None:
+    """Call ``search.run(**kwargs)``, failing instead of hanging if it never returns.
+
+    Used where a regression would leave ``run()`` waiting forever. The worker is
+    a daemon thread, so a stuck call cannot keep the test process alive.
+    """
+    outcome: list[BaseException | None] = []
+
+    def target() -> None:
+        try:
+            search.run(**kwargs)
+            outcome.append(None)
+        except BaseException as error:  # noqa: BLE001 - handed to the caller below
+            outcome.append(error)
+
+    worker = threading.Thread(target=target, daemon=True)
+    worker.start()
+    worker.join(seconds)
+    assert not worker.is_alive(), f"run() did not return within {seconds}s"
+    if outcome[0] is not None:
+        raise outcome[0]
 
 
 # -- run() --------------------------------------------------------------------
@@ -287,7 +313,7 @@ def test_ligand_search_run_that_outlasts_its_timeout_keeps_running(
     )
 
     with pytest.raises(DeepOriginException, match="still running"):
-        search.run(timeout=0.3, poll_interval=_POLL)
+        _run_with_deadline(search, seconds=20, timeout=0.3, poll_interval=_POLL)
 
     assert search.id is not None
     assert search.status == "Running"
@@ -527,4 +553,108 @@ def test_ligand_search_list_survives_executions_without_a_query_smiles(
     assert listed[self_test_id].query is None
     assert LigandSearch.from_id(self_test_id, client=client).query is None
     # from_last_run reads a single execution and must not raise on either kind.
+    assert LigandSearch.from_last_run(client=client).id in listed
+
+
+# -- argument types callers naturally write ----------------------------------
+
+
+def test_ligand_search_run_accepts_whole_second_timeout_and_poll_interval(
+    client: DeepOriginClient,
+) -> None:
+    """``run(timeout=600, poll_interval=1)`` is valid; ints are seconds too."""
+    _assert_tool_available(client)
+    search = LigandSearch(query=_query(), libraries=["onepot"], limit=3, client=client)
+
+    df = search.run(timeout=600, poll_interval=1)
+
+    assert len(df) == 3
+
+
+def test_ligand_search_download_results_accepts_a_path(
+    client: DeepOriginClient, tmp_path: Path
+) -> None:
+    """A ``pathlib.Path`` is as good as a string for the destination."""
+    _assert_tool_available(client)
+    search = LigandSearch(query=_query(), libraries=["onepot"], limit=4, client=client)
+    search.run()
+
+    target = tmp_path / "hits.csv"
+    returned = search.download_results(target)
+
+    assert returned == str(target)
+    assert len(pd.read_csv(target)) == 4
+
+
+# -- the documented asynchronous flow ----------------------------------------
+
+
+def _documented_async_example() -> str:
+    """Return the asynchronous example from the module docstring, dedented."""
+    doc = ligand_search.__doc__ or ""
+    start = doc.rindex("\n", 0, doc.index("# Asynchronous")) + 1
+    block = doc[start:]
+    return textwrap.dedent(block[: block.index("\n\n")])
+
+
+def test_ligand_search_documented_async_example_returns_hits(
+    client: DeepOriginClient,
+) -> None:
+    """The module docstring's asynchronous example runs as written."""
+    _assert_tool_available(client)
+
+    class _FastPoll(LigandSearch):
+        """Polls quickly, so the example does not sit out the default interval."""
+
+        def wait(self, **kwargs):
+            kwargs.setdefault("poll_interval", _POLL)
+            return super().wait(**kwargs)
+
+    query = _query()
+    namespace = {
+        "query": query,
+        "LigandSearch": lambda **kwargs: _FastPoll(client=client, **kwargs),
+    }
+    exec(_documented_async_example(), namespace)  # noqa: S102 - our own docstring
+
+    hits = namespace["hits"]
+    assert isinstance(hits, pd.DataFrame)
+    assert not hits.empty
+
+
+def test_ligand_search_blocking_watch_then_get_results(
+    client: DeepOriginClient,
+) -> None:
+    """In a notebook, ``await search.watch(blocking=True)`` replaces ``wait()``."""
+    _assert_tool_available(client)
+    search = LigandSearch(query=_query(), limit=3, client=client)
+    search.start()
+
+    asyncio.run(search.watch(interval=_POLL, blocking=True))
+
+    assert len(search.get_results()) == 3
+
+
+# -- unparseable stored SMILES ------------------------------------------------
+
+
+def test_ligand_search_list_and_from_id_survive_an_unparseable_stored_smiles(
+    client: DeepOriginClient,
+) -> None:
+    """A stored SMILES RDKit cannot read does not break listing or rehydration.
+
+    Another client, or another RDKit version, can store one; it is just the
+    failed run a user would want to look at.
+    """
+    _assert_tool_available(client)
+    ordinary = LigandSearch(query=_query(), client=client)
+    ordinary.start()
+    odd_id = _create_stored_execution(client, {"query": {"smiles": "C1CC"}})
+
+    listed = {s.id: s for s in LigandSearch.list(client=client)}
+
+    assert {ordinary.id, odd_id} <= set(listed)
+    assert listed[ordinary.id].query is not None
+    assert listed[odd_id].query is None
+    assert LigandSearch.from_id(odd_id, client=client).query is None
     assert LigandSearch.from_last_run(client=client).id in listed
