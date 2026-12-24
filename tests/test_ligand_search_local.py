@@ -15,14 +15,18 @@ from deeporigin.utils.constants import LIGAND_SEARCH_RESULTS_CSV_COLUMNS
 from tests.conftest import check_tool_exists
 from tests.mock_server.routers.tools import (
     MOCK_LIGAND_SEARCH_FAIL_LIGAND_ID,
+    MOCK_LIGAND_SEARCH_FAIL_REASON,
     MOCK_LIGAND_SEARCH_HITS_PER_LIBRARY,
     MOCK_LIGAND_SEARCH_NO_POINTER_LIGAND_ID,
+    MOCK_LIGAND_SEARCH_STALL_LIGAND_ID,
 )
 
 if TYPE_CHECKING:
     from deeporigin.platform.client import DeepOriginClient
 
 _QUERY_SMILES = "CC(=O)Nc1ccc(O)cc1"
+_POLL = 0.05
+"""Seconds between status checks in a blocking ``run()``; the mock finishes in 0.1."""
 
 
 def _assert_tool_available(client: DeepOriginClient) -> None:
@@ -39,7 +43,7 @@ def _query(ligand_id: str | None = None) -> Ligand:
     return lig
 
 
-# -- run() (sync) -------------------------------------------------------------
+# -- run() --------------------------------------------------------------------
 
 
 def test_ligand_search_run_returns_dataframe(client: DeepOriginClient) -> None:
@@ -47,7 +51,7 @@ def test_ligand_search_run_returns_dataframe(client: DeepOriginClient) -> None:
     _assert_tool_available(client)
     search = LigandSearch(query=_query(), client=client)
 
-    df = search.run()
+    df = search.run(poll_interval=_POLL)
 
     assert isinstance(df, pd.DataFrame)
     assert not df.empty
@@ -69,7 +73,7 @@ def test_ligand_search_run_reports_chosen_fingerprint(
     _assert_tool_available(client)
     search = LigandSearch(query=_query(), fingerprint="ECFP4", client=client)
 
-    search.run()
+    search.run(poll_interval=_POLL)
 
     assert search.search_mode == "ECFP4"
 
@@ -79,7 +83,7 @@ def test_ligand_search_limit_sets_cap_hit(client: DeepOriginClient) -> None:
     _assert_tool_available(client)
     search = LigandSearch(query=_query(), limit=5, client=client)
 
-    df = search.run()
+    df = search.run(poll_interval=_POLL)
 
     assert len(df) == 5
     assert search.row_count == 5
@@ -95,7 +99,7 @@ def test_ligand_search_limit_equal_to_hits_does_not_set_cap_hit(
         query=_query(), limit=MOCK_LIGAND_SEARCH_HITS_PER_LIBRARY, client=client
     )
 
-    df = search.run()
+    df = search.run(poll_interval=_POLL)
 
     assert len(df) == MOCK_LIGAND_SEARCH_HITS_PER_LIBRARY
     assert search.cap_hit is False
@@ -106,7 +110,7 @@ def test_ligand_search_threshold_filters_hits(client: DeepOriginClient) -> None:
     _assert_tool_available(client)
     search = LigandSearch(query=_query(), threshold=0.9, client=client)
 
-    df = search.run()
+    df = search.run(poll_interval=_POLL)
 
     assert 0 < len(df) < MOCK_LIGAND_SEARCH_HITS_PER_LIBRARY
     assert (df["score"] >= 0.9).all()
@@ -117,7 +121,7 @@ def test_ligand_search_respects_libraries(client: DeepOriginClient) -> None:
     _assert_tool_available(client)
 
     onepot = LigandSearch(query=_query(), libraries=["onepot"], client=client)
-    df = onepot.run()
+    df = onepot.run(poll_interval=_POLL)
     assert set(df["library"]) == {"onepot"}
     assert onepot.search_mode == "ONEPOT"
 
@@ -126,7 +130,7 @@ def test_ligand_search_respects_libraries(client: DeepOriginClient) -> None:
         libraries=["enamine_real_synthons", "onepot"],
         client=client,
     )
-    df = both.run()
+    df = both.run(poll_interval=_POLL)
     assert set(df["library"]) == {"enamine_real_synthons", "onepot"}
     assert len(df) == 2 * MOCK_LIGAND_SEARCH_HITS_PER_LIBRARY
     assert both.search_mode == "MCS"
@@ -144,7 +148,7 @@ def test_ligand_search_limit_applies_after_merging_libraries(
         client=client,
     )
 
-    df = search.run()
+    df = search.run(poll_interval=_POLL)
 
     assert len(df) == 10
     assert search.cap_hit is True
@@ -189,16 +193,166 @@ def test_ligand_search_start_wait_get_results(client: DeepOriginClient) -> None:
     assert search.results_csv_path == f"tool-runs/{search.id}/results.csv"
 
 
-def test_ligand_search_get_results_before_completion_has_no_pointer(
+def test_ligand_search_get_results_before_completion_says_unfinished(
     client: DeepOriginClient,
 ) -> None:
-    """Results are not published while the async execution is still running."""
+    """Results are not read from an execution that is still running."""
     _assert_tool_available(client)
-    search = LigandSearch(query=_query(), client=client)
+    search = LigandSearch(
+        query=_query(MOCK_LIGAND_SEARCH_STALL_LIGAND_ID), client=client
+    )
     search.start()
 
-    with pytest.raises(DeepOriginException, match="no similarity_search_results"):
+    with pytest.raises(DeepOriginException, match="has not finished"):
         search.get_results()
+
+
+def test_ligand_search_start_keeps_the_execution_dto(
+    client: DeepOriginClient,
+) -> None:
+    """start() records the whole create response, not just the id and status."""
+    _assert_tool_available(client)
+    search = LigandSearch(query=_query(), client=client)
+
+    search.start()
+
+    assert search.dto is not None
+    assert search.dto["executionId"] == search.id
+    assert search.tool_version == search.dto["tool"]["version"]
+
+
+# -- result shapes the tool really returns ------------------------------------
+
+
+def test_ligand_search_direct_run_reads_the_summary_body(
+    client: DeepOriginClient,
+) -> None:
+    """A search over Onepot alone returns in the create call.
+
+    The platform stores the tool's returned summary verbatim as ``jobOutputs``;
+    there is no ``similarity_search_results`` key to read.
+    """
+    _assert_tool_available(client)
+    search = LigandSearch(query=_query(), libraries=["onepot"], limit=5, client=client)
+
+    df = search.run(poll_interval=_POLL)
+
+    outputs = search.dto["jobOutputs"]
+    assert "similarity_search_results" not in outputs
+    assert set(outputs) == {
+        "results_csv",
+        "results_meta",
+        "row_count",
+        "truncated",
+        "search_mode",
+        "libraries",
+        "query_ligand_id",
+    }
+    assert len(df) == 5
+    assert search.row_count == 5
+    assert search.cap_hit is True
+    assert search.search_mode == "ONEPOT"
+    assert search.results_csv_path == outputs["results_csv"]
+
+
+def test_ligand_search_real_run_is_queued_and_read_from_result_rows(
+    client: DeepOriginClient,
+) -> None:
+    """A search over REAL runs as a queued job and publishes no ``jobOutputs``.
+
+    ``run()`` must wait for it and then read its one result row from the data
+    platform, since the create response is not terminal and has no outputs.
+    """
+    _assert_tool_available(client)
+    search = LigandSearch(query=_query(), limit=5, client=client)
+
+    df = search.run(poll_interval=_POLL)
+
+    assert not client.executions.get(search.id).get("jobOutputs")
+    assert search.status == "Completed"
+    assert len(df) == 5
+    assert search.row_count == 5
+    assert search.cap_hit is True
+    assert search.search_mode == "MCS"
+    assert search.results_csv_path == f"tool-runs/{search.id}/results.csv"
+
+
+def test_ligand_search_run_that_outlasts_its_timeout_keeps_running(
+    client: DeepOriginClient,
+) -> None:
+    """A wait that runs out says the search is still going, and leaves its id."""
+    _assert_tool_available(client)
+    search = LigandSearch(
+        query=_query(MOCK_LIGAND_SEARCH_STALL_LIGAND_ID), client=client
+    )
+
+    with pytest.raises(DeepOriginException, match="still running"):
+        search.run(timeout=0.3, poll_interval=_POLL)
+
+    assert search.id is not None
+    assert search.status == "Running"
+
+
+# -- limits the tool enforces --------------------------------------------------
+
+
+def test_ligand_search_real_limit_above_one_thousand_is_accepted(
+    client: DeepOriginClient,
+) -> None:
+    """The ceiling the SDK enforces is one the tool accepts."""
+    _assert_tool_available(client)
+    search = LigandSearch(query=_query(), limit=100000, client=client)
+
+    df = search.run(poll_interval=_POLL)
+
+    assert len(df) == MOCK_LIGAND_SEARCH_HITS_PER_LIBRARY
+    assert search.cap_hit is False
+
+
+@pytest.mark.parametrize(
+    ("libraries", "limit"),
+    [
+        (["enamine_real_synthons"], 1000),
+        (["enamine_real_synthons"], 1001),
+        (["enamine_real_synthons"], 100000),
+        (["enamine_real_synthons"], 100001),
+        (["onepot"], 1000),
+        (["onepot"], 1001),
+        (["enamine_real_synthons", "onepot"], 100000),
+        (["enamine_real_synthons", "onepot"], 100001),
+    ],
+)
+def test_ligand_search_validation_agrees_with_what_the_tool_accepts(
+    client: DeepOriginClient, libraries: list[str], limit: int
+) -> None:
+    """The SDK rejects a limit before any request exactly when the tool would."""
+    _assert_tool_available(client)
+    cfg = TOOL_KEYS_AND_VERSIONS["ligand_search"]
+    body = {
+        "inputs": {
+            "query": {"smiles": _QUERY_SMILES},
+            "libraries": libraries,
+            "limit": limit,
+        },
+        "outputs": {},
+        "metadata": {},
+        "sync": True,
+    }
+    try:
+        client.executions.create(
+            tool_key=cfg["tool_key"], tool_version=cfg["tool_version"], data=body
+        )
+        tool_accepts = True
+    except DeepOriginException:
+        tool_accepts = False
+
+    try:
+        LigandSearch(query=_query(), libraries=libraries, limit=limit)
+        sdk_accepts = True
+    except ValueError:
+        sdk_accepts = False
+
+    assert sdk_accepts == tool_accepts
 
 
 # -- download_results() -------------------------------------------------------
@@ -210,7 +364,7 @@ def test_ligand_search_download_results_writes_csv(
     """download_results saves the raw CSV and populates result metadata."""
     _assert_tool_available(client)
     search = LigandSearch(query=_query(), limit=4, client=client)
-    search.run()
+    search.run(poll_interval=_POLL)
     fresh = LigandSearch.from_id(search.id, client=client)
     assert fresh.row_count is None
 
@@ -237,11 +391,29 @@ def test_ligand_search_failed_execution_raises(client: DeepOriginClient) -> None
         query=_query(MOCK_LIGAND_SEARCH_FAIL_LIGAND_ID), client=client
     )
 
-    with pytest.raises(DeepOriginException, match="did not complete"):
-        search.run()
+    with pytest.raises(DeepOriginException, match="did not complete") as caught:
+        search.run(poll_interval=_POLL)
 
+    assert MOCK_LIGAND_SEARCH_FAIL_REASON in str(caught.value)
     assert search.status == "Failed"
     assert search.cap_hit is None
+
+
+def test_ligand_search_get_results_after_failure_names_the_failure(
+    client: DeepOriginClient,
+) -> None:
+    """Reading results of a failed run reports the failure and its reason."""
+    _assert_tool_available(client)
+    search = LigandSearch(
+        query=_query(MOCK_LIGAND_SEARCH_FAIL_LIGAND_ID), client=client
+    )
+    search.start()
+
+    with pytest.raises(DeepOriginException, match="did not complete") as caught:
+        search.get_results()
+
+    assert MOCK_LIGAND_SEARCH_FAIL_REASON in str(caught.value)
+    assert "no results file" not in str(caught.value)
 
 
 def test_ligand_search_missing_pointer_row_raises(client: DeepOriginClient) -> None:
@@ -251,8 +423,8 @@ def test_ligand_search_missing_pointer_row_raises(client: DeepOriginClient) -> N
         query=_query(MOCK_LIGAND_SEARCH_NO_POINTER_LIGAND_ID), client=client
     )
 
-    with pytest.raises(DeepOriginException, match="no similarity_search_results"):
-        search.run()
+    with pytest.raises(DeepOriginException, match="published no results file"):
+        search.run(poll_interval=_POLL)
 
     assert search.status == "Completed"
     assert search.cap_hit is None
@@ -267,9 +439,9 @@ def test_ligand_search_download_results_missing_pointer_raises(
         query=_query(MOCK_LIGAND_SEARCH_NO_POINTER_LIGAND_ID), client=client
     )
     with pytest.raises(DeepOriginException):
-        search.run()
+        search.run(poll_interval=_POLL)
 
-    with pytest.raises(DeepOriginException, match="no similarity_search_results"):
+    with pytest.raises(DeepOriginException, match="published no results file"):
         search.download_results(str(tmp_path / "hits.csv"))
 
 
@@ -287,7 +459,7 @@ def test_ligand_search_from_id_then_get_results(client: DeepOriginClient) -> Non
         limit=12,
         client=client,
     )
-    original.run()
+    original.run(poll_interval=_POLL)
 
     restored = LigandSearch.from_id(original.id, client=client)
 
@@ -311,7 +483,7 @@ def test_ligand_search_from_dto_then_get_results(client: DeepOriginClient) -> No
     """from_dto rehydrates from a DTO, and get_results reads the same hits."""
     _assert_tool_available(client)
     original = LigandSearch(query=_query(), limit=6, client=client)
-    expected = original.run()
+    expected = original.run(poll_interval=_POLL)
 
     restored = LigandSearch.from_dto(original.dto, client=client)
     df = restored.get_results(original.dto)
@@ -319,3 +491,40 @@ def test_ligand_search_from_dto_then_get_results(client: DeepOriginClient) -> No
     assert restored.id == original.id
     pd.testing.assert_frame_equal(df, expected)
     assert restored.row_count == 6
+
+
+def _create_stored_execution(client: DeepOriginClient, inputs: dict) -> str:
+    """Create a ligand search straight through the API and return its id."""
+    cfg = TOOL_KEYS_AND_VERSIONS["ligand_search"]
+    dto = client.executions.create(
+        tool_key=cfg["tool_key"],
+        tool_version=cfg["tool_version"],
+        data={"inputs": inputs, "outputs": {}, "metadata": {}, "sync": False},
+    )
+    return dto["executionId"]
+
+
+def test_ligand_search_list_survives_executions_without_a_query_smiles(
+    client: DeepOriginClient,
+) -> None:
+    """One molblock-only or self-test execution does not break listing.
+
+    The tool's input schema allows both, so other clients can create them.
+    """
+    _assert_tool_available(client)
+    ordinary = LigandSearch(query=_query(), client=client)
+    ordinary.start()
+    molblock_id = _create_stored_execution(
+        client, {"query": {"molblock": "\n  mock\n\n  0  0  0  0  0  0\nM  END\n"}}
+    )
+    self_test_id = _create_stored_execution(client, {"self_test": True})
+
+    listed = {s.id: s for s in LigandSearch.list(client=client)}
+
+    assert {ordinary.id, molblock_id, self_test_id} <= set(listed)
+    assert listed[ordinary.id].query is not None
+    assert listed[molblock_id].query is None
+    assert listed[self_test_id].query is None
+    assert LigandSearch.from_id(self_test_id, client=client).query is None
+    # from_last_run reads a single execution and must not raise on either kind.
+    assert LigandSearch.from_last_run(client=client).id in listed

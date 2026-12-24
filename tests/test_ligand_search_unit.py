@@ -14,7 +14,6 @@ from deeporigin.utils.constants import (
     LIGAND_SEARCH_DEFAULT_LIBRARIES,
     LIGAND_SEARCH_DEFAULT_LIMIT,
     LIGAND_SEARCH_DEFAULT_THRESHOLD,
-    LIGAND_SEARCH_LIMIT_MAX,
     LIGAND_SEARCH_RESULTS_CSV_COLUMNS,
 )
 
@@ -33,17 +32,36 @@ def _query(ligand_id: str | None = None) -> Ligand:
     return lig
 
 
-def _pointer_outputs(**overrides) -> dict:
-    """Build a ``jobOutputs`` dict carrying one results pointer row."""
+def _summary(**overrides) -> dict:
+    """Build the body a search returns in its create call.
+
+    This is the key set of the tool's own ``LigandSearchSummary`` model, which
+    the platform stores verbatim as ``jobOutputs``.
+    """
+    body = {
+        "results_csv": "tool-runs/exec-1/results.csv",
+        "results_meta": "tool-runs/exec-1/results.meta.json",
+        "row_count": 42,
+        "truncated": False,
+        "search_mode": "ONEPOT",
+        "libraries": [{"library_id": "onepot", "hit_count": 42, "warning": None}],
+        "query_ligand_id": None,
+    }
+    body.update(overrides)
+    return body
+
+
+def _result_row(**overrides) -> dict:
+    """Build the result row a queued search publishes to the data platform."""
     row = {
         "search_mode": "MCS",
-        "csv_file_path": "ufa://results/abc/results.csv",
-        "row_count": 42,
-        "cap_hit": False,
+        "csv_file_path": "tool-runs/exec-2/results.csv",
+        "row_count": 7,
+        "cap_hit": True,
         "libraries": "enamine_real_synthons",
     }
     row.update(overrides)
-    return {"similarity_search_results": [row]}
+    return row
 
 
 # -- construction and defaults ------------------------------------------------
@@ -135,17 +153,73 @@ def test_threshold_outside_zero_to_one_is_rejected(threshold: float) -> None:
         LigandSearch(query=_query(), threshold=threshold)
 
 
-@pytest.mark.parametrize("limit", [0, LIGAND_SEARCH_LIMIT_MAX + 1])
-def test_limit_outside_bounds_is_rejected(limit: int) -> None:
-    """The result limit is bounded by the tool's own maximum."""
-    with pytest.raises(ValueError, match="limit must be between"):
-        LigandSearch(query=_query(), limit=limit)
+@pytest.mark.parametrize("threshold", [0, 1, 0.0, 1.0, 0.5])
+def test_threshold_endpoints_are_accepted_as_int_or_float(threshold: float) -> None:
+    """The closed range [0, 1] is valid whether spelled as an int or a float."""
+    search = LigandSearch(query=_query(), threshold=threshold)
+    assert search.threshold == threshold
+    assert isinstance(search.threshold, float)
+    assert isinstance(search._make_payload()["inputs"]["threshold"], float)
 
 
-def test_limit_at_the_maximum_is_accepted() -> None:
-    """The documented maximum is itself a legal limit."""
-    search = LigandSearch(query=_query(), limit=LIGAND_SEARCH_LIMIT_MAX)
-    assert search.limit == LIGAND_SEARCH_LIMIT_MAX
+def test_boolean_threshold_is_rejected() -> None:
+    """True is an int to Python but is never a similarity threshold."""
+    with pytest.raises(ValueError, match="threshold must be a number"):
+        LigandSearch(query=_query(), threshold=True)
+
+
+def test_boolean_limit_is_rejected() -> None:
+    """True is an int to Python but would be sent as JSON ``true``."""
+    with pytest.raises(ValueError, match="limit must be an integer"):
+        LigandSearch(query=_query(), limit=True)
+
+
+# The ceilings are written as literals, not constants, so a constant that drifts
+# from what the tool accepts fails here instead of passing against itself.
+@pytest.mark.parametrize(
+    ("libraries", "limit"),
+    [
+        (None, 1),
+        (None, 1000),
+        (None, 1001),
+        (None, 100000),
+        (["enamine_real_synthons", "onepot"], 100000),
+        (["onepot"], 1),
+        (["onepot"], 1000),
+    ],
+)
+def test_limits_the_tool_accepts_are_accepted(
+    libraries: list[str] | None, limit: int
+) -> None:
+    """Limits up to 100,000 (1,000 for an Onepot-only search) pass validation."""
+    search = LigandSearch(query=_query(), libraries=libraries, limit=limit)
+    assert search.limit == limit
+    assert search._make_payload()["inputs"]["limit"] == limit
+
+
+@pytest.mark.parametrize(
+    ("libraries", "limit"),
+    [
+        (None, 0),
+        (None, 100001),
+        (["enamine_real_synthons", "onepot"], 100001),
+        (["onepot"], 0),
+        (["onepot"], 1001),
+        (["onepot"], 100000),
+    ],
+)
+def test_limits_the_tool_rejects_are_rejected(
+    libraries: list[str] | None, limit: int
+) -> None:
+    """A limit the tool would answer with a 400 fails before any request."""
+    with pytest.raises(ValueError, match="limit must be"):
+        LigandSearch(query=_query(), libraries=libraries, limit=limit)
+
+
+def test_onepot_only_limit_error_says_how_to_search_for_more() -> None:
+    """The Onepot-only ceiling error points at the way past it."""
+    with pytest.raises(ValueError, match="enamine_real_synthons"):
+        LigandSearch(query=_query(), libraries=["onepot"], limit=5000)
 
 
 # -- payload ------------------------------------------------------------------
@@ -199,39 +273,74 @@ def test_async_payload_is_not_sync() -> None:
     assert search._make_payload(sync=False)["sync"] is False
 
 
-# -- results pointer ----------------------------------------------------------
+# -- results pointer ---------------------------------------------------------
 
 
-def test_results_pointer_reads_the_single_row() -> None:
-    """The tool publishes one pointer row naming the CSV."""
+def test_pointer_from_a_create_call_summary() -> None:
+    """A search that returns in the create call names its CSV as results_csv."""
+    pointer = LigandSearch._pointer_from_summary(_summary(truncated=True))
+    assert pointer == {
+        "csv_file_path": "tool-runs/exec-1/results.csv",
+        "search_mode": "ONEPOT",
+        "row_count": 42,
+        "cap_hit": True,
+    }
+
+
+def test_pointer_from_a_published_result_row() -> None:
+    """A queued search publishes its CSV as csv_file_path with a cap_hit flag."""
+    pointer = LigandSearch._pointer_from_summary(_result_row())
+    assert pointer == {
+        "csv_file_path": "tool-runs/exec-2/results.csv",
+        "search_mode": "MCS",
+        "row_count": 7,
+        "cap_hit": True,
+    }
+
+
+def test_pointer_defaults_cap_hit_to_false() -> None:
+    """A source that does not say it was truncated is not treated as truncated."""
+    source = _result_row()
+    del source["cap_hit"]
+    assert LigandSearch._pointer_from_summary(source)["cap_hit"] is False
+
+
+@pytest.mark.parametrize("source", [{}, {"row_count": 3}, {"results_csv": ""}])
+def test_source_naming_no_csv_has_no_pointer(source: dict) -> None:
+    """Without a results file there is nothing to follow."""
+    assert LigandSearch._pointer_from_summary(source) is None
+
+
+def test_get_results_on_an_unfinished_execution_says_so() -> None:
+    """Results are not read from a run that has not finished."""
+    search = LigandSearch.from_dto({**_dto(), "status": "Running"})
+    with pytest.raises(DeepOriginException, match="has not finished"):
+        search.get_results({**_dto(), "status": "Running"})
+
+
+def test_get_results_on_a_failed_execution_names_the_reason() -> None:
+    """A failed run reports why, not that it had no results."""
+    dto = {**_dto(), "status": "Failed", "statusReason": "index volume unavailable"}
+    search = LigandSearch.from_dto(dto)
+    with pytest.raises(DeepOriginException, match="index volume unavailable"):
+        search.get_results(dto)
+
+
+def test_start_requires_an_execution_id_in_the_response() -> None:
+    """A create response with no executionId is an error, not a silent no-op."""
+
+    class _Executions:
+        def create(self, **_: object) -> dict:
+            return {"status": "Created"}
+
+    class _Client:
+        executions = _Executions()
+        project_id = "p"
+
     search = LigandSearch(query=_query())
-    pointer = search._results_pointer(_pointer_outputs())
-    assert pointer["row_count"] == 42
-    assert search.results_csv_path == "ufa://results/abc/results.csv"
-
-
-def test_missing_results_raises() -> None:
-    """An execution with no pointer row is an error, not an empty frame."""
-    search = LigandSearch(query=_query())
-    with pytest.raises(DeepOriginException, match="No ligand search results"):
-        search._results_pointer({"similarity_search_results": []})
-
-
-def test_pointer_without_csv_path_raises() -> None:
-    """A pointer row that names no CSV cannot be followed."""
-    search = LigandSearch(query=_query())
-    outputs = _pointer_outputs()
-    del outputs["similarity_search_results"][0]["csv_file_path"]
-    with pytest.raises(DeepOriginException, match="No results CSV"):
-        search._results_pointer(outputs)
-
-
-def test_non_dict_rows_are_ignored() -> None:
-    """Malformed rows do not crash the pointer read."""
-    search = LigandSearch(query=_query())
-    outputs = _pointer_outputs()
-    outputs["similarity_search_results"].insert(0, "not-a-row")
-    assert search._results_pointer(outputs)["row_count"] == 42
+    search.client = _Client()  # ty:ignore[invalid-assignment]
+    with pytest.raises(ValueError, match="executionId"):
+        search.start()
 
 
 # -- column ordering ----------------------------------------------------------
@@ -282,6 +391,7 @@ def _dto(**input_overrides) -> dict:
 def test_from_dto_restores_the_search_parameters() -> None:
     """A stored execution rehydrates into an equivalent LigandSearch."""
     search = LigandSearch.from_dto(_dto())
+    assert search.query is not None
     assert search.query.smiles == _QUERY_SMILES
     assert search.query.id == "lig-7"
     assert search.libraries == ["enamine_real_synthons", "onepot"]
@@ -305,12 +415,33 @@ def test_from_dto_falls_back_to_defaults_for_absent_inputs() -> None:
     assert search.limit == LIGAND_SEARCH_DEFAULT_LIMIT
 
 
-def test_from_dto_without_query_smiles_raises() -> None:
-    """A payload with no query molecule cannot be rehydrated."""
-    with pytest.raises(ValueError, match="no query SMILES"):
-        LigandSearch.from_dto(
-            {"executionId": "e", "tool": _TOOL_BLOCK, "userInputs": {"query": {}}}
-        )
+@pytest.mark.parametrize(
+    "user_inputs",
+    [
+        {"query": {"molblock": "\n  mock\n\n  0  0  0  0  0  0\nM  END\n"}},
+        {"self_test": True},
+        {"query": {}},
+    ],
+)
+def test_from_dto_without_query_smiles_rehydrates_without_a_query(
+    user_inputs: dict,
+) -> None:
+    """An execution that stored no query SMILES is still rehydrated."""
+    search = LigandSearch.from_dto(
+        {"executionId": "e", "tool": _TOOL_BLOCK, "userInputs": user_inputs}
+    )
+    assert search.query is None
+    assert search.id == "e"
+    assert "LigandSearch" in repr(search)
+
+
+def test_a_rehydrated_search_with_no_query_cannot_be_rerun() -> None:
+    """Re-submitting needs a query, so it fails before any request."""
+    search = LigandSearch.from_dto(
+        {"executionId": "e", "tool": _TOOL_BLOCK, "userInputs": {"self_test": True}}
+    )
+    with pytest.raises(ValueError, match="requires a query ligand"):
+        search._make_payload()
 
 
 def test_from_dto_reads_legacy_inputs_key() -> None:
@@ -322,6 +453,7 @@ def test_from_dto_reads_legacy_inputs_key() -> None:
             "inputs": {"query": {"smiles": _QUERY_SMILES}},
         }
     )
+    assert search.query is not None
     assert search.query.smiles == _QUERY_SMILES
 
 

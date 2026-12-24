@@ -540,14 +540,43 @@ LIGAND_SEARCH_DEFAULT_FINGERPRINT = "MCS"
 LIGAND_SEARCH_LIMIT_MIN = 1
 """Minimum ``limit`` accepted by ligand search."""
 
-LIGAND_SEARCH_LIMIT_MAX = 1000
+LIGAND_SEARCH_LIMIT_MAX = 100_000
 """Maximum ``limit`` accepted by ligand search.
 
 The limit is applied once, after hits from every selected library are merged and
-ranked together, so one library can fill it."""
+ranked together, so one library can fill it. A search that covers only
+:data:`LIGAND_SEARCH_CAPPED_LIBRARIES` is held to
+:data:`LIGAND_SEARCH_CAPPED_LIMIT_MAX` instead."""
+
+LIGAND_SEARCH_CAPPED_LIBRARIES: frozenset[str] = frozenset({"onepot"})
+"""Libraries that cannot fill a ``limit`` above
+:data:`LIGAND_SEARCH_CAPPED_LIMIT_MAX`.
+
+A search is held to that lower ceiling only when every library it selects is in
+this set; adding any other library lifts it to :data:`LIGAND_SEARCH_LIMIT_MAX`."""
+
+LIGAND_SEARCH_CAPPED_LIMIT_MAX = 1000
+"""Maximum ``limit`` for a search that covers only
+:data:`LIGAND_SEARCH_CAPPED_LIBRARIES`."""
 
 LIGAND_SEARCH_DEFAULT_LIMIT = 1000
 """Number of hits requested when the caller does not choose a ``limit``."""
+
+LIGAND_SEARCH_RUN_TIMEOUT_SECONDS = 900.0
+"""Longest (seconds) a blocking :meth:`LigandSearch.run` waits for the search.
+
+Searches over Enamine REAL run as a queued job rather than returning in the
+create call, and typically take a few minutes. When the wait runs out the
+search keeps running: call ``wait()`` and then ``get_results()`` on the same
+instance."""
+
+LIGAND_SEARCH_POLL_INTERVAL_SECONDS = 5.0
+"""Seconds between status checks while a blocking ``run()`` waits."""
+
+LIGAND_SEARCH_RESULT_ROWS_LIMIT = 10
+"""Result rows read when looking for a run's results pointer row.
+
+A run publishes exactly one such row, so a handful is enough to find it."""
 
 LIGAND_SEARCH_THRESHOLD_MIN = 0.0
 """Minimum similarity ``threshold`` accepted by ligand search."""
