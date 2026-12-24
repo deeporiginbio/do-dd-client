@@ -149,6 +149,21 @@ def test_ligand_search_limit_applies_after_merging_libraries(
     assert len(df) == 10
     assert search.cap_hit is True
     assert df["score"].is_monotonic_decreasing
+    # Ranking happens across libraries: the capped result interleaves both,
+    # (library 1 scores are 0.001 lower than library 0 at each rank).
+    assert set(df["library"]) == {"enamine_real_synthons", "onepot"}
+    assert df["score"].round(3).tolist() == [
+        0.98,
+        0.979,
+        0.97,
+        0.969,
+        0.96,
+        0.959,
+        0.95,
+        0.949,
+        0.94,
+        0.939,
+    ]
 
 
 # -- start() + wait + get_results() (async) -----------------------------------
