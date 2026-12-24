@@ -677,7 +677,7 @@ def test_run_can_wait_without_a_timeout() -> None:
 
 
 def _restricted_dto(status: str) -> dict:
-    """An execution the platform stopped under a tier limit."""
+    """An execution the platform stopped under a usage limit."""
     return {
         **_dto(),
         "status": status,
@@ -689,7 +689,7 @@ def _restricted_dto(status: str) -> dict:
 def test_get_results_raises_a_platform_restriction_for_a_restricted_run(
     status: str,
 ) -> None:
-    """A tier or billing stop is reported as a restriction, not a generic failure."""
+    """A licensing or billing stop is reported as a restriction, not a generic failure."""
     dto = _restricted_dto(status)
     search = LigandSearch.from_dto(dto, client=_recording_client())  # ty:ignore[invalid-argument-type]
     with pytest.raises(PlatformRestrictionError, match="Search limit reached"):
