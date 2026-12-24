@@ -7,8 +7,8 @@ platform calls.
 The decomposition itself is done by RDKit's
 [`rdRGroupDecomposition` :octicons-link-external-16:](https://www.rdkit.org/docs/source/rdkit.Chem.rdRGroupDecomposition.html).
 This module wraps it so that every input row is accounted for in the output:
-a structure that cannot be parsed, does not contain the core, or matches the
-core in more than one place is returned with a status and a reason, never
+a structure that cannot be parsed, has more than one fragment, does not
+contain the core, or matches the core in more than one place is returned with a status and a reason, never
 silently dropped.
 
 Conventions:
@@ -36,7 +36,9 @@ import pandas as pd
 from rdkit import Chem, rdBase
 from rdkit.Chem import rdRGroupDecomposition as rgd
 
-RGroupStatus = Literal["ok", "ambiguous", "no_core_match", "parse_error", "error"]
+RGroupStatus = Literal[
+    "ok", "ambiguous", "no_core_match", "multiple_fragments", "parse_error", "error"
+]
 CoreFormat = Literal["smarts", "smiles"]
 CoreSource = Literal["given", "mcs"]
 
@@ -194,7 +196,7 @@ def decompose_rgroups(
     original index and columns, followed by these columns:
 
     - `rgroup_status`: `"ok"`, `"ambiguous"`, `"no_core_match"`,
-      `"parse_error"` or `"error"`.
+      `"multiple_fragments"`, `"parse_error"` or `"error"`.
     - `rgroup_reason`: a human-readable reason when the status is not `"ok"`,
       otherwise None.
     - `rgroup_core`: the core as matched in this structure, as SMILES with the
@@ -218,6 +220,9 @@ def decompose_rgroups(
     - `no_core_match`: the structure does not contain the core (or, with
       `only_match_at_rgroups=True`, has substituents at positions that are not
       attachment points).
+    - `multiple_fragments`: the structure has more than one disconnected
+      fragment (a salt or mixture). It is not decomposed, so that no fragment
+      is silently discarded; strip salts before calling if that is intended.
     - `parse_error`: the SMILES is missing, empty or not valid.
     - `error`: RDKit failed in some other way; the reason says how.
 
@@ -232,8 +237,9 @@ def decompose_rgroups(
       larger set may therefore number its R-groups differently.
     - Within one call the result is deterministic: identical structures are
       decomposed once and share a result, and structures are presented to
-      RDKit in sorted canonical-SMILES order, so the output does not depend
-      on the order of the input rows.
+      RDKit in sorted canonical-SMILES order. This is defensive: in testing
+      we could not find an input where RDKit's result depends on row order,
+      so the ordering is not shown to be necessary.
 
     Args:
         structures: DataFrame with one structure per row.
@@ -288,6 +294,7 @@ def decompose_rgroups(
     # parse every row, remembering canonical SMILES for deduplication
     parsed: list[Chem.Mol | None] = []
     canonical: list[str | None] = []
+    fragment_counts: dict[str, int] = {}
     for value in structures[smiles_column].tolist():
         mol = None
         if isinstance(value, str) and value.strip():
@@ -295,9 +302,15 @@ def decompose_rgroups(
                 mol = Chem.MolFromSmiles(value.strip())
         parsed.append(mol)
         canonical.append(Chem.MolToSmiles(mol) if mol is not None else None)
+        if mol is not None:
+            n_frags = len(Chem.GetMolFrags(mol))
+            if n_frags > 1:
+                fragment_counts[canonical[-1]] = n_frags
 
     # one decomposition per distinct structure, in a fixed (sorted) order
-    unique = sorted({c for c in canonical if c is not None})
+    unique = sorted(
+        {c for c in canonical if c is not None and c not in fragment_counts}
+    )
     per_structure = _decompose_unique(
         unique,
         core_mol=core_mol,
@@ -305,6 +318,13 @@ def decompose_rgroups(
         only_match_at_rgroups=only_match_at_rgroups,
         allow_multiple_matches=allow_multiple_matches,
     )
+
+    for smiles, n_frags in fragment_counts.items():
+        per_structure[smiles] = _failure(
+            "multiple_fragments",
+            f"structure has {n_frags} disconnected fragments (salt or mixture); "
+            "it was not decomposed so that no fragment is discarded",
+        )
 
     r_columns = sorted(
         {key for record in per_structure.values() for key in record["rgroups"]},

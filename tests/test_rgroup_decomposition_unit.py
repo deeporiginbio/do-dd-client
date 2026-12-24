@@ -346,3 +346,19 @@ def test_mcs_core_is_not_implemented():
         decompose_rgroups(df, core=BENZENE_CORE, core_source="mcs")
     with pytest.raises(NotImplementedError):
         derive_core_from_mcs(df)
+
+
+def test_multiple_fragments_are_reported_not_dropped():
+    df = _frame(["CC.c1ccccc1", "[Na+].Cc1ccccc1", "Cc1ccccc1"])
+    out = decompose_rgroups(df, core=BENZENE_CORE)
+    assert len(out) == 3
+    assert list(out["rgroup_status"]) == [
+        "multiple_fragments",
+        "multiple_fragments",
+        "ok",
+    ]
+    assert "2 disconnected fragments" in out.loc[0, "rgroup_reason"]
+    assert out.loc[[0, 1], "R1"].isna().all()
+    assert pd.isna(out.loc[0, "rgroup_count"])
+    assert out.loc[2, "R1"] == "C[*:1]"
+    assert len(decompose_rgroups(df, core=BENZENE_CORE, successes_only=True)) == 1
