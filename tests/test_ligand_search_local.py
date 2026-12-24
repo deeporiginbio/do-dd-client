@@ -142,6 +142,64 @@ def test_ligand_search_threshold_filters_hits(client: DeepOriginClient) -> None:
     assert (df["score"] >= 0.9).all()
 
 
+def test_ligand_search_threshold_does_not_filter_onepot(
+    client: DeepOriginClient,
+) -> None:
+    """The tool applies the threshold to REAL only; onepot hits are kept."""
+    _assert_tool_available(client)
+    search = LigandSearch(
+        query=_query(), libraries=["onepot"], threshold=1.0, client=client
+    )
+
+    df = search.run(poll_interval=_POLL)
+
+    assert len(df) == MOCK_LIGAND_SEARCH_HITS_PER_LIBRARY
+    assert (df["score"] < 1.0).all()
+
+
+def test_ligand_search_threshold_still_filters_real_beside_onepot(
+    client: DeepOriginClient,
+) -> None:
+    """With both libraries, the threshold drops REAL hits but not onepot's."""
+    _assert_tool_available(client)
+    search = LigandSearch(
+        query=_query(),
+        libraries=["enamine_real_synthons", "onepot"],
+        threshold=0.95,
+        client=client,
+    )
+
+    df = search.run(poll_interval=_POLL)
+
+    by_library = df.groupby("library")["score"].agg(["count", "min"])
+    assert by_library.loc["onepot", "count"] == MOCK_LIGAND_SEARCH_HITS_PER_LIBRARY
+    assert (
+        0
+        < by_library.loc["enamine_real_synthons", "count"]
+        < (MOCK_LIGAND_SEARCH_HITS_PER_LIBRARY)
+    )
+    assert by_library.loc["enamine_real_synthons", "min"] >= 0.95
+
+
+def test_ligand_search_catalog_columns_are_blank_for_every_row(
+    client: DeepOriginClient,
+) -> None:
+    """The tool returns no catalog id or url for either library."""
+    _assert_tool_available(client)
+    search = LigandSearch(
+        query=_query(),
+        libraries=["enamine_real_synthons", "onepot"],
+        limit=100,
+        client=client,
+    )
+
+    df = search.run(poll_interval=_POLL)
+
+    assert set(df["library"]) == {"enamine_real_synthons", "onepot"}
+    assert df["vendor_catalog_id"].isna().all()
+    assert df["vendor_url"].isna().all()
+
+
 def test_ligand_search_respects_libraries(client: DeepOriginClient) -> None:
     """Only the requested libraries appear, and onepot alone reports ONEPOT."""
     _assert_tool_available(client)

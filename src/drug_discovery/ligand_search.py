@@ -124,7 +124,8 @@ class LigandSearch(
             SMILES that cannot be parsed).
         libraries: Libraries searched by this instance.
         fingerprint: Similarity method used for ``enamine_real_synthons``.
-        threshold: Minimum similarity score a hit must reach.
+        threshold: Minimum similarity score a ``enamine_real_synthons`` hit must
+            reach. Not applied to ``onepot`` hits.
         limit: Maximum hits returned, applied once after merging every library.
         cap_hit: Whether the last run hit ``limit`` and the CSV is truncated, or
             ``None`` before results have been read.
@@ -161,7 +162,9 @@ class LigandSearch(
                 :data:`~deeporigin.utils.constants.LIGAND_SEARCH_FINGERPRINTS`.
                 Ignored by ``onepot``, which uses its own method.
             threshold: Minimum similarity score, between 0 and 1 (an ``int``
-                0 or 1 is accepted). Booleans are rejected.
+                0 or 1 is accepted). Booleans are rejected. Applies to
+                ``enamine_real_synthons`` only; ``onepot`` hits are not
+                filtered by it, because its scores are on its own scale.
             limit: Maximum hits to return, between
                 :data:`~deeporigin.utils.constants.LIGAND_SEARCH_LIMIT_MIN` and
                 :data:`~deeporigin.utils.constants.LIGAND_SEARCH_LIMIT_MAX`.
@@ -290,7 +293,10 @@ class LigandSearch(
 
     @property
     def threshold(self) -> float:
-        """Minimum similarity score a hit must reach (read-only)."""
+        """Minimum score for ``enamine_real_synthons`` hits (read-only).
+
+        Not applied to ``onepot`` hits.
+        """
         return self._threshold
 
     @property
@@ -589,9 +595,19 @@ class LigandSearch(
         pointer = self._pointer_from_summary(
             job_outputs if isinstance(job_outputs, dict) else {}
         )
+        ingested = True
         if pointer is None:
-            self._wait_for_result_ingestion()
+            ingested = self._wait_for_result_ingestion()
             pointer = self._pointer_from_result_rows()
+        if pointer is None and not ingested:
+            raise DeepOriginException(
+                title="Ligand search results not ready",
+                message=(
+                    f"Ligand search execution {exec_id!r} completed, but data "
+                    "platform has not confirmed that its results are ingested yet. "
+                    "Call get_results() again in a moment."
+                ),
+            )
         if pointer is None:
             raise DeepOriginException(
                 title="No ligand search results",

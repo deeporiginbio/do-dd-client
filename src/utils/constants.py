@@ -612,9 +612,10 @@ LIGAND_SEARCH_RESULTS_CSV_COLUMNS: tuple[str, ...] = (
 )
 """Column order of the ligand search results CSV.
 
-Not every column is populated for every library: ``price_usd`` and
-``supplier_risk`` come from Onepot, and ``vendor_catalog_id`` and ``vendor_url``
-are blank for a reconstructed REAL product, which has no catalog entry."""
+Not every column is populated for every library. ``vendor_catalog_id`` and
+``vendor_url`` are blank for every row today: a reconstructed REAL product has
+no catalog entry, and Onepot returns neither. ``price_usd`` and ``supplier_risk``
+are populated for Onepot rows only."""
 
 IMPORT_DATASET_RESULT_LANE_MIN_VERSION = "4.0.2"
 """Oldest import-dataset version that accepts the ``result_lane`` input.

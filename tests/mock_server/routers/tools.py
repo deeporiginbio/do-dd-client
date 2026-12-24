@@ -2838,8 +2838,9 @@ def create_tools_router(
 
         Each requested library contributes up to
         ``MOCK_LIGAND_SEARCH_HITS_PER_LIBRARY`` hits with descending scores.
-        Hits below ``threshold`` are dropped, the rest are merged and ranked
-        best first, and ``limit`` is applied once to the merged list.
+        REAL hits below ``threshold`` are dropped (onepot hits are not, as in
+        the tool), the rest are merged and ranked best first, and ``limit`` is
+        applied once to the merged list.
         """
         from deeporigin.utils.constants import (
             LIGAND_SEARCH_DEFAULT_LIBRARIES,
@@ -2854,7 +2855,8 @@ def create_tools_router(
         for lib_index, library in enumerate(libraries):
             for k in range(MOCK_LIGAND_SEARCH_HITS_PER_LIBRARY):
                 score = round(0.98 - 0.01 * k - 0.001 * lib_index, 3)
-                if score < threshold:
+                # The tool applies the threshold to REAL only.
+                if library == "enamine_real_synthons" and score < threshold:
                     continue
                 hits.append(
                     {
@@ -2862,9 +2864,7 @@ def create_tools_router(
                         "inchikey": f"MOCK{lib_index}{k:09d}-UHFFFAOYSA-N",
                         "library": library,
                         "vendor_name": "Mock Vendor",
-                        "vendor_catalog_id": (
-                            f"MV-{lib_index}{k:04d}" if library == "onepot" else ""
-                        ),
+                        "vendor_catalog_id": "",
                         "result_type": (
                             "catalog" if library == "onepot" else "reconstructed"
                         ),

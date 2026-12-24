@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 from pathlib import Path
+import warnings
 
 import pandas as pd
 import pytest
@@ -761,3 +762,107 @@ def test_from_dto_with_an_unparseable_stored_smiles_rehydrates_without_a_query()
     assert search.id == "exec-1"
     assert search.libraries == ["enamine_real_synthons", "onepot"]
     assert search.limit == 300
+
+
+# -- queued route: result rows that have not been ingested yet ----------------
+
+
+class _IngestionExecutions:
+    """Executions double for a queued search whose ingestion wait can misbehave."""
+
+    def __init__(self, *, ingestion: object) -> None:
+        self.ingestion = ingestion
+
+    def get(self, execution_id: str) -> dict:
+        return {**_dto(), "status": "Completed"}
+
+    def wait_for_ingestion(self, execution_id: str, *, timeout: float) -> dict:
+        if isinstance(self.ingestion, Exception):
+            raise self.ingestion
+        return self.ingestion  # ty:ignore[invalid-return-type]
+
+
+class _Results:
+    """Results double returning a fixed list of result rows."""
+
+    def __init__(self, rows: list[dict]) -> None:
+        self.rows = rows
+
+    def get(self, **kwargs) -> dict:
+        return {"data": self.rows}
+
+
+class _QueuedClient:
+    project_id = "p"
+
+    def __init__(self, *, ingestion: object, rows: list[dict]) -> None:
+        self.executions = _IngestionExecutions(ingestion=ingestion)
+        self.results = _Results(rows)
+        self.files = _CsvFiles()
+
+
+def _queued_search(*, ingestion: object, rows: list[dict]) -> LigandSearch:
+    client = _QueuedClient(ingestion=ingestion, rows=rows)
+    return LigandSearch.from_dto(_dto(), client=client)  # ty:ignore[invalid-argument-type]
+
+
+@pytest.mark.parametrize(
+    "ingestion",
+    [
+        TimeoutError("slow"),
+        DeepOriginException(title="Stream refused", message="gateway said no"),
+        {"status": "Failed"},
+    ],
+    ids=["timeout", "wait-failed", "ingestion-failed"],
+)
+def test_unconfirmed_ingestion_with_no_row_does_not_claim_nothing_was_published(
+    ingestion: object,
+) -> None:
+    """If ingestion was not confirmed, say results may not be there yet."""
+    search = _queued_search(ingestion=ingestion, rows=[])
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        with pytest.raises(DeepOriginException) as caught:
+            search.get_results()
+
+    message = str(caught.value)
+    assert "no results file" not in message
+    assert "ingest" in message
+    assert "get_results()" in message
+
+
+def test_confirmed_ingestion_with_no_row_says_no_results_file() -> None:
+    """Once ingestion finished, a missing row means nothing was published."""
+    search = _queued_search(ingestion={"status": "Completed"}, rows=[])
+
+    with pytest.raises(DeepOriginException, match="published no results file"):
+        search.get_results()
+
+
+def test_unconfirmed_ingestion_still_reads_a_row_that_is_already_there() -> None:
+    """A timed-out wait only warns; a row that exists is still used."""
+    search = _queued_search(
+        ingestion=TimeoutError("slow"), rows=[{"data": _result_row()}]
+    )
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        df = search.get_results()
+
+    assert len(df) == 1
+
+
+# -- parameter docs agree with what the tool does -----------------------------
+
+
+def test_threshold_docs_say_it_applies_to_real_only() -> None:
+    """The tool does not apply the threshold to onepot; the docs must say so."""
+    docs = {
+        "property": inspect.getdoc(LigandSearch.threshold),
+        "init": inspect.getdoc(LigandSearch.__init__),
+        "class": inspect.getdoc(LigandSearch),
+    }
+    for where, text in docs.items():
+        start = text.index("threshold:") if where != "property" else 0
+        assert "onepot" in text[start : start + 400], where
