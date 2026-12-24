@@ -1,5 +1,7 @@
 """this module contains constants used in the rest of this library"""
 
+from types import MappingProxyType
+
 from beartype.typing import Literal
 
 number = int | float
@@ -516,3 +518,37 @@ pinned import-dataset version is at least this one."""
 
 POSE_REGISTRATION_RESULT_LANE = "fast"
 """Data-platform result lane requested for pose registration imports."""
+
+CANDIDATE_SELECTION_STRATEGIES: tuple[str, ...] = ("score", "diversity", "coverage")
+"""Strategies a candidate batch budget is split between, in the order unfillable
+budget is handed on."""
+
+CANDIDATE_DEFAULT_BUDGET_SHARES = MappingProxyType(
+    {"score": 0.5, "diversity": 0.3, "coverage": 0.2}
+)
+"""Default split of a batch budget between the selection strategies (read-only)."""
+
+CANDIDATE_SELECTED_BY_COLUMN = "selected_by"
+"""Column recording which strategy selected each row of a candidate batch.
+
+Besides the strategy names, ``fill`` marks a row taken because every strategy ran
+dry while budget remained, and ``all`` marks a pool small enough to be taken whole."""
+
+CANDIDATE_STRUCTURE_KEY_COLUMN = "structure_key"
+"""Column holding the normalized structure a candidate was deduplicated on."""
+
+CANDIDATE_DUPLICATE_COUNT_COLUMN = "duplicate_count"
+"""Column counting how many pool rows collapsed into a deduplicated candidate."""
+
+CANDIDATE_SOURCES_COLUMN = "sources"
+"""Column listing every source a deduplicated candidate was seen in."""
+
+CANDIDATE_DEFAULT_SEED = 0xF00D
+"""Default seed for the diversity pick. Must not be negative: RDKit treats a
+negative seed as 'random', which would break repeatability."""
+
+CANDIDATE_MORGAN_RADIUS = 2
+"""Morgan fingerprint radius used to measure structural diversity."""
+
+CANDIDATE_MORGAN_BITS = 2048
+"""Morgan fingerprint length used to measure structural diversity."""

@@ -6,11 +6,6 @@ import pandas as pd
 import pytest
 
 from deeporigin.drug_discovery.candidate_selection import (
-    DEFAULT_BUDGET_SHARES,
-    DUPLICATE_COUNT_COLUMN,
-    SELECTED_BY_COLUMN,
-    SOURCES_COLUMN,
-    STRUCTURE_KEY_COLUMN,
     PropertyFilter,
     allocate_budget,
     deduplicate,
@@ -19,6 +14,19 @@ from deeporigin.drug_discovery.candidate_selection import (
     normalize_structure,
     pick_diverse,
     select_batch,
+)
+from deeporigin.utils.constants import (
+    CANDIDATE_DEFAULT_BUDGET_SHARES as DEFAULT_BUDGET_SHARES,
+)
+from deeporigin.utils.constants import (
+    CANDIDATE_DUPLICATE_COUNT_COLUMN as DUPLICATE_COUNT_COLUMN,
+)
+from deeporigin.utils.constants import (
+    CANDIDATE_SELECTED_BY_COLUMN as SELECTED_BY_COLUMN,
+)
+from deeporigin.utils.constants import CANDIDATE_SOURCES_COLUMN as SOURCES_COLUMN
+from deeporigin.utils.constants import (
+    CANDIDATE_STRUCTURE_KEY_COLUMN as STRUCTURE_KEY_COLUMN,
 )
 
 _ASPIRIN = "CC(=O)Oc1ccccc1C(=O)O"
@@ -553,3 +561,166 @@ def test_custom_shares_are_honoured() -> None:
     )
     assert set(out[SELECTED_BY_COLUMN]) == {"score"}
     assert len(out) == 10
+
+
+# --- regression tests for review findings -----------------------------------
+
+
+def _varied_pool(n: int = 14) -> pd.DataFrame:
+    """Return a small, varied pool of valid structures with scores and groups."""
+    smiles = [
+        "CCO",
+        "CCN",
+        "CCC",
+        "c1ccccc1",
+        "Cc1ccccc1",
+        "CCOC",
+        "CCCC",
+        "CC(C)C",
+        "c1ccncc1",
+        "CCS",
+        "CCCl",
+        "CCBr",
+        "C1CCCCC1",
+        "CC(=O)C",
+    ][:n]
+    return pd.DataFrame(
+        {
+            "smiles": smiles,
+            "score": [float(i) for i in range(len(smiles))],
+            "grp": ["a", "b"] * (len(smiles) // 2),
+        }
+    )
+
+
+def test_select_batch_handles_duplicate_index():
+    pool = _varied_pool()
+    pool.index = [0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6]
+    out = select_batch(pool, 6, score_column="score", group_column="grp")
+    assert len(out) == 6
+    assert list(out.index) == sorted(out.index)
+
+
+def test_select_batch_preserves_non_monotonic_index_order():
+    pool = _varied_pool()
+    pool.index = list(range(len(pool) - 1, -1, -1))
+    out = select_batch(pool, 6, score_column="score", group_column="grp")
+    positions = [pool.index.get_loc(label) for label in out.index]
+    assert positions == sorted(positions)
+
+
+def test_select_batch_handles_mixed_type_index():
+    pool = _varied_pool()
+    pool.index = [i if i % 2 else f"row{i}" for i in range(len(pool))]
+    out = select_batch(pool, 6, score_column="score", group_column="grp")
+    assert len(out) == 6
+
+
+def test_select_batch_does_not_depend_on_row_order():
+    pool = _varied_pool()
+    forward = select_batch(pool, 6, score_column="score", group_column="grp", seed=3)
+    shuffled = pool.sample(frac=1, random_state=1)
+    backward = select_batch(
+        shuffled, 6, score_column="score", group_column="grp", seed=3
+    )
+    assert set(forward["smiles"]) == set(backward["smiles"])
+
+
+def test_negative_seed_is_rejected():
+    with pytest.raises(ValueError, match="seed"):
+        select_batch(_varied_pool(), 4, score_column="score", seed=-1)
+    with pytest.raises(ValueError, match="seed"):
+        pick_diverse(_varied_pool(), 4, seed=-1)
+
+
+def test_error_policy_fires_even_when_an_earlier_filter_fails_the_row():
+    df = pd.DataFrame({"a": [100.0, 1.0], "b": [None, 2.0]})
+    with pytest.raises(ValueError, match="missing"):
+        filter_by_properties(
+            df,
+            [PropertyFilter("a", maximum=10), PropertyFilter("b", maximum=5)],
+            on_missing="error",
+        )
+
+
+def test_max_failures_allows_one_violation():
+    df = pd.DataFrame({"a": [1, 99, 99], "b": [1, 1, 99]})
+    out = filter_by_properties(
+        df,
+        [PropertyFilter("a", maximum=10), PropertyFilter("b", maximum=10)],
+        on_missing="drop",
+        max_failures=1,
+    )
+    assert list(out.index) == [0, 1]
+
+
+def test_reason_column_lists_every_failure():
+    df = pd.DataFrame({"a": [99], "b": [99]})
+    out = filter_by_properties(
+        df,
+        [PropertyFilter("a", maximum=10), PropertyFilter("b", maximum=10)],
+        on_missing="drop",
+        reason_column="why",
+    )
+    assert out.iloc[0]["why"].count("failed") == 2
+
+
+def test_nan_bound_is_rejected():
+    with pytest.raises(ValueError, match="NaN"):
+        PropertyFilter("a", minimum=float("nan"))
+
+
+def test_tautomer_canonicalization_keeps_enantiomers_apart():
+    first = normalize_structure("C[C@H](C(=O)C)F", canonical_tautomer=True)
+    second = normalize_structure("C[C@@H](C(=O)C)F", canonical_tautomer=True)
+    assert first != second
+
+
+def test_listed_counter_ion_is_stripped_and_the_drug_is_kept():
+    """A tosylate salt reduces to the base, not to the larger acid."""
+    assert normalize_structure("Cc1ccc(cc1)S(=O)(=O)O.CCN") == "CCN"
+
+
+def test_genuine_two_component_mixture_is_not_reduced():
+    assert normalize_structure("CCO.CCN") == normalize_structure("CCN.CCO")
+    assert "." in normalize_structure("CCO.CCN")
+
+
+def test_hydrochloride_still_matches_free_base():
+    assert normalize_structure("CCN.Cl") == normalize_structure("CCN")
+
+
+def test_coverage_prefers_the_best_group_not_the_alphabetical_one():
+    df = pd.DataFrame(
+        {
+            "smiles": ["CCO", "CCN", "CCC", "CCCC", "CCS", "CCCl"],
+            "score": [1.0, 2.0, 3.0, 4.0, 5.0, 100.0],
+            "grp": ["a", "a", "a", "a", "a", "z"],
+        }
+    )
+    out = select_batch(
+        df,
+        2,
+        score_column="score",
+        group_column="grp",
+        shares={"coverage": 1.0},
+    )
+    assert "z" in set(out["grp"])
+
+
+def test_fallback_rows_are_labelled_fill():
+    """When every strategy runs dry, the remainder is labelled as a fill."""
+    df = pd.DataFrame({"smiles": ["CCO", "CCN", "not-a-smiles", "also bad"]})
+    out = select_batch(df, 3, shares={"score": 1.0}, drop_unparsable=False)
+    assert list(out["selected_by"]).count("fill") == 1
+    assert len(out) == 3
+
+
+def test_unfilled_score_share_is_handed_to_diversity_and_labelled_so():
+    out = select_batch(_varied_pool(6), 3, shares={"score": 1.0})
+    assert set(out["selected_by"]) == {"diversity"}
+
+
+def test_default_shares_are_read_only():
+    with pytest.raises(TypeError):
+        DEFAULT_BUDGET_SHARES["score"] = 1.0
