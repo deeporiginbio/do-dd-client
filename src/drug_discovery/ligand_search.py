@@ -127,10 +127,14 @@ class LigandSearch(
         threshold: Minimum similarity score a ``enamine_real_synthons`` hit must
             reach. Not applied to ``onepot`` hits.
         limit: Maximum hits returned, applied once after merging every library.
-        cap_hit: Whether the last run hit ``limit`` and the CSV is truncated, or
-            ``None`` before results have been read.
+        cap_hit: Whether the tool reported the result list as cut short (for
+            example because ``limit`` was reached), or ``None`` before results
+            have been read. ``False`` does not prove the search was
+            exhaustive: see :attr:`row_count`.
         row_count: Number of hit rows in the results CSV, or ``None`` before
-            results have been read.
+            results have been read. A count below ``limit`` is not proof that
+            no further matches exist, in particular with ``fingerprint="ECFP4"``
+            and a high ``limit``.
         search_mode: What the run actually searched, as reported by the tool, or
             ``None`` before results have been read.
     """
@@ -315,9 +319,13 @@ class LigandSearch(
 
     @property
     def cap_hit(self) -> bool | None:
-        """Whether the results CSV was truncated at :attr:`limit`.
+        """Whether the tool reported the results CSV as cut short.
 
-        ``None`` until results have been read.
+        Set when :attr:`limit` was reached, and also when the tool itself
+        stopped early (so it can be ``True`` with :attr:`row_count` below
+        :attr:`limit`). ``False`` does not prove the search was exhaustive: a
+        search can return fewer hits than :attr:`limit` without being marked as
+        cut. ``None`` until results have been read.
         """
         return self._cap_hit
 
@@ -438,13 +446,7 @@ class LigandSearch(
 
         if self.status not in TERMINAL_STATES:
             try:
-                dto = (
-                    self.wait(
-                        poll_interval=float(poll_interval),
-                        timeout=None if timeout is None else float(timeout),
-                    )
-                    or dto
-                )
+                dto = self.wait(poll_interval=poll_interval, timeout=timeout) or dto
             except TimeoutError as error:
                 raise DeepOriginException(
                     title="Ligand search is still running",
@@ -457,6 +459,34 @@ class LigandSearch(
 
         self._raise_unless_completed(dto)
         return self.get_results(dto)
+
+    @beartype
+    def wait(
+        self,
+        *,
+        poll_interval: float | int = LIGAND_SEARCH_POLL_INTERVAL_SECONDS,
+        timeout: float | int | None = None,
+    ) -> dict[str, Any] | None:
+        """Block until this execution reaches a terminal state.
+
+        Same as :meth:`~deeporigin.drug_discovery.execution.Execution.wait`,
+        but whole-second values such as ``wait(timeout=600)`` are accepted.
+
+        Args:
+            poll_interval: Seconds to sleep between status checks.
+            timeout: Maximum total seconds to wait. ``None`` waits indefinitely.
+
+        Returns:
+            The latest execution DTO, or ``None`` if the platform returned none.
+
+        Raises:
+            ValueError: If this instance has no execution id yet.
+            TimeoutError: If ``timeout`` elapses before the execution terminates.
+        """
+        return super().wait(
+            poll_interval=float(poll_interval),
+            timeout=None if timeout is None else float(timeout),
+        )
 
     def _start_impl(self, *, approve_amount: int | None = None, **kwargs: Any) -> None:
         """Submit the search as a persisted async execution."""
@@ -682,6 +712,30 @@ class LigandSearch(
         ordered = [c for c in LIGAND_SEARCH_RESULTS_CSV_COLUMNS if c in df.columns]
         extra = [c for c in df.columns if c not in ordered]
         return df[ordered + extra]
+
+    def duplicate(self, *, client: DeepOriginClient | None = None) -> Self:
+        """Create a fresh copy with the same search but no execution state.
+
+        The copy has no ``id``, ``status`` or result metadata
+        (:attr:`cap_hit`, :attr:`row_count`, :attr:`search_mode`,
+        :attr:`results_csv_path` are all ``None``), and is ready for
+        :meth:`run` or :meth:`start`.
+
+        Args:
+            client: Optional API client for the new instance. Falls back to
+                this instance's client.
+
+        Returns:
+            A new ``LigandSearch`` sharing this search's configuration.
+        """
+        new = super().duplicate(client=client)
+        new._cap_hit = None
+        new._row_count = None
+        new._search_mode = None
+        new._results_csv_path = None
+        if not hasattr(new, "status"):
+            new.status = None
+        return new
 
     @classmethod
     def from_dto(

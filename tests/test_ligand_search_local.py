@@ -716,3 +716,51 @@ def test_ligand_search_list_and_from_id_survive_an_unparseable_stored_smiles(
     assert listed[odd_id].query is None
     assert LigandSearch.from_id(odd_id, client=client).query is None
     assert LigandSearch.from_last_run(client=client).id in listed
+
+
+# -- duplicate() and wait() ----------------------------------------------------
+
+
+def test_ligand_search_duplicate_clears_result_metadata_and_can_start(
+    client: DeepOriginClient,
+) -> None:
+    """A duplicate carries the configuration only, and is ready for start()."""
+    _assert_tool_available(client)
+    search = LigandSearch(query=_query(), limit=5, client=client)
+    search.run(poll_interval=_POLL)
+    assert search.cap_hit is True
+
+    copy = search.duplicate()
+
+    assert copy.id is None
+    assert copy.status is None
+    assert copy.cap_hit is None
+    assert copy.row_count is None
+    assert copy.search_mode is None
+    assert copy.results_csv_path is None
+    assert copy.limit == 5
+    assert copy.libraries == search.libraries
+    # The source is untouched.
+    assert search.row_count == 5
+    assert search.results_csv_path is not None
+
+    copy.start()
+    assert copy.id is not None
+    assert copy.id != search.id
+    copy.wait(timeout=30.0, poll_interval=0.1)
+    assert len(copy.get_results()) == 5
+    assert copy.row_count == 5
+
+
+def test_ligand_search_wait_accepts_whole_second_timeout_and_poll_interval(
+    client: DeepOriginClient,
+) -> None:
+    """``wait(timeout=30)`` is valid; the run() timeout message points callers here."""
+    _assert_tool_available(client)
+    search = LigandSearch(query=_query(), limit=4, client=client)
+    search.start()
+
+    search.wait(timeout=30, poll_interval=1)
+
+    assert search.status == "Completed"
+    assert len(search.get_results()) == 4
