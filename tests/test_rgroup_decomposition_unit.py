@@ -105,11 +105,24 @@ def test_hydrogen_r_groups_are_kept():
     assert row["rgroup_count"] == 0
 
 
-def test_set_with_no_substituents_has_no_r_columns_but_counts_zero():
+def test_set_with_only_hydrogens_keeps_the_core_labels():
     out = decompose_rgroups(_frame(["c1ccccc1"]), core=BENZENE_CORE)
     assert out.iloc[0]["rgroup_status"] == "ok"
     assert out.iloc[0]["rgroup_count"] == 0
-    assert "R1" not in out.columns
+    assert out.iloc[0]["R1"] == "[H][*:1]"
+
+
+def test_all_hydrogen_label_keeps_its_column():
+    core = "[*:1]c1ccc([*:2])cc1"
+    # R2 is hydrogen for every structure in the first batch only
+    first = decompose_rgroups(_frame(["Cc1ccccc1", "CCc1ccccc1"]), core=core)
+    second = decompose_rgroups(_frame(["Cc1ccc(F)cc1", "CCc1ccc(Cl)cc1"]), core=core)
+    r_columns = [c for c in first.columns if c.startswith("R") and c[1:].isdigit()]
+    assert r_columns == ["R1", "R2"]
+    assert set(first["R2"]) == {"[H][*:2]"}
+    assert list(first.columns) == list(second.columns)
+    combined = pd.concat([first, second])
+    assert combined["R2"].notna().all()
 
 
 def test_stereochemistry_preserved_on_r_groups():
@@ -362,3 +375,86 @@ def test_multiple_fragments_are_reported_not_dropped():
     assert pd.isna(out.loc[0, "rgroup_count"])
     assert out.loc[2, "R1"] == "C[*:1]"
     assert len(decompose_rgroups(df, core=BENZENE_CORE, successes_only=True)) == 1
+
+
+@pytest.mark.parametrize("core_format", ["smarts", "smiles"])
+@pytest.mark.parametrize("core", ["c1ccccc1", "C1CCCCC1", "CC"])
+def test_strict_mode_with_unlabelled_core_raises_value_error(core, core_format):
+    df = _frame(["Cc1ccccc1", "c1ccccc1", "CCO"])
+    with pytest.raises(ValueError, match="attachment point"):
+        decompose_rgroups(
+            df, core=core, core_format=core_format, only_match_at_rgroups=True
+        )
+
+
+@pytest.mark.parametrize("smiles", [[], ["bad!"]])
+def test_core_is_validated_whatever_the_data(smiles):
+    # a core RDKit cannot use is rejected on empty and all-unparsable input too
+    with pytest.raises(ValueError, match="cannot use this core"):
+        decompose_rgroups(_frame(smiles), core="C1CC1[*:1][*:2]")
+    with pytest.raises(ValueError, match="attachment point"):
+        decompose_rgroups(_frame(smiles), core="c1ccccc1", only_match_at_rgroups=True)
+
+
+@pytest.mark.parametrize("core", ["*", "[*:1]", "[1*]", "[#0:1]"])
+def test_core_of_only_attachment_points_is_rejected(core):
+    with pytest.raises(ValueError):
+        decompose_rgroups(_frame(["CCO"]), core=core)
+
+
+def test_strict_mode_counts_only_matches_that_respect_the_attachment_points():
+    # only the ring without the fluorine can be the core, so the match is unique
+    out = decompose_rgroups(
+        _frame(["c1ccccc1-c1ccc(F)cc1"]),
+        core=BENZENE_CORE,
+        only_match_at_rgroups=True,
+    )
+    row = out.iloc[0]
+    assert row["rgroup_status"] == "ok"
+    assert row["rgroup_n_core_matches"] == 1
+    assert row["R1"] == "Fc1ccc([*:1])cc1"
+    # without the constraint either ring can be the core
+    loose = decompose_rgroups(_frame(["c1ccccc1-c1ccc(F)cc1"]), core=BENZENE_CORE)
+    assert loose.iloc[0]["rgroup_status"] == "ambiguous"
+    assert loose.iloc[0]["rgroup_n_core_matches"] == 2
+
+
+def test_strict_mode_still_flags_genuinely_ambiguous_structures():
+    out = decompose_rgroups(
+        _frame(["c1ccccc1-c1ccccc1"]),
+        core=BENZENE_CORE,
+        only_match_at_rgroups=True,
+    )
+    assert out.iloc[0]["rgroup_status"] == "ambiguous"
+    assert out.iloc[0]["rgroup_n_core_matches"] == 2
+
+
+@pytest.mark.parametrize(
+    "core", ["c1ccccc1[*:1]", "c1ccccc1[1*]", "c1ccccc1[1*:1]", "c1ccccc1[#0:1]"]
+)
+def test_attachment_point_spellings_are_all_counted_alike(core):
+    out = decompose_rgroups(_frame(["c1ccccc1-c1ccccc1", "Cc1ccccc1"]), core=core)
+    assert list(out["rgroup_status"]) == ["ambiguous", "ok"]
+    assert list(out["rgroup_n_core_matches"]) == [2, 1]
+
+
+def test_explicit_hydrogen_in_core_does_not_disable_match_counting():
+    out = decompose_rgroups(
+        _frame(["c1ccccc1-c1ccccc1", "Cc1ccccc1"]), core="[H]c1ccccc1"
+    )
+    assert list(out["rgroup_status"]) == ["ambiguous", "ok"]
+    assert list(out["rgroup_n_core_matches"]) == [2, 1]
+
+
+def test_result_does_not_depend_on_row_order():
+    # RDKit labels R-groups differently depending on the order structures are
+    # added; the output must not
+    a = "N#Cc1cnn(-c2ccc(Br)cc2)c1N"
+    b = "COc1cc(Br)c(NC(C)=O)cc1OC"
+    forward = decompose_rgroups(_frame([a, b]), core=BENZENE_CORE)
+    backward = decompose_rgroups(_frame([b, a]), core=BENZENE_CORE)
+    columns = [c for c in forward.columns if c != "id"]
+    pd.testing.assert_frame_equal(
+        forward[columns].reset_index(drop=True),
+        backward[columns].iloc[::-1].reset_index(drop=True),
+    )
