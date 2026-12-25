@@ -446,6 +446,30 @@ def derive_core_from_mcs(
 
 
 @beartype
+def _single_column(structures: pd.DataFrame, column: str) -> pd.Series:
+    """Select one column, refusing a label that more than one column carries.
+
+    Args:
+        structures: Input frame.
+        column: Column label, known to be present.
+
+    Returns:
+        The column.
+
+    Raises:
+        ValueError: If several columns share the label (for example after
+            concatenating two frames side by side).
+    """
+    selected = structures[column]
+    if isinstance(selected, pd.DataFrame):
+        raise ValueError(
+            f"Column {column!r} appears {selected.shape[1]} times in the input; "
+            "rename or drop the duplicates."
+        )
+    return selected
+
+
+@beartype
 def _smiles_values(structures: pd.DataFrame, smiles_column: str) -> list:
     """Read the structure cells, finding the column by name.
 
@@ -462,19 +486,20 @@ def _smiles_values(structures: pd.DataFrame, smiles_column: str) -> list:
         list.
 
     Raises:
-        ValueError: If no column matches, or several differ only in case.
+        ValueError: If no column matches, several differ only in case, or the
+            matching label appears on more than one column.
     """
     if structures.shape == (0, 0):
         return []
     if smiles_column in structures.columns:
-        return structures[smiles_column].tolist()
+        return _single_column(structures, smiles_column).tolist()
     matches = [
         c
-        for c in structures.columns
+        for c in dict.fromkeys(structures.columns)
         if isinstance(c, str) and c.casefold() == smiles_column.casefold()
     ]
     if len(matches) == 1:
-        return structures[matches[0]].tolist()
+        return _single_column(structures, matches[0]).tolist()
     if matches:
         raise ValueError(
             f"Column {smiles_column!r} is ambiguous; columns {matches} differ "
@@ -598,8 +623,9 @@ def decompose_rgroups(
     Raises:
         NotImplementedError: If `core_source="mcs"`.
         ValueError: If `core` is missing or cannot be parsed, if
-            `smiles_column` is not in `structures`, if `structures` already
-            has a column that this function writes, if the core consists
+            `smiles_column` is not in `structures` or appears on more than
+            one column (rename or drop the duplicates), if `structures`
+            already has a column that this function writes, if the core consists
             only of attachment points, if an attachment label is above 99, if
             attachment labels mix the `[1*]` and `[*:1]` styles, if only some
             attachment points are labelled, if a terminal

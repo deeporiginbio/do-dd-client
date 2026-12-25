@@ -9,7 +9,7 @@ import time
 
 import pandas as pd
 import pytest
-from rdkit import Chem
+from rdkit import Chem, rdBase
 
 from deeporigin.drug_discovery import rgroup_decomposition as rgd_module
 from deeporigin.drug_discovery.rgroup_decomposition import (
@@ -288,6 +288,23 @@ def test_r_columns_are_in_numeric_order():
     r_columns = [c for c in out.columns if c[0] == "R" and c[1:].isdigit()]
     assert r_columns == sorted(r_columns, key=lambda c: int(c[1:]))
     assert r_columns[:2] == ["R1", "R2"]
+
+
+def test_r_columns_sort_numerically_not_lexicographically():
+    # labels 2 and 10: a string sort would put R10 before R2
+    out = decompose_rgroups(_frame(["c1ccc(F)cc1"]), core="[*:10]c1ccc([*:2])cc1")
+    r_columns = [c for c in out.columns if c[0] == "R" and c[1:].isdigit()]
+    assert r_columns == ["R2", "R10"]
+
+
+def test_hydrogen_at_a_two_digit_label_is_not_counted():
+    out = decompose_rgroups(
+        _frame(["c1ccc(F)cc1", "Cc1ccc(F)cc1"]), core="[*:10]c1ccc([*:2])cc1"
+    )
+    assert list(out["rgroup_status"]) == ["ok", "ok"]
+    assert out.loc[0, "R10"] == "[H][*:10]"
+    assert out.loc[0, "R2"] == "F[*:2]"
+    assert list(out["rgroup_count"]) == [1, 2]
 
 
 def test_only_match_at_rgroups():
@@ -874,6 +891,14 @@ def test_frame_with_no_rows_and_no_columns_is_an_empty_input():
         decompose_rgroups(pd.DataFrame(), core="c1ccc(")
 
 
+@pytest.mark.parametrize("label", ["smiles", "SMILES"])
+def test_duplicate_smiles_column_label_raises_value_error(label):
+    # as after pd.concat(..., axis=1) of two frames that both have the column
+    df = pd.DataFrame([["Cc1ccccc1", "CCc1ccccc1"]], columns=[label, label])
+    with pytest.raises(ValueError, match="appears 2 times"):
+        decompose_rgroups(df, core=BENZENE_CORE)
+
+
 def test_frame_with_columns_but_no_smiles_column_still_raises():
     with pytest.raises(ValueError, match="not found"):
         decompose_rgroups(pd.DataFrame({"x": []}), core=BENZENE_CORE)
@@ -897,24 +922,64 @@ def test_substituents_on_a_labelled_core_atom_count_the_same():
     assert list(out["rgroup_count"]) == [2, 2, 1]
 
 
-def test_concurrent_calls_do_not_overlap_inside_rdkit(monkeypatch):
-    # RDKit's log handling is process-wide, so the module serialises its calls
-    active = {"now": 0, "most": 0}
-    guard = threading.Lock()
-    real = Chem.MolFromSmiles
+class _OverlapTracker:
+    """Record the most threads that are inside instrumented RDKit sections.
 
-    def slow(*args, **kwargs):
-        with guard:
-            active["now"] += 1
-            active["most"] = max(active["most"], active["now"])
+    Sections nest within one thread (a parse inside a log guard), so a thread
+    counts once however deep it is.
+    """
+
+    def __init__(self) -> None:
+        self.depth: dict[int, int] = {}
+        self.most = 0
+        self.guard = threading.Lock()
+
+    def enter(self) -> None:
+        """Mark this thread as entering a section, and hold it there briefly."""
+        me = threading.get_ident()
+        with self.guard:
+            self.depth[me] = self.depth.get(me, 0) + 1
+            self.most = max(self.most, len(self.depth))
         time.sleep(0.02)
-        try:
-            return real(*args, **kwargs)
-        finally:
-            with guard:
-                active["now"] -= 1
 
-    monkeypatch.setattr(Chem, "MolFromSmiles", slow)
+    def leave(self) -> None:
+        """Mark this thread as leaving a section."""
+        me = threading.get_ident()
+        with self.guard:
+            self.depth[me] -= 1
+            if not self.depth[me]:
+                del self.depth[me]
+
+
+def test_concurrent_calls_do_not_overlap_inside_rdkit(monkeypatch):
+    # RDKit's log handling is process-wide, so the module serialises its calls.
+    # Instrumented: parsing, and the log guard, which the module holds around
+    # the core parse, the decomposer construction, Add, and Process plus
+    # GetRGroupsAsRows. No two guarded sections may ever overlap.
+    tracker = _OverlapTracker()
+    real_parse = Chem.MolFromSmiles
+    real_block_logs = rdBase.BlockLogs
+
+    def slow_parse(*args, **kwargs):
+        tracker.enter()
+        try:
+            return real_parse(*args, **kwargs)
+        finally:
+            tracker.leave()
+
+    class TrackedBlockLogs:
+        def __enter__(self):
+            tracker.enter()
+            self._inner = real_block_logs()
+            return self
+
+        def __exit__(self, *exc):
+            del self._inner
+            tracker.leave()
+            return False
+
+    monkeypatch.setattr(Chem, "MolFromSmiles", slow_parse)
+    monkeypatch.setattr(rdBase, "BlockLogs", TrackedBlockLogs)
     results: list = []
 
     def work():
@@ -929,7 +994,7 @@ def test_concurrent_calls_do_not_overlap_inside_rdkit(monkeypatch):
         t.join()
     assert len(results) == 4
     assert all(list(r["rgroup_status"]) == ["ok", "ok"] for r in results)
-    assert active["most"] == 1
+    assert tracker.most == 1
 
 
 @pytest.mark.parametrize("core_format", ["smarts", "smiles"])
