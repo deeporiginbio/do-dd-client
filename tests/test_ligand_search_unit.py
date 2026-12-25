@@ -324,6 +324,20 @@ def test_payload_forwards_approve_amount() -> None:
     assert search._make_payload(approve_amount=-1)["approveAmount"] == -1
 
 
+def test_payload_forwards_the_execution_name() -> None:
+    """The user-settable label is sent at the top level, never inside the inputs."""
+    search = LigandSearch(query=_query())
+    search.name = "my hit search"
+    payload = search._make_payload()
+    assert payload["name"] == "my hit search"
+    assert "name" not in payload["inputs"]
+
+
+def test_payload_omits_the_name_when_none_is_set() -> None:
+    """An unnamed search sends no name key at all."""
+    assert "name" not in LigandSearch(query=_query())._make_payload()
+
+
 def test_async_payload_is_not_sync() -> None:
     """start() submits a persisted execution, not a direct one."""
     search = LigandSearch(query=_query())
@@ -674,6 +688,40 @@ def test_run_can_wait_without_a_timeout() -> None:
     assert client.executions.wait_calls[0]["timeout"] is None
 
 
+@pytest.mark.parametrize("poll_interval", [0, 0.0, -1, -0.5])
+def test_run_rejects_a_non_positive_poll_interval_before_submitting(
+    poll_interval: float,
+) -> None:
+    """A bad poll interval raises before any execution is created."""
+    running = {**_dto(), "status": "Running"}
+    client = _recording_client(created=running, finished=_completed_dto())
+    with pytest.raises(ValueError, match="poll_interval"):
+        _search(client).run(poll_interval=poll_interval)
+    assert client.executions.create_calls == []
+    assert client.executions.wait_calls == []
+
+
+@pytest.mark.parametrize("timeout", [0, 0.0, -1, -0.5])
+def test_run_rejects_a_non_positive_timeout_before_submitting(
+    timeout: float,
+) -> None:
+    """A bad timeout raises before any execution is created."""
+    running = {**_dto(), "status": "Running"}
+    client = _recording_client(created=running, finished=_completed_dto())
+    with pytest.raises(ValueError, match="timeout"):
+        _search(client).run(timeout=timeout)
+    assert client.executions.create_calls == []
+    assert client.executions.wait_calls == []
+
+
+def test_run_validation_does_not_depend_on_the_route() -> None:
+    """An execution that finishes within the create call is validated too."""
+    client = _recording_client()
+    with pytest.raises(ValueError, match="poll_interval"):
+        _search(client).run(poll_interval=0)
+    assert client.executions.create_calls == []
+
+
 # -- platform restrictions and failure reasons -------------------------------
 
 
@@ -866,3 +914,47 @@ def test_threshold_docs_say_it_applies_to_real_only() -> None:
     for where, text in docs.items():
         start = text.index("threshold:") if where != "property" else 0
         assert "onepot" in text[start : start + 400], where
+
+
+# -- large results ------------------------------------------------------------
+
+
+class _TailTextFiles:
+    """Files API double for a large CSV whose text columns only fill in late.
+
+    Rows are numeric-looking until the final ones. pandas' default chunked
+    parsing infers each column's type per chunk, so such a file warns and mixes
+    types unless it is read in one pass.
+    """
+
+    columns = 21
+    rows = 60_000
+    text_from = 59_900
+
+    def download(self, *, remote_path: str, local_path: str) -> str:
+        header = ",".join(f"c{i}" for i in range(self.columns))
+        lines = [header]
+        for row in range(self.rows):
+            late = row >= self.text_from
+            cells = [str(row)] * (self.columns - 2)
+            cells.append("rule-a" if late else "")
+            cells.append("high" if late else str(row))
+            lines.append(",".join(cells))
+        Path(local_path).write_text("\n".join(lines) + "\n")
+        return local_path
+
+
+def test_get_results_reads_a_large_csv_in_one_pass() -> None:
+    """Past the chunk size a late-filled column does not warn or mix types."""
+    client = _recording_client()
+    client.files = _TailTextFiles()  # ty:ignore[invalid-assignment]
+    search = _search(client)
+    search.update_from_dto(_completed_dto())
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        df = search.get_results(_completed_dto())
+
+    assert len(df) == _TailTextFiles.rows
+    for column in df.columns:
+        types = {type(value) for value in df[column].dropna()}
+        assert len(types) == 1, f"{column} mixes {types}"

@@ -406,6 +406,8 @@ class LigandSearch(
             "metadata": {},
             "sync": sync,
         }
+        if self.name is not None:
+            payload["name"] = self.name
         if approve_amount is not None:
             payload["approveAmount"] = approve_amount
         return payload
@@ -436,11 +438,18 @@ class LigandSearch(
             :data:`~deeporigin.utils.constants.LIGAND_SEARCH_RESULTS_CSV_COLUMNS`.
 
         Raises:
+            ValueError: If ``poll_interval`` is not positive, or ``timeout`` is
+                neither ``None`` nor positive. Checked before anything is
+                submitted, so no execution is created.
             DeepOriginException: If the execution did not complete successfully
                 (the message carries the platform's reason, when it gave one),
                 did not finish within ``timeout``, or no results could be read.
             PlatformRestrictionError: If licensing or billing rejected the run.
         """
+        if poll_interval <= 0:
+            raise ValueError(f"poll_interval must be positive, got {poll_interval!r}.")
+        if timeout is not None and timeout <= 0:
+            raise ValueError(f"timeout must be positive or None, got {timeout!r}.")
         dto = self._create_execution(data=self._make_payload(sync=True))
         self.update_from_dto(dto)
 
@@ -564,7 +573,8 @@ class LigandSearch(
                 remote_path=self._results_csv_path,
                 local_path=local_path,
             )
-            df = pd.read_csv(local_path)
+            # One pass: chunked dtype inference mixes types in large files.
+            df = pd.read_csv(local_path, low_memory=False)
 
         return self._order_columns(df)
 

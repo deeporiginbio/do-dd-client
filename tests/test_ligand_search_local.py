@@ -377,6 +377,47 @@ def test_ligand_search_run_that_outlasts_its_timeout_keeps_running(
     assert search.status == "Running"
 
 
+@pytest.mark.parametrize("onepot_only", [False, True], ids=["queued", "direct"])
+@pytest.mark.parametrize("bad", ["poll_interval", "timeout"])
+def test_ligand_search_run_with_a_bad_wait_argument_creates_nothing(
+    client: DeepOriginClient, onepot_only: bool, bad: str
+) -> None:
+    """An invalid timeout or poll interval raises before an execution exists."""
+    _assert_tool_available(client)
+    cfg = TOOL_KEYS_AND_VERSIONS["ligand_search"]
+
+    def stored() -> set[str]:
+        listed = client.executions.list(tool_key=cfg["tool_key"], fetch_all_pages=True)
+        return {dto["executionId"] for dto in listed["data"]}
+
+    before = stored()
+    search = LigandSearch(
+        query=_query(),
+        libraries=["onepot"] if onepot_only else ["enamine_real_synthons"],
+        client=client,
+    )
+
+    with pytest.raises(ValueError, match=bad):
+        search.run(**{bad: 0})
+
+    assert search.id is None
+    assert stored() == before
+
+
+def test_ligand_search_name_reaches_the_stored_execution(
+    client: DeepOriginClient,
+) -> None:
+    """A label set before run() is stored with the execution and read back."""
+    _assert_tool_available(client)
+    search = LigandSearch(query=_query(), limit=3, client=client)
+    search.name = "my hit search"
+
+    search.run(poll_interval=_POLL)
+
+    assert client.executions.get(search.id).get("name") == "my hit search"
+    assert LigandSearch.from_id(search.id, client=client).name == "my hit search"
+
+
 # -- limits the tool enforces --------------------------------------------------
 
 
