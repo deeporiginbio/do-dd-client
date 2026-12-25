@@ -1,9 +1,15 @@
 """Unit tests for R-group decomposition (pure RDKit, no network)."""
 
+import json
+import os
+import subprocess
+import sys
+
 import pandas as pd
 import pytest
 from rdkit import Chem
 
+from deeporigin.drug_discovery import rgroup_decomposition as rgd_module
 from deeporigin.drug_discovery.rgroup_decomposition import (
     decompose_rgroups,
     derive_core_from_mcs,
@@ -430,7 +436,18 @@ def test_strict_mode_still_flags_genuinely_ambiguous_structures():
 
 
 @pytest.mark.parametrize(
-    "core", ["c1ccccc1[*:1]", "c1ccccc1[1*]", "c1ccccc1[1*:1]", "c1ccccc1[#0:1]"]
+    "core",
+    [
+        "c1ccccc1[*:1]",
+        "c1ccccc1[1*]",
+        "c1ccccc1[1*:1]",
+        "c1ccccc1[#0:1]",
+        # query atoms RDKit also treats as attachment points
+        "c1ccccc1[R1]",
+        "c1ccccc1[#0;D1:1]",
+        "c1ccccc1[*;R0:1]",
+        "c1ccccc1*",
+    ],
 )
 def test_attachment_point_spellings_are_all_counted_alike(core):
     out = decompose_rgroups(_frame(["c1ccccc1-c1ccccc1", "Cc1ccccc1"]), core=core)
@@ -458,3 +475,228 @@ def test_result_does_not_depend_on_row_order():
         forward[columns].reset_index(drop=True),
         backward[columns].iloc[::-1].reset_index(drop=True),
     )
+
+
+DEUTERATED_BIARYL = "[2H]c1ccc(-c2ccccc2)cc1"
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_explicit_isotopic_hydrogens_do_not_count_as_substituents(strict):
+    # RDKit ignores deuterium next to the core, so loose and strict mode agree
+    out = decompose_rgroups(
+        _frame(["[2H]c1ccccc1[2H]", DEUTERATED_BIARYL]),
+        core=BENZENE_CORE,
+        only_match_at_rgroups=strict,
+    )
+    assert list(out["rgroup_status"]) == ["ok", "ambiguous"]
+    assert list(out["rgroup_n_core_matches"]) == [1, 2]
+
+
+def test_deuterium_r_group_is_not_counted_as_a_substituent():
+    out = decompose_rgroups(_frame(["[2H]c1ccccc1", "Cc1ccccc1"]), core=BENZENE_CORE)
+    assert out.loc[0, "R1"] == "[2H][*:1]"
+    assert list(out["rgroup_count"]) == [0, 1]
+
+
+@pytest.mark.parametrize("core", ["c1ccccc1[*:99]", "c1ccccc1[99*]"])
+def test_highest_attachment_label_works(core):
+    out = decompose_rgroups(_frame(["Cc1ccccc1"]), core=core)
+    assert out.loc[0, "rgroup_status"] == "ok"
+    assert out.loc[0, "R99"] == "C[*:99]"
+
+
+@pytest.mark.parametrize("smiles", [[], ["C1CCCCC1"], ["Cc1ccccc1"]])
+@pytest.mark.parametrize("core", ["c1ccccc1[*:100]", "c1ccccc1[100*]"])
+def test_attachment_label_above_99_is_rejected_whatever_the_data(core, smiles):
+    # RDKit accepts the core but then fails on every structure that matches, so
+    # the outcome must not depend on whether the data has a match
+    with pytest.raises(ValueError, match="out of range"):
+        decompose_rgroups(_frame(smiles), core=core)
+
+
+@pytest.mark.parametrize(
+    "bad", ["CCO CCN", "c1ccccc1 C", "C C", "CC(=O)O\tO", "Cc1ccccc1 name"]
+)
+def test_smiles_with_internal_whitespace_is_not_truncated(bad):
+    out = decompose_rgroups(_frame(["Cc1ccccc1", bad]), core=BENZENE_CORE)
+    assert out.loc[1, "rgroup_status"] == "parse_error"
+    assert "whitespace" in out.loc[1, "rgroup_reason"]
+    assert out.loc[0, "rgroup_status"] == "ok"
+
+
+@pytest.mark.parametrize("padded", [" Cc1ccccc1 ", "Cc1ccccc1\n", "\tCc1ccccc1"])
+def test_padding_around_a_smiles_is_tolerated(padded):
+    out = decompose_rgroups(_frame([padded]), core=BENZENE_CORE)
+    assert out.loc[0, "rgroup_status"] == "ok"
+    assert out.loc[0, "R1"] == "C[*:1]"
+
+
+def test_empty_and_unparsable_smiles_have_distinct_reasons():
+    out = decompose_rgroups(_frame(["", "bad!"]), core=BENZENE_CORE)
+    assert "empty" in out.loc[0, "rgroup_reason"]
+    assert "could not be parsed" in out.loc[1, "rgroup_reason"]
+
+
+class _FakeDecomposer:
+    """Stand-in for the RDKit decomposer, to reach RDKit failure paths."""
+
+    def __init__(self, *, add=0, processed=True, rows=None, raises=None):
+        self.add = add
+        self.processed = processed
+        self.rows = rows if rows is not None else []
+        self.raises = raises
+
+    def Add(self, mol):  # noqa: N802 - RDKit's method name
+        if self.raises == "Add":
+            raise RuntimeError("boom in Add")
+        return self.add
+
+    def Process(self):  # noqa: N802
+        if self.raises == "Process":
+            raise RuntimeError("boom in Process")
+        return self.processed
+
+    def GetRGroupsAsRows(self, asSmiles=True):  # noqa: N802
+        if self.raises == "GetRGroupsAsRows":
+            raise RuntimeError("boom in GetRGroupsAsRows")
+        return self.rows
+
+
+def _run_unique(fake, smiles):
+    core = rgd_module._parse_core(BENZENE_CORE, "smarts")
+    query = rgd_module._core_without_attachments(core)
+    return rgd_module._decompose_unique(
+        smiles,
+        decomposer=fake,
+        core_query=query,
+        only_match_at_rgroups=False,
+        allow_multiple_matches=False,
+    )
+
+
+@pytest.mark.parametrize("where", ["Process", "GetRGroupsAsRows"])
+def test_rdkit_exception_on_the_set_marks_every_structure_not_the_call(where):
+    fake = _FakeDecomposer(raises=where, rows=[{}, {}])
+    result = _run_unique(fake, ["Cc1ccccc1", "CCc1ccccc1"])
+    assert {r["status"] for r in result.values()} == {"error"}
+    assert set(result) == {"Cc1ccccc1", "CCc1ccccc1"}
+    assert f"boom in {where}" in result["Cc1ccccc1"]["reason"]
+
+
+def test_rdkit_exception_on_one_structure_leaves_the_others():
+    result = _run_unique(_FakeDecomposer(raises="Add"), ["Cc1ccccc1"])
+    assert result["Cc1ccccc1"]["status"] == "error"
+    assert "boom in Add" in result["Cc1ccccc1"]["reason"]
+
+
+def test_failed_processing_is_reported_per_structure():
+    # one row per structure is available, but RDKit says processing failed
+    fake = _FakeDecomposer(processed=False, rows=[{"Core": "c", "R1": "C[*:1]"}])
+    result = _run_unique(fake, ["Cc1ccccc1"])
+    assert result["Cc1ccccc1"]["status"] == "error"
+    assert "consistent decomposition" in result["Cc1ccccc1"]["reason"]
+
+
+def test_wrong_number_of_rows_from_rdkit_is_an_error():
+    result = _run_unique(_FakeDecomposer(rows=[]), ["Cc1ccccc1"])
+    assert result["Cc1ccccc1"]["status"] == "error"
+
+
+def test_accepted_structure_with_no_countable_match_is_an_error_not_ok():
+    # RDKit accepted it, but the counting query finds the core nowhere
+    fake = _FakeDecomposer(rows=[{"Core": "c1ccc([*:1])cc1", "R1": "C[*:1]"}])
+    result = _run_unique(fake, ["C1CCCCC1"])
+    assert result["C1CCCCC1"]["status"] == "error"
+    assert "attachment" in result["C1CCCCC1"]["reason"]
+
+
+def test_multiple_fragment_rows_do_not_change_the_other_rows():
+    base = ["c1c(Br)ccc(C)c1", "c1cc(C(F)(F)F)ccc(N)1", "c1ccccc(Br)1"]
+    salts = ["c1ccc(N)c(C#N)c(CC)1.O", "CC.c1ccccc1", "[Na+].Cc1ccccc1"]
+    alone = decompose_rgroups(_frame(base), core=BENZENE_CORE)
+    mixed = decompose_rgroups(_frame(base + salts), core=BENZENE_CORE)
+    # salts are reported, and the rest, including the R columns, is unchanged
+    assert list(mixed["rgroup_status"].iloc[3:]) == ["multiple_fragments"] * 3
+    cols = [c for c in alone.columns if c not in ("id", "rgroup_reason")]
+    assert [c for c in mixed.columns if c not in ("id", "rgroup_reason")] == cols
+    pd.testing.assert_frame_equal(
+        alone[cols].reset_index(drop=True),
+        mixed[cols].iloc[:3].reset_index(drop=True),
+    )
+
+
+def test_repeated_structures_do_not_change_the_labelling():
+    base = ["c1c(CCO)ccc(C(F)(F)F)c1", "c1cccc(CC)c1", "c1cc(OC)c(CC)cc(OC)1"]
+    alone = decompose_rgroups(_frame(base), core=BENZENE_CORE)
+    repeated = decompose_rgroups(_frame(base + base[2:] * 2), core=BENZENE_CORE)
+    cols = [c for c in alone.columns if c != "id"]
+    assert [c for c in repeated.columns if c != "id"] == cols
+    pd.testing.assert_frame_equal(
+        alone[cols].reset_index(drop=True),
+        repeated[cols].iloc[:3].reset_index(drop=True),
+    )
+    assert (repeated[cols].iloc[3:].values == repeated[cols].iloc[2].values).all()
+
+
+ORDER_SENSITIVE_PAIR = ["N#Cc1cnn(-c2ccc(Br)cc2)c1N", "COc1cc(Br)c(NC(C)=O)cc1OC"]
+
+
+def test_order_sensitive_pair_has_a_fixed_labelling():
+    # RDKit's labelling depends on the order structures are added; the sorted
+    # order makes R1 the bromine in both rows, whatever the input order
+    for rows in (ORDER_SENSITIVE_PAIR, ORDER_SENSITIVE_PAIR[::-1]):
+        out = decompose_rgroups(_frame(rows), core=BENZENE_CORE)
+        assert list(out["R1"]) == ["Br[*:1]", "Br[*:1]"]
+
+
+def _determinism_rows() -> list[str]:
+    """A set big enough that raw set order differs between hash seeds."""
+    subs = ["C", "F", "Cl", "Br", "OC", "N", "C#N", "CC"]
+    rows = [f"{a}c1ccc({b})cc1" for a in subs for b in subs]
+    return rows + ORDER_SENSITIVE_PAIR
+
+
+_SERIALISE = (
+    "import json, sys, pandas as pd;"
+    "from deeporigin.drug_discovery.rgroup_decomposition import decompose_rgroups;"
+    "rows = json.loads(sys.argv[1]);"
+    "out = decompose_rgroups(pd.DataFrame({'smiles': rows}), core='c1ccccc1[*:1]');"
+    "print(out.drop(columns='rgroup_reason').to_json(orient='split'))"
+)
+
+
+def test_output_does_not_depend_on_the_hash_seed():
+    rows = json.dumps(_determinism_rows())
+    outputs = set()
+    for seed in ("1", "2", "3", "4"):
+        env = {**os.environ, "PYTHONHASHSEED": seed}
+        done = subprocess.run(
+            [sys.executable, "-c", _SERIALISE, rows],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=True,
+        )
+        outputs.add(done.stdout)
+    assert len(outputs) == 1
+    assert "Br[*:1]" in outputs.pop()
+
+
+def test_core_format_smiles_reads_a_kekule_core_as_aromatic():
+    kekule = "C1=CC=CC=C1[*:1]"
+    as_smiles = decompose_rgroups(
+        _frame(["Cc1ccccc1"]), core=kekule, core_format="smiles"
+    )
+    assert as_smiles.loc[0, "rgroup_status"] == "ok"
+    assert as_smiles.loc[0, "R1"] == "C[*:1]"
+    # as SMARTS the Kekule bonds are aliphatic double bonds and do not match
+    as_smarts = decompose_rgroups(
+        _frame(["Cc1ccccc1"]), core=kekule, core_format="smarts"
+    )
+    assert as_smarts.loc[0, "rgroup_status"] == "no_core_match"
+
+
+def test_rgroup_core_is_the_matched_core_with_labels():
+    out = decompose_rgroups(_frame(["Cc1ccc(F)cc1", "C1CCCCC1"]), core=BENZENE_CORE)
+    assert out.loc[0, "rgroup_core"] == "c1cc([*:2])ccc1[*:1]"
+    assert pd.isna(out.loc[1, "rgroup_core"])
