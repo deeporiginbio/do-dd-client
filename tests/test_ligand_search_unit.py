@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 from pathlib import Path
+import re
 import warnings
 
 import pandas as pd
@@ -18,6 +19,7 @@ from deeporigin.utils.constants import (
     LIGAND_SEARCH_DEFAULT_LIBRARIES,
     LIGAND_SEARCH_DEFAULT_LIMIT,
     LIGAND_SEARCH_DEFAULT_THRESHOLD,
+    LIGAND_SEARCH_RESULT_ROWS_LIMIT,
     LIGAND_SEARCH_RESULTS_CSV_COLUMNS,
 )
 
@@ -321,7 +323,7 @@ def test_payload_omits_ligand_id_when_the_query_has_none() -> None:
 def test_payload_forwards_approve_amount() -> None:
     """A spend cap reaches the platform as approveAmount."""
     search = LigandSearch(query=_query())
-    assert search._make_payload(approve_amount=-1)["approveAmount"] == -1
+    assert search._make_payload(approve_amount=25)["approveAmount"] == 25
 
 
 def test_payload_forwards_the_execution_name() -> None:
@@ -635,11 +637,28 @@ def test_start_forwards_the_spend_cap() -> None:
     assert client.executions.create_calls[0]["data"]["approveAmount"] == 25
 
 
-def test_start_quote_forwards_a_quote_only_cap() -> None:
-    """start(quote=True) asks for a quote rather than a run."""
+@pytest.mark.parametrize("amount", [-1, -50])
+def test_start_quote_is_refused_before_anything_is_submitted(amount: int) -> None:
+    """Ligand search has no quote step, so a quote request fails fast.
+
+    The platform runs a ligand search as soon as it is submitted, so a quote
+    request cannot be honoured. Refusing keeps ``start(quote=True)`` from
+    silently running the search.
+    """
     client = _recording_client()
-    _search(client).start(quote=True)
-    assert client.executions.create_calls[0]["data"]["approveAmount"] == -1
+    search = _search(client)
+    with pytest.raises(ValueError, match="no quote"):
+        search.start(approve_amount=amount)
+    assert client.executions.create_calls == []
+    assert search.status is None
+
+
+def test_start_quote_shorthand_is_refused_too() -> None:
+    """``quote=True`` is the same request as ``approve_amount=-1``."""
+    client = _recording_client()
+    with pytest.raises(ValueError, match="no quote"):
+        _search(client).start(quote=True)
+    assert client.executions.create_calls == []
 
 
 def test_the_tool_version_argument_is_what_gets_posted() -> None:
@@ -904,16 +923,63 @@ def test_unconfirmed_ingestion_still_reads_a_row_that_is_already_there() -> None
 # -- parameter docs agree with what the tool does -----------------------------
 
 
-def test_threshold_docs_say_it_applies_to_real_only() -> None:
-    """The tool does not apply the threshold to onepot; the docs must say so."""
+_ONEPOT_EXEMPT = re.compile(
+    r"\bnot (applied|filtered)\b|\bnever (applied|filtered)\b|\bunaffected\b",
+    re.IGNORECASE,
+)
+
+
+def _says_onepot_is_not_filtered(section: str) -> bool:
+    """Return True if every sentence naming onepot says the threshold skips it."""
+    text = re.sub(r"\s+", " ", section.replace("`", ""))
+    sentences = [s for s in re.split(r"(?<=[.;])\s+", text) if "onepot" in s]
+    return bool(sentences) and all(_ONEPOT_EXEMPT.search(s) for s in sentences)
+
+
+def _threshold_section(text: str, *, until: str | None) -> str:
+    """Return the part of ``text`` that documents the threshold."""
+    if until is None:
+        return text
+    start = text.index("threshold:")
+    return text[start : text.index(f"{until}:", start)]
+
+
+@pytest.mark.parametrize(
+    ("section", "expected"),
+    [
+        ("Not applied to ``onepot`` hits.", True),
+        ("Applies to real only; onepot hits are not filtered by it.", True),
+        ("Applies to onepot hits too.", False),
+        ("onepot hits are filtered by it.", False),
+        ("Not applied to onepot hits. It is applied to onepot hits as well.", False),
+        ("Minimum score for real hits.", False),
+    ],
+)
+def test_the_threshold_docs_checker_tells_the_claim_from_its_opposite(
+    section: str, expected: bool
+) -> None:
+    """The checker accepts the exemption and rejects its opposite."""
+    assert _says_onepot_is_not_filtered(section) is expected
+
+
+def test_threshold_docs_say_it_does_not_filter_onepot() -> None:
+    """The tool does not apply the threshold to onepot; each doc must say so."""
     docs = {
-        "property": inspect.getdoc(LigandSearch.threshold),
-        "init": inspect.getdoc(LigandSearch.__init__),
-        "class": inspect.getdoc(LigandSearch),
+        "property": (inspect.getdoc(LigandSearch.threshold), None),
+        "init": (inspect.getdoc(LigandSearch.__init__), "limit"),
+        "class": (inspect.getdoc(LigandSearch), "limit"),
     }
-    for where, text in docs.items():
-        start = text.index("threshold:") if where != "property" else 0
-        assert "onepot" in text[start : start + 400], where
+    for where, (text, until) in docs.items():
+        section = _threshold_section(text, until=until)
+        assert _says_onepot_is_not_filtered(section), (where, section)
+
+
+def test_a_threshold_is_forwarded_unchanged_alongside_onepot() -> None:
+    """The SDK does not drop the threshold for onepot; the tool decides."""
+    search = LigandSearch(
+        query=_query(), libraries=["onepot", "enamine_real_synthons"], threshold=0.7
+    )
+    assert search._make_payload()["inputs"]["threshold"] == 0.7
 
 
 # -- large results ------------------------------------------------------------
@@ -958,3 +1024,79 @@ def test_get_results_reads_a_large_csv_in_one_pass() -> None:
     for column in df.columns:
         types = {type(value) for value in df[column].dropna()}
         assert len(types) == 1, f"{column} mixes {types}"
+
+
+# -- get_results applies the documented column order --------------------------
+
+
+class _ShuffledCsvFiles:
+    """Files API double: every documented column reversed, plus two unknown ones."""
+
+    def download(self, *, remote_path: str, local_path: str) -> str:
+        columns = ["zz_new", *reversed(LIGAND_SEARCH_RESULTS_CSV_COLUMNS), "aa_new"]
+        header = ",".join(columns)
+        cells = ",".join(str(i) for i in range(len(columns)))
+        Path(local_path).write_text(f"{header}\n{cells}\n")
+        return local_path
+
+
+def test_get_results_returns_the_documented_column_order() -> None:
+    """get_results orders known columns and keeps unknown ones at the end."""
+    client = _recording_client()
+    client.files = _ShuffledCsvFiles()  # ty:ignore[invalid-assignment]
+    search = _search(client)
+    search.update_from_dto(_completed_dto())
+
+    df = search.get_results(_completed_dto())
+
+    assert list(df.columns) == [
+        *LIGAND_SEARCH_RESULTS_CSV_COLUMNS,
+        "zz_new",
+        "aa_new",
+    ]
+
+
+# -- queued route: which result row names the CSV -----------------------------
+
+
+class _RecordingResults(_Results):
+    """Results double that also records how it was queried."""
+
+    def __init__(self, rows: list[dict]) -> None:
+        super().__init__(rows)
+        self.calls: list[dict] = []
+
+    def get(self, **kwargs) -> dict:
+        self.calls.append(kwargs)
+        return super().get(**kwargs)
+
+
+def test_the_queued_route_takes_the_first_row_that_names_a_csv() -> None:
+    """Leading rows that name no CSV, or are malformed, are skipped."""
+    rows = [
+        "not a record",
+        {"data": None},
+        {"data": "not a dict"},
+        {"data": {"search_mode": "MCS"}},
+        {"data": _result_row(csv_file_path="tool-runs/wanted.csv", row_count=3)},
+        {"data": _result_row(csv_file_path="tool-runs/later.csv", row_count=9)},
+    ]
+    search = _queued_search(ingestion={"status": "Completed"}, rows=rows)
+    results = _RecordingResults(rows)
+    search.client.results = results  # ty:ignore[invalid-assignment]
+
+    search.get_results()
+
+    assert search.results_csv_path == "tool-runs/wanted.csv"
+    assert search.row_count == 3
+    assert len(results.calls) == 1
+    assert results.calls[0]["limit"] == LIGAND_SEARCH_RESULT_ROWS_LIMIT
+
+
+def test_the_queued_route_with_no_row_naming_a_csv_says_none_was_published() -> None:
+    """Rows that name no CSV leave the pointer unset."""
+    rows = [{"data": {"search_mode": "MCS"}}, {"data": None}]
+    search = _queued_search(ingestion={"status": "Completed"}, rows=rows)
+
+    with pytest.raises(DeepOriginException, match="published no results file"):
+        search.get_results()

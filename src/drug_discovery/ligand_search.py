@@ -375,16 +375,23 @@ class LigandSearch(
 
         Args:
             approve_amount: Spend cap forwarded as ``approveAmount`` when set.
+                Must not be negative: a ligand search has no quote step.
             sync: ``True`` to ask for a blocking execution.
 
         Returns:
             Payload dict for ``executions.create``.
 
         Raises:
-            ValueError: If the configured inputs are invalid, including an
-                instance rehydrated from an execution that stored no query
-                SMILES.
+            ValueError: If ``approve_amount`` is negative (a quote request), or
+                the configured inputs are invalid, including an instance
+                rehydrated from an execution that stored no query SMILES.
         """
+        if approve_amount is not None and approve_amount < 0:
+            raise ValueError(
+                "Ligand search has no quote step: the platform runs the search "
+                "as soon as it is submitted. Call run() or start() without "
+                "quote=True or a negative approve_amount."
+            )
         self._validate()
         assert self._query is not None  # narrowed by _validate
 
@@ -498,7 +505,19 @@ class LigandSearch(
         )
 
     def _start_impl(self, *, approve_amount: int | None = None, **kwargs: Any) -> None:
-        """Submit the search as a persisted async execution."""
+        """Submit the search as a persisted async execution.
+
+        Args:
+            approve_amount: Spend cap, or ``None`` to omit it. A negative value
+                (what ``start(quote=True)`` resolves to) is refused, because a
+                ligand search has no quote step: it would run, not wait for
+                confirmation.
+            **kwargs: Unused; accepted for the shared ``start`` signature.
+
+        Raises:
+            ValueError: If ``approve_amount`` is negative, or the response has
+                no ``executionId``.
+        """
         payload = self._make_payload(approve_amount=approve_amount, sync=False)
         execution_dto = self._create_execution(data=payload)
         if execution_dto.get("executionId") is None:

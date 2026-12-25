@@ -480,6 +480,52 @@ def test_ligand_search_validation_agrees_with_what_the_tool_accepts(
     assert sdk_accepts == tool_accepts
 
 
+@pytest.mark.parametrize("approve_amount", [-1, 0, 25])
+def test_ligand_search_create_runs_whatever_the_spend_cap(
+    client: DeepOriginClient, approve_amount: int
+) -> None:
+    """A ligand search never parks as Quoted: it has no quote step.
+
+    The platform runs a ligand search as soon as it is submitted, whatever
+    ``approveAmount`` says. The SDK refuses a quote request itself; this pins
+    that the mock agrees for callers that post the body directly.
+    """
+    _assert_tool_available(client)
+    cfg = TOOL_KEYS_AND_VERSIONS["ligand_search"]
+    dto = client.executions.create(
+        tool_key=cfg["tool_key"],
+        tool_version=cfg["tool_version"],
+        data={
+            "inputs": {
+                "query": {"smiles": _QUERY_SMILES},
+                "libraries": ["onepot"],
+                "limit": 5,
+            },
+            "outputs": {},
+            "metadata": {},
+            "sync": True,
+            "approveAmount": approve_amount,
+        },
+    )
+
+    assert dto["status"] != "Quoted"
+    assert dto.get("quotationResult") is None
+    assert dto["jobOutputs"]["results_csv"]
+
+
+def test_ligand_search_start_refuses_a_quote_request(
+    client: DeepOriginClient,
+) -> None:
+    """start(quote=True) raises instead of running a search nobody confirmed."""
+    _assert_tool_available(client)
+    search = LigandSearch(query=_query(), client=client)
+
+    with pytest.raises(ValueError, match="no quote"):
+        search.start(quote=True)
+
+    assert search.id is None
+
+
 # -- download_results() -------------------------------------------------------
 
 

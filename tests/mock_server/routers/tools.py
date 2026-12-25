@@ -4334,7 +4334,10 @@ def create_tools_router(
                 eid = execution["executionId"]
                 executions[eid] = execution
                 return _normalize_execution(execution)
-        if tool_key == "deeporigin.ligand-search" and not quote_only:
+        if tool_key == "deeporigin.ligand-search":
+            # No quote branch: the platform runs a ligand search as soon as it
+            # is submitted, whatever approveAmount says, so it never parks as
+            # Quoted.
             execution = _build_ligand_search_execution(
                 org_key=org_key,
                 tool_key=tool_key,
