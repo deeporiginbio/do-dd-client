@@ -940,9 +940,17 @@ def create_data_platform_router(
             "__no_result_rows__",
         ) or _ingestion_pending(compute_job_eq):
             filtered = []
-        elif not filtered and compute_job_eq is not None:
+        elif (
+            not filtered
+            and compute_job_eq is not None
+            and ((executions or {}).get(compute_job_eq) or {})
+            .get("tool", {})
+            .get("key")
+            != "deeporigin.ligand-search"
+        ):
             # Fixture IDs won't match dynamic execution IDs; keep legacy behaviour
-            # when no injected row matches.
+            # when no injected row matches. A ligand search has no fixture rows,
+            # so a run that published none really has none.
             safe_filter = {
                 k: v for k, v in filter_dict.items() if k != "compute_job_id"
             }

@@ -80,6 +80,49 @@ MOCK_POSE_INGESTION_FAIL_NAME = "mock-pose-ingestion-fail"
 MOCK_POSE_REGISTRATION_FAIL_REASON = "Mock pose registration failed."
 """``statusReason`` set on a mock pose registration run that fails."""
 
+MOCK_LIGAND_SEARCH_FAIL_LIGAND_ID = "mock-ligand-search-fail"
+"""Query ``ligand_id`` that makes a mock ligand search end ``Failed``."""
+
+MOCK_LIGAND_SEARCH_NO_POINTER_LIGAND_ID = "mock-ligand-search-no-pointer"
+"""Query ``ligand_id`` whose mock search completes without a results pointer row."""
+
+MOCK_LIGAND_SEARCH_STALL_LIGAND_ID = "mock-ligand-search-stall"
+"""Query ``ligand_id`` whose queued mock search stays ``Running`` indefinitely."""
+
+MOCK_LIGAND_SEARCH_FAIL_REASON = "Mock ligand search failed."
+"""``statusReason`` set on a mock ligand search that fails."""
+
+MOCK_LIGAND_SEARCH_HITS_PER_LIBRARY = 30
+"""Hits each searched library can return before ``threshold`` and ``limit`` apply."""
+
+MOCK_LIGAND_SEARCH_CSV_COLUMNS = (
+    "row_id",
+    "smiles",
+    "inchikey",
+    "library",
+    "vendor_name",
+    "vendor_catalog_id",
+    "vendor_url",
+    "price_usd",
+    "supplier_risk",
+    "result_type",
+    "reaction_rules",
+    "score",
+    "score_is_lower_bound",
+    "match_size",
+    "vendor_molecular_weight",
+    "vendor_logp",
+    "vendor_tpsa",
+    "hbd",
+    "hba",
+    "rotatable_bonds",
+    "heavy_atoms",
+)
+"""Columns of the mock results CSV, in the tool's order.
+
+Written out here rather than imported from the SDK, so a column the SDK renames
+or drops is caught by tests that compare the two."""
+
 MOCK_POSE_REJECTED_NAME = "mock-pose-rejected"
 """SDF record name whose pose the mock leaves out of result-explorer.
 
@@ -940,6 +983,11 @@ def create_tools_router(
     router = APIRouter()
     # Execution id -> SDF record indexes left out of result-explorer.
     rejected_pose_record_indexes: dict[str, set[int]] = {}
+    # Queued ligand-search execution id -> result row published on completion
+    # (``None`` for a run that completes without publishing one).
+    ligand_search_pending_rows: dict[str, dict[str, Any] | None] = {}
+    # Queued ligand-search execution ids that never complete.
+    ligand_search_stalled: set[str] = set()
 
     # -- helper closures (capture shared state) --------------------------------
 
@@ -1134,6 +1182,8 @@ def create_tools_router(
                 _inject_metabolism_tool_execution_results(execution)
             if tool_key == "deeporigin.admet-properties":
                 _inject_admet_tool_execution_results(execution)
+            if tool_key == "deeporigin.ligand-search":
+                _complete_queued_ligand_search(execution)
             if tool_key == "deeporigin.secondary-pharma":
                 _inject_secondary_pharma_docking_tool_execution_results(execution)
             progress_reports = _load_progress_reports(tool_key)
@@ -2783,6 +2833,204 @@ def create_tools_router(
         execution["jobOutputs"] = {"enumeration_results": [row]}
         return execution
 
+    def _synthesize_ligand_search_hits(inputs: dict[str, Any]) -> list[dict[str, Any]]:
+        """Return ranked mock hits for a ``deeporigin.ligand-search`` request.
+
+        Each requested library contributes up to
+        ``MOCK_LIGAND_SEARCH_HITS_PER_LIBRARY`` hits with descending scores.
+        REAL hits below ``threshold`` are dropped (onepot hits are not, as in
+        the tool), the rest are merged and ranked best first, and ``limit`` is
+        applied once to the merged list.
+        """
+        from deeporigin.utils.constants import (
+            LIGAND_SEARCH_DEFAULT_LIBRARIES,
+            LIGAND_SEARCH_DEFAULT_LIMIT,
+            LIGAND_SEARCH_DEFAULT_THRESHOLD,
+        )
+
+        libraries = list(inputs.get("libraries") or LIGAND_SEARCH_DEFAULT_LIBRARIES)
+        threshold = float(inputs.get("threshold", LIGAND_SEARCH_DEFAULT_THRESHOLD))
+        limit = int(inputs.get("limit", LIGAND_SEARCH_DEFAULT_LIMIT))
+        hits: list[dict[str, Any]] = []
+        for lib_index, library in enumerate(libraries):
+            for k in range(MOCK_LIGAND_SEARCH_HITS_PER_LIBRARY):
+                score = round(0.98 - 0.01 * k - 0.001 * lib_index, 3)
+                # The tool applies the threshold to REAL only.
+                if library == "enamine_real_synthons" and score < threshold:
+                    continue
+                hits.append(
+                    {
+                        "smiles": f"{'C' * (k + 1)}C(=O)Nc1ccc(O)cc1",
+                        "inchikey": f"MOCK{lib_index}{k:09d}-UHFFFAOYSA-N",
+                        "library": library,
+                        "vendor_name": "Mock Vendor",
+                        "vendor_catalog_id": "",
+                        "result_type": (
+                            "catalog" if library == "onepot" else "reconstructed"
+                        ),
+                        "score": score,
+                    }
+                )
+        hits.sort(key=lambda h: -h["score"])
+        return hits[:limit] if limit < len(hits) else hits
+
+    def _ligand_search_csv_and_pointer(
+        *, eid: str, inputs: dict[str, Any]
+    ) -> tuple[str, dict[str, Any]]:
+        """Build the results CSV text and its ``similarity_search_results`` row."""
+        import csv
+        import io
+
+        from deeporigin.utils.constants import (
+            LIGAND_SEARCH_DEFAULT_FINGERPRINT,
+            LIGAND_SEARCH_DEFAULT_LIBRARIES,
+            LIGAND_SEARCH_DEFAULT_LIMIT,
+        )
+
+        libraries = list(inputs.get("libraries") or LIGAND_SEARCH_DEFAULT_LIBRARIES)
+        limit = int(inputs.get("limit", LIGAND_SEARCH_DEFAULT_LIMIT))
+        hits = _synthesize_ligand_search_hits(inputs)
+
+        # Ask for one more than the limit would allow to tell a truncated
+        # result from one that exactly fills it.
+        uncapped = _synthesize_ligand_search_hits({**inputs, "limit": 10**6})
+        cap_hit = len(uncapped) > limit
+
+        buffer = io.StringIO()
+        writer = csv.DictWriter(buffer, fieldnames=list(MOCK_LIGAND_SEARCH_CSV_COLUMNS))
+        writer.writeheader()
+        for i, hit in enumerate(hits, start=1):
+            writer.writerow(
+                {c: hit.get(c, "") for c in MOCK_LIGAND_SEARCH_CSV_COLUMNS}
+                | {"row_id": i}
+            )
+
+        search_mode = (
+            str(inputs.get("fingerprint") or LIGAND_SEARCH_DEFAULT_FINGERPRINT)
+            if "enamine_real_synthons" in libraries
+            else "ONEPOT"
+        )
+        pointer: dict[str, Any] = {
+            "search_mode": search_mode,
+            "csv_file_path": f"tool-runs/{eid}/results.csv",
+            "row_count": len(hits),
+            "cap_hit": cap_hit,
+            "libraries": ",".join(libraries),
+        }
+        query_ligand_id = (inputs.get("query") or {}).get("ligand_id")
+        if query_ligand_id:
+            pointer["query_ligand_id"] = str(query_ligand_id)
+        return buffer.getvalue(), pointer
+
+    def _build_ligand_search_execution(
+        *, org_key: str, tool_key: str, tool_version: str, body: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Build a ``deeporigin.ligand-search`` execution DTO.
+
+        Routes the way the tool does, whatever ``sync`` says (the platform
+        ignores it): a search that includes ``enamine_real_synthons`` is queued,
+        returned ``Running`` with no ``jobOutputs``, and completes after its mock
+        duration by publishing one result row; any other search is direct,
+        returned ``Completed`` with the tool's ``LigandSearchSummary`` body as
+        ``jobOutputs``. Both write the results CSV into the mock file store.
+
+        A query ``ligand_id`` of ``MOCK_LIGAND_SEARCH_FAIL_LIGAND_ID`` ends
+        ``Failed``; ``MOCK_LIGAND_SEARCH_NO_POINTER_LIGAND_ID`` completes
+        without naming a results file; a queued search with
+        ``MOCK_LIGAND_SEARCH_STALL_LIGAND_ID`` never completes.
+
+        Raises:
+            HTTPException: 400 when ``limit`` is outside what the tool accepts.
+        """
+        execution = _create_blocking_run_dto(
+            org_key=org_key,
+            tool_key=tool_key,
+            tool_version=tool_version,
+            body=body,
+        )
+        eid = execution["executionId"]
+        inputs = body.get("inputs", {}) or {}
+        _validate_ligand_search_limit(inputs)
+        query_ligand_id = (inputs.get("query") or {}).get("ligand_id")
+
+        if query_ligand_id == MOCK_LIGAND_SEARCH_FAIL_LIGAND_ID:
+            execution["status"] = "Failed"
+            execution["statusReason"] = MOCK_LIGAND_SEARCH_FAIL_REASON
+            execution["jobOutputs"] = {}
+            return execution
+
+        libraries = list(inputs.get("libraries") or ["enamine_real_synthons"])
+        queued = "enamine_real_synthons" in libraries
+        no_pointer = query_ligand_id == MOCK_LIGAND_SEARCH_NO_POINTER_LIGAND_ID
+
+        csv_text, pointer = _ligand_search_csv_and_pointer(eid=eid, inputs=inputs)
+        file_storage[pointer["csv_file_path"]] = csv_text.encode("utf-8")
+
+        if queued:
+            if query_ligand_id == MOCK_LIGAND_SEARCH_STALL_LIGAND_ID:
+                ligand_search_stalled.add(eid)
+            execution["status"] = "Running"
+            execution["completedAt"] = None
+            execution["progressReport"] = json.dumps({"complete": 0})
+            execution["jobOutputs"] = None
+            ligand_search_pending_rows[eid] = None if no_pointer else pointer
+            return execution
+
+        if no_pointer:
+            execution["jobOutputs"] = {}
+            return execution
+        # The tool's LigandSearchSummary, which the platform stores verbatim.
+        execution["jobOutputs"] = {
+            "results_csv": pointer["csv_file_path"],
+            "results_meta": pointer["csv_file_path"].replace(
+                "results.csv", "results.meta.json"
+            ),
+            "row_count": pointer["row_count"],
+            "truncated": pointer["cap_hit"],
+            "search_mode": pointer["search_mode"],
+            "libraries": [
+                {"library_id": lib, "hit_count": 0, "warning": None}
+                for lib in libraries
+            ],
+            "query_ligand_id": pointer.get("query_ligand_id"),
+        }
+        return execution
+
+    def _validate_ligand_search_limit(inputs: dict[str, Any]) -> None:
+        """Reject a ``limit`` the tool's input schema rejects.
+
+        The ceiling is 100,000, and 1,000 when only Onepot is searched.
+        """
+        limit = inputs.get("limit", 1000)
+        libraries = inputs.get("libraries") or ["enamine_real_synthons"]
+        ceiling = 1000 if set(libraries) == {"onepot"} else 100_000
+        if not isinstance(limit, int) or isinstance(limit, bool):
+            raise HTTPException(status_code=400, detail="limit must be an integer")
+        if not 1 <= limit <= ceiling:
+            raise HTTPException(
+                status_code=400,
+                detail=f"limit must be between 1 and {ceiling}, got {limit}",
+            )
+
+    def _complete_queued_ligand_search(execution: dict[str, Any]) -> None:
+        """Finish a queued ligand search: publish its result row, if it has one.
+
+        A queued run never sets ``jobOutputs``; its one result row reaches
+        result-explorer only once data platform has ingested it.
+        """
+        eid = str(execution["executionId"])
+        pointer = ligand_search_pending_rows.pop(eid, None)
+        if pointer is None:
+            return
+        _inject_result_explorer_records_from_outputs(
+            tool_key="deeporigin.ligand-search",
+            tool_version=str((execution.get("tool") or {}).get("version", "0.0.0")),
+            execution_id=eid,
+            job_outputs={"similarity_search_results": [pointer]},
+            project_id=execution.get("projectId"),
+        )
+        _defer_results_until_ingested(execution)
+
     def _inject_result_explorer_records_from_outputs(
         *,
         tool_key: str,
@@ -2863,6 +3111,10 @@ def create_tools_router(
                 "structurereport",
             ),
             "deeporigin.secondary-pharma": ("panel_poses", "panelpose"),
+            "deeporigin.ligand-search": (
+                "similarity_search_results",
+                "similaritysearchresult",
+            ),
         }
 
         entry = output_key_map.get(tool_key)
@@ -4082,6 +4334,21 @@ def create_tools_router(
                 eid = execution["executionId"]
                 executions[eid] = execution
                 return _normalize_execution(execution)
+        if tool_key == "deeporigin.ligand-search":
+            # No quote branch: the platform runs a ligand search as soon as it
+            # is submitted, whatever approveAmount says, so it never parks as
+            # Quoted.
+            execution = _build_ligand_search_execution(
+                org_key=org_key,
+                tool_key=tool_key,
+                tool_version=tool_version,
+                body=body,
+            )
+            eid = execution["executionId"]
+            executions[eid] = execution
+            if execution["status"] == "Running" and eid not in ligand_search_stalled:
+                execution_start_times[eid] = datetime.now(timezone.utc)
+            return _normalize_execution(execution)
         if tool_key == "deeporigin.enumerator" and body.get("sync") is True:
             execution = _build_enumerator_execution(
                 org_key=org_key,

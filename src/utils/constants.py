@@ -508,6 +508,115 @@ ENUMERATOR_AVAILABLE_REACTIONS_COLUMNS: tuple[str, ...] = (
 )
 """Column order for the DataFrame built from AVAILABLE_REACTIONS ``jobOutputs``."""
 
+LIGAND_SEARCH_LIBRARIES: frozenset[str] = frozenset({"enamine_real_synthons", "onepot"})
+"""Libraries ``deeporigin.ligand-search`` can search.
+
+``enamine_real_synthons`` searches Enamine REAL combinatorial space by
+reconstructing products from compatible synthons. ``onepot`` queries the Onepot
+service, which is operated by a third party."""
+
+LIGAND_SEARCH_THIRD_PARTY_LIBRARIES: frozenset[str] = frozenset({"onepot"})
+"""Libraries whose search sends the query structure outside Deep Origin.
+
+Selecting one of these is an explicit caller decision: the query molecule leaves
+Deep Origin's systems. None are selected by default."""
+
+LIGAND_SEARCH_DEFAULT_LIBRARIES: tuple[str, ...] = ("enamine_real_synthons",)
+"""Libraries searched when the caller does not choose any."""
+
+LIGAND_SEARCH_MAX_LIBRARIES = 2
+"""Maximum number of libraries accepted in one search."""
+
+LIGAND_SEARCH_FINGERPRINTS: frozenset[str] = frozenset({"MCS", "ECFP4"})
+"""Similarity methods accepted for ``enamine_real_synthons``.
+
+``MCS`` scores maximum-common-substructure atom Tanimoto and reports a certified
+lower bound; ``ECFP4`` scores Morgan radius-2 fingerprint Tanimoto on the
+assembled product. ``onepot`` uses its own method and ignores this input."""
+
+LIGAND_SEARCH_DEFAULT_FINGERPRINT = "MCS"
+"""Similarity method used when the caller does not choose one."""
+
+LIGAND_SEARCH_LIMIT_MIN = 1
+"""Minimum ``limit`` accepted by ligand search."""
+
+LIGAND_SEARCH_LIMIT_MAX = 100_000
+"""Maximum ``limit`` accepted by ligand search.
+
+The limit is applied once, after hits from every selected library are merged and
+ranked together, so one library can fill it. A search that covers only
+:data:`LIGAND_SEARCH_CAPPED_LIBRARIES` is held to
+:data:`LIGAND_SEARCH_CAPPED_LIMIT_MAX` instead."""
+
+LIGAND_SEARCH_CAPPED_LIBRARIES: frozenset[str] = frozenset({"onepot"})
+"""Libraries that cannot fill a ``limit`` above
+:data:`LIGAND_SEARCH_CAPPED_LIMIT_MAX`.
+
+A search is held to that lower ceiling only when every library it selects is in
+this set; adding any other library lifts it to :data:`LIGAND_SEARCH_LIMIT_MAX`."""
+
+LIGAND_SEARCH_CAPPED_LIMIT_MAX = 1000
+"""Maximum ``limit`` for a search that covers only
+:data:`LIGAND_SEARCH_CAPPED_LIBRARIES`."""
+
+LIGAND_SEARCH_DEFAULT_LIMIT = 1000
+"""Number of hits requested when the caller does not choose a ``limit``."""
+
+LIGAND_SEARCH_RUN_TIMEOUT_SECONDS = 900.0
+"""Longest (seconds) a blocking :meth:`LigandSearch.run` waits for the search.
+
+Searches over Enamine REAL run as a queued job rather than returning in the
+create call, and typically take a few minutes. When the wait runs out the
+search keeps running: call ``wait()`` and then ``get_results()`` on the same
+instance."""
+
+LIGAND_SEARCH_POLL_INTERVAL_SECONDS = 5.0
+"""Seconds between status checks while a blocking ``run()`` waits."""
+
+LIGAND_SEARCH_RESULT_ROWS_LIMIT = 10
+"""Result rows read when looking for a run's results pointer row.
+
+A run publishes exactly one such row, so a handful is enough to find it."""
+
+LIGAND_SEARCH_THRESHOLD_MIN = 0.0
+"""Minimum similarity ``threshold`` accepted by ligand search."""
+
+LIGAND_SEARCH_THRESHOLD_MAX = 1.0
+"""Maximum similarity ``threshold`` accepted by ligand search."""
+
+LIGAND_SEARCH_DEFAULT_THRESHOLD = 0.4
+"""Similarity threshold used when the caller does not choose one."""
+
+LIGAND_SEARCH_RESULTS_CSV_COLUMNS: tuple[str, ...] = (
+    "row_id",
+    "smiles",
+    "inchikey",
+    "library",
+    "vendor_name",
+    "vendor_catalog_id",
+    "vendor_url",
+    "price_usd",
+    "supplier_risk",
+    "result_type",
+    "reaction_rules",
+    "score",
+    "score_is_lower_bound",
+    "match_size",
+    "vendor_molecular_weight",
+    "vendor_logp",
+    "vendor_tpsa",
+    "hbd",
+    "hba",
+    "rotatable_bonds",
+    "heavy_atoms",
+)
+"""Column order of the ligand search results CSV.
+
+Not every column is populated for every library. ``vendor_catalog_id`` and
+``vendor_url`` are blank for every row today: a reconstructed REAL product has
+no catalog entry, and Onepot returns neither. ``price_usd`` and ``supplier_risk``
+are populated for Onepot rows only."""
+
 IMPORT_DATASET_RESULT_LANE_MIN_VERSION = "4.0.2"
 """Oldest import-dataset version that accepts the ``result_lane`` input.
 
