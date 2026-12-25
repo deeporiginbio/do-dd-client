@@ -700,3 +700,70 @@ def test_rgroup_core_is_the_matched_core_with_labels():
     out = decompose_rgroups(_frame(["Cc1ccc(F)cc1", "C1CCCCC1"]), core=BENZENE_CORE)
     assert out.loc[0, "rgroup_core"] == "c1cc([*:2])ccc1[*:1]"
     assert pd.isna(out.loc[1, "rgroup_core"])
+
+
+def test_wildcard_inside_the_core_is_a_core_atom_not_an_attachment_point():
+    out = decompose_rgroups(_frame(["c1ccccc1", "Cc1ccccc1"]), core="*1ccccc1")
+    assert list(out["rgroup_status"]) == ["ok", "ok"]
+    assert list(out["rgroup_n_core_matches"]) == [1, 1]
+    assert (
+        len(
+            decompose_rgroups(
+                _frame(["Cc1ccccc1"]), core="*1ccccc1", successes_only=True
+            )
+        )
+        == 1
+    )
+
+
+def test_core_that_is_a_lone_wildcard_is_still_rejected():
+    with pytest.raises(ValueError, match="no atoms other than attachment"):
+        decompose_rgroups(_frame(["CC"]), core="*")
+
+
+@pytest.mark.parametrize("core_format", ["smarts", "smiles"])
+@pytest.mark.parametrize(
+    "core", ["c1ccccc1 [*:1]", "c1ccccc1[*:1] extra", "c1ccccc1\t[*:1]"]
+)
+def test_core_with_whitespace_is_rejected(core, core_format):
+    with pytest.raises(ValueError, match="whitespace"):
+        decompose_rgroups(_frame(["Cc1ccccc1"]), core=core, core_format=core_format)
+
+
+def test_padding_around_the_core_is_tolerated():
+    out = decompose_rgroups(_frame(["Cc1ccccc1"]), core=" c1ccccc1[*:1]\n")
+    assert out.loc[0, "R1"] == "C[*:1]"
+
+
+@pytest.mark.parametrize("core_format", ["smarts", "smiles"])
+@pytest.mark.parametrize("smiles", [[], ["Cc1ccc(F)cc1"]])
+def test_mixed_isotope_and_map_number_labels_are_rejected(core_format, smiles):
+    with pytest.raises(ValueError, match="mix"):
+        decompose_rgroups(
+            _frame(smiles), core="[1*]c1ccc([*:2])cc1", core_format=core_format
+        )
+
+
+@pytest.mark.parametrize("core", ["[1*]c1ccc([2*])cc1", "[*:1]c1ccc([*:2])cc1"])
+def test_uniform_label_styles_work(core):
+    out = decompose_rgroups(_frame(["Cc1ccc(F)cc1"]), core=core)
+    assert out.loc[0, "rgroup_status"] == "ok"
+    assert out.loc[0, "R1"] == "F[*:1]"
+    assert out.loc[0, "R2"] == "C[*:2]"
+
+
+def test_columns_are_stable_only_for_labelled_points_or_in_strict_mode():
+    # documented limit: unlabelled positions add columns only when present
+    first = _frame(["Cc1ccccc1", "CCc1ccccc1"])
+    second = _frame(["Cc1ccc(F)cc1", "CCc1ccc(Cl)cc1"])
+    a = decompose_rgroups(first, core=BENZENE_CORE)
+    b = decompose_rgroups(second, core=BENZENE_CORE)
+    assert "R2" not in a.columns and "R2" in b.columns
+    merged = pd.concat([a, b])
+    assert merged.loc[merged["rgroup_status"] == "ok", "R2"].isna().any()
+    # a labelled point always has its column, whatever the data
+    two = "[*:1]c1ccc([*:2])cc1"
+    only_h = decompose_rgroups(
+        _frame(["Cc1ccccc1"]), core=two, only_match_at_rgroups=False
+    )
+    assert "R2" in only_h.columns

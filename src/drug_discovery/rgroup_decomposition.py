@@ -22,10 +22,15 @@ Conventions:
   keep the attachment point, for example `C[*:1]`.
 - An R-group that is a hydrogen is reported as `[H][*:n]` (`[2H][*:n]` for
   deuterium). It is not dropped and it is not turned into an empty value, and
-  `rgroup_count` does not count it. A label that is hydrogen for every
-  structure still gets its column, so the columns do not depend on the data
-  and results from separate calls can be concatenated. If no structure in the
-  call decomposes, there are no R-group columns.
+  `rgroup_count` does not count it. Every labelled attachment point of the
+  core always gets its column, even if it is hydrogen for every structure.
+  In the default mode (`only_match_at_rgroups=False`), substituents at
+  positions the core does not label add further R-group columns, but only
+  when some structure in the call has one, so the columns can differ between
+  calls and concatenating separate results can leave missing cells in rows
+  whose status is `"ok"`. With `only_match_at_rgroups=True` the columns are
+  fixed by the core. If no structure in the call decomposes, there are no
+  R-group columns.
 - Stereochemistry on R-groups is preserved as written in the input structure.
   Stereochemistry on atoms that belong to the core is not carried: structures
   that differ only there (for example the cis and trans isomers of a
@@ -98,7 +103,7 @@ class _Decomposer(Protocol):
     def Process(self) -> bool:  # noqa: N802
         """Decompose everything offered so far."""
 
-    def GetRGroupsAsRows(self, asSmiles: bool = True) -> list[dict]:  # noqa: N802, N803
+    def GetRGroupsAsRows(self, asSmiles: bool = True) -> list[dict]:  # noqa: N802, N803  # NOSONAR
         """Return one row per accepted structure."""
 
 
@@ -118,13 +123,21 @@ def _parse_core(core: str, core_format: CoreFormat) -> Chem.Mol:
         The parsed core.
 
     Raises:
-        ValueError: If the core cannot be parsed or is empty.
+        ValueError: If the core cannot be parsed, is empty, or contains
+            whitespace (RDKit would read only the text before the first space,
+            which can silently drop an attachment point).
     """
+    text = core.strip()
+    if any(c.isspace() for c in text):
+        raise ValueError(
+            f"Core {core!r} contains whitespace; write it as a single "
+            f"{core_format.upper()} string with no spaces."
+        )
     with rdBase.BlockLogs():
         if core_format == "smarts":
-            mol = Chem.MolFromSmarts(core)
+            mol = Chem.MolFromSmarts(text)
         else:
-            mol = Chem.MolFromSmiles(core)
+            mol = Chem.MolFromSmiles(text)
     if mol is None or mol.GetNumAtoms() == 0:
         raise ValueError(f"Could not parse core {core!r} as {core_format.upper()}.")
     return mol
@@ -138,7 +151,9 @@ def _is_attachment_atom(atom: Chem.Atom) -> bool:
     one bond as an attachment point, whatever else the query says about it.
     That covers the plain spellings (see `_ATTACHMENT_ATOM`) and others such as
     `[R1]` and `[#0;D1:1]`. An atom with no element inside the core, such as
-    the `[c,n]` of `[c,n]1ccccc1`, is not one.
+    the `[c,n]` of `[c,n]1ccccc1` or the `*` of `*1ccccc1`, is not one. A core
+    that is a lone wildcard (no bonds) still counts as an attachment atom, so
+    that it is rejected as having nothing to match.
 
     Args:
         atom: Atom of the parsed core.
@@ -148,7 +163,11 @@ def _is_attachment_atom(atom: Chem.Atom) -> bool:
     """
     if atom.GetAtomicNum() != 0:
         return False
-    return bool(_ATTACHMENT_ATOM.match(atom.GetSmarts())) or atom.GetDegree() == 1
+    degree = atom.GetDegree()
+    if degree == 1:
+        return True
+    # a plain wildcard bonded to two or more core atoms is part of the core
+    return degree == 0 and bool(_ATTACHMENT_ATOM.match(atom.GetSmarts()))
 
 
 @beartype
@@ -162,14 +181,23 @@ def _check_attachment_labels(core: Chem.Mol) -> None:
     Args:
         core: Parsed core.
 
+    It also rejects a core that labels some attachment points with an isotope
+    (`[1*]`) and others with a map number (`[*:2]`): RDKit builds a decomposer
+    from such a core but then matches no structure at all.
+
     Raises:
-        ValueError: If an attachment point carries a label above 99.
+        ValueError: If an attachment point carries a label above 99, or the
+            two labelling styles are mixed.
     """
-    labels = [
-        max(atom.GetAtomMapNum(), atom.GetIsotope())
-        for atom in core.GetAtoms()
-        if _is_attachment_atom(atom)
-    ]
+    attachments = [atom for atom in core.GetAtoms() if _is_attachment_atom(atom)]
+    if any(a.GetIsotope() and not a.GetAtomMapNum() for a in attachments) and any(
+        a.GetAtomMapNum() and not a.GetIsotope() for a in attachments
+    ):
+        raise ValueError(
+            "Attachment points mix isotope labels such as [1*] with map "
+            "numbers such as [*:2]; use one style for all of them."
+        )
+    labels = [max(a.GetAtomMapNum(), a.GetIsotope()) for a in attachments]
     if labels and max(labels) > _MAX_ATTACHMENT_LABEL:
         raise ValueError(
             f"Attachment point label {max(labels)} is out of range; labels "
@@ -412,7 +440,9 @@ def decompose_rgroups(
         ValueError: If `core` is missing or cannot be parsed, if
             `smiles_column` is not in `structures`, if `structures` already
             has a column that this function writes, if the core consists
-            only of attachment points, or if an attachment label is above 99. Whether RDKit accepts the core is
+            only of attachment points, if an attachment label is above 99, if
+            attachment labels mix the `[1*]` and `[*:1]` styles, or if the
+            core contains whitespace. Whether RDKit accepts the core is
             checked whatever the data, including an empty frame; with
             `only_match_at_rgroups=True` the core needs at least one labelled
             attachment point.
