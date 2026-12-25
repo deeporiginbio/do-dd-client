@@ -1372,7 +1372,10 @@ def test_a_hemi_salt_agrees_with_the_free_base(hemi_salt: str) -> None:
 
 def test_hemi_salt_is_kept_when_salt_stripping_is_off() -> None:
     """With stripping off nothing is removed or collapsed."""
-    assert normalize_structure("CCN.CCN.OS(=O)(=O)O", strip_salts=False) != "CCN"
+    assert (
+        normalize_structure("CCN.CCN.OS(=O)(=O)O", strip_salts=False)
+        == "CCN.CCN.O=S(=O)(O)O"
+    )
 
 
 def test_fragments_that_differ_are_never_collapsed() -> None:
@@ -1888,3 +1891,297 @@ def test_the_seed_has_no_effect_once_a_score_anchors_the_pick() -> None:
     free = {tuple(pick_diverse(df, 5, seed=s).index) for s in range(12)}
     assert len(anchored) == 1
     assert len(free) > 1
+
+
+# -- pinned behaviours: normalization -----------------------------------------
+
+
+def test_cleanup_merges_two_spellings_of_a_sulfoxide() -> None:
+    """RDKit's cleanup rewrites S=O as S+-O-, so both spellings share one key."""
+    assert normalize_structure("CS(C)=O") == "C[S+](C)[O-]"
+    assert normalize_structure("C[S+](C)[O-]") == "C[S+](C)[O-]"
+    assert len(deduplicate(_pool(["CS(C)=O", "C[S+](C)[O-]"]))) == 1
+
+
+def test_hemi_salt_collapses_after_stripping_even_without_neutralizing() -> None:
+    """Removing the counter-ion leaves two identical parents, which become one."""
+    assert normalize_structure("CCN.CCN.Cl", neutralize=False) == "CCN"
+
+
+def test_identical_fragments_are_left_alone_when_salts_are_not_stripped() -> None:
+    """Collapsing copies is part of salt stripping; off means off, charges or not."""
+    assert normalize_structure("CCN.CCN", strip_salts=False) == "CCN.CCN"
+    assert (
+        normalize_structure("CCN.CCN.OS(=O)(=O)O", strip_salts=False)
+        == "CCN.CCN.O=S(=O)(O)O"
+    )
+
+
+def test_two_enhanced_stereo_groups_are_kept_as_written() -> None:
+    """Collapsing the copies would lose a stereo group, so the molecule is left."""
+    written = "C[C@H](N)C(=O)O.C[C@H](N)C(=O)O |&1:1,&2:7|"
+    assert normalize_structure(written) == written
+
+
+# -- pinned behaviours: filter_by_properties ----------------------------------
+
+
+def test_property_filter_describes_each_kind_of_window() -> None:
+    assert PropertyFilter("mw", 10, 500).describe() == "10 <= mw <= 500"
+    assert PropertyFilter("mw", minimum=10).describe() == "mw >= 10"
+    assert PropertyFilter("mw", maximum=500).describe() == "mw <= 500"
+
+
+def test_the_reason_column_gives_the_exact_text_of_every_failure() -> None:
+    df = pd.DataFrame({"mw": [100.0, 5.0, 600.0, None]})
+    out = filter_by_properties(
+        df,
+        [PropertyFilter("mw", 10, 500), PropertyFilter("mw", maximum=50)],
+        on_missing="drop",
+        reason_column="why",
+    )
+    assert out["why"].tolist() == [
+        "failed mw <= 50",
+        "failed 10 <= mw <= 500",
+        "failed 10 <= mw <= 500; failed mw <= 50",
+        "missing mw; missing mw",
+    ]
+
+
+def test_the_reason_column_leaves_the_input_frame_unchanged() -> None:
+    df = pd.DataFrame({"mw": [100.0, 600.0]}, index=[4, 2])
+    before = df.copy()
+    out = filter_by_properties(
+        df, [PropertyFilter("mw", maximum=500)], on_missing="drop", reason_column="why"
+    )
+    assert out.index.tolist() == [4, 2]
+    assert list(df.columns) == ["mw"]
+    pd.testing.assert_frame_equal(df, before)
+
+
+def test_a_non_numeric_filter_column_is_a_type_error_not_a_silent_drop() -> None:
+    """Coercing text to NaN would make on_missing='drop' empty the whole pool."""
+    df = pd.DataFrame({"tag": ["a", "b", "c"]})
+    for policy in ("drop", "keep", "error"):
+        with pytest.raises(TypeError, match="'tag' is not numeric"):
+            filter_by_properties(
+                df, [PropertyFilter("tag", maximum=1)], on_missing=policy
+            )
+
+
+def test_a_negative_max_failures_is_rejected() -> None:
+    df = pd.DataFrame({"mw": [1.0]})
+    with pytest.raises(ValueError, match="max_failures must not be negative"):
+        filter_by_properties(
+            df, [PropertyFilter("mw", maximum=5)], on_missing="drop", max_failures=-1
+        )
+
+
+def test_a_nan_bound_is_rejected_on_either_side() -> None:
+    with pytest.raises(ValueError, match="NaN minimum"):
+        PropertyFilter("mw", minimum=float("nan"))
+    with pytest.raises(ValueError, match="NaN maximum"):
+        PropertyFilter("mw", maximum=float("nan"))
+
+
+def test_equal_bounds_are_a_valid_window_of_one_value() -> None:
+    df = pd.DataFrame({"mw": [2.0, 3.0, 4.0]})
+    window = PropertyFilter("mw", 3, 3)
+    assert window.describe() == "3 <= mw <= 3"
+    out = filter_by_properties(df, [window], on_missing="drop")
+    assert out["mw"].tolist() == [3.0]
+
+
+@pytest.mark.parametrize("dtype", ["Int64", "Float64"])
+def test_nullable_columns_with_na_follow_the_missing_policy(dtype: str) -> None:
+    df = pd.DataFrame({"mw": pd.array([5, None, 100], dtype=dtype)})
+    window = [PropertyFilter("mw", 1, 10)]
+    dropped = filter_by_properties(df, window, on_missing="drop")
+    assert dropped["mw"].tolist() == [5]
+    kept = filter_by_properties(df, window, on_missing="keep")
+    assert kept["mw"].tolist()[0] == 5
+    assert len(kept) == 2 and kept["mw"].isna().sum() == 1
+    with pytest.raises(ValueError, match="'mw' is missing"):
+        filter_by_properties(df, window, on_missing="error")
+
+
+# -- pinned behaviours: merge_candidates and deduplicate ----------------------
+
+
+def test_merge_leaves_its_inputs_unchanged() -> None:
+    first = _pool(["CCO", "CCN"], score=[1.0, 2.0])
+    second = _pool(["CCC"], extra=[None])
+    snapshots = (first.copy(), second.copy())
+    merge_candidates({"a": first, "b": second})
+    pd.testing.assert_frame_equal(first, snapshots[0])
+    pd.testing.assert_frame_equal(second, snapshots[1])
+
+
+def test_merge_leaves_its_inputs_unchanged_with_a_repeated_label() -> None:
+    first = pd.DataFrame([["CCO", 1.0, 2.0]], columns=["smiles", "score", "score"])
+    second = first.copy()
+    merged = merge_candidates({"a": first, "b": second})
+    assert merged.index.tolist() == [0, 1]
+    assert list(first.columns) == ["smiles", "score", "score"]
+    assert "source" not in first.columns and "source" not in second.columns
+
+
+def test_merge_gives_a_fresh_index_on_every_path() -> None:
+    first = _pool(["CCO", "CCN"]).set_axis([5, 3])
+    second = _pool(["CCC"]).set_axis([5])
+    assert merge_candidates({"a": first, "b": second}).index.tolist() == [0, 1, 2]
+    assert merge_candidates({"a": first.iloc[:0], "b": second.iloc[:0]}).index.empty
+    repeated_a = pd.DataFrame(
+        [["CCO", 1.0, 2.0]], columns=["smiles", "s", "s"], index=[8]
+    )
+    repeated_b = pd.DataFrame(
+        [["CCN", 3.0, 4.0]], columns=["smiles", "s", "s"], index=[8]
+    )
+    merged = merge_candidates([repeated_a, repeated_b])
+    assert merged.index.tolist() == [0, 1]
+
+
+def test_an_all_null_column_in_every_source_keeps_its_dtype() -> None:
+    """Such a column is not cast: it comes out as it went in."""
+    as_objects = merge_candidates([_pool(["CCO"], v=[None]), _pool(["CCN"], v=[None])])
+    assert as_objects["v"].dtype == object
+    as_floats = merge_candidates(
+        [_pool(["CCO"], v=[float("nan")]), _pool(["CCN"], v=[float("nan")])]
+    )
+    assert as_floats["v"].dtype == "float64"
+    assert as_objects["v"].isna().all() and as_floats["v"].isna().all()
+
+
+def test_deduplicate_resets_the_index_whatever_it_was() -> None:
+    df = _pool(["CCO", "OCC", "CCN", "CCC"]).set_axis([7, 7, 2, "x"])
+    out = deduplicate(df)
+    assert out.index.tolist() == [0, 1, 2]
+    assert out["smiles"].tolist() == ["CCO", "CCN", "CCC"]
+
+
+def test_duplicate_count_is_a_whole_number_column() -> None:
+    out = deduplicate(_pool(["CCO", "OCC", "CCN"]))
+    assert out[DUPLICATE_COUNT_COLUMN].dtype == "int64"
+    carried = deduplicate(_pool(["CCO"], duplicate_count=[2.0]))
+    assert carried[DUPLICATE_COUNT_COLUMN].dtype == "int64"
+    assert carried[DUPLICATE_COUNT_COLUMN].tolist() == [2]
+    for bad in (1.5, 0, -2):
+        with pytest.raises(ValueError, match="not whole numbers of at least 1"):
+            deduplicate(_pool(["CCO"], duplicate_count=[bad]))
+
+
+def _warning_site(call) -> tuple[str, int]:
+    """Return the file and line a single warning raised by ``call`` points at."""
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        call()
+    assert len(caught) == 1
+    return caught[0].filename, caught[0].lineno
+
+
+def test_warnings_point_at_the_line_that_made_the_call() -> None:
+    """Not this module, a wrapper, or the frame above the caller.
+
+    Each call below is on one line of its own lambda, so the line a warning
+    names is the lambda's first line; one frame too high would name the line
+    that invoked the lambda instead.
+    """
+    excluded = _pool(["CCO", "not a smiles"], score=[1.0, 2.0])
+    mixed = _pool(["CCO", "CCN"], score=[1.0, "x"])
+    calls = [
+        lambda: deduplicate(excluded),
+        lambda: select_batch(excluded, 1),
+        lambda: pick_diverse(excluded, 1),
+        lambda: deduplicate(mixed, score_column="score"),
+        lambda: select_batch(mixed, 1, score_column="score"),
+        lambda: pick_diverse(mixed, 1, score_column="score"),
+    ]
+    for call in calls:
+        assert _warning_site(call) == (__file__, call.__code__.co_firstlineno)
+
+
+def test_a_repeated_score_label_is_refused_by_every_function() -> None:
+    doubled = pd.DataFrame(
+        [["CCO", 1.0, 2.0], ["CCN", 3.0, 4.0]], columns=["smiles", "s", "s"]
+    )
+    with pytest.raises(ValueError, match=r"\['s'\] appear more than once"):
+        deduplicate(doubled, score_column="s")
+    with pytest.raises(ValueError, match=r"\['s'\] appear more than once"):
+        pick_diverse(doubled, 1, score_column="s")
+    with pytest.raises(ValueError, match=r"\['s'\] appear more than once"):
+        select_batch(doubled, 1, score_column="s")
+
+
+def test_a_non_string_source_is_an_error_not_a_lost_source() -> None:
+    for values in ([1, 2, 1], [b"a", b"b", b"a"]):
+        df = _pool(["CCO", "OCC", "CCN"], source=values)
+        with pytest.raises(TypeError, match="'source' holds .* values"):
+            deduplicate(df)
+
+
+def test_null_sources_are_fine_and_record_nothing() -> None:
+    df = _pool(["CCO", "OCC", "CCN"], source=["a", None, float("nan")])
+    out = deduplicate(df)
+    assert out[SOURCES_COLUMN].tolist() == [["a"], []]
+
+
+@pytest.mark.parametrize(
+    "label", ["source", DUPLICATE_COUNT_COLUMN, SOURCES_COLUMN, STRUCTURE_KEY_COLUMN]
+)
+def test_a_repeated_bookkeeping_label_is_a_named_error(label: str) -> None:
+    """Not a raw pandas error from deep inside: the same message as for a score."""
+    doubled = pd.concat(
+        [
+            _pool(["CCO", "OCC", "CCN"], **{label: [1, 1, 1]}),
+            pd.DataFrame({label: [1, 1, 1]}),
+        ],
+        axis=1,
+    )
+    with pytest.raises(ValueError, match=rf"\['{label}'\] appear more than once"):
+        deduplicate(doubled)
+
+
+# -- pinned behaviours: pick_diverse and select_batch -------------------------
+
+
+def test_pick_diverse_returns_input_order_when_count_covers_the_pool() -> None:
+    """Rows are processed in structure order but come back as they arrived."""
+    df = _pool(["CCO", "c1ccccc1", "CCN"]).set_axis([3, 1, 2])
+    assert pick_diverse(df, 3).index.tolist() == [3, 1, 2]
+    assert pick_diverse(df, 10).index.tolist() == [3, 1, 2]
+
+
+def test_select_batch_checks_its_columns_even_when_the_budget_covers_the_pool() -> None:
+    df = _pool(["CCO", "CCN", "CCC"])
+    with pytest.raises(KeyError, match="typo"):
+        select_batch(df, 10, group_column="typo")
+    with pytest.raises(KeyError, match="typo"):
+        select_batch(df, 10, score_column="typo")
+
+
+def test_keeping_unparsable_rows_means_no_exclusion_warning() -> None:
+    df = _pool(["CCO", "not a smiles", "CCN"])
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        out = select_batch(df, 5, drop_unparsable=False)
+    assert out.index.tolist() == [0, 1, 2]
+
+
+def test_unparsable_rows_that_are_kept_fill_last_in_row_order() -> None:
+    df = _pool(["CCO", "bad one", "CCN", "bad two", "CCC"])
+    out = select_batch(df, 4, drop_unparsable=False)
+    assert out.index.tolist() == [0, 1, 2, 4]
+    assert out.loc[1, SELECTED_BY_COLUMN] == "fill"
+    assert set(out[SELECTED_BY_COLUMN]) - {"fill"} <= {"diversity", "score", "coverage"}
+
+
+@pytest.mark.parametrize("higher_is_better", [True, False])
+def test_equal_anchor_scores_go_to_the_first_structure_in_canonical_order(
+    higher_is_better: bool,
+) -> None:
+    smiles = ["CCO", "CCN", "CCC", "c1ccccc1", "CCCl"]
+    df = _pool(smiles, score=[1.0] * len(smiles))
+    picked = pick_diverse(
+        df, 1, score_column="score", higher_is_better=higher_is_better
+    )
+    assert picked["smiles"].tolist() == ["CCC"]

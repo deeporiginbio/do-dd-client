@@ -141,6 +141,10 @@ It favours outliers, so filter the pool for drug-likeness first.
   name, for example after joining two result frames side by side, is rejected
   with the label named. `filter_by_properties(reason_column=...)` likewise
   refuses a name that is already a column instead of overwriting it.
+  `deduplicate` applies the same rule to the source, `structure_key`,
+  `duplicate_count` and `sources` columns, and a `source` column holding anything
+  other than names or nulls is a `TypeError` rather than a lost record of where a
+  compound came from.
 - **Repeatable.** The same pool and `seed` give the same batch, whatever the row
   order or index. `seed` must be between 0 and 2\*\*31 - 1. With a `score_column`
   the best-scoring compound is always the first diversity pick, so the seed then

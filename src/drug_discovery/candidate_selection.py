@@ -482,24 +482,11 @@ def merge_candidates(
         KeyError: If ``smiles_column`` is given and a source with rows lacks it.
             The message names the source and the columns it does have.
     """
-    if isinstance(frames, Mapping):
-        names = [str(name) for name in frames]
-        sources = list(frames.values())
-    else:
-        sources = list(frames)
-        names = [f"frame {position}" for position in range(len(sources))]
+    names, sources = _name_sources(frames)
     if not sources:
         raise ValueError("merge_candidates needs at least one frame.")
-
     if smiles_column is not None:
-        for name, source in zip(names, sources, strict=True):
-            if len(source) and smiles_column not in source.columns:
-                present = list(source.columns) or "no columns"
-                raise KeyError(
-                    f"Source {name!r} has no column {smiles_column!r}. "
-                    f"Present: {present}. Its structure column must be named "
-                    f"{smiles_column!r} in every source."
-                )
+        _require_smiles_column(names, sources, smiles_column)
 
     parts = [source.copy() for source in sources]
     if isinstance(frames, Mapping):
@@ -507,28 +494,71 @@ def merge_candidates(
             if source_column not in part.columns:
                 part[source_column] = name
 
-    labels = [list(part.columns) for part in parts]
     if any(part.columns.has_duplicates for part in parts):
-        if any(label != labels[0] for label in labels):
-            repeated = sorted(
-                {
-                    str(label)
-                    for part in parts
-                    for label in part.columns[part.columns.duplicated()]
-                }
-            )
-            raise ValueError(
-                f"merge_candidates cannot combine sources whose columns differ "
-                f"when a column label is repeated ({repeated}). Make the labels "
-                "unique, or give every source the same labels."
-            )
-        return pd.concat(parts, ignore_index=True)
+        return _concat_with_repeated_labels(parts)
+    return _concat_unioned(parts)
 
-    # Zero-row frames add columns but must not add dtypes: concatenating an
-    # all-object empty frame turns numeric columns into object columns on recent
-    # pandas, and warns on older ones. The same goes for a column with no values
-    # at all in a source that has rows, wherever another source has values.
-    columns = list(dict.fromkeys(label for part in labels for label in part))
+
+def _name_sources(
+    frames: Mapping[str, pd.DataFrame] | Iterable[pd.DataFrame],
+) -> tuple[list[str], list[pd.DataFrame]]:
+    """Return a display name and a frame for each source, in order."""
+    if isinstance(frames, Mapping):
+        return [str(name) for name in frames], list(frames.values())
+    sources = list(frames)
+    return [f"frame {position}" for position in range(len(sources))], sources
+
+
+def _require_smiles_column(
+    names: Sequence[str], sources: Sequence[pd.DataFrame], smiles_column: str
+) -> None:
+    """Raise if a source with rows does not have the structure column.
+
+    Raises:
+        KeyError: Naming the source and the columns it does have.
+    """
+    for name, source in zip(names, sources, strict=True):
+        if len(source) and smiles_column not in source.columns:
+            present = list(source.columns) or "no columns"
+            raise KeyError(
+                f"Source {name!r} has no column {smiles_column!r}. "
+                f"Present: {present}. Its structure column must be named "
+                f"{smiles_column!r} in every source."
+            )
+
+
+def _concat_with_repeated_labels(parts: Sequence[pd.DataFrame]) -> pd.DataFrame:
+    """Stack frames that repeat a column label, which only works positionally.
+
+    Raises:
+        ValueError: If the frames do not all have exactly the same labels.
+    """
+    labels = [list(part.columns) for part in parts]
+    if any(label != labels[0] for label in labels):
+        repeated = sorted(
+            {
+                str(label)
+                for part in parts
+                for label in part.columns[part.columns.duplicated()]
+            }
+        )
+        raise ValueError(
+            f"merge_candidates cannot combine sources whose columns differ "
+            f"when a column label is repeated ({repeated}). Make the labels "
+            "unique, or give every source the same labels."
+        )
+    return pd.concat(parts, ignore_index=True)
+
+
+def _concat_unioned(parts: Sequence[pd.DataFrame]) -> pd.DataFrame:
+    """Stack frames with unique labels, taking the union of their columns.
+
+    Zero-row frames add columns but must not add dtypes: concatenating an
+    all-object empty frame turns numeric columns into object columns on recent
+    pandas, and warns on older ones. The same goes for a column with no values
+    at all in a source that has rows, wherever another source has values.
+    """
+    columns = list(dict.fromkeys(label for part in parts for label in part.columns))
     populated = [part for part in parts if len(part)]
     if not populated:
         return parts[0].reindex(columns=columns).reset_index(drop=True)
@@ -611,8 +641,11 @@ def deduplicate(
     Raises:
         KeyError: If ``smiles_column`` or ``score_column`` is not a column.
         ValueError: If an existing ``duplicate_count`` column is not whole
-            numbers of at least 1.
-        TypeError: If an existing ``sources`` column is not lists of names, or
+            numbers of at least 1, or one of the columns it reads or writes
+            (``smiles_column``, ``score_column``, ``source_column``, the count,
+            sources and structure key columns) has a repeated label.
+        TypeError: If an existing ``sources`` column is not lists of names, the
+            ``source_column`` holds anything but names or nulls, or
             ``score_column`` has values but none of them is numeric.
 
     Warns:
@@ -620,6 +653,17 @@ def deduplicate(
             has one, since the score then ranks nothing.
     """
     _require_columns(df, [smiles_column] + ([score_column] if score_column else []))
+    # Columns that are read or written when present must be unambiguous too, or a
+    # repeated label surfaces as a pandas error from deep inside.
+    _require_unique_labels(
+        df,
+        [
+            source_column,
+            CANDIDATE_DUPLICATE_COUNT_COLUMN,
+            CANDIDATE_SOURCES_COLUMN,
+            CANDIDATE_STRUCTURE_KEY_COLUMN,
+        ],
+    )
     _check_score_column(df, score_column, "deduplicate")
 
     work = df.reset_index(drop=True).copy()
@@ -738,8 +782,8 @@ def _row_sources(work: pd.DataFrame, source_column: str) -> list[set[str]]:
     """Return the sources each row stands for: its own plus any it carries.
 
     Raises:
-        TypeError: If an existing sources column holds anything but lists of
-            names or nulls.
+        TypeError: If the source column holds anything but names or nulls, or an
+            existing sources column holds anything but lists of names or nulls.
     """
     own = (
         work[source_column].to_numpy(dtype=object)
@@ -753,7 +797,7 @@ def _row_sources(work: pd.DataFrame, source_column: str) -> list[set[str]]:
     )
     rows: list[set[str]] = []
     for mine, earlier in zip(own, carried, strict=True):
-        names = {mine} if isinstance(mine, str) else set()
+        names = _own_source(mine, source_column)
         if isinstance(earlier, list | tuple | set | np.ndarray):
             names.update(v for v in earlier if isinstance(v, str))
         elif earlier is not None and not (
@@ -766,6 +810,24 @@ def _row_sources(work: pd.DataFrame, source_column: str) -> list[set[str]]:
             )
         rows.append(names)
     return rows
+
+
+def _own_source(value: Any, source_column: str) -> set[str]:
+    """Return the one source a row names for itself: a name, or none if null.
+
+    Raises:
+        TypeError: If the value is neither a string nor a null. Dropping it would
+            lose the record of where a compound was seen without a trace.
+    """
+    if isinstance(value, str):
+        return {value}
+    if value is None or (pd.api.types.is_scalar(value) and pd.isna(value)):
+        return set()
+    raise TypeError(
+        f"Column {source_column!r} holds {type(value).__name__} values rather "
+        "than source names, so they cannot be recorded in the sources column. "
+        "Convert it to strings first."
+    )
 
 
 def _best_first_positions(
@@ -1606,9 +1668,21 @@ def _require_columns(df: pd.DataFrame, columns: Iterable[str]) -> None:
         raise KeyError(
             f"DataFrame is missing column(s) {missing}. Present: {list(df.columns)}"
         )
+    _require_unique_labels(df, wanted)
+
+
+def _require_unique_labels(df: pd.DataFrame, columns: Iterable[str]) -> None:
+    """Raise if any named column label appears more than once.
+
+    A column that is not there passes: this only guards against a label that
+    would hand back a frame where a series is expected.
+
+    Raises:
+        ValueError: Naming every repeated label at once.
+    """
     repeated = sorted(
         {str(column) for column in df.columns[df.columns.duplicated()]}
-        & {str(column) for column in wanted}
+        & {str(column) for column in columns}
     )
     if repeated:
         raise ValueError(
