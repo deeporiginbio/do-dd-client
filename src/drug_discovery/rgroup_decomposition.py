@@ -16,10 +16,19 @@ Conventions:
 - Output has exactly one row per input row, in the input order, with the input
   index and columns preserved.
 - R-group columns are named `R1`, `R2`, ... and follow the attachment-point
-  labels of the core (the atom map numbers in `[*:1]`, between 1 and 99). An
-  attachment atom without a label, such as `*` or `[R1]`, is numbered by
-  RDKit; write `[*:n]` to choose the number. R-group cells are SMILES that
-  keep the attachment point, for example `C[*:1]`.
+  labels of the core (the atom map numbers in `[*:1]`, between 1 and 99).
+  Either label every attachment point of the core or none of them. If none
+  is labelled (for example `*` or `[R1]`), RDKit numbers them; write `[*:n]`
+  to choose the numbers. A core that labels some attachment points and not
+  others is rejected, because RDKit would drop the substituent at an
+  unlabelled one. R-group cells are SMILES that keep the attachment point,
+  for example `C[*:1]`.
+- An attachment atom only marks a position. RDKit ignores any other
+  constraint written on it (ring membership, degree, charge, hydrogen count,
+  and so on, as in `[*;R0:1]` or `[*;+:1]`), and it ignores explicit
+  hydrogens in the core (`[H]`), so neither restricts which structures
+  match. To restrict the substituents, filter the R-group columns of the
+  result.
 - An R-group that is a hydrogen is reported as `[H][*:n]` (`[2H][*:n]` for
   deuterium). It is not dropped and it is not turned into an empty value, and
   `rgroup_count` does not count it. Every labelled attachment point of the
@@ -54,6 +63,7 @@ Conventions:
 """
 
 from collections.abc import Sequence
+import os
 import re
 import threading
 from typing import Literal, Protocol, runtime_checkable
@@ -97,9 +107,28 @@ _MAX_ATTACHMENT_LABEL = 99
 # part of the pattern used to count matches
 _EXPLICIT_HYDROGEN_ATOM = re.compile(r"^\[(H|#1)\]$")
 _RGROUP_COLUMN = re.compile(r"^R(\d+)$")
+# dtype of the text columns, fixed so that it does not depend on the data
+# (an empty frame, or one where every reason is None, would otherwise infer a
+# different dtype); the same dtype pandas infers for a column of strings
+_TEXT_DTYPE = pd.Series(["x"]).dtype
 # RDKit's decomposer and its log handling are process-global, so calls into
 # it are serialised, see `decompose_rgroups`
 _RDKIT_LOCK = threading.Lock()
+
+
+def _reset_lock_in_child() -> None:
+    """Give a forked child a fresh lock.
+
+    A lock held by another thread at the moment of `fork()` stays locked in the
+    child, where nothing can ever release it, so `decompose_rgroups` would
+    hang forever there.
+    """
+    global _RDKIT_LOCK
+    _RDKIT_LOCK = threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_lock_in_child)
 # lines of `Atom.DescribeQuery()` that constrain the element or the aromaticity
 # of an atom; the atomic number is handled separately
 _ELEMENT_QUERY = re.compile(
@@ -246,18 +275,30 @@ def _check_attachment_labels(core: Chem.Mol) -> None:
     fails on every structure that matches, so the cause would otherwise only
     show up as a generic failure that depends on the data.
 
+    It also rejects a core that labels some attachment points with an isotope
+    (`[1*]`) and others with a map number (`[*:2]`): RDKit builds a decomposer
+    from such a core but then matches no structure at all. And it rejects a
+    core that labels some attachment points but not others (`c1ccc(*)cc1[*:1]`):
+    RDKit does not number the unlabelled one, so the substituent there would
+    be dropped from the output while the row is still reported as `"ok"`.
+
     Args:
         core: Parsed core.
 
-    It also rejects a core that labels some attachment points with an isotope
-    (`[1*]`) and others with a map number (`[*:2]`): RDKit builds a decomposer
-    from such a core but then matches no structure at all.
-
     Raises:
-        ValueError: If an attachment point carries a label above 99, or the
-            two labelling styles are mixed.
+        ValueError: If an attachment point carries a label above 99, the two
+            labelling styles are mixed, or only some attachment points are
+            labelled.
     """
     attachments = [atom for atom in core.GetAtoms() if _is_attachment_atom(atom)]
+    is_labelled = [bool(a.GetAtomMapNum() or a.GetIsotope()) for a in attachments]
+    if any(is_labelled) and not all(is_labelled):
+        raise ValueError(
+            "Some attachment points of the core are labelled ([*:1] or [1*]) "
+            "and some are not (such as * or [*:0]); RDKit would drop the "
+            "substituent at an unlabelled one. Label every attachment point, "
+            "or none of them."
+        )
     if any(a.GetIsotope() and not a.GetAtomMapNum() for a in attachments) and any(
         a.GetAtomMapNum() and not a.GetIsotope() for a in attachments
     ):
@@ -560,7 +601,8 @@ def decompose_rgroups(
             `smiles_column` is not in `structures`, if `structures` already
             has a column that this function writes, if the core consists
             only of attachment points, if an attachment label is above 99, if
-            attachment labels mix the `[1*]` and `[*:1]` styles, if a terminal
+            attachment labels mix the `[1*]` and `[*:1]` styles, if only some
+            attachment points are labelled, if a terminal
             atom of the core is a query with element alternatives such as
             `[N,O]` (RDKit would treat it as an attachment point and drop the
             constraint), or if the core contains whitespace. Whether RDKit accepts the core is
@@ -704,10 +746,12 @@ def _assemble_output(structures: pd.DataFrame, records: list[dict]) -> pd.DataFr
         key=_rgroup_sort_key,
     )
     output = structures.copy()
-    output[STATUS_COLUMN] = [r["status"] for r in records]
-    output[REASON_COLUMN] = [r["reason"] for r in records]
-    output[CORE_COLUMN] = [r["core"] for r in records]
-    output[N_MATCHES_COLUMN] = [r["n_matches"] for r in records]
+    output[STATUS_COLUMN] = pd.array([r["status"] for r in records], dtype=_TEXT_DTYPE)
+    output[REASON_COLUMN] = pd.array([r["reason"] for r in records], dtype=_TEXT_DTYPE)
+    output[CORE_COLUMN] = pd.array([r["core"] for r in records], dtype=_TEXT_DTYPE)
+    output[N_MATCHES_COLUMN] = pd.array(
+        [r["n_matches"] for r in records], dtype="int64"
+    )
     for column in r_columns:
         output[column] = [r["rgroups"].get(column) for r in records]
     output[N_RGROUPS_COLUMN] = pd.array(

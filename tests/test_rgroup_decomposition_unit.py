@@ -648,7 +648,11 @@ def test_repeated_structures_do_not_change_the_labelling():
         alone[cols].reset_index(drop=True),
         repeated[cols].iloc[:3].reset_index(drop=True),
     )
-    assert (repeated[cols].iloc[3:].values == repeated[cols].iloc[2].values).all()
+    # missing cells compare equal here, unlike with `==`
+    pd.testing.assert_frame_equal(
+        repeated[cols].iloc[3:].reset_index(drop=True),
+        repeated[cols].iloc[[2, 2]].reset_index(drop=True),
+    )
 
 
 ORDER_SENSITIVE_PAIR = ["N#Cc1cnn(-c2ccc(Br)cc2)c1N", "COc1cc(Br)c(NC(C)=O)cc1OC"]
@@ -926,3 +930,123 @@ def test_concurrent_calls_do_not_overlap_inside_rdkit(monkeypatch):
     assert len(results) == 4
     assert all(list(r["rgroup_status"]) == ["ok", "ok"] for r in results)
     assert active["most"] == 1
+
+
+@pytest.mark.parametrize("core_format", ["smarts", "smiles"])
+@pytest.mark.parametrize("only_match_at_rgroups", [False, True])
+@pytest.mark.parametrize("smiles", [[], ["Cc1cccc(F)c1"]])
+@pytest.mark.parametrize(
+    "core",
+    [
+        "c1ccc(*)cc1[*:1]",
+        "c1ccc([*:0])cc1[*:1]",
+        "c1ccc(*)cc1[1*]",
+        "[*:1]c1cc([*:2])cc(*)c1",
+    ],
+)
+def test_core_mixing_labelled_and_unlabelled_attachments_is_rejected(
+    core, smiles, only_match_at_rgroups, core_format
+):
+    # RDKit does not number the unlabelled point, so its substituent would be
+    # dropped from the output while the row says "ok"
+    with pytest.raises(ValueError, match="labelled"):
+        decompose_rgroups(
+            _frame(smiles),
+            core=core,
+            core_format=core_format,
+            only_match_at_rgroups=only_match_at_rgroups,
+        )
+
+
+@pytest.mark.parametrize("core", ["c1ccc([R1])cc1[*:1]", "c1ccc([#0;D1])cc1[*:1]"])
+def test_core_mixing_labelled_and_unlabelled_query_attachments_is_rejected(core):
+    with pytest.raises(ValueError, match="labelled"):
+        decompose_rgroups(_frame(["Cc1cccc(F)c1"]), core=core)
+
+
+@pytest.mark.parametrize("core", ["c1ccc(*)cc1*", "c1ccc([*:2])cc1[*:1]"])
+def test_all_unlabelled_and_all_labelled_cores_keep_every_substituent(core):
+    out = decompose_rgroups(_frame(["Cc1cccc(F)c1", "CCc1cccc(F)c1"]), core=core)
+    assert list(out["rgroup_status"]) == ["ok", "ok"]
+    assert list(out["rgroup_count"]) == [2, 2]
+
+
+def test_constraints_on_an_attachment_atom_do_not_restrict_matches():
+    # documented: RDKit ignores constraints on attachment atoms and explicit
+    # hydrogens in the core, so these cores match the same structures as the
+    # plain one
+    rows = ["Cc1ccccc1", "C1CCCCC1c1ccccc1", "[NH3+]c1ccccc1", "Nc1ccccc1"]
+    plain = decompose_rgroups(
+        _frame(rows), core="c1ccccc1[*:1]", only_match_at_rgroups=True
+    )
+    assert list(plain["rgroup_status"]) == ["ok"] * 4
+    for core in ("c1ccccc1[*;R0:1]", "c1ccccc1[*;+:1]", "c1ccc([H])cc1[*:1]"):
+        out = decompose_rgroups(_frame(rows), core=core, only_match_at_rgroups=True)
+        assert list(out["rgroup_status"]) == ["ok"] * 4
+        assert list(out["R1"]) == list(plain["R1"])
+
+
+@pytest.mark.parametrize("rows", [[], ["Cc1ccccc1", "C1CCCCC1", "Cc1ccccc1.O"]])
+def test_output_dtypes_do_not_depend_on_the_row_count(rows):
+    reference = decompose_rgroups(_frame(["Cc1ccccc1"]), core=BENZENE_CORE)
+    out = decompose_rgroups(
+        _frame(rows) if rows else pd.DataFrame({"smiles": []}, dtype=object),
+        core=BENZENE_CORE,
+    )
+    for column in (
+        "rgroup_status",
+        "rgroup_reason",
+        "rgroup_core",
+        "rgroup_n_core_matches",
+        "rgroup_count",
+    ):
+        assert out[column].dtype == reference[column].dtype, column
+    # the string methods work on an empty result as on a full one
+    assert len(out["rgroup_status"].str.upper()) == len(rows)
+
+
+def test_empty_frame_with_no_columns_has_the_same_dtypes():
+    reference = decompose_rgroups(_frame(["Cc1ccccc1"]), core=BENZENE_CORE)
+    out = decompose_rgroups(pd.DataFrame(), core=BENZENE_CORE)
+    for column in ("rgroup_status", "rgroup_core", "rgroup_n_core_matches"):
+        assert out[column].dtype == reference[column].dtype, column
+
+
+_FORK_SCRIPT = """
+import os, signal, sys, threading, time
+import pandas as pd
+from deeporigin.drug_discovery import rgroup_decomposition as m
+
+held, release = threading.Event(), threading.Event()
+
+def hold():
+    with m._RDKIT_LOCK:
+        held.set()
+        release.wait()
+
+threading.Thread(target=hold, daemon=True).start()
+held.wait()
+pid = os.fork()
+if pid == 0:
+    signal.alarm(20)
+    out = m.decompose_rgroups(
+        pd.DataFrame({'smiles': ['Cc1ccccc1']}), core='c1ccccc1[*:1]'
+    )
+    os._exit(0 if list(out['rgroup_status']) == ['ok'] else 2)
+_, status = os.waitpid(pid, 0)
+release.set()
+print('child exit', os.waitstatus_to_exitcode(status))
+"""
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
+def test_forked_child_does_not_inherit_a_held_lock():
+    # a thread holds the lock at fork time; the child must still be able to
+    # decompose instead of waiting for a release that never comes
+    done = subprocess.run(
+        [sys.executable, "-c", _FORK_SCRIPT],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert "child exit 0" in done.stdout, done.stdout + done.stderr
