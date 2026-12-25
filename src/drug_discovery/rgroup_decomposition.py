@@ -41,6 +41,11 @@ Conventions:
   Such a cell may not be valid SMILES (aromatic atoms joined to the attachment
   point by `:` bonds), and `rgroup_count` counts such a fragment once per
   attachment point.
+- Two substituents on the same atom of the core, where the core does not
+  label that atom (for example the two methyl groups of 1,1-dimethylcyclohexane
+  against a cyclohexane core), are returned in one cell as fragments joined by
+  a dot, such as `C[*:2].C[*:2]`. `rgroup_count` counts each fragment. Label
+  the atom in the core (`C1CCCCC1[*:1]`) to get one column per substituent.
 - Rows with a status other than `"ok"` have `None` in all R-group cells (except
   `"ambiguous"` rows, which carry RDKit's chosen decomposition, see below).
   An `"ok"` row can also have `None` in a cell when that position does not
@@ -50,6 +55,7 @@ Conventions:
 
 from collections.abc import Sequence
 import re
+import threading
 from typing import Literal, Protocol, runtime_checkable
 
 from beartype import beartype
@@ -91,6 +97,15 @@ _MAX_ATTACHMENT_LABEL = 99
 # part of the pattern used to count matches
 _EXPLICIT_HYDROGEN_ATOM = re.compile(r"^\[(H|#1)\]$")
 _RGROUP_COLUMN = re.compile(r"^R(\d+)$")
+# RDKit's decomposer and its log handling are process-global, so calls into
+# it are serialised, see `decompose_rgroups`
+_RDKIT_LOCK = threading.Lock()
+# lines of `Atom.DescribeQuery()` that constrain the element or the aromaticity
+# of an atom; the atomic number is handled separately
+_ELEMENT_QUERY = re.compile(
+    r"^\s*(AtomType|RecursiveStructure|AtomIsAromatic|AtomIsAliphatic)\b"
+)
+_ATOMIC_NUMBER_QUERY = re.compile(r"^\s*AtomAtomicNum (\d+) (!?=) val")
 
 
 @runtime_checkable
@@ -116,8 +131,10 @@ def _parse_core(core: str, core_format: CoreFormat) -> Chem.Mol:
             `[*:1]`, `[*:2]`, ...
         core_format: How to parse `core`. `"smarts"` (the default of the public
             function) treats the string as a query, so it may contain
-            alternatives such as `[c,n]` and is matched as written; `"smiles"`
-            parses it as an ordinary molecule.
+            alternatives such as `[c,n]` on atoms inside the core and is
+            matched as written; `"smiles"` parses it as an ordinary molecule.
+            A terminal atom (one bond) is an attachment point to RDKit, so it
+            cannot carry element alternatives, see `_check_attachment_atoms`.
 
     Returns:
         The parsed core.
@@ -168,6 +185,57 @@ def _is_attachment_atom(atom: Chem.Atom) -> bool:
         return True
     # a plain wildcard bonded to two or more core atoms is part of the core
     return degree == 0 and bool(_ATTACHMENT_ATOM.match(atom.GetSmarts()))
+
+
+@beartype
+def _constrains_element(atom: Chem.Atom) -> bool:
+    """Tell whether a query atom restricts which element (or aromaticity) it matches.
+
+    Args:
+        atom: Atom of the parsed core.
+
+    Returns:
+        True for queries such as `[N,O]`, `[Cl,Br]`, `[!#1]`, `[#7]` written as
+        an alternative, `[$([CH3])]` or `[a]`. False for a plain wildcard and
+        for queries that only restrict ring membership, degree, charge,
+        isotope or hydrogen count, such as `[R1]` or `[#0;D1:1]`.
+    """
+    if not atom.HasQuery():
+        return False
+    for line in atom.DescribeQuery().splitlines():
+        if _ELEMENT_QUERY.match(line):
+            return True
+        number = _ATOMIC_NUMBER_QUERY.match(line)
+        if number and (number.group(1) != "0" or number.group(2) == "!="):
+            return True
+    return False
+
+
+@beartype
+def _check_attachment_atoms(core: Chem.Mol) -> None:
+    """Reject a terminal core atom whose element constraint RDKit would drop.
+
+    RDKit treats a query atom with no element of its own that hangs off the
+    core by one bond as an attachment point, whatever else the query says
+    about it. A terminal `[N,O]` or `[!#1]` would therefore match any
+    substituent, silently, instead of the elements written.
+
+    Args:
+        core: Parsed core.
+
+    Raises:
+        ValueError: If a terminal atom is a query that constrains the element.
+    """
+    for atom in core.GetAtoms():
+        if _is_attachment_atom(atom) and _constrains_element(atom):
+            raise ValueError(
+                f"Core atom {atom.GetSmarts()} is a terminal atom with an "
+                "element constraint but no single element. RDKit would treat "
+                "it as an attachment point and ignore the constraint. Write "
+                "[*:n] for an attachment point, write one element (such as N) "
+                "for a fixed terminal atom, or put element alternatives on an "
+                "atom that has two or more bonds in the core."
+            )
 
 
 @beartype
@@ -337,6 +405,46 @@ def derive_core_from_mcs(
 
 
 @beartype
+def _smiles_values(structures: pd.DataFrame, smiles_column: str) -> list:
+    """Read the structure cells, finding the column by name.
+
+    An exact match wins. Otherwise a single column that differs only in case
+    is used, so the table of a `LigandSet` (column `SMILES`) works with the
+    default name.
+
+    Args:
+        structures: Input frame.
+        smiles_column: Requested column name.
+
+    Returns:
+        The cell values. An input with no rows and no columns gives an empty
+        list.
+
+    Raises:
+        ValueError: If no column matches, or several differ only in case.
+    """
+    if structures.shape == (0, 0):
+        return []
+    if smiles_column in structures.columns:
+        return structures[smiles_column].tolist()
+    matches = [
+        c
+        for c in structures.columns
+        if isinstance(c, str) and c.casefold() == smiles_column.casefold()
+    ]
+    if len(matches) == 1:
+        return structures[matches[0]].tolist()
+    if matches:
+        raise ValueError(
+            f"Column {smiles_column!r} is ambiguous; columns {matches} differ "
+            "only in case. Pass the exact name."
+        )
+    raise ValueError(
+        f"Column {smiles_column!r} not found; columns are {list(structures.columns)}."
+    )
+
+
+@beartype
 def decompose_rgroups(
     structures: pd.DataFrame,
     *,
@@ -408,10 +516,17 @@ def decompose_rgroups(
 
     Cost. RDKit's matching slows down as the set of structures that match the
     core grows, so run time grows faster than linearly with the number of
-    distinct matching structures. A congeneric series is fast; a large set of
-    structurally unrelated compounds that all contain the core can take
-    minutes. There is no timeout. For large heterogeneous sets, decompose in
-    chunks, bearing in mind that the labelling can then differ between chunks.
+    distinct matching structures. As a guide, a synthetic series of
+    substituted benzenes against a labelled benzene core took about 0.6 s for
+    100 rows, 4.5 s for 400 and 10 s for 800 on a laptop, almost all of it
+    inside RDKit; a large set of structurally unrelated compounds that all
+    contain the core can take minutes. There is no timeout, so a caller with a
+    time budget should decompose in chunks, bearing in mind that the labelling
+    can then differ between chunks.
+
+    Threads. RDKit's decomposer and its log settings are process-wide, so
+    concurrent calls to this function are serialised by a lock. The lock does
+    not cover other code that uses RDKit in the same process.
 
     Args:
         structures: DataFrame with one structure per row.
@@ -419,6 +534,10 @@ def decompose_rgroups(
             written as `[*:1]`, `[*:2]`, ... (labels 1 to 99). Required when
             `core_source="given"`.
         smiles_column: Name of the column holding the structures as SMILES.
+            If there is no column of exactly this name, a single column that
+            differs only in case is used (so the table of a `LigandSet`, with
+            a `SMILES` column, works with the default). An input with no rows
+            and no columns is treated as empty.
         core_format: How to read `core`: `"smarts"` or `"smiles"`.
         core_source: `"given"` uses `core`. `"mcs"` is reserved for deriving
             the core from the set and is not implemented.
@@ -441,8 +560,10 @@ def decompose_rgroups(
             `smiles_column` is not in `structures`, if `structures` already
             has a column that this function writes, if the core consists
             only of attachment points, if an attachment label is above 99, if
-            attachment labels mix the `[1*]` and `[*:1]` styles, or if the
-            core contains whitespace. Whether RDKit accepts the core is
+            attachment labels mix the `[1*]` and `[*:1]` styles, if a terminal
+            atom of the core is a query with element alternatives such as
+            `[N,O]` (RDKit would treat it as an attachment point and drop the
+            constraint), or if the core contains whitespace. Whether RDKit accepts the core is
             checked whatever the data, including an empty frame; with
             `only_match_at_rgroups=True` the core needs at least one labelled
             attachment point.
@@ -451,11 +572,7 @@ def decompose_rgroups(
         derive_core_from_mcs(structures, smiles_column=smiles_column)
     if core is None:
         raise ValueError("`core` is required when core_source='given'.")
-    if smiles_column not in structures.columns:
-        raise ValueError(
-            f"Column {smiles_column!r} not found; columns are "
-            f"{list(structures.columns)}."
-        )
+    smiles_values = _smiles_values(structures, smiles_column)
     clashing = [
         c
         for c in structures.columns
@@ -466,46 +583,14 @@ def decompose_rgroups(
             f"Input already has columns that the decomposition writes: {clashing}."
         )
 
-    core_mol = _parse_core(core, core_format)
-    _check_attachment_labels(core_mol)
-    core_query = _core_without_attachments(core_mol)
-    if core_query is None:
-        raise ValueError(
-            f"Core {core!r} has no atoms other than attachment points; "
-            "there is nothing to match."
+    with _RDKIT_LOCK:
+        records = _decompose_rows(
+            smiles_values,
+            core=core,
+            core_format=core_format,
+            only_match_at_rgroups=only_match_at_rgroups,
+            allow_multiple_matches=allow_multiple_matches,
         )
-    # Build the decomposer before looking at any row, so that a core RDKit
-    # cannot use is rejected whatever the data (including an empty frame).
-    decomposer = _make_decomposer(core_mol, only_match_at_rgroups)
-
-    canonical, problems, fragment_counts = _parse_structures(
-        structures[smiles_column].tolist()
-    )
-
-    # one decomposition per distinct structure, in a fixed (sorted) order
-    unique = sorted(
-        {c for c in canonical if c is not None and c not in fragment_counts}
-    )
-    per_structure = _decompose_unique(
-        unique,
-        decomposer=decomposer,
-        core_query=core_query,
-        only_match_at_rgroups=only_match_at_rgroups,
-        allow_multiple_matches=allow_multiple_matches,
-    )
-    for smiles, n_frags in fragment_counts.items():
-        per_structure[smiles] = _failure(
-            "multiple_fragments",
-            f"structure has {n_frags} disconnected fragments (salt or mixture); "
-            "it was not decomposed so that no fragment is discarded",
-        )
-
-    records = [
-        _failure("parse_error", problem or "SMILES could not be parsed")
-        if smiles is None
-        else per_structure[smiles]
-        for smiles, problem in zip(canonical, problems, strict=True)
-    ]
     output = _assemble_output(structures, records)
     if successes_only:
         return successful_rgroups(output)
@@ -641,6 +726,9 @@ def _assemble_output(structures: pd.DataFrame, records: list[dict]) -> pd.DataFr
 def _count_non_hydrogen(rgroups: dict[str, str | None]) -> int:
     """Count R-groups that are not a bare hydrogen.
 
+    A cell can hold several substituents joined by a dot (two substituents on
+    the same core atom); each fragment is counted.
+
     Args:
         rgroups: Mapping of R-group column name to SMILES.
 
@@ -648,7 +736,11 @@ def _count_non_hydrogen(rgroups: dict[str, str | None]) -> int:
         Number of non-hydrogen R-groups.
     """
     return sum(
-        1 for value in rgroups.values() if value and not _HYDROGEN_RGROUP.match(value)
+        1
+        for value in rgroups.values()
+        if value
+        for fragment in value.split(".")
+        if not _HYDROGEN_RGROUP.match(fragment)
     )
 
 
@@ -879,3 +971,69 @@ def _decompose_unique(
             )
         )
     return results
+
+
+@beartype
+def _decompose_rows(
+    smiles_values: list,
+    *,
+    core: str,
+    core_format: CoreFormat,
+    only_match_at_rgroups: bool,
+    allow_multiple_matches: bool,
+) -> list[dict]:
+    """Validate the core and decompose every row; the part that uses RDKit.
+
+    Args:
+        smiles_values: Cell values of the SMILES column.
+        core: The core as text.
+        core_format: How to read `core`.
+        only_match_at_rgroups: Whether substituents are only allowed at
+            attachment points.
+        allow_multiple_matches: Whether multiple distinct matches are `ok`.
+
+    Returns:
+        One result record per row, in the input order.
+
+    Raises:
+        ValueError: If the core cannot be used.
+    """
+    core_mol = _parse_core(core, core_format)
+    _check_attachment_atoms(core_mol)
+    _check_attachment_labels(core_mol)
+    core_query = _core_without_attachments(core_mol)
+    if core_query is None:
+        raise ValueError(
+            f"Core {core!r} has no atoms other than attachment points; "
+            "there is nothing to match."
+        )
+    # Build the decomposer before looking at any row, so that a core RDKit
+    # cannot use is rejected whatever the data (including an empty frame).
+    decomposer = _make_decomposer(core_mol, only_match_at_rgroups)
+
+    canonical, problems, fragment_counts = _parse_structures(smiles_values)
+
+    # one decomposition per distinct structure, in a fixed (sorted) order
+    unique = sorted(
+        {c for c in canonical if c is not None and c not in fragment_counts}
+    )
+    per_structure = _decompose_unique(
+        unique,
+        decomposer=decomposer,
+        core_query=core_query,
+        only_match_at_rgroups=only_match_at_rgroups,
+        allow_multiple_matches=allow_multiple_matches,
+    )
+    for smiles, n_frags in fragment_counts.items():
+        per_structure[smiles] = _failure(
+            "multiple_fragments",
+            f"structure has {n_frags} disconnected fragments (salt or mixture); "
+            "it was not decomposed so that no fragment is discarded",
+        )
+
+    return [
+        _failure("parse_error", problem or "SMILES could not be parsed")
+        if smiles is None
+        else per_structure[smiles]
+        for smiles, problem in zip(canonical, problems, strict=True)
+    ]

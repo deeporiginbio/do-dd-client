@@ -4,6 +4,8 @@ import json
 import os
 import subprocess
 import sys
+import threading
+import time
 
 import pandas as pd
 import pytest
@@ -346,15 +348,26 @@ def test_custom_smiles_column():
     assert out.iloc[0]["R1"] == "C[*:1]"
 
 
-def test_clashing_input_columns_raise():
+_OUTPUT_COLUMNS = [
+    "rgroup_status",
+    "rgroup_reason",
+    "rgroup_core",
+    "rgroup_n_core_matches",
+    "rgroup_count",
+]
+
+
+def test_every_reserved_column_is_in_the_clash_list_below():
+    assert set(_OUTPUT_COLUMNS) == set(rgd_module._RESERVED_COLUMNS)
+
+
+@pytest.mark.parametrize("column", [*_OUTPUT_COLUMNS, "R1", "R2", "R12"])
+def test_clashing_input_columns_raise(column):
     df = _frame(["Cc1ccccc1"])
-    df["rgroup_status"] = "x"
+    df[column] = "x"
     with pytest.raises(ValueError, match="already has columns"):
         decompose_rgroups(df, core=BENZENE_CORE)
-    df2 = _frame(["Cc1ccccc1"])
-    df2["R1"] = "x"
-    with pytest.raises(ValueError, match="already has columns"):
-        decompose_rgroups(df2, core=BENZENE_CORE)
+    assert list(df[column]) == ["x"]
 
 
 def test_mcs_core_is_not_implemented():
@@ -752,7 +765,7 @@ def test_uniform_label_styles_work(core):
     assert out.loc[0, "R2"] == "C[*:2]"
 
 
-def test_columns_are_stable_only_for_labelled_points_or_in_strict_mode():
+def test_unlabelled_positions_add_columns_only_when_present():
     # documented limit: unlabelled positions add columns only when present
     first = _frame(["Cc1ccccc1", "CCc1ccccc1"])
     second = _frame(["Cc1ccc(F)cc1", "CCc1ccc(Cl)cc1"])
@@ -767,3 +780,149 @@ def test_columns_are_stable_only_for_labelled_points_or_in_strict_mode():
         _frame(["Cc1ccccc1"]), core=two, only_match_at_rgroups=False
     )
     assert "R2" in only_h.columns
+
+
+@pytest.mark.parametrize(
+    "batch",
+    [["Cc1ccccc1"], ["Cc1ccc(F)cc1"], ["Cc1ccccc1", "Cc1ccc(F)cc1"], ["c1ccccc1"]],
+)
+def test_strict_mode_columns_are_fixed_by_the_core(batch):
+    out = decompose_rgroups(
+        _frame(batch),
+        core="[*:1]c1ccc([*:2])cc1",
+        only_match_at_rgroups=True,
+    )
+    assert list(out["rgroup_status"]) == ["ok"] * len(batch)
+    assert [c for c in out.columns if c.startswith("R") and c[1:].isdigit()] == [
+        "R1",
+        "R2",
+    ]
+    # a hydrogen at a labelled point keeps its column and its value
+    assert out["R2"].notna().all()
+    if batch[0] == "Cc1ccccc1":
+        assert out.loc[0, "R2"] == "[H][*:2]"
+
+
+@pytest.mark.parametrize(
+    "core",
+    [
+        "c1ccccc1[N,O]",
+        "c1ccccc1[Cl,Br,I]",
+        "c1ccccc1[#7,#8]",
+        "c1ccccc1[!#1]",
+        "c1ccccc1[!N]",
+        "c1ccccc1[$([CH3])]",
+        "c1ccccc1[a]",
+    ],
+)
+@pytest.mark.parametrize("smiles", [[], ["Nc1ccccc1", "Cc1ccccc1"]])
+def test_terminal_core_atom_with_element_alternatives_is_rejected(core, smiles):
+    with pytest.raises(ValueError, match="terminal atom"):
+        decompose_rgroups(_frame(smiles), core=core)
+
+
+def test_terminal_core_atom_naming_one_element_is_matched_as_written():
+    out = decompose_rgroups(
+        _frame(["Nc1ccccc1", "Cc1ccccc1", "c1ccccc1", "Oc1ccccc1"]),
+        core="c1ccccc1N",
+    )
+    assert list(out["rgroup_status"]) == [
+        "ok",
+        "no_core_match",
+        "no_core_match",
+        "no_core_match",
+    ]
+
+
+def test_alternatives_on_an_interior_core_atom_are_still_allowed():
+    out = decompose_rgroups(
+        _frame(["Cc1ncccc1", "Cc1ccccc1"]), core="[c,n]1ccccc1[*:1]"
+    )
+    assert list(out["rgroup_status"]) == ["ok", "ok"]
+
+
+def test_smiles_column_is_found_whatever_its_case():
+    # the table of a LigandSet has a `SMILES` column
+    df = pd.DataFrame({"id": ["a", "b"], "SMILES": ["Cc1ccccc1", "CCc1ccccc1"]})
+    out = decompose_rgroups(df, core=BENZENE_CORE)
+    assert list(out["R1"]) == ["C[*:1]", "CC[*:1]"]
+    assert list(out["SMILES"]) == ["Cc1ccccc1", "CCc1ccccc1"]
+
+
+def test_exact_column_name_wins_over_a_case_variant():
+    df = pd.DataFrame({"SMILES": ["CCc1ccccc1"], "smiles": ["Cc1ccccc1"]})
+    out = decompose_rgroups(df, core=BENZENE_CORE)
+    assert out.loc[0, "R1"] == "C[*:1]"
+
+
+def test_case_variants_that_are_ambiguous_raise():
+    df = pd.DataFrame({"Smiles": ["Cc1ccccc1"], "SMILES": ["CCc1ccccc1"]})
+    with pytest.raises(ValueError, match="ambiguous"):
+        decompose_rgroups(df, core=BENZENE_CORE)
+
+
+def test_frame_with_no_rows_and_no_columns_is_an_empty_input():
+    out = decompose_rgroups(pd.DataFrame(), core=BENZENE_CORE)
+    assert len(out) == 0
+    assert "rgroup_status" in out.columns
+    # but it still validates the core
+    with pytest.raises(ValueError, match="core"):
+        decompose_rgroups(pd.DataFrame(), core="c1ccc(")
+
+
+def test_frame_with_columns_but_no_smiles_column_still_raises():
+    with pytest.raises(ValueError, match="not found"):
+        decompose_rgroups(pd.DataFrame({"x": []}), core=BENZENE_CORE)
+
+
+def test_substituents_on_one_unlabelled_core_atom_are_each_counted():
+    # an unlabelled core merges them into one dotted cell
+    out = decompose_rgroups(
+        _frame(["CC1(F)CCCCC1", "CC1(C)CCCCC1", "CC1CCCCC1", "CC1(C)CCC(C)CC1"]),
+        core="C1CCCCC1",
+    )
+    assert list(out["rgroup_status"]) == ["ok"] * 4
+    assert list(out["rgroup_count"]) == [2, 2, 1, 3]
+    assert out.loc[1, "R2"] == "C[*:2].C[*:2]"
+
+
+def test_substituents_on_a_labelled_core_atom_count_the_same():
+    out = decompose_rgroups(
+        _frame(["CC1(F)CCCCC1", "CC1(C)CCCCC1", "CC1CCCCC1"]), core="C1CCCCC1[*:1]"
+    )
+    assert list(out["rgroup_count"]) == [2, 2, 1]
+
+
+def test_concurrent_calls_do_not_overlap_inside_rdkit(monkeypatch):
+    # RDKit's log handling is process-wide, so the module serialises its calls
+    active = {"now": 0, "most": 0}
+    guard = threading.Lock()
+    real = Chem.MolFromSmiles
+
+    def slow(*args, **kwargs):
+        with guard:
+            active["now"] += 1
+            active["most"] = max(active["most"], active["now"])
+        time.sleep(0.02)
+        try:
+            return real(*args, **kwargs)
+        finally:
+            with guard:
+                active["now"] -= 1
+
+    monkeypatch.setattr(Chem, "MolFromSmiles", slow)
+    results: list = []
+
+    def work():
+        results.append(
+            decompose_rgroups(_frame(["Cc1ccccc1", "CCc1ccccc1"]), core=BENZENE_CORE)
+        )
+
+    threads = [threading.Thread(target=work) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert len(results) == 4
+    assert all(list(r["rgroup_status"]) == ["ok", "ok"] for r in results)
+    assert active["most"] == 1
