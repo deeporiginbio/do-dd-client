@@ -558,14 +558,14 @@ CANDIDATE_MAX_SEED = 2**31 - 1
 in a signed 32-bit integer, so a larger one overflows and a negative one means
 'random'."""
 
-CANDIDATE_MAX_ATOMS = 1000
+CANDIDATE_MAX_ATOMS = 500
 """Most atoms a structure may have to be normalized. RDKit's canonical SMILES
-writer recurses once per atom along a chain, using about 0.4 KiB of stack per atom,
-and running out of stack kills the whole process in a way that cannot be caught. A
-chain survives about 15,000 atoms on an 8 MiB stack but only between 1,000 and 1,200
-on the 512 KiB stack that a secondary thread gets on some platforms, so this is
-sized for the small stack rather than the large one. No small-molecule candidate
-comes near it."""
+writer recurses once per atom along a chain, and running out of stack kills the
+whole process in a way that cannot be caught. How long a chain it survives depends
+on the stack: about 15,000 atoms on an 8 MiB stack, between 1,000 and 1,200 on the
+512 KiB that a secondary thread gets on macOS, and fewer than 1,000 on a 512 KiB
+stack on Linux. This is sized well inside the small stacks rather than the large
+one. No small-molecule candidate comes near it."""
 
 CANDIDATE_MAX_SMILES_CHARS = 10 * CANDIDATE_MAX_ATOMS
 """Longest SMILES text, not counting any extension after the first space, that is

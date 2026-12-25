@@ -888,9 +888,10 @@ def test_oversized_structure_is_unusable_rather_than_crashing() -> None:
         assert deduplicate(_pool([too_large, "CCO"]))["smiles"].tolist() == ["CCO"]
 
 
-#: A worker thread this small is what a secondary thread gets on some platforms
-#: (macOS gives 512 KiB) and is under the main-thread stack of others.
-_SMALL_STACK_BYTES = 512 * 1024
+#: A stack this small is what a secondary thread gets by default on macOS
+#: (512 KiB) and on Windows (1 MiB), and is far under a Linux main thread's 8 MiB.
+#: Linux frames are larger than macOS ones, so the Linux floor here is the Windows one.
+_SMALL_STACK_BYTES = (512 if sys.platform == "darwin" else 1024) * 1024
 
 _AT_THE_CAP = textwrap.dedent(
     """

@@ -114,7 +114,7 @@ It favours outliers, so filter the pool for drug-likeness first.
   order or index. `seed` must be between 0 and 2\*\*31 - 1.
 - **Rows with no usable structure are left out with a warning** that counts them:
   a missing, empty or unparsable value, or one with more than
-  `CANDIDATE_MAX_ATOMS` atoms (1,000).
+  `CANDIDATE_MAX_ATOMS` atoms (500).
 - **Invalid `shares` are rejected immediately**, whatever the size of the pool or
   budget.
 
