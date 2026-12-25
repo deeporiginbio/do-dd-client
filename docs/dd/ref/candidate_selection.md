@@ -1,0 +1,137 @@
+# Candidate selection
+
+`deeporigin.drug_discovery.candidate_selection` narrows a large pool of
+compounds down to a fixed-size batch. It runs entirely on your machine with
+[pandas :octicons-link-external-16:](https://pandas.pydata.org/) and
+[RDKit :octicons-link-external-16:](https://www.rdkit.org/): there is no
+authentication step, no call blocks on a remote job, and every function takes and
+returns a `pandas.DataFrame`.
+
+The module is imported from its own path, not from `deeporigin.drug_discovery`:
+
+```python
+from deeporigin.drug_discovery.candidate_selection import (
+    PropertyFilter,
+    deduplicate,
+    filter_by_properties,
+    merge_candidates,
+    select_batch,
+)
+```
+
+## What you provide and what you get back
+
+You provide one `DataFrame` per source of compounds. Each needs a column of
+structures written as simplified molecular-input line-entry system (SMILES)
+strings, named `smiles` unless you say otherwise. Any other columns, such as a
+score or computed properties, are carried through untouched.
+
+| Step | Call | Returns |
+| --- | --- | --- |
+| Combine sources | `merge_candidates({"name": df, ...})` | One `DataFrame` with a `source` column |
+| Collapse repeats | `deduplicate(pool)` | One row per distinct compound, plus `structure_key`, `duplicate_count` and `sources` columns |
+| Apply property windows | `filter_by_properties(pool, [PropertyFilter(...)], on_missing=...)` | The rows that pass |
+| Cut to a budget | `select_batch(pool, budget)` | The chosen rows, plus a `selected_by` column |
+
+Each step is independent: use only the ones you need.
+
+## A worked example
+
+```python
+import pandas as pd
+
+from deeporigin.drug_discovery.candidate_selection import (
+    PropertyFilter,
+    deduplicate,
+    filter_by_properties,
+    merge_candidates,
+    select_batch,
+)
+
+search = pd.DataFrame(
+    {
+        "smiles": ["CCN.Cl", "CCCN", "CCCCN", "NCCO", "NC1CC1", "NC1CCCCC1"],
+        "score": [0.9, 0.8, 0.7, 0.6, 0.5, 0.4],
+        "molecular_weight": [45.1, 59.1, 73.1, 61.1, 57.1, 99.2],
+    }
+)
+generated = pd.DataFrame(
+    {
+        "smiles": ["CCN", "NCc1ccccc1", "C1CCNCC1"],
+        "score": [0.3, 0.95, 0.2],
+        "molecular_weight": [45.1, 107.2, 85.1],
+    }
+)
+
+# 1. Combine the sources, then collapse repeats. The hydrochloride "CCN.Cl" and
+#    the free base "CCN" are the same compound, so they become one row.
+pool = merge_candidates({"search": search, "generated": generated})
+pool = deduplicate(pool, score_column="score")
+
+# 2. Keep compounds within a property window. `on_missing` has no default: say
+#    whether a compound with no value should be dropped, kept, or an error.
+pool = filter_by_properties(
+    pool,
+    [PropertyFilter("molecular_weight", minimum=40, maximum=110)],
+    on_missing="drop",
+)
+
+# 3. Cut to a budget. Diversity is measured on `structure_key`, the normalized
+#    structure that `deduplicate` adds, so salts do not affect the spread.
+batch = select_batch(
+    pool,
+    budget=4,
+    score_column="score",
+    smiles_column="structure_key",
+    seed=0,
+)
+assert len(batch) == 4
+assert "selected_by" in batch.columns
+```
+
+## How a budget is split
+
+`select_batch` divides the budget between three strategies, by default 50%
+best score, 30% structural diversity and 20% coverage of the groups named in
+`group_column`. Change the split with `shares`, for example
+`shares={"score": 1.0}` to take the best scores only. `selected_by` records which
+strategy took each row. A strategy that cannot fill its share hands the
+remainder on, so a share is never lost; a pool no larger than the budget is
+returned whole.
+
+Structural diversity uses the
+[MaxMin picker :octicons-link-external-16:](https://www.rdkit.org/docs/GettingStartedInPython.html#picking-diverse-molecules-using-fingerprints)
+on
+[Morgan fingerprints :octicons-link-external-16:](https://www.rdkit.org/docs/GettingStartedInPython.html#morgan-fingerprints-circular-fingerprints).
+It favours outliers, so filter the pool for drug-likeness first.
+
+## Things to know
+
+- **Diversity is measured on the structure as written.** After `deduplicate`,
+  pass `smiles_column="structure_key"` to `select_batch` and `pick_diverse`;
+  otherwise a counter-ion changes which compounds look alike.
+- **Repeatable.** The same pool and `seed` give the same batch, whatever the row
+  order or index. `seed` must be between 0 and 2\*\*31 - 1.
+- **Rows with no usable structure are left out with a warning** that counts them:
+  a missing, empty or unparsable value, or one with more than
+  `CANDIDATE_MAX_ATOMS` atoms (1,000).
+- **Invalid `shares` are rejected immediately**, whatever the size of the pool or
+  budget.
+
+## API reference
+
+::: src.drug_discovery.candidate_selection
+    options:
+      docstring_style: google
+      show_root_heading: false
+      show_category_heading: true
+      show_object_full_path: false
+      show_root_toc_entry: false
+      inherited_members: true
+      members_order: alphabetical
+      filters:
+        - "!^_"  # Exclude private members (names starting with "_")
+      show_signature: true
+      show_signature_annotations: true
+      show_if_no_docstring: true
+      group_by_category: true

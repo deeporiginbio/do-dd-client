@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import subprocess
+import sys
+import textwrap
 import warnings
 
 import pandas as pd
@@ -24,6 +27,7 @@ from deeporigin.utils.constants import (
 from deeporigin.utils.constants import (
     CANDIDATE_DUPLICATE_COUNT_COLUMN as DUPLICATE_COUNT_COLUMN,
 )
+from deeporigin.utils.constants import CANDIDATE_MAX_ATOMS
 from deeporigin.utils.constants import (
     CANDIDATE_SELECTED_BY_COLUMN as SELECTED_BY_COLUMN,
 )
@@ -598,6 +602,103 @@ def _varied_pool(n: int = 14) -> pd.DataFrame:
     )
 
 
+@pytest.mark.parametrize(
+    ("shares", "message"),
+    [
+        ({"score": -1.0}, "must not be negative"),
+        ({"score": 0.0}, "at least one share must be positive"),
+        ({}, "at least one strategy"),
+        ({"score": float("nan")}, "shares must be finite"),
+        ({"score": float("inf")}, "shares must be finite"),
+        ({"bogus": 1.0}, "Unknown selection strategies"),
+    ],
+)
+@pytest.mark.parametrize("budget", [0, 5, 14, 500])
+def test_bad_shares_are_rejected_whatever_the_budget(shares, message, budget) -> None:
+    """A typo in ``shares`` must fail on a small test pool, not only on a large one."""
+    with pytest.raises(ValueError, match=message):
+        select_batch(_varied_pool(), budget, score_column="score", shares=shares)
+
+
+def test_bad_shares_are_rejected_on_an_empty_pool() -> None:
+    """An empty pool does not excuse an invalid ``shares``."""
+    empty = _varied_pool().iloc[:0]
+    with pytest.raises(ValueError, match="must not be negative"):
+        select_batch(empty, 5, shares={"score": -1.0})
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
+def test_allocation_rejects_non_finite_shares(value) -> None:
+    """NaN and infinity used to surface as an unrelated integer-conversion error."""
+    with pytest.raises(ValueError, match="shares must be finite"):
+        allocate_budget(5, {"score": value, "diversity": 1.0})
+
+
+_AMINES = [
+    "CC(C)N",
+    "NCCc1ccc(O)cc1",
+    "CN(C)CCc1c[nH]c2ccccc12",
+    "C1COCCN1",
+    "CCN(CC)CC",
+    "NCCCO",
+    "NCc1ccco1",
+    "NC1CC1",
+    "CCCCN",
+    "CCCN",
+    "CCN",
+    "CN",
+    "NCCN",
+    "C1CCNCC1",
+    "C1CCNC1",
+    "NC1CCCCC1",
+]
+
+
+@pytest.mark.parametrize("function", ["select_batch", "pick_diverse"])
+def test_diversity_is_measured_on_the_structure_as_written(function) -> None:
+    """A counter-ion changes the spread, so the normalized column must be named.
+
+    This pins what the docstrings say: the default ``smiles`` column is
+    fingerprinted as written, and ``structure_key`` (what :func:`deduplicate`
+    stores the normalized form in) is what makes a salt form and its free base
+    agree.
+    """
+    free_base = _pool(_AMINES)
+    salted = deduplicate(
+        _pool([s + ".Cl" if i % 2 == 0 else s for i, s in enumerate(_AMINES)])
+    )
+
+    def pick(frame, **kwargs):
+        if function == "pick_diverse":
+            return sorted(pick_diverse(frame, 6, seed=1, **kwargs).index)
+        return sorted(
+            select_batch(frame, 6, shares={"diversity": 1.0}, seed=1, **kwargs).index
+        )
+
+    on_key = pick(salted, smiles_column=STRUCTURE_KEY_COLUMN)
+    assert on_key == pick(free_base)
+    assert pick(salted) != on_key
+
+
+def test_the_usage_example_runs_and_diversifies_the_normalized_structure() -> None:
+    """The module's usage example is the first thing a caller copies; it must work."""
+    from deeporigin.drug_discovery import candidate_selection
+
+    doc = candidate_selection.__doc__
+    example = textwrap.dedent(doc.split("Usage::")[1].split("\n\nDiversity")[0])
+    assert 'smiles_column="structure_key"' in example
+    properties = {"molecular_weight": 150.0, "logp": 1.0}
+    hits = _pool(
+        [s + ".Cl" for s in _AMINES], similarity=range(len(_AMINES)), **properties
+    )
+    analogues = _pool(_AMINES[:4], similarity=range(4), **properties)
+    scope = {"search_hits": hits, "analogues": analogues}
+    exec(  # noqa: S102 - the module's own documentation, run as a test
+        example.replace("budget=2000", "budget=5"), scope
+    )
+    assert len(scope["batch"]) == 5
+
+
 def test_select_batch_handles_duplicate_index():
     pool = _varied_pool()
     pool.index = [0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6]
@@ -779,10 +880,70 @@ def test_enhanced_stereo_is_part_of_the_key() -> None:
 
 def test_oversized_structure_is_unusable_rather_than_crashing() -> None:
     """A very long chain overflows RDKit's writer; it is refused up front."""
-    assert normalize_structure("C" * 5001) is None
+    too_large = "C" * (CANDIDATE_MAX_ATOMS + 1)
+    assert normalize_structure(too_large) is None
+    assert normalize_structure("C" * CANDIDATE_MAX_ATOMS) is not None
     assert normalize_structure("C" * 50) is not None
     with pytest.warns(UserWarning, match="too large"):
-        assert deduplicate(_pool(["C" * 5001, "CCO"]))["smiles"].tolist() == ["CCO"]
+        assert deduplicate(_pool([too_large, "CCO"]))["smiles"].tolist() == ["CCO"]
+
+
+#: A worker thread this small is what a secondary thread gets on some platforms
+#: (macOS gives 512 KiB) and is under the main-thread stack of others.
+_SMALL_STACK_BYTES = 512 * 1024
+
+_AT_THE_CAP = textwrap.dedent(
+    """
+    import sys
+    import threading
+    import warnings
+
+    import pandas as pd
+
+    from deeporigin.drug_discovery.candidate_selection import (
+        deduplicate, normalize_structure, pick_diverse, select_batch,
+    )
+    from deeporigin.utils.constants import CANDIDATE_MAX_ATOMS
+
+    threading.stack_size(int(sys.argv[1]))
+    results = []
+
+    def work():
+        longest = "C" * CANDIDATE_MAX_ATOMS
+        pool = pd.DataFrame({"smiles": [longest, "CCO", "CCN"]})
+        results.append(normalize_structure(longest) is not None)
+        results.append(len(deduplicate(pool)) == 3)
+        results.append(len(pick_diverse(pool, 2)) == 2)
+        results.append(len(select_batch(pool, 2)) == 2)
+
+    thread = threading.Thread(target=work)
+    thread.start()
+    thread.join()
+    sys.exit(0 if results == [True] * 4 else 3)
+    """
+)
+
+
+def test_the_largest_allowed_structure_fits_a_small_stack() -> None:
+    """The atom cap must keep RDKit's recursive writer inside a small stack.
+
+    Running past the end of the stack kills the interpreter, which no
+    ``try`` can catch, so the cap is exercised in a child process on a thread
+    with a deliberately small stack. A chain is the worst case: the writer
+    recurses once per atom.
+    """
+    result = subprocess.run(
+        [sys.executable, "-c", _AT_THE_CAP, str(_SMALL_STACK_BYTES)],
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
+    )
+    assert result.returncode == 0, (
+        f"a chain of {CANDIDATE_MAX_ATOMS} atoms crashed or failed on a "
+        f"{_SMALL_STACK_BYTES // 1024} KiB stack (exit {result.returncode}): "
+        f"{result.stderr[-500:]}"
+    )
 
 
 # -- eligibility: one rule everywhere ------------------------------------------

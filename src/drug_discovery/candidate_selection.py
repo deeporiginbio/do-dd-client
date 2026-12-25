@@ -51,7 +51,20 @@ Usage::
          PropertyFilter("logp", minimum=-1, maximum=5)],
         on_missing="drop",
     )
-    batch = select_batch(pool, budget=2000, score_column="similarity", seed=0)
+    batch = select_batch(
+        pool,
+        budget=2000,
+        score_column="similarity",
+        smiles_column="structure_key",
+        seed=0,
+    )
+
+Diversity is measured on the structure in ``smiles_column`` exactly as written.
+:func:`deduplicate` keeps each compound's original spelling in its own column and
+puts the normalized form in ``structure_key``, so after deduplicating pass
+``smiles_column="structure_key"`` to :func:`select_batch` and :func:`pick_diverse`.
+Otherwise a counter-ion or solvent contributes fingerprint bits: unrelated
+hydrochloride salts look alike, and a free base looks far from them.
 """
 
 from __future__ import annotations
@@ -240,8 +253,9 @@ def normalize_structure(
     Returns:
         The normalized canonical SMILES, or ``None`` if the structure could not
         be parsed, has more than
-        :data:`~deeporigin.utils.constants.CANDIDATE_MAX_ATOMS` atoms (RDKit
-        crashes the whole process, uncatchably, on far larger chains) or a
+        :data:`~deeporigin.utils.constants.CANDIDATE_MAX_ATOMS` atoms (RDKit's
+        writer can run out of stack and crash the whole process, uncatchably, on
+        a long chain) or a
         SMILES text longer than
         :data:`~deeporigin.utils.constants.CANDIDATE_MAX_SMILES_CHARS` (which
         is refused without being parsed, as parsing time grows quadratically),
@@ -803,20 +817,13 @@ def allocate_budget(total: _Int, shares: Mapping[str, _Real]) -> dict[str, int]:
 
     Raises:
         ValueError: If ``total`` is negative, ``shares`` is empty, any share is
-            negative, or all shares are zero.
+            negative, not a finite number, or all shares are zero.
     """
     total = int(total)
     if total < 0:
         raise ValueError(f"total must not be negative, got {total}.")
-    if not shares:
-        raise ValueError("shares must name at least one strategy.")
-    values = {name: float(value) for name, value in shares.items()}
-    if any(value < 0 for value in values.values()):
-        raise ValueError(f"shares must not be negative, got {dict(shares)}.")
-
+    values = _require_valid_shares(shares)
     denominator = sum(values.values())
-    if denominator <= 0:
-        raise ValueError("at least one share must be positive.")
 
     exact = {name: total * value / denominator for name, value in values.items()}
     allocation = {name: int(value) for name, value in exact.items()}
@@ -829,6 +836,33 @@ def allocate_budget(total: _Int, shares: Mapping[str, _Real]) -> dict[str, int]:
         for name in by_remainder[:remaining]:
             allocation[name] += 1
     return allocation
+
+
+def _require_valid_shares(shares: Mapping[str, _Real]) -> dict[str, float]:
+    """Return ``shares`` as floats, or raise if they cannot split a budget.
+
+    The one definition of a usable ``shares`` mapping, shared by
+    :func:`allocate_budget` and :func:`select_batch`, so a mistake is reported
+    whatever the pool size or budget rather than only when the budget is smaller
+    than the pool.
+
+    Raises:
+        ValueError: If ``shares`` is empty, any share is negative, NaN or
+            infinite, or no share is positive.
+    """
+    if not shares:
+        raise ValueError("shares must name at least one strategy.")
+    values = {name: float(value) for name, value in shares.items()}
+    not_finite = {
+        name: value for name, value in values.items() if not math.isfinite(value)
+    }
+    if not_finite:
+        raise ValueError(f"shares must be finite numbers, got {dict(shares)}.")
+    if any(value < 0 for value in values.values()):
+        raise ValueError(f"shares must not be negative, got {dict(shares)}.")
+    if sum(values.values()) <= 0:
+        raise ValueError("at least one share must be positive.")
+    return values
 
 
 @beartype
@@ -861,6 +895,12 @@ def pick_diverse(
     compound is always the first pick, so the seed only breaks ties between
     equally spread choices rather than deciding where the pick starts.
 
+    Diversity is measured on ``smiles_column`` exactly as written, with no
+    salt stripping or neutralizing, so a counter-ion adds fingerprint bits and
+    changes which compounds are spread furthest apart. After :func:`deduplicate`
+    pass ``smiles_column="structure_key"``, which holds the normalized
+    structure.
+
     Rows whose structure is missing, empty, cannot be parsed, or is too large
     (:data:`~deeporigin.utils.constants.CANDIDATE_MAX_ATOMS`) are not eligible,
     and a :class:`UserWarning` says how many were left out. A bare ion or
@@ -872,7 +912,9 @@ def pick_diverse(
         df: Pool to pick from.
         count: How many to pick. More than the pool holds returns the whole
             eligible pool.
-        smiles_column: Column holding each row's structure.
+        smiles_column: Column holding each row's structure. It is fingerprinted
+            as written; use ``"structure_key"`` after :func:`deduplicate` so
+            salts and charge states do not affect the spread.
         score_column: Column to anchor the first pick on. ``None`` leaves the
             starting point to the seed.
         higher_is_better: Whether a larger score is better.
@@ -1027,7 +1069,10 @@ def select_batch(
         higher_is_better: Whether a larger score is better.
         group_column: Column naming each compound's group, for coverage.
             ``None`` disables the coverage strategy and hands its share on.
-        smiles_column: Column holding each row's structure, for diversity.
+        smiles_column: Column holding each row's structure, for diversity. It
+            is fingerprinted exactly as written, so a salt form and its free base
+            are measured as different structures; after :func:`deduplicate` pass
+            ``"structure_key"``, the normalized structure.
         shares: Split of the budget. Defaults to
             :data:`~deeporigin.utils.constants.CANDIDATE_DEFAULT_BUDGET_SHARES`
             (0.5 / 0.3 / 0.2).
@@ -1047,7 +1092,9 @@ def select_batch(
     Raises:
         KeyError: If a named column is not in the frame.
         ValueError: If ``budget`` is negative, ``seed`` is outside 0 to
-            2**31 - 1, ``shares`` names an unknown strategy, or ``strategy_column`` already exists.
+            2**31 - 1, ``shares`` is empty, names an unknown strategy, has a
+            negative or non-finite share or no positive share (whatever the
+            budget and pool size), or ``strategy_column`` already exists.
     """
     budget = int(budget)
     seed = int(seed)
@@ -1075,6 +1122,9 @@ def select_batch(
             f"Unknown selection strategies {unknown}. "
             f"Allowed: {list(CANDIDATE_SELECTION_STRATEGIES)}"
         )
+    # Validated here, not only when the budget is split, so a bad share is
+    # reported on a small test pool exactly as it is on the production one.
+    _require_valid_shares(resolved_shares)
 
     # Everything below works on a frame whose labels are the row positions, so
     # selection never depends on what the caller's index looks like. The
