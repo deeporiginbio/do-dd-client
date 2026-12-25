@@ -78,6 +78,7 @@ from deeporigin.utils.constants import (
     CANDIDATE_DUPLICATE_COUNT_COLUMN,
     CANDIDATE_MAX_ATOMS,
     CANDIDATE_MAX_SEED,
+    CANDIDATE_MAX_SMILES_CHARS,
     CANDIDATE_MORGAN_BITS,
     CANDIDATE_MORGAN_RADIUS,
     CANDIDATE_SELECTED_BY_COLUMN,
@@ -217,7 +218,9 @@ def normalize_structure(
             Fragments not on that list are kept: a drug with an unusual
             counter-ion stays distinct from its free base rather than being
             guessed at, and a genuine two-component mixture is never reduced to
-            one of its components.
+            one of its components. A hemi-salt (two identical parent fragments
+            to one counter-ion) reduces to one copy of the parent; fragments
+            that differ in any way, enantiomers included, are never collapsed.
         neutralize: Remove formal charges where the structure allows it, so a
             carboxylate and its acid agree. Quaternary ammoniums cannot be
             neutralized and stay distinct.
@@ -238,7 +241,10 @@ def normalize_structure(
         The normalized canonical SMILES, or ``None`` if the structure could not
         be parsed, has more than
         :data:`~deeporigin.utils.constants.CANDIDATE_MAX_ATOMS` atoms (RDKit
-        crashes the whole process, uncatchably, on far larger chains),
+        crashes the whole process, uncatchably, on far larger chains) or a
+        SMILES text longer than
+        :data:`~deeporigin.utils.constants.CANDIDATE_MAX_SMILES_CHARS` (which
+        is refused without being parsed, as parsing time grows quadratically),
         survived normalization empty, or contains no carbon while
         ``require_carbon`` is set.
     """
@@ -268,6 +274,7 @@ def _normalize_inner(
         mol = rdMolStandardize.Cleanup(mol)
         if strip_salts:
             mol = _salt_remover().StripMol(mol, dontRemoveEverything=True)
+            mol = _collapse_identical_fragments(mol)
         if neutralize:
             mol = _uncharger().uncharge(mol)
         if canonical_tautomer:
@@ -291,16 +298,44 @@ def _parse_eligible(value: Any) -> Chem.Mol | None:
 
     The one definition of "usable" shared by every function in this module: a
     string that RDKit parses to a molecule with at least one atom, and no more
-    than :data:`~deeporigin.utils.constants.CANDIDATE_MAX_ATOMS`. An empty
+    than :data:`~deeporigin.utils.constants.CANDIDATE_MAX_ATOMS`, whose SMILES
+    text is not longer than
+    :data:`~deeporigin.utils.constants.CANDIDATE_MAX_SMILES_CHARS`. An empty
     string parses to an empty molecule rather than failing, so it is checked
     for explicitly. The caller suppresses RDKit's logs around this.
     """
     if not isinstance(value, str):
         return None
+    # Parsing is quadratic in length, so the atom limit below is not enough on
+    # its own: refuse an absurdly long string before spending minutes on it. A
+    # CX extension follows a space and can legitimately be long, so it is not
+    # counted.
+    words = value.split(None, 1)
+    if words and len(words[0]) > CANDIDATE_MAX_SMILES_CHARS:
+        return None
     mol = Chem.MolFromSmiles(value)
     if mol is None or not 0 < mol.GetNumAtoms() <= CANDIDATE_MAX_ATOMS:
         return None
     return mol
+
+
+def _collapse_identical_fragments(mol: Chem.Mol) -> Chem.Mol:
+    """Reduce a molecule of several identical fragments to one copy.
+
+    Stripping the counter-ion of a hemi-salt (two parents to one acid) leaves
+    the parent twice, which would otherwise never match the free base or the
+    one-to-one salt. Fragments that differ in any way, enantiomers included,
+    are a real mixture and are left alone, as is any molecule carrying
+    enhanced-stereo groups, which are tied to the atoms of the whole molecule.
+    """
+    if _relative_stereo_group_count(mol):
+        return mol
+    fragments = Chem.GetMolFrags(mol, asMols=True)
+    if len(fragments) < 2:
+        return mol
+    if len({Chem.MolToSmiles(fragment) for fragment in fragments}) != 1:
+        return mol
+    return fragments[0]
 
 
 def _stereo_signature(mol: Chem.Mol) -> tuple[int, int, int]:
@@ -343,7 +378,11 @@ def _canonical_tautomer_keeping_stereo(mol: Chem.Mol) -> Chem.Mol:
 def _write_smiles(mol: Chem.Mol) -> str:
     """Write the canonical SMILES, with enhanced stereo when the molecule has it."""
     if _relative_stereo_group_count(mol):
-        return Chem.MolToCXSmiles(mol)
+        # Only the enhanced-stereo field: coordinates, wedge flags and atom
+        # properties are presentation, and must not split one compound's key.
+        return Chem.MolToCXSmiles(
+            mol, Chem.SmilesWriteParams(), Chem.CXSmilesFields.CX_ENHANCEDSTEREO
+        )
     return Chem.MolToSmiles(mol, canonical=True)
 
 

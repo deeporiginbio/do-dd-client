@@ -1122,3 +1122,361 @@ def test_a_long_run_of_tied_scores_is_taken_in_structure_order() -> None:
 
     duplicates = _pool(["CCO", "OCC"] * 20, score=1.0, tag=list(range(40)))
     assert deduplicate(duplicates, score_column="score")["tag"].tolist() == [0]
+
+
+# -- round 2 review findings ------------------------------------------------------
+
+_RACEMATE_SPELLINGS = {
+    "bare": "C[C@H](N)C(=O)O |&1:1|",
+    "coordinates": "C[C@H](N)C(=O)O |(0,0,;1,0,;2,0,;3,0,;4,0,),&1:1|",
+    "wedge flag": "C[C@H](N)C(=O)O |(0,0,;1,0.5,;2,0,;3,0,;4,0,),&1:1|",
+    "atom property": "C[C@H](N)C(=O)O |atomProp:1.foo.bar,&1:1|",
+}
+
+
+@pytest.mark.parametrize("spelling", sorted(_RACEMATE_SPELLINGS))
+def test_only_the_enhanced_stereo_of_a_cx_extension_is_in_the_key(
+    spelling: str,
+) -> None:
+    """Coordinates, wedge flags and atom properties do not change the compound."""
+    assert normalize_structure(_RACEMATE_SPELLINGS[spelling]) == normalize_structure(
+        _RACEMATE_SPELLINGS["bare"]
+    )
+
+
+def test_one_racemate_written_four_ways_is_one_row() -> None:
+    """deduplicate merges the spellings instead of counting one compound four times."""
+    out = deduplicate(
+        _pool([_RACEMATE_SPELLINGS[k] for k in sorted(_RACEMATE_SPELLINGS)])
+    )
+    assert len(out) == 1
+    assert out[DUPLICATE_COUNT_COLUMN].tolist() == [4]
+
+
+def test_an_oversized_string_is_refused_without_being_parsed(monkeypatch) -> None:
+    """Parsing time is quadratic in length, so the text is bounded before RDKit sees it."""
+
+    def refuse(*args, **kwargs):
+        raise AssertionError("an oversized string must not reach the parser")
+
+    monkeypatch.setattr(Chem, "MolFromSmiles", refuse)
+    huge = "C" * 200_000
+    assert normalize_structure(huge) is None
+    pool = _pool([huge])
+    with pytest.warns(UserWarning, match="too large|no usable structure"):
+        assert deduplicate(pool, drop_unparsable=True).empty
+    with pytest.warns(UserWarning):
+        assert pick_diverse(pool, 1).empty
+    with pytest.warns(UserWarning):
+        assert select_batch(pool, 1).empty
+
+
+def test_a_long_cx_extension_is_not_mistaken_for_a_long_structure(monkeypatch) -> None:
+    """Only the SMILES text before the first space counts towards the bound."""
+    seen = []
+    real = Chem.MolFromSmiles
+
+    def spy(text, *args, **kwargs):
+        seen.append(text)
+        return real(text, *args, **kwargs)
+
+    monkeypatch.setattr(Chem, "MolFromSmiles", spy)
+    long_extension = "CCO |atomProp:0.note." + "x" * 60_000 + "|"
+    normalize_structure(long_extension)
+    assert seen == [long_extension]
+
+
+# -- hemi-salts ---------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "hemi_salt",
+    [
+        "CCN.CCN.OC(=O)/C=C/C(=O)O",
+        "CCN.CCN.OS(=O)(=O)O",
+        "[NH3+]CC.[NH3+]CC.[O-]S(=O)(=O)[O-]",
+        "CCN.CCN.CCN.Cl",
+    ],
+)
+def test_a_hemi_salt_agrees_with_the_free_base(hemi_salt: str) -> None:
+    """Two parents to one counter-ion reduce to the parent, not to parent.parent."""
+    assert normalize_structure(hemi_salt) == normalize_structure("CCN") == "CCN"
+    out = deduplicate(_pool(["CCN", hemi_salt, "CCN.Cl"]))
+    assert len(out) == 1
+    assert out[DUPLICATE_COUNT_COLUMN].tolist() == [3]
+
+
+def test_hemi_salt_is_kept_when_salt_stripping_is_off() -> None:
+    """With stripping off nothing is removed or collapsed."""
+    assert normalize_structure("CCN.CCN.OS(=O)(=O)O", strip_salts=False) != "CCN"
+
+
+def test_fragments_that_differ_are_never_collapsed() -> None:
+    """Enantiomers, or two different compounds, are a real mixture."""
+    assert "." in normalize_structure("C[C@H](N)C(=O)O.C[C@@H](N)C(=O)O")
+    assert "." in normalize_structure("CCN.CCO")
+
+
+# -- tautomer stereo handling ---------------------------------------------------------
+
+
+def test_enol_geometries_stay_distinct_under_tautomer_canonicalization() -> None:
+    """(E)- and (Z)-enols are different compounds and must not merge into one ketone."""
+    for first, second in [
+        ("C/C=C(\\O)C", "C/C=C(/O)C"),
+        ("C/C(O)=N/C", "C/C(O)=N\\C"),
+    ]:
+        assert normalize_structure(
+            first, canonical_tautomer=True
+        ) != normalize_structure(second, canonical_tautomer=True)
+        assert len(deduplicate(_pool([first, second]), canonical_tautomer=True)) == 2
+
+
+@pytest.mark.parametrize(
+    ("keto", "enol"),
+    [
+        ("C[C@H](F)C(=O)C", "C[C@H](F)C(O)=C"),
+        ("C[C@H](F)C(=O)NC", "C[C@H](F)C(O)=NC"),
+    ],
+)
+def test_a_stereo_bearing_tautomer_pair_still_merges(keto: str, enol: str) -> None:
+    """A stereocentre that survives tautomerization does not stop the merge."""
+    assert normalize_structure(keto, canonical_tautomer=True) == normalize_structure(
+        enol, canonical_tautomer=True
+    )
+    out = deduplicate(_pool([keto, enol]), canonical_tautomer=True)
+    assert len(out) == 1
+    assert out[DUPLICATE_COUNT_COLUMN].tolist() == [2]
+    assert len(deduplicate(_pool([keto, enol]))) == 2
+
+
+# -- deduplicate passes its normalization options on -------------------------------------
+
+
+def test_deduplicate_forwards_canonical_tautomer() -> None:
+    pool = _pool(["Oc1ccccn1", "O=c1cccc[nH]1"])
+    merged = deduplicate(pool, canonical_tautomer=True)
+    assert len(merged) == 1
+    assert merged[DUPLICATE_COUNT_COLUMN].tolist() == [2]
+    assert len(deduplicate(pool)) == 2
+
+
+def test_deduplicate_forwards_strip_salts() -> None:
+    pool = _pool(["CCN", "CCN.Cl"])
+    assert len(deduplicate(pool)) == 1
+    assert len(deduplicate(pool, strip_salts=False)) == 2
+
+
+def test_deduplicate_forwards_neutralize() -> None:
+    pool = _pool(["CC(=O)O", "CC(=O)[O-]"])
+    assert len(deduplicate(pool)) == 1
+    assert len(deduplicate(pool, neutralize=False)) == 2
+
+
+# -- allocate_budget: the largest-remainder rule itself -----------------------------------
+
+
+def test_leftover_slots_go_to_the_largest_remainders() -> None:
+    """13 over 50/30/20 is 6.5 / 3.9 / 2.6: the two leftovers go to the .9 and the .6."""
+    assert allocate_budget(13, {"a": 0.5, "b": 0.3, "c": 0.2}) == {
+        "a": 6,
+        "b": 4,
+        "c": 3,
+    }
+
+
+@pytest.mark.parametrize("total", [1, 5, 7])
+def test_allocation_ties_do_not_depend_on_the_order_shares_are_given(
+    total: int,
+) -> None:
+    """Equal remainders are settled by name, never by dictionary order."""
+    names = ["a", "b", "c"]
+    forward = allocate_budget(total, dict.fromkeys(names, 1))
+    backward = allocate_budget(total, dict.fromkeys(reversed(names), 1))
+    assert forward == backward
+    assert sum(forward.values()) == total
+
+
+# -- select_batch: direction, anchor, seed and missing scores ---------------------------------
+
+
+def test_lower_is_better_takes_the_lowest_scores() -> None:
+    """The score share follows the direction of the score."""
+    pool = _big_pool()
+    out = select_batch(
+        pool,
+        5,
+        score_column="score",
+        higher_is_better=False,
+        shares={"score": 1.0},
+    )
+    assert sorted(out["score"]) == sorted(pool["score"].nsmallest(5))
+
+
+def test_a_row_with_no_score_is_never_chosen_by_score() -> None:
+    """A missing score must not take a score slot, even when slots run short."""
+    pool = _pool(
+        ["CCO", "CCN", "CCC", "CCCC", "CCS", "CCCl"],
+        score=[1.0, float("nan"), 2.0, float("nan"), 3.0, float("nan")],
+    )
+    out = select_batch(pool, 5, score_column="score", shares={"score": 1.0})
+    by_score = out[out[SELECTED_BY_COLUMN] == "score"]
+    assert by_score["score"].notna().all()
+    assert len(by_score) == 3
+    assert len(out) == 5
+
+
+@pytest.mark.parametrize("higher_is_better", [True, False])
+def test_best_scoring_compound_anchors_the_diversity_share_of_a_batch(
+    higher_is_better: bool,
+) -> None:
+    """Through select_batch too, whatever the seed, in either direction."""
+    pool = _varied_pool()
+    best = "CCCC"
+    pool["score"] = 1.0 if higher_is_better else 100.0
+    pool.loc[pool["smiles"] == best, "score"] = 100.0 if higher_is_better else 1.0
+    for seed in range(6):
+        out = select_batch(
+            pool,
+            3,
+            score_column="score",
+            higher_is_better=higher_is_better,
+            shares={"diversity": 1.0},
+            seed=seed,
+        )
+        assert best in set(out["smiles"])
+
+
+def test_seed_changes_the_diversity_share_of_a_batch() -> None:
+    """Without a score to anchor on, the seed starts the diversity pick."""
+    pool = _varied_pool()
+    picks = {
+        tuple(select_batch(pool, 3, shares={"diversity": 1.0}, seed=seed)["smiles"])
+        for seed in range(8)
+    }
+    assert len(picks) > 1
+
+
+# -- input order ------------------------------------------------------------------------
+
+
+def test_deduplicate_returns_survivors_in_input_order_when_scores_reorder_them() -> (
+    None
+):
+    """The best row of each group is chosen by score, but rows keep their input order."""
+    pool = _pool(["CCN", "CCO", "OCC", "NCC"], score=[5.0, 1.0, 9.0, 1.0])
+    out = deduplicate(pool, score_column="score")
+    # OCC (row 2, score 9) beats CCO (row 1) and is ranked ahead of CCN (row 0,
+    # score 5) by score, yet CCN still comes first in the output.
+    assert out["smiles"].tolist() == ["CCN", "OCC"]
+    assert out["score"].tolist() == [5.0, 9.0]
+
+
+def test_pick_diverse_returns_rows_in_input_order() -> None:
+    pool = _varied_pool()
+    out = pick_diverse(pool.iloc[::-1], 5, score_column="score")
+    assert list(out.index) == sorted(out.index, reverse=True)
+
+
+def test_equal_structures_tie_by_their_spelling_not_their_position() -> None:
+    """Two spellings of one structure with one score: the spelling decides, not the row."""
+    for smiles in (["OCC", "CCO"], ["CCO", "OCC"]):
+        out = select_batch(
+            _pool(smiles, score=[1.0, 1.0], extra=["x", "y"]),
+            1,
+            score_column="score",
+            shares={"score": 1.0},
+        )
+        assert out["smiles"].tolist() == ["CCO"]
+
+
+# -- parameters are plumbed through, not left at their defaults -----------------------------------
+
+
+def test_public_defaults_are_the_documented_ones() -> None:
+    """The names and defaults users rely on are literal, not just whatever the constants say."""
+    assert (STRUCTURE_KEY_COLUMN, DUPLICATE_COUNT_COLUMN, SOURCES_COLUMN) == (
+        "structure_key",
+        "duplicate_count",
+        "sources",
+    )
+    assert SELECTED_BY_COLUMN == "selected_by"
+    out = deduplicate(_pool(["CCO"]))
+    assert {"structure_key", "duplicate_count", "sources"} <= set(out.columns)
+    assert "selected_by" in select_batch(_pool(["CCO"]), 1).columns
+    import inspect
+
+    from deeporigin.utils import constants
+
+    assert constants.CANDIDATE_MORGAN_RADIUS == 2
+    assert constants.CANDIDATE_MORGAN_BITS == 2048
+    assert constants.CANDIDATE_DEFAULT_SEED == 0xF00D
+    assert inspect.signature(pick_diverse).parameters["seed"].default == 0xF00D
+    assert inspect.signature(select_batch).parameters["seed"].default == 0xF00D
+    assert inspect.signature(pick_diverse).parameters["radius"].default == 2
+    assert inspect.signature(pick_diverse).parameters["n_bits"].default == 2048
+
+
+def _renamed(pool: pd.DataFrame) -> pd.DataFrame:
+    return pool.rename(columns={"smiles": "structure"})
+
+
+def test_every_function_honours_a_custom_smiles_column() -> None:
+    pool = _varied_pool()
+    renamed = _renamed(pool)
+    assert (
+        pick_diverse(renamed, 4, smiles_column="structure", score_column="score")[
+            "structure"
+        ].tolist()
+        == pick_diverse(pool, 4, score_column="score")["smiles"].tolist()
+    )
+    assert (
+        select_batch(
+            renamed,
+            6,
+            smiles_column="structure",
+            score_column="score",
+            group_column="grp",
+        )["structure"].tolist()
+        == select_batch(pool, 6, score_column="score", group_column="grp")[
+            "smiles"
+        ].tolist()
+    )
+    dups = _renamed(_pool(["CCO", "OCC", "CCN"]))
+    assert len(deduplicate(dups, smiles_column="structure")) == 2
+    # With drop_unparsable off the parse still has to read the named column.
+    kept = select_batch(renamed, 6, smiles_column="structure", drop_unparsable=False)
+    assert len(kept) == 6
+
+
+def test_custom_source_and_strategy_columns_are_honoured() -> None:
+    frames = {
+        "one": _pool(["CCO"]).rename(columns={}),
+        "two": _pool(["OCC"]),
+    }
+    merged = merge_candidates(frames, source_column="origin")
+    assert "origin" in merged.columns
+    assert "source" not in merged.columns
+    out = deduplicate(merged, source_column="origin")
+    assert out[SOURCES_COLUMN].tolist() == [["one", "two"]]
+    # The default name would not find these sources.
+    assert deduplicate(merged)[SOURCES_COLUMN].tolist() == [[]]
+
+    chosen = select_batch(_varied_pool(), 4, strategy_column="why")
+    assert "why" in chosen.columns
+    assert SELECTED_BY_COLUMN not in chosen.columns
+
+
+def test_fingerprint_radius_and_size_change_the_pick() -> None:
+    """radius and n_bits each reach the fingerprint rather than being ignored.
+
+    Each is varied on its own, on a pool and count found to be sensitive to it.
+    """
+    pool = _varied_pool()
+
+    def smiles(count: int, **kwargs) -> list[str]:
+        return pick_diverse(pool, count, seed=0, **kwargs)["smiles"].tolist()
+
+    assert smiles(7, radius=0) != smiles(7)
+    assert smiles(6, radius=1) != smiles(6)
+    assert smiles(3, n_bits=16) != smiles(3)

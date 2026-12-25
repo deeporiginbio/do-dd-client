@@ -563,3 +563,11 @@ CANDIDATE_MAX_ATOMS = 5000
 writer recurses once per atom along a chain and crashes the whole process, which
 cannot be caught, somewhere above 15,000; nothing at this size is a candidate
 compound anyway."""
+
+CANDIDATE_MAX_SMILES_CHARS = 10 * CANDIDATE_MAX_ATOMS
+"""Longest SMILES text, not counting any extension after the first space, that is
+parsed at all. RDKit's parse time grows quadratically with chain length (about 4 s
+at 20,000 atoms, over a minute at 80,000), so the atom limit alone, which can only be
+checked after parsing, would let one oversized string stall a whole pool. Ten
+characters per allowed atom leaves ample room for explicit hydrogens, charges, ring
+digits and branches."""
