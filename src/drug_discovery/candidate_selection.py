@@ -65,6 +65,11 @@ puts the normalized form in ``structure_key``, so after deduplicating pass
 ``smiles_column="structure_key"`` to :func:`select_batch` and :func:`pick_diverse`.
 Otherwise a counter-ion or solvent contributes fingerprint bits: unrelated
 hydrochloride salts look alike, and a free base looks far from them.
+
+Every source must name its structure column the same way. The frame from
+``LigandSet.to_dataframe()`` uses ``SMILES``, so rename it to ``smiles`` before
+merging, and pass ``smiles_column="smiles"`` to :func:`merge_candidates` to have
+a source that disagrees named rather than silently excluded later.
 """
 
 from __future__ import annotations
@@ -405,11 +410,25 @@ def merge_candidates(
     frames: Mapping[str, pd.DataFrame] | Iterable[pd.DataFrame],
     *,
     source_column: str = "source",
+    smiles_column: str | None = None,
 ) -> pd.DataFrame:
     """Concatenate candidate frames from several sources into one pool.
 
     Columns are unioned, so a column present in only one source is kept and is
     null elsewhere. Nothing is deduplicated here: call :func:`deduplicate` next.
+
+    Sources must agree on the name of their structure column. The frame from
+    ``LigandSet.to_dataframe()`` calls it ``SMILES``, while the functions here
+    default to ``smiles``; merged as they are, the two halves would sit in
+    different columns and every row of one of them would later be excluded as
+    having no structure. Pass ``smiles_column`` to have this checked up front,
+    or rename first: ``ligand_set.to_dataframe().rename(columns={"SMILES":
+    "smiles"})``.
+
+    A source with no rows does not change the result: a header-only frame (a
+    search that found nothing, read back from an empty CSV) contributes its
+    column names but not its dtypes, so it does not turn numeric columns into
+    object columns.
 
     Args:
         frames: Either a mapping of source name to frame, in which case each
@@ -417,14 +436,20 @@ def merge_candidates(
             case no label is added unless the frames already carry one.
         source_column: Column to write the source name into. An existing column
             of that name in a source frame is kept as-is.
+        smiles_column: When given, every source frame must have a column of
+            this name, so a source that spells it differently fails here rather
+            than being dropped later. Nothing is renamed.
 
     Returns:
         One frame containing every input row, with a fresh index.
 
     Raises:
         ValueError: If no frames are given.
+        KeyError: If ``smiles_column`` is given and a source lacks it. The
+            message names the source and the columns it does have.
     """
     if isinstance(frames, Mapping):
+        names = [str(name) for name in frames]
         parts = []
         for name, frame in frames.items():
             copy = frame.copy()
@@ -433,10 +458,27 @@ def merge_candidates(
             parts.append(copy)
     else:
         parts = [frame.copy() for frame in frames]
+        names = [f"frame {position}" for position in range(len(parts))]
 
     if not parts:
         raise ValueError("merge_candidates needs at least one frame.")
-    return pd.concat(parts, ignore_index=True, sort=False)
+    if smiles_column is not None:
+        for name, part in zip(names, parts, strict=True):
+            if smiles_column not in part.columns:
+                raise KeyError(
+                    f"Source {name!r} has no column {smiles_column!r}. "
+                    f"Present: {list(part.columns)}. Rename its structure column "
+                    "so every source uses the same one."
+                )
+
+    # Zero-row frames add columns but must not add dtypes: concatenating an
+    # all-object empty frame turns numeric columns into object columns on recent
+    # pandas, and warns on older ones.
+    columns = list(dict.fromkeys(column for part in parts for column in part.columns))
+    populated = [part for part in parts if len(part)]
+    if not populated:
+        return parts[0].reindex(columns=columns).reset_index(drop=True)
+    return pd.concat(populated, ignore_index=True, sort=False).reindex(columns=columns)
 
 
 @beartype
@@ -698,7 +740,9 @@ def filter_by_properties(
         reason_column: When given, no rows are removed. Instead every row is
             returned with this column set to why it would have been dropped (every
             failed window, joined by ``"; "``), or an empty string if it would
-            have been kept. Use this to show a user why a pool shrank.
+            have been kept. Use this to show a user why a pool shrank. It must
+            not already be a column, so a structure or source column is never
+            overwritten.
 
     Returns:
         Either the surviving rows, or, with ``reason_column``, every row plus the
@@ -707,13 +751,17 @@ def filter_by_properties(
     Raises:
         KeyError: If a filter names a column the frame does not have.
         TypeError: If a filtered column is not numeric.
-        ValueError: If ``max_failures`` is negative, or ``on_missing`` is
-            ``"error"`` and a value is missing.
+        ValueError: If ``max_failures`` is negative, ``reason_column`` is already
+            a column, or ``on_missing`` is ``"error"`` and a value is missing.
     """
     max_failures = int(max_failures)
     if max_failures < 0:
         raise ValueError(f"max_failures must not be negative, got {max_failures}.")
     _require_columns(df, [f.column for f in filters])
+    if reason_column is not None and reason_column in df.columns:
+        raise ValueError(
+            f"{reason_column!r} is already a column; pass a different reason_column."
+        )
 
     numeric = _numeric_columns(df, filters)
     if on_missing == "error":
@@ -1410,13 +1458,25 @@ def _require_valid_seed(seed: int) -> None:
 
 
 def _require_columns(df: pd.DataFrame, columns: Iterable[str]) -> None:
-    """Raise if any named column is absent.
+    """Raise if any named column is absent or its label is not unique.
 
     Raises:
         KeyError: Naming every missing column at once, rather than the first.
+        ValueError: If a named column label appears more than once, since the
+            column would then be a frame rather than a series.
     """
-    missing = sorted({column for column in columns if column not in df.columns})
+    wanted = set(columns)
+    missing = sorted(column for column in wanted if column not in df.columns)
     if missing:
         raise KeyError(
             f"DataFrame is missing column(s) {missing}. Present: {list(df.columns)}"
+        )
+    repeated = sorted(
+        {str(column) for column in df.columns[df.columns.duplicated()]}
+        & {str(column) for column in wanted}
+    )
+    if repeated:
+        raise ValueError(
+            f"Column label(s) {repeated} appear more than once in the DataFrame, so "
+            "it is ambiguous which one to use. Rename or drop the duplicates first."
         )

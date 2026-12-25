@@ -89,6 +89,30 @@ assert len(batch) == 4
 assert "selected_by" in batch.columns
 ```
 
+## Matching the structure column across sources
+
+Every source has to name its structure column the same way. The frame from
+`LigandSet.to_dataframe()` calls it `SMILES`, uppercase, while this module
+expects `smiles`, so rename it before merging. Passing `smiles_column` to
+`merge_candidates` checks this up front and names the source that disagrees,
+instead of letting its rows be left out later:
+
+```python
+import pandas as pd
+
+from deeporigin.drug_discovery.candidate_selection import merge_candidates
+
+own = pd.DataFrame({"id": ["a", "b"], "SMILES": ["CCO", "CCN"]})
+hits = pd.DataFrame({"smiles": ["CCCC", "CCCl"], "score": [0.9, 0.8]})
+
+own = own.rename(columns={"SMILES": "smiles"})
+pool = merge_candidates({"own": own, "search": hits}, smiles_column="smiles")
+assert len(pool) == 4
+```
+
+A source with no rows, such as a search that found nothing, can be merged as it
+is: it adds its column names but does not change the type of any column.
+
 ## How a budget is split
 
 `select_batch` divides the budget between three strategies, by default 50%
@@ -110,6 +134,10 @@ It favours outliers, so filter the pool for drug-likeness first.
 - **Diversity is measured on the structure as written.** After `deduplicate`,
   pass `smiles_column="structure_key"` to `select_batch` and `pick_diverse`;
   otherwise a counter-ion changes which compounds look alike.
+- **Column labels you name must be unique.** A frame with two columns of the same
+  name, for example after joining two result frames side by side, is rejected
+  with the label named. `filter_by_properties(reason_column=...)` likewise
+  refuses a name that is already a column instead of overwriting it.
 - **Repeatable.** The same pool and `seed` give the same batch, whatever the row
   order or index. `seed` must be between 0 and 2\*\*31 - 1.
 - **Rows with no usable structure are left out with a warning** that counts them:

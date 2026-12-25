@@ -1642,3 +1642,101 @@ def test_fingerprint_radius_and_size_change_the_pick() -> None:
     assert smiles(7, radius=0) != smiles(7)
     assert smiles(6, radius=1) != smiles(6)
     assert smiles(3, n_bits=16) != smiles(3)
+
+
+# -- review round 4 -----------------------------------------------------------
+
+
+def test_merge_names_a_source_whose_structure_column_differs() -> None:
+    """A LigandSet-shaped frame (``SMILES``) next to a ``smiles`` one is refused.
+
+    Without the check the two halves land in different columns and every row of
+    one of them is later excluded as having no structure.
+    """
+    mine = pd.DataFrame({"id": ["a", "b"], "SMILES": ["CCO", "CCN"]})
+    search = _pool(["CCCC", "CCCl"], score=[0.9, 0.8])
+
+    with pytest.raises(KeyError, match=r"'my_ligands'.*'smiles'.*SMILES"):
+        merge_candidates({"my_ligands": mine, "search": search}, smiles_column="smiles")
+    with pytest.raises(KeyError, match="frame 0"):
+        merge_candidates([mine, search], smiles_column="smiles")
+
+    renamed = mine.rename(columns={"SMILES": "smiles"})
+    pool = merge_candidates(
+        {"my_ligands": renamed, "search": search}, smiles_column="smiles"
+    )
+    assert len(deduplicate(pool, score_column="score")) == 4
+
+
+def test_merge_with_an_empty_source_keeps_dtypes_and_raises_no_warning() -> None:
+    """A header-only frame, as read_csv gives for no hits, changes nothing."""
+    hits = pd.DataFrame({"smiles": [_ASPIRIN, _CAFFEINE], "score": [0.5, 0.6]})
+    hits["n"] = [1, 2]
+    nothing = pd.DataFrame(columns=["smiles", "score", "n", "extra"])
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        for frames in ({"a": hits, "b": nothing}, {"b": nothing, "a": hits}):
+            merged = merge_candidates(frames)
+            assert merged["score"].dtype == "float64"
+            assert merged["n"].dtype == "int64"
+            assert merged["smiles"].tolist() == hits["smiles"].tolist()
+            assert merged["source"].tolist() == ["a", "a"]
+            assert "extra" in merged.columns
+
+        both_empty = merge_candidates({"a": nothing, "b": nothing.iloc[:0]})
+    assert both_empty.empty
+    assert list(both_empty.columns) == ["smiles", "score", "n", "extra", "source"]
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda df: deduplicate(df),
+        lambda df: select_batch(df, 3, score_column="score"),
+        lambda df: pick_diverse(df, 3),
+        lambda df: filter_by_properties(
+            df, [PropertyFilter("smiles", minimum=0)], on_missing="drop"
+        ),
+    ],
+)
+def test_a_duplicated_column_label_is_refused_by_name(call) -> None:
+    """Two columns called ``smiles`` are an error about the label, not the chemistry."""
+    base = _pool([_ASPIRIN, _CAFFEINE, _BENZENE, _TOLUENE], score=[1, 2, 3, 4])
+    dup = pd.concat([base, base[["smiles"]]], axis=1)
+    with pytest.raises(ValueError, match=r"\['smiles'\] appear more than once"):
+        call(dup)
+
+
+def test_a_duplicated_score_label_is_refused_by_name() -> None:
+    base = _pool([_ASPIRIN, _CAFFEINE, _BENZENE], score=[1.0, 2.0, 3.0])
+    dup = pd.concat([base, base[["score"]]], axis=1)
+    with pytest.raises(ValueError, match=r"\['score'\] appear more than once"):
+        select_batch(dup, 2, score_column="score")
+    with pytest.raises(ValueError, match=r"\['score'\] appear more than once"):
+        filter_by_properties(
+            dup, [PropertyFilter("score", minimum=1)], on_missing="drop"
+        )
+
+
+def test_a_duplicated_unrelated_label_is_not_an_error() -> None:
+    """Only the columns the call actually uses have to be unique."""
+    base = _pool([_ASPIRIN, _CAFFEINE, _BENZENE], other=[1.0, 2.0, 3.0])
+    dup = pd.concat([base, base[["other"]]], axis=1)
+    assert len(select_batch(dup, 2)) == 2
+
+
+@pytest.mark.parametrize("reason_column", ["smiles", "source"])
+def test_reason_column_does_not_overwrite_an_existing_column(reason_column) -> None:
+    df = _pool(["CCO", "CCN", "CCC"], mw=[46.0, 45.0, 200.0])
+    df["source"] = ["search", "gen", "search"]
+    original = df.copy()
+
+    with pytest.raises(ValueError, match=f"'{reason_column}' is already a column"):
+        filter_by_properties(
+            df,
+            [PropertyFilter("mw", maximum=100)],
+            on_missing="drop",
+            reason_column=reason_column,
+        )
+    pd.testing.assert_frame_equal(df, original)
