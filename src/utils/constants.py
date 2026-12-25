@@ -1,5 +1,7 @@
 """this module contains constants used in the rest of this library"""
 
+from types import MappingProxyType
+
 from beartype.typing import Literal
 
 number = int | float
@@ -516,3 +518,59 @@ pinned import-dataset version is at least this one."""
 
 POSE_REGISTRATION_RESULT_LANE = "fast"
 """Data-platform result lane requested for pose registration imports."""
+
+CANDIDATE_SELECTION_STRATEGIES: tuple[str, ...] = ("score", "diversity", "coverage")
+"""Strategies a candidate batch budget is split between, in the order unfillable
+budget is handed on."""
+
+CANDIDATE_DEFAULT_BUDGET_SHARES = MappingProxyType(
+    {"score": 0.5, "diversity": 0.3, "coverage": 0.2}
+)
+"""Default split of a batch budget between the selection strategies (read-only)."""
+
+CANDIDATE_SELECTED_BY_COLUMN = "selected_by"
+"""Column recording which strategy selected each row of a candidate batch.
+
+Besides the strategy names, ``fill`` marks a row taken because every strategy ran
+dry while budget remained, and ``all`` marks a pool small enough to be taken whole."""
+
+CANDIDATE_STRUCTURE_KEY_COLUMN = "structure_key"
+"""Column holding the normalized structure a candidate was deduplicated on."""
+
+CANDIDATE_DUPLICATE_COUNT_COLUMN = "duplicate_count"
+"""Column counting how many pool rows collapsed into a deduplicated candidate."""
+
+CANDIDATE_SOURCES_COLUMN = "sources"
+"""Column listing every source a deduplicated candidate was seen in."""
+
+CANDIDATE_DEFAULT_SEED = 0xF00D
+"""Default seed for the diversity pick. Seeds run from 0 to CANDIDATE_MAX_SEED:
+RDKit treats a negative seed as 'random', which would break repeatability."""
+
+CANDIDATE_MORGAN_RADIUS = 2
+"""Morgan fingerprint radius used to measure structural diversity."""
+
+CANDIDATE_MORGAN_BITS = 2048
+"""Morgan fingerprint length used to measure structural diversity."""
+
+CANDIDATE_MAX_SEED = 2**31 - 1
+"""Largest seed the diversity picker accepts. RDKit's MaxMin picker stores its seed
+in a signed 32-bit integer, so a larger one overflows and a negative one means
+'random'."""
+
+CANDIDATE_MAX_ATOMS = 500
+"""Most atoms a structure may have to be normalized. RDKit's canonical SMILES
+writer recurses once per atom along a chain, and running out of stack kills the
+whole process in a way that cannot be caught. How long a chain it survives depends
+on the stack: about 15,000 atoms on an 8 MiB stack, between 1,000 and 1,200 on the
+512 KiB that a secondary thread gets on macOS, and fewer than 1,000 on a 512 KiB
+stack on Linux. This is sized well inside the small stacks rather than the large
+one. No small-molecule candidate comes near it."""
+
+CANDIDATE_MAX_SMILES_CHARS = 10 * CANDIDATE_MAX_ATOMS
+"""Longest SMILES text, not counting any extension after the first space, that is
+parsed at all. RDKit's parse time grows quadratically with chain length (about 4 s
+at 20,000 atoms, over a minute at 80,000), so the atom limit alone, which can only be
+checked after parsing, would let one oversized string stall a whole pool. Ten
+characters per allowed atom leaves ample room for explicit hydrogens, charges, ring
+digits and branches."""
