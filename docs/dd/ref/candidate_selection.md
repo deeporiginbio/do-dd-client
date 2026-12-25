@@ -110,8 +110,11 @@ pool = merge_candidates({"own": own, "search": hits}, smiles_column="smiles")
 assert len(pool) == 4
 ```
 
-A source with no rows, such as a search that found nothing, can be merged as it
-is: it adds its column names but does not change the type of any column.
+A source with no rows, such as a search that found nothing or
+`LigandSet.to_dataframe()` of an empty set, can be merged as it is, also with
+`smiles_column`: it adds its column names but does not change the type of any
+column. A column with no values at all in one source is treated the same way, so
+a source without scores does not turn a numeric `score` into text.
 
 ## How a budget is split
 
@@ -139,7 +142,18 @@ It favours outliers, so filter the pool for drug-likeness first.
   with the label named. `filter_by_properties(reason_column=...)` likewise
   refuses a name that is already a column instead of overwriting it.
 - **Repeatable.** The same pool and `seed` give the same batch, whatever the row
-  order or index. `seed` must be between 0 and 2\*\*31 - 1.
+  order or index. `seed` must be between 0 and 2\*\*31 - 1. With a `score_column`
+  the best-scoring compound is always the first diversity pick, so the seed then
+  has no effect and cannot be used to ask for an alternative batch; it only
+  varies the result when no score anchors the pick.
+- **A score column must be numeric.** A column with values but none of them
+  numeric is rejected with a `TypeError`, and a warning counts values that are
+  not numeric or a column with no values at all, since the score would
+  otherwise rank nothing without saying so.
+- **Normalization ignores atom-map numbers** (`[CH3:1]`), so one compound mapped
+  two ways is one compound. Dummy atoms (`*`, `[*:1]`) are not checked and keep
+  their attachment-point numbers; filter them out first if the pool must hold
+  only complete compounds.
 - **Rows with no usable structure are left out with a warning** that counts them:
   a missing, empty or unparsable value, or one with more than
   `CANDIDATE_MAX_ATOMS` atoms (500).

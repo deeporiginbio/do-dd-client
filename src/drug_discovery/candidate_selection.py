@@ -225,6 +225,12 @@ def normalize_structure(
     it never merges with a pure enantiomer; a plain absolute annotation
     (``|a:1|``) is the same compound as no annotation.
 
+    Atom-map numbers (``[CH3:1]``), which reaction-based enumeration writes, are
+    ignored, so one compound mapped two ways has one key. Dummy atoms
+    (``*``, ``[*:1]``) are not checked: they parse as ordinary atoms and keep
+    their attachment-point numbers, so filter them out beforehand if a pool must
+    hold only complete compounds.
+
     This differs from :func:`deeporigin.drug_discovery.chemistry.canonicalize_smiles`,
     which only round-trips one structure and raises on invalid input; this
     returns ``None`` instead, so a whole pool can be processed.
@@ -237,8 +243,10 @@ def normalize_structure(
             counter-ion stays distinct from its free base rather than being
             guessed at, and a genuine two-component mixture is never reduced to
             one of its components. A hemi-salt (two identical parent fragments
-            to one counter-ion) reduces to one copy of the parent; fragments
-            that differ in any way, enantiomers included, are never collapsed.
+            to one counter-ion) reduces to one copy of the parent, also when the
+            copies differ only in protonation state (with ``neutralize``);
+            fragments that differ in any way, enantiomers included, are never
+            collapsed.
         neutralize: Remove formal charges where the structure allows it, so a
             carboxylate and its acid agree. Quaternary ammoniums cannot be
             neutralized and stay distinct.
@@ -290,12 +298,17 @@ def _normalize_inner(
         mol = _parse_eligible(smiles)
         if mol is None:
             return None
+        _clear_atom_maps(mol)
         mol = rdMolStandardize.Cleanup(mol)
         if strip_salts:
             mol = _salt_remover().StripMol(mol, dontRemoveEverything=True)
             mol = _collapse_identical_fragments(mol)
         if neutralize:
             mol = _uncharger().uncharge(mol)
+            if strip_salts:
+                # Neutralizing can make the copies of a hemi-salt's parent
+                # identical (an ammonium and its free base), so look again.
+                mol = _collapse_identical_fragments(mol)
         if canonical_tautomer:
             mol = _canonical_tautomer_keeping_stereo(mol)
         if mol is None or mol.GetNumAtoms() == 0:
@@ -336,6 +349,18 @@ def _parse_eligible(value: Any) -> Chem.Mol | None:
     if mol is None or not 0 < mol.GetNumAtoms() <= CANDIDATE_MAX_ATOMS:
         return None
     return mol
+
+
+def _clear_atom_maps(mol: Chem.Mol) -> None:
+    """Remove atom-map numbers in place, except on dummy atoms.
+
+    A map number labels an atom within one reaction or enumeration, not part of
+    the compound, so it must not keep two writings of one compound apart. On a
+    dummy atom (``[*:1]``) it names an attachment point and is kept.
+    """
+    for atom in mol.GetAtoms():
+        if atom.GetAtomicNum() != 0 and atom.GetAtomMapNum():
+            atom.SetAtomMapNum(0)
 
 
 def _collapse_identical_fragments(mol: Chem.Mol) -> Chem.Mol:
@@ -426,9 +451,17 @@ def merge_candidates(
     "smiles"})``.
 
     A source with no rows does not change the result: a header-only frame (a
-    search that found nothing, read back from an empty CSV) contributes its
-    column names but not its dtypes, so it does not turn numeric columns into
-    object columns.
+    search that found nothing, read back from an empty CSV, or
+    ``LigandSet.to_dataframe()`` of an empty set) contributes its column names
+    but not its dtypes, so it does not turn numeric columns into object
+    columns. It is also exempt from the ``smiles_column`` check, since it has no
+    structures to lose. Likewise a column that is entirely null in one source is
+    treated as missing there, so a source with no values for a numeric column
+    does not turn that column into an object column.
+
+    Source frames may carry a repeated column label that the pipeline never
+    uses, but only if every source has exactly the same labels, since a repeated
+    label cannot be matched up with another source's columns.
 
     Args:
         frames: Either a mapping of source name to frame, in which case each
@@ -436,49 +469,86 @@ def merge_candidates(
             case no label is added unless the frames already carry one.
         source_column: Column to write the source name into. An existing column
             of that name in a source frame is kept as-is.
-        smiles_column: When given, every source frame must have a column of
-            this name, so a source that spells it differently fails here rather
-            than being dropped later. Nothing is renamed.
+        smiles_column: When given, every source frame with rows must have a
+            column of this name, so a source that spells it differently fails
+            here rather than being dropped later. Nothing is renamed.
 
     Returns:
         One frame containing every input row, with a fresh index.
 
     Raises:
-        ValueError: If no frames are given.
-        KeyError: If ``smiles_column`` is given and a source lacks it. The
-            message names the source and the columns it does have.
+        ValueError: If no frames are given, or if a column label is repeated in
+            a source and the sources do not all have the same labels.
+        KeyError: If ``smiles_column`` is given and a source with rows lacks it.
+            The message names the source and the columns it does have.
     """
     if isinstance(frames, Mapping):
         names = [str(name) for name in frames]
-        parts = []
-        for name, frame in frames.items():
-            copy = frame.copy()
-            if source_column not in copy.columns:
-                copy[source_column] = name
-            parts.append(copy)
+        sources = list(frames.values())
     else:
-        parts = [frame.copy() for frame in frames]
-        names = [f"frame {position}" for position in range(len(parts))]
-
-    if not parts:
+        sources = list(frames)
+        names = [f"frame {position}" for position in range(len(sources))]
+    if not sources:
         raise ValueError("merge_candidates needs at least one frame.")
+
     if smiles_column is not None:
-        for name, part in zip(names, parts, strict=True):
-            if smiles_column not in part.columns:
+        for name, source in zip(names, sources, strict=True):
+            if len(source) and smiles_column not in source.columns:
+                present = list(source.columns) or "no columns"
                 raise KeyError(
                     f"Source {name!r} has no column {smiles_column!r}. "
-                    f"Present: {list(part.columns)}. Rename its structure column "
-                    "so every source uses the same one."
+                    f"Present: {present}. Its structure column must be named "
+                    f"{smiles_column!r} in every source."
                 )
+
+    parts = [source.copy() for source in sources]
+    if isinstance(frames, Mapping):
+        for name, part in zip(frames, parts, strict=True):
+            if source_column not in part.columns:
+                part[source_column] = name
+
+    labels = [list(part.columns) for part in parts]
+    if any(part.columns.has_duplicates for part in parts):
+        if any(label != labels[0] for label in labels):
+            repeated = sorted(
+                {
+                    str(label)
+                    for part in parts
+                    for label in part.columns[part.columns.duplicated()]
+                }
+            )
+            raise ValueError(
+                f"merge_candidates cannot combine sources whose columns differ "
+                f"when a column label is repeated ({repeated}). Make the labels "
+                "unique, or give every source the same labels."
+            )
+        return pd.concat(parts, ignore_index=True)
 
     # Zero-row frames add columns but must not add dtypes: concatenating an
     # all-object empty frame turns numeric columns into object columns on recent
-    # pandas, and warns on older ones.
-    columns = list(dict.fromkeys(column for part in parts for column in part.columns))
+    # pandas, and warns on older ones. The same goes for a column with no values
+    # at all in a source that has rows, wherever another source has values.
+    columns = list(dict.fromkeys(label for part in labels for label in part))
     populated = [part for part in parts if len(part)]
     if not populated:
         return parts[0].reindex(columns=columns).reset_index(drop=True)
-    return pd.concat(populated, ignore_index=True, sort=False).reindex(columns=columns)
+    has_values = {
+        column
+        for part in populated
+        for column in part.columns
+        if part[column].notna().any()
+    }
+    trimmed = [
+        part.drop(
+            columns=[
+                column
+                for column in part.columns
+                if column in has_values and not part[column].notna().any()
+            ]
+        )
+        for part in populated
+    ]
+    return pd.concat(trimmed, ignore_index=True, sort=False).reindex(columns=columns)
 
 
 @beartype
@@ -542,9 +612,15 @@ def deduplicate(
         KeyError: If ``smiles_column`` or ``score_column`` is not a column.
         ValueError: If an existing ``duplicate_count`` column is not whole
             numbers of at least 1.
-        TypeError: If an existing ``sources`` column is not lists of names.
+        TypeError: If an existing ``sources`` column is not lists of names, or
+            ``score_column`` has values but none of them is numeric.
+
+    Warns:
+        UserWarning: If some ``score_column`` values are not numeric, or no row
+            has one, since the score then ranks nothing.
     """
     _require_columns(df, [smiles_column] + ([score_column] if score_column else []))
+    _check_score_column(df, score_column, "deduplicate")
 
     work = df.reset_index(drop=True).copy()
     keys = [
@@ -940,8 +1016,10 @@ def pick_diverse(
     is picked alike. Rows that are the same structure written the same way are
     interchangeable to the picker and fall back to row position, so
     :func:`deduplicate` first if they differ in other columns. With ``score_column`` the best-scoring
-    compound is always the first pick, so the seed only breaks ties between
-    equally spread choices rather than deciding where the pick starts.
+    compound is always the first pick, which leaves the picker nothing to
+    choose at random: the seed then has no effect and the result is fully
+    determined by the pool. Without it the seed chooses the starting compound,
+    and different seeds give different subsets.
 
     Diversity is measured on ``smiles_column`` exactly as written, with no
     salt stripping or neutralizing, so a counter-ion adds fingerprint bits and
@@ -964,7 +1042,7 @@ def pick_diverse(
             as written; use ``"structure_key"`` after :func:`deduplicate` so
             salts and charge states do not affect the spread.
         score_column: Column to anchor the first pick on. ``None`` leaves the
-            starting point to the seed.
+            starting point to the seed; with a column the seed has no effect.
         higher_is_better: Whether a larger score is better.
         seed: Seed for the picker, from 0 to 2**31 - 1. A negative seed is
             rejected because RDKit treats it as 'random' and the pick would stop
@@ -978,6 +1056,11 @@ def pick_diverse(
     Raises:
         KeyError: If a named column is not in the frame.
         ValueError: If ``count`` is negative or ``seed`` is outside 0 to 2**31 - 1.
+        TypeError: If ``score_column`` has values but none of them is numeric.
+
+    Warns:
+        UserWarning: If some ``score_column`` values are not numeric, or no row
+            has one, since the score then anchors nothing.
     """
     count = int(count)
     seed = int(seed)
@@ -985,6 +1068,7 @@ def pick_diverse(
     if count < 0:
         raise ValueError(f"count must not be negative, got {count}.")
     _require_valid_seed(seed)
+    _check_score_column(df, score_column, "pick_diverse")
 
     positions, excluded = _diverse_positions(
         df,
@@ -1124,7 +1208,10 @@ def select_batch(
         shares: Split of the budget. Defaults to
             :data:`~deeporigin.utils.constants.CANDIDATE_DEFAULT_BUDGET_SHARES`
             (0.5 / 0.3 / 0.2).
-        seed: Seed for the diversity pick, from 0 to 2**31 - 1.
+        seed: Seed for the diversity pick, from 0 to 2**31 - 1. The diversity
+            pick starts from the best-scoring remaining compound when
+            ``score_column`` is given, so the seed then has no effect; it
+            only varies the batch when the pick has no score to anchor on.
         strategy_column: Column to record which strategy took each row. Must
             not already be a column.
         drop_unparsable: Exclude rows whose structure is missing, empty, cannot
@@ -1143,6 +1230,11 @@ def select_batch(
             2**31 - 1, ``shares`` is empty, names an unknown strategy, has a
             negative or non-finite share or no positive share (whatever the
             budget and pool size), or ``strategy_column`` already exists.
+        TypeError: If ``score_column`` has values but none of them is numeric.
+
+    Warns:
+        UserWarning: If some ``score_column`` values are not numeric, or no row
+            has one, since the score then ranks nothing.
     """
     budget = int(budget)
     seed = int(seed)
@@ -1156,6 +1248,7 @@ def select_batch(
     if group_column is not None:
         needed.append(group_column)
     _require_columns(df, needed)
+    _check_score_column(df, score_column, "select_batch")
     if strategy_column in df.columns:
         raise ValueError(
             f"{strategy_column!r} is already a column; pass a different strategy_column."
@@ -1454,6 +1547,48 @@ def _require_valid_seed(seed: int) -> None:
         raise ValueError(
             f"seed must be at most {CANDIDATE_MAX_SEED} (2**31 - 1), got {seed}. "
             "RDKit's picker stores its seed in a signed 32-bit integer."
+        )
+
+
+def _check_score_column(
+    df: pd.DataFrame, score_column: str | None, caller: str
+) -> None:
+    """Refuse a score column that is not numeric, and warn about a weak one.
+
+    A score that cannot be read as numbers would otherwise be treated as 'no
+    row has a score', silently turning scoring off. Values that are null are
+    simply unscored; values that are present but not numeric are a mistake.
+
+    Raises:
+        TypeError: If the column has values but none of them is numeric.
+
+    Warns:
+        UserWarning: If some values are not numeric, or no row has a score.
+    """
+    if score_column is None or df.empty:
+        return
+    column = df[score_column]
+    converted = pd.to_numeric(column, errors="coerce")
+    present = int(column.notna().sum())
+    unreadable = int((column.notna() & converted.isna()).sum())
+    if present and unreadable == present:
+        raise TypeError(
+            f"{caller}: score column {score_column!r} is not numeric, so it "
+            "cannot be used to rank rows."
+        )
+    if unreadable:
+        warnings.warn(
+            f"{caller}: {unreadable} of {len(df)} values in score column "
+            f"{score_column!r} are not numeric and are treated as having no score.",
+            UserWarning,
+            stacklevel=4,
+        )
+    elif not present:
+        warnings.warn(
+            f"{caller}: no row has a value in score column {score_column!r}, so "
+            "nothing can be ranked by score.",
+            UserWarning,
+            stacklevel=4,
         )
 
 

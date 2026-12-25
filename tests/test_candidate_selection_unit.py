@@ -1358,6 +1358,8 @@ def test_a_long_cx_extension_is_not_mistaken_for_a_long_structure(monkeypatch) -
         "CCN.CCN.OS(=O)(=O)O",
         "[NH3+]CC.[NH3+]CC.[O-]S(=O)(=O)[O-]",
         "CCN.CCN.CCN.Cl",
+        "CC[NH3+].CCN.[Cl-]",
+        "CCN.CC[NH3+].[Cl-]",
     ],
 )
 def test_a_hemi_salt_agrees_with_the_free_base(hemi_salt: str) -> None:
@@ -1740,3 +1742,149 @@ def test_reason_column_does_not_overwrite_an_existing_column(reason_column) -> N
             reason_column=reason_column,
         )
     pd.testing.assert_frame_equal(df, original)
+
+
+# -- round 5: merge edge cases, score validation, atom maps ---------------------------
+
+
+def test_merge_accepts_a_duplicated_label_the_pipeline_does_not_use() -> None:
+    """The policy that only the columns a call uses must be unique holds for merge."""
+    base = _pool([_ASPIRIN, _CAFFEINE], other=[1, 2])
+    dup = pd.concat([base, base[["other"]]], axis=1)
+
+    for frames in ({"a": dup}, [dup], {"a": dup, "b": dup}):
+        merged = merge_candidates(frames)
+        assert list(merged.columns[:3]) == ["smiles", "other", "other"]
+        assert merged["smiles"].tolist() == base["smiles"].tolist() * len(frames)
+    assert len(deduplicate(merge_candidates({"a": dup, "b": dup}))) == 2
+
+
+def test_merge_refuses_a_duplicated_label_across_different_columns_by_name() -> None:
+    """Differing columns cannot be matched up through a repeated label."""
+    base = _pool([_ASPIRIN, _CAFFEINE], other=[1, 2])
+    dup = pd.concat([base, base[["other"]]], axis=1)
+    plain = _pool([_BENZENE])
+    with pytest.raises(ValueError, match=r"\['other'\]"):
+        merge_candidates({"a": dup, "b": plain})
+
+
+def test_merge_with_smiles_column_accepts_an_empty_ligand_set() -> None:
+    """The documented recipe works when nothing has been found yet."""
+    ligand_set = pytest.importorskip("deeporigin.drug_discovery.structures").LigandSet
+    nothing = ligand_set(ligands=[]).to_dataframe()
+    hits = _pool([_ASPIRIN, _CAFFEINE], score=[0.5, 0.6])
+
+    merged = merge_candidates({"own": nothing, "search": hits}, smiles_column="smiles")
+    assert merged["smiles"].tolist() == hits["smiles"].tolist()
+
+    header_only = pd.DataFrame({"SMILES": []})
+    merged = merge_candidates(
+        {"own": header_only, "search": hits}, smiles_column="smiles"
+    )
+    assert len(merged) == 2
+
+
+def test_merge_smiles_column_error_does_not_blame_the_added_source_column() -> None:
+    """A populated source without the column names what it really has."""
+    wrong = pd.DataFrame({"SMILES": [_ASPIRIN]})
+    with pytest.raises(KeyError) as error:
+        merge_candidates({"own": wrong}, smiles_column="smiles")
+    assert "['SMILES']" in str(error.value)
+    assert "'source'" not in str(error.value)
+
+
+def test_merge_treats_an_all_null_column_as_missing_in_that_source() -> None:
+    """A source with no scores must not turn the numeric score into object."""
+    hits = _pool([_ASPIRIN, _CAFFEINE], score=[1.0, 2.0])
+    nothing_scored = _pool([_BENZENE, _TOLUENE], score=[None, None])
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        for frames in (
+            {"a": hits, "b": nothing_scored},
+            {"b": nothing_scored, "a": hits},
+        ):
+            merged = merge_candidates(frames)
+            assert merged["score"].dtype == "float64"
+            assert merged["score"].isna().sum() == 2
+    only_null = merge_candidates({"b": nothing_scored})
+    assert only_null["score"].isna().all()
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda df: deduplicate(df, score_column="label"),
+        lambda df: pick_diverse(df, 2, score_column="label"),
+        lambda df: select_batch(df, 3, score_column="label"),
+    ],
+)
+def test_a_non_numeric_score_column_is_refused(call) -> None:
+    """A wrong-but-existing column must not silently switch scoring off."""
+    df = _pool([_ASPIRIN, _CAFFEINE, _BENZENE, _TOLUENE], label=list("abcd"))
+    with pytest.raises(TypeError, match="'label' is not numeric"):
+        call(df)
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda df, col: deduplicate(df, score_column=col),
+        lambda df, col: pick_diverse(df, 2, score_column=col),
+        lambda df, col: select_batch(df, 3, score_column=col),
+    ],
+)
+def test_a_partly_numeric_or_empty_score_column_warns(call) -> None:
+    df = _pool([_ASPIRIN, _CAFFEINE, _BENZENE, _TOLUENE], mixed=[1, "x", 3, 4])
+    df["blank"] = [None, None, None, None]
+    with pytest.warns(UserWarning, match="1 of 4 values.*'mixed'"):
+        call(df, "mixed")
+    with pytest.warns(UserWarning, match="no row has a value.*'blank'"):
+        call(df, "blank")
+
+
+def test_a_numeric_score_with_some_nulls_does_not_warn() -> None:
+    df = _pool([_ASPIRIN, _CAFFEINE, _BENZENE, _TOLUENE], score=[1.0, None, 3.0, 4.0])
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        deduplicate(df, score_column="score")
+        pick_diverse(df, 2, score_column="score")
+        select_batch(df, 3, score_column="score")
+        deduplicate(df.iloc[:0], score_column="score")
+
+
+def test_atom_map_numbers_do_not_keep_one_compound_apart() -> None:
+    """Reaction-based enumeration writes atom maps; they are not identity."""
+    assert (
+        normalize_structure("[CH3:1][CH2:2]O")
+        == normalize_structure("[CH3:5][CH2:3]O")
+        == "CCO"
+    )
+    out = deduplicate(_pool(["CCO", "[CH3:1][CH2:2]O", "[CH3:5][CH2:3]O"]))
+    assert len(out) == 1
+    assert out[DUPLICATE_COUNT_COLUMN].tolist() == [3]
+
+
+def test_dummy_atom_attachment_numbers_are_kept() -> None:
+    """On a dummy atom the number names an attachment point, so it stays."""
+    assert normalize_structure("[*:1]CCO") != normalize_structure("[*:2]CCO")
+    assert normalize_structure("[*:1]CCO") != normalize_structure("*CCO")
+
+
+def test_a_half_neutralized_hemi_salt_agrees_with_the_free_acid() -> None:
+    """Neutralizing makes the two parent copies identical, so they collapse."""
+    assert normalize_structure("CC(=O)[O-].CC(=O)O.[Na+]") == "CC(=O)O"
+    out = deduplicate(_pool(["CCN", "CCN.CCN.Cl", "CC[NH3+].CCN.[Cl-]"]))
+    assert len(out) == 1
+
+
+def test_the_seed_has_no_effect_once_a_score_anchors_the_pick() -> None:
+    """What the docs say: a score fixes the first pick, so seeds cannot differ."""
+    smiles = ["C" * n + "O" for n in range(1, 13)] + ["CCS", "CCCl", "CCBr", "CCF"]
+    df = _pool(smiles, score=range(len(smiles)))
+    anchored = {
+        tuple(pick_diverse(df, 5, score_column="score", seed=s).index)
+        for s in range(12)
+    }
+    free = {tuple(pick_diverse(df, 5, seed=s).index) for s in range(12)}
+    assert len(anchored) == 1
+    assert len(free) > 1
