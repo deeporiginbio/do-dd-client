@@ -8,8 +8,8 @@ The decomposition itself is done by RDKit's
 [`rdRGroupDecomposition` :octicons-link-external-16:](https://www.rdkit.org/docs/source/rdkit.Chem.rdRGroupDecomposition.html).
 This module wraps it so that every input row is accounted for in the output:
 a structure that cannot be parsed, has more than one fragment, does not
-contain the core, or matches the core in more than one place is returned with a status and a reason, never
-silently dropped.
+contain the core, or matches the core in more than one place is returned with
+a status and a reason, never silently dropped.
 
 Conventions:
 
@@ -29,10 +29,15 @@ Conventions:
   hydrogens in the core (`[H]`), so neither restricts which structures
   match. To restrict the substituents, filter the R-group columns of the
   result.
-- An R-group that is a hydrogen is reported as `[H][*:n]` (`[2H][*:n]` for
-  deuterium). It is not dropped and it is not turned into an empty value, and
-  `rgroup_count` does not count it. Every labelled attachment point of the
-  core always gets its column, even if it is hydrogen for every structure.
+- An R-group that is a hydrogen is reported as `[H][*:n]`. It is not dropped
+  and it is not turned into an empty value, and `rgroup_count` does not count
+  it. A deuterium or tritium R-group is reported as `[2H][*:n]` or `[3H][*:n]`
+  (and is not counted either) only when another structure in the call is
+  decomposed at that position, and not with `only_match_at_rgroups=True`.
+  Otherwise it comes back as `[H][*:n]`, or as no R-group at all at a position
+  the core does not label, and the isotope stays in `rgroup_core`. Every
+  labelled attachment point of the core always gets its column, even if it is
+  hydrogen for every structure.
   In the default mode (`only_match_at_rgroups=False`), substituents at
   positions the core does not label add further R-group columns, but only
   when some structure in the call has one, so the columns can differ between
@@ -41,9 +46,15 @@ Conventions:
   fixed by the core. If no structure in the call decomposes, there are no
   R-group columns.
 - Stereochemistry on R-groups is preserved as written in the input structure.
-  Stereochemistry on atoms that belong to the core is not carried: structures
-  that differ only there (for example the cis and trans isomers of a
-  substituted cyclohexane, against a cyclohexane core) give identical rows.
+  Stereochemistry on atoms that belong to the core is generally not carried:
+  structures that differ only there (for example the cis and trans isomers of
+  1,4-dimethylcyclohexane, against a cyclohexane core) give identical rows.
+  It can be kept in `rgroup_core` where the core labels the attachment points
+  on those atoms: against `[*:1]C1CCC([*:2])CC1` the two isomers have the same
+  R-group cells but different `rgroup_core`. For a stereocentre that carries an
+  attachment point, the configuration can also change which substituent is
+  reported as R1 and which as R2 (against `[*:1][C@H](F)c1ccccc1`, the two
+  enantiomers of `CC(F)c1ccccc1` swap R1 and R2).
 - A substituent that is fused to the core (for example the second ring of
   naphthalene against a benzene core) is returned by RDKit as a fragment with
   two attachment points, and it appears in each R column it is attached to.
@@ -55,11 +66,13 @@ Conventions:
   against a cyclohexane core), are returned in one cell as fragments joined by
   a dot, such as `C[*:2].C[*:2]`. `rgroup_count` counts each fragment. Label
   the atom in the core (`C1CCCCC1[*:1]`) to get one column per substituent.
-- Rows with a status other than `"ok"` have `None` in all R-group cells (except
-  `"ambiguous"` rows, which carry RDKit's chosen decomposition, see below).
-  An `"ok"` row can also have `None` in a cell when that position does not
-  exist for the structure (for example a core written with alternatives such
-  as `[c,n]` that matched a nitrogen).
+- Rows with a status other than `"ok"` have a missing value in all R-group
+  cells (except `"ambiguous"` rows, which carry RDKit's chosen decomposition,
+  see below). An `"ok"` row can also have a missing value in a cell when that
+  position does not exist for the structure (for example a core written with
+  alternatives such as `[c,n]` that matched a nitrogen). A missing value is
+  NaN or `pd.NA`, or `None` in the text columns on older pandas versions, so
+  test for it with `pd.isna`, not `is None`.
 """
 
 from collections.abc import Sequence
@@ -530,19 +543,23 @@ def decompose_rgroups(
     - `rgroup_status`: `"ok"`, `"ambiguous"`, `"no_core_match"`,
       `"multiple_fragments"`, `"parse_error"` or `"error"`.
     - `rgroup_reason`: a human-readable reason when the status is not `"ok"`,
-      otherwise None.
+      otherwise missing.
     - `rgroup_core`: the core as matched in this structure, as SMILES with the
-      attachment points labelled (None on failure).
+      attachment points labelled (missing on failure).
     - `rgroup_n_core_matches`: how many distinct places in the structure the
       core matches (0 if it cannot be parsed or does not match). With
       `only_match_at_rgroups=True` only matches that put substituents solely at
-      the labelled attachment points are counted.
+      the attachment points are counted.
     - `R1`, `R2`, ...: the R-groups as SMILES with the attachment point kept,
       for example `C[*:1]`. A hydrogen is reported as `[H][*:1]`. Cells are
-      None for rows that failed, and for positions that do not exist in the
+      missing for rows that failed, and for positions that do not exist in the
       structure.
-    - `rgroup_count`: number of R-groups that are not hydrogen (None on
+    - `rgroup_count`: number of R-groups that are not hydrogen (missing on
       failure).
+
+    A missing value is NaN or `pd.NA`, or `None` in the text columns on older
+    pandas versions (`rgroup_count` is a nullable integer column, so it holds
+    `pd.NA`): test for it with `pd.isna`, not `is None`.
 
     Statuses:
 
@@ -567,9 +584,10 @@ def decompose_rgroups(
 
     Which core match is chosen. A symmetric core (for example a benzene
     ring) matches a structure in several equivalent ways, and some structures
-    match the core in several different places. RDKit scores the possible
-    labellings over the whole set and picks the one that gives the most
-    consistent R-groups. This has two consequences that matter:
+    match the core in several different places. RDKit chooses the labelling
+    greedily, a few structures at a time (its default matching strategy is
+    GreedyChunks, with a chunk size of 5), and does not score every possible
+    labelling over the whole set. This has two consequences that matter:
 
     - The labelling of one structure can depend on which other structures are
       in the call. The same structure decomposed alone and as part of a
@@ -607,9 +625,9 @@ def decompose_rgroups(
         core_format: How to read `core`: `"smarts"` or `"smiles"`.
         core_source: `"given"` uses `core`. `"mcs"` is reserved for deriving
             the core from the set and is not implemented.
-        only_match_at_rgroups: If True, only substituents at the labelled
-            attachment points of the core are allowed; a structure with a
-            substituent elsewhere on the core does not match. If False,
+        only_match_at_rgroups: If True, only substituents at the attachment
+            points of the core are allowed; a structure with a substituent
+            elsewhere on the core does not match. If False,
             substituents at other positions of the core are reported as
             additional R-groups.
         allow_multiple_matches: If True, structures where the core matches in
@@ -628,12 +646,12 @@ def decompose_rgroups(
             already has a column that this function writes, if the core consists
             only of attachment points, if an attachment label is above 99, if
             attachment labels mix the `[1*]` and `[*:1]` styles, if only some
-            attachment points are labelled, if a terminal
-            atom of the core is a query with element alternatives such as
-            `[N,O]` (RDKit would treat it as an attachment point and drop the
-            constraint), or if the core contains whitespace. Whether RDKit accepts the core is
+            attachment points are labelled, if a terminal atom of the core is
+            a query with element alternatives such as `[N,O]` (RDKit would
+            treat it as an attachment point and drop the constraint), or if
+            the core contains whitespace. Whether RDKit accepts the core is
             checked whatever the data, including an empty frame; with
-            `only_match_at_rgroups=True` the core needs at least one labelled
+            `only_match_at_rgroups=True` the core needs at least one
             attachment point.
     """
     if core_source == "mcs":
@@ -867,7 +885,7 @@ def _make_decomposer(
         if only_match_at_rgroups:
             hint = (
                 " With only_match_at_rgroups=True the core needs at least "
-                "one labelled attachment point such as [*:1]."
+                "one attachment point such as [*:1]."
             )
         raise ValueError(f"RDKit cannot use this core: {detail}.{hint}") from exc
 

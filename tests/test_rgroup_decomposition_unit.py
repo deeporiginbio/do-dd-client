@@ -10,6 +10,7 @@ import time
 import pandas as pd
 import pytest
 from rdkit import Chem, rdBase
+from rdkit.Chem import rdRGroupDecomposition
 
 from deeporigin.drug_discovery import rgroup_decomposition as rgd_module
 from deeporigin.drug_discovery.rgroup_decomposition import (
@@ -834,6 +835,8 @@ def test_strict_mode_columns_are_fixed_by_the_core(batch):
         "c1ccccc1[!N]",
         "c1ccccc1[$([CH3])]",
         "c1ccccc1[a]",
+        "c1ccccc1[A]",
+        "c1ccccc1[!#0]",
     ],
 )
 @pytest.mark.parametrize("smiles", [[], ["Nc1ccccc1", "Cc1ccccc1"]])
@@ -1115,3 +1118,183 @@ def test_forked_child_does_not_inherit_a_held_lock():
         timeout=60,
     )
     assert "child exit 0" in done.stdout, done.stdout + done.stderr
+
+
+def test_deuterium_r_group_keeps_its_isotope_only_next_to_another_structure():
+    # documented: [2H][*:n] appears only when another structure in the call is
+    # decomposed at that position, and not in strict mode; otherwise the cell is
+    # a plain hydrogen and the isotope stays in rgroup_core
+    alone = decompose_rgroups(_frame(["[2H]c1ccccc1"]), core=BENZENE_CORE)
+    assert alone.loc[0, "R1"] == "[H][*:1]"
+    assert "[2H]" in alone.loc[0, "rgroup_core"]
+
+    rows = ["[2H]c1ccccc1", "Cc1ccccc1"]
+    together = decompose_rgroups(_frame(rows), core=BENZENE_CORE)
+    assert together.loc[0, "R1"] == "[2H][*:1]"
+    assert list(together["rgroup_count"]) == [0, 1]
+
+    strict = decompose_rgroups(
+        _frame(rows), core=BENZENE_CORE, only_match_at_rgroups=True
+    )
+    assert strict.loc[0, "R1"] == "[H][*:1]"
+    assert "[2H]" in strict.loc[0, "rgroup_core"]
+
+    # at a position the core does not label and nothing else uses: no column
+    para = decompose_rgroups(_frame(["[2H]c1ccc(C)cc1"]), core=BENZENE_CORE)
+    assert "R2" not in para.columns
+    assert para.loc[0, "R1"] == "C[*:1]"
+    assert "[2H]" in para.loc[0, "rgroup_core"]
+
+
+def test_missing_values_are_detected_with_isna_not_is_none():
+    # documented: NaN or pd.NA (None only on older pandas), so use pd.isna
+    out = decompose_rgroups(
+        _frame(["Cc1ccccc1", "C1CCCCC1", "bad!"]), core=BENZENE_CORE
+    )
+    assert out["rgroup_reason"].isna().tolist() == [True, False, False]
+    for column in ("rgroup_core", "R1", "rgroup_count"):
+        assert out[column].isna().tolist() == [False, True, True], column
+    # a nullable integer column holds pd.NA, never None
+    assert out.loc[1, "rgroup_count"] is pd.NA
+
+
+CIS_TRANS_DIMETHYLCYCLOHEXANE = ["C[C@H]1CC[C@H](C)CC1", "C[C@H]1CC[C@@H](C)CC1"]
+
+
+@pytest.mark.parametrize("core", ["C1CCCCC1", "C1CCCCC1[*:1]"])
+def test_stereo_on_core_atoms_is_not_carried_by_a_core_that_does_not_label_them(
+    core,
+):
+    out = decompose_rgroups(_frame(CIS_TRANS_DIMETHYLCYCLOHEXANE), core=core)
+    columns = [c for c in out.columns if c not in ("id", "smiles")]
+    assert list(out["rgroup_status"]) == ["ok", "ok"]
+    pd.testing.assert_frame_equal(
+        out.loc[[0], columns].reset_index(drop=True),
+        out.loc[[1], columns].reset_index(drop=True),
+    )
+
+
+def test_stereo_on_core_atoms_is_kept_in_rgroup_core_when_the_core_labels_them():
+    out = decompose_rgroups(
+        _frame(CIS_TRANS_DIMETHYLCYCLOHEXANE), core="[*:1]C1CCC([*:2])CC1"
+    )
+    assert list(out["rgroup_status"]) == ["ok", "ok"]
+    # same R-group cells, different cores: the stereo sits in rgroup_core
+    assert out.loc[0, ["R1", "R2"]].tolist() == out.loc[1, ["R1", "R2"]].tolist()
+    assert out.loc[0, "rgroup_core"] != out.loc[1, "rgroup_core"]
+    assert all("@" in core for core in out["rgroup_core"])
+
+
+def test_stereocentre_carrying_an_attachment_point_can_swap_r1_and_r2():
+    out = decompose_rgroups(
+        _frame(["C[C@H](F)c1ccccc1", "C[C@@H](F)c1ccccc1"]),
+        core="[*:1][C@H](F)c1ccccc1",
+    )
+    assert list(out["rgroup_status"]) == ["ok", "ok"]
+    assert out.loc[0, ["R1", "R2"]].tolist() == ["C[*:1]", "[H][*:2]"]
+    assert out.loc[1, ["R1", "R2"]].tolist() == ["[H][*:1]", "C[*:2]"]
+    assert out.loc[0, "rgroup_core"] != out.loc[1, "rgroup_core"]
+
+
+def test_decomposer_uses_rdkits_default_greedy_chunks_strategy(monkeypatch):
+    # the docstring says RDKit labels greedily, a few structures at a time; if
+    # RDKit's default or this module's parameters change, that claim is stale
+    defaults = rdRGroupDecomposition.RGroupDecompositionParameters()
+    assert defaults.matchingStrategy == rdRGroupDecomposition.GreedyChunks
+    assert defaults.chunkSize == 5
+
+    seen = []
+    real = rgd_module.rgd.RGroupDecomposition
+
+    def spy(cores, params):
+        seen.append((params.matchingStrategy, params.chunkSize))
+        return real(cores, params)
+
+    monkeypatch.setattr(rgd_module.rgd, "RGroupDecomposition", spy)
+    decompose_rgroups(_frame(["Cc1ccccc1"]), core=BENZENE_CORE)
+    assert seen == [(rdRGroupDecomposition.GreedyChunks, 5)]
+
+
+@pytest.mark.parametrize("core", ["c1ccccc1*", "c1ccccc1[R1]", "c1ccccc1[1*]"])
+def test_strict_mode_accepts_attachment_points_that_are_not_written_as_map_numbers(
+    core,
+):
+    out = decompose_rgroups(
+        _frame(["Cc1ccccc1", "Clc1ccccc1"]), core=core, only_match_at_rgroups=True
+    )
+    assert list(out["rgroup_status"]) == ["ok", "ok"]
+    assert list(out["R1"]) == ["C[*:1]", "Cl[*:1]"]
+
+
+def test_strict_mode_core_without_an_attachment_point_is_told_to_add_one():
+    with pytest.raises(ValueError, match="at least one attachment point such as") as e:
+        decompose_rgroups(
+            _frame(["Cc1ccccc1"]), core="c1ccccc1", only_match_at_rgroups=True
+        )
+    assert "labelled" not in str(e.value)
+
+
+def test_output_dtypes_are_fixed():
+    # the count of matches is a plain integer, the count of R-groups a nullable
+    # one (it is missing on failure); both whatever the data
+    frames = [
+        _frame(["Cc1ccccc1", "C1CCCCC1", "bad!"]),
+        pd.DataFrame({"smiles": []}, dtype=object),
+        pd.DataFrame(),
+    ]
+    for frame in frames:
+        out = decompose_rgroups(frame, core=BENZENE_CORE)
+        assert str(out["rgroup_n_core_matches"].dtype) == "int64"
+        assert str(out["rgroup_count"].dtype) == "Int64"
+
+
+def test_ambiguous_row_has_a_count_and_failed_rows_do_not():
+    out = decompose_rgroups(
+        _frame(["c1ccccc1-c1ccccc1", "C1CCCCC1", "bad!"]), core=BENZENE_CORE
+    )
+    assert list(out["rgroup_status"]) == ["ambiguous", "no_core_match", "parse_error"]
+    # RDKit's chosen decomposition is shown, so its R-groups are counted
+    assert out.loc[0, "rgroup_count"] == 1
+    assert out.loc[[1, 2], "rgroup_count"].isna().all()
+
+
+def test_ok_row_with_a_position_that_does_not_exist_is_missing_and_not_counted():
+    # the nitrogen of pyridine has no substituent position, so R2 is missing in
+    # a row that is still ok
+    out = decompose_rgroups(
+        _frame(["Cc1ccccn1", "Cc1ccccc1"]), core="[*:2][c,n]1ccccc1[*:1]"
+    )
+    assert list(out["rgroup_status"]) == ["ok", "ok"]
+    assert pd.isna(out.loc[0, "R2"])
+    assert out.loc[1, "R2"] == "[H][*:2]"
+    assert list(out["rgroup_count"]) == [1, 1]
+
+
+@pytest.mark.parametrize("name", ["R1x", "RX", "R", "r1", "R_1", "R1.5"])
+def test_input_columns_that_only_look_like_r_columns_pass_through(name):
+    df = _frame(["Cc1ccccc1"])
+    df[name] = "keep"
+    out = decompose_rgroups(df, core=BENZENE_CORE)
+    assert list(out[name]) == ["keep"]
+    assert out.loc[0, "R1"] == "C[*:1]"
+
+
+@pytest.mark.parametrize(
+    "respelled",
+    [
+        ("N#Cc1cnn(-c2ccc(Br)cc2)c1N", "O(C)c1cc(Br)c(NC(C)=O)cc1OC"),
+        ("C(#N)c1cnn(-c2ccc(Br)cc2)c1N", "c1c(OC)c(OC)cc(NC(C)=O)c1Br"),
+        ("n1cc(C#N)c(N)n1-c1ccc(Br)cc1", "CC(Nc1c(Br)cc(OC)c(OC)c1)=O"),
+    ],
+)
+def test_result_does_not_depend_on_how_a_structure_is_written(respelled):
+    # RDKit's labelling depends on the order structures are added, and the
+    # order is by canonical SMILES; sorting the spelling in the input instead
+    # would change the labelling of this pair
+    assert list(respelled) != ORDER_SENSITIVE_PAIR
+    for spelling, canonical in zip(respelled, ORDER_SENSITIVE_PAIR, strict=True):
+        assert _canon(spelling) == _canon(canonical)
+    reference = decompose_rgroups(_frame(ORDER_SENSITIVE_PAIR), core=BENZENE_CORE)
+    out = decompose_rgroups(_frame(list(respelled)), core=BENZENE_CORE)
+    columns = [c for c in reference.columns if c not in ("id", "smiles")]
+    pd.testing.assert_frame_equal(out[columns], reference[columns])
