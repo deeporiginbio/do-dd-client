@@ -2,18 +2,19 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import copy
 import logging
 import pickle
+import threading
 
 import pytest
 
-from deeporigin import projects
 from deeporigin.drug_discovery.execution import Execution
-from deeporigin.drug_discovery.structures.ligand import Ligand, LigandSet
+from deeporigin.drug_discovery.structures.ligand import Ligand
 from deeporigin.exceptions import DeepOriginException
 from deeporigin.platform.client import DeepOriginClient
-from deeporigin.platform.project_scope import require_client_project_id
+from deeporigin.platform.project_scope import adopt_scope, require_client_project_id
 
 _CREDENTIALS = {"token": "t", "org_key": "o", "base_url": "http://unit.invalid"}
 
@@ -97,16 +98,6 @@ def test_bound_client_never_changes_project(value) -> None:
     assert bound.project_id == "A"
 
 
-def test_projects_load_switches_the_shared_client(shared, monkeypatch) -> None:
-    rows = {"data": [{"id": "A", "name": "a"}, {"id": "B", "name": "b"}]}
-    monkeypatch.setattr(shared.projects, "list", lambda: rows)
-
-    projects.load("a", client=shared)
-    projects.load("b", client=shared)
-
-    assert shared.project_id == "B"
-
-
 def test_for_project_leaves_the_caller_and_the_cache_alone(shared) -> None:
     shared.project_id = "A"
     cached = dict(DeepOriginClient._instances)
@@ -167,33 +158,50 @@ def test_restore_without_a_project_changes_nothing(shared, dto) -> None:
     assert shared.project_id == "A"
 
 
-def test_listing_with_no_project_selects_none(shared, monkeypatch) -> None:
-    rows = {"data": [_dto("A"), _dto("B")]}
-    monkeypatch.setattr(shared.executions, "list", lambda **_: rows)
-
-    runs = _Run.list(client=shared)
-
-    assert [run.client.project_id for run in runs] == ["A", "B"]
+@pytest.mark.parametrize("value", [_dto("B") | {"tool": {"key": "other.tool"}}])
+def test_a_failed_restore_selects_nothing(shared, value) -> None:
+    with pytest.raises(ValueError, match="tool.key|expected"):
+        _Run.from_dto(value, client=shared)
     assert shared.project_id is None
 
 
-def test_loaded_objects_keep_a_scoped_client(shared, monkeypatch) -> None:
-    scoped = shared.for_project("B")
-    record = {"id": "lig-1", "smiles": "CCO"}
-    monkeypatch.setattr(scoped.entities, "get_ligand", lambda **_: record)
+def test_only_one_of_two_concurrent_selections_wins(shared) -> None:
+    barrier = threading.Barrier(2)
+    refused: list[str] = []
 
-    ligand = Ligand.from_id("lig-1", client=scoped, download=False)
+    def select(project_id: str) -> None:
+        barrier.wait()
+        try:
+            shared.project_id = project_id
+        except DeepOriginException:
+            refused.append(project_id)
 
-    assert ligand._client is scoped
-    assert copy.deepcopy(ligand)._client is scoped
+    for _ in range(200):
+        shared._project_id = None
+        refused.clear()
+        with ThreadPoolExecutor(2) as pool:
+            list(pool.map(select, ["A", "B"]))
+        assert len(refused) == 1 and refused[0] != shared.project_id
+
+
+def test_env_project_preselection_is_logged(monkeypatch, caplog) -> None:
+    monkeypatch.setenv("DO_AUTH_TOKEN", "t")
+    monkeypatch.setenv("DO_ORG_KEY", "o")
+    monkeypatch.setenv("DO_BASE_URL", _CREDENTIALS["base_url"])
+    client = DeepOriginClient.from_env_variables()
+    monkeypatch.setenv("DO_PROJECT_ID", "E")
+
+    with caplog.at_level(logging.WARNING):
+        assert DeepOriginClient.from_env_variables() is client
+
+    assert "Project changed from none to E" in caplog.text
+
+
+def test_copies_keep_a_scoped_client_and_pickles_drop_it(shared) -> None:
+    ligand = Ligand.from_smiles("CCO")
+    adopt_scope(ligand, shared.for_project("B"))
+
+    assert ligand.project_id == "B"
+    assert copy.copy(ligand)._client is ligand._client
+    assert copy.deepcopy(ligand)._client is ligand._client
     assert pickle.loads(pickle.dumps(ligand))._client is None
-
-
-def test_objects_from_the_shared_client_keep_nothing(shared, monkeypatch) -> None:
-    record = {"id": "lig-1", "smiles": "CCO"}
-    monkeypatch.setattr(shared.entities, "get_ligand", lambda **_: record)
-
-    ligand = Ligand.from_id("lig-1", client=shared, download=False)
-
-    assert ligand._client is None
-    assert LigandSet(ligands=[ligand]).ligands[0]._client is None

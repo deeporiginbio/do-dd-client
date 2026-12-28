@@ -27,6 +27,8 @@ from __future__ import annotations
 import builtins
 import copy
 from datetime import datetime, timezone
+import functools
+import inspect
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Self
 import warnings
 
@@ -39,8 +41,12 @@ from deeporigin.platform.constants import (
 from deeporigin.platform.errors import raise_for_platform_restriction
 from deeporigin.platform.executions import quotation_total
 from deeporigin.platform.project_scope import (
+    adopt_scope,
+    assign_project,
     claim_execution_project,
+    refuse_cross_project,
     require_client_project_id,
+    require_same_project,
 )
 from deeporigin.utils.constants import (
     EXECUTION_LIST_ORDER_CREATED_DESC,
@@ -102,6 +108,57 @@ def _optional_float(value: Any) -> float | None:
     return float(value)
 
 
+def _stamps_run_project(getter: Any) -> Any:
+    """Wrap a result getter: what a run returns belongs to the run's project.
+
+    The client may have switched since the run, so its selection is not used.
+    """
+
+    @functools.wraps(getter)
+    def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
+        result = getter(self, *args, **kwargs)
+        project_id = self._run_project()
+        if project_id:
+            assign_project(result, project_id)
+        return result
+
+    wrapper._stamps_project = True
+    return wrapper
+
+
+def _restores_project(from_dto: Any) -> Any:
+    """Wrap ``from_dto``: undo a project selection if the restore fails.
+
+    On success, the objects the run holds take its project.
+    """
+    func = from_dto.__func__
+
+    @functools.wraps(func)
+    def wrapper(
+        cls: type, dto: dict[str, Any], *, client: DeepOriginClient | None = None
+    ) -> Any:
+        if client is None:
+            from deeporigin.platform.client import DeepOriginClient
+
+            client = DeepOriginClient()
+        if client.project_id is not None:
+            instance = func(cls, dto, client=client)
+        else:
+            # Held so that no one else selects while this may still be undone.
+            with client._project_lock:
+                selected = client.project_id
+                try:
+                    instance = func(cls, dto, client=client)
+                except Exception:
+                    if selected is None and client.project_id is not None:
+                        client._switch_project(None)
+                    raise
+        adopt_scope(list(vars(instance).values()), client)
+        return instance
+
+    return wrapper
+
+
 class Execution:
     """Base class for all execution types in the jobs-centric API.
 
@@ -142,6 +199,20 @@ class Execution:
     """
 
     tool_key: str = ""
+    # Set by duplicate(), whose copy keeps inputs from that project.
+    _source_project: str | None = None
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        """Give every ``from_dto`` override the same project handling."""
+        super().__init_subclass__(**kwargs)
+        if "from_dto" in cls.__dict__:
+            cls.from_dto = classmethod(_restores_project(cls.__dict__["from_dto"]))
+        # Includes getters inherited from mixins, which are not Execution subclasses.
+        for name in dir(cls):
+            method = inspect.getattr_static(cls, name)
+            if name.startswith("get_") and inspect.isfunction(method):
+                if not getattr(method, "_stamps_project", False):
+                    setattr(cls, name, _stamps_run_project(method))
 
     USER_LOG_COLUMNS: ClassVar[list[str]] = [
         "log_level",
@@ -178,6 +249,7 @@ class Execution:
                 "tool_key and tool_version are required for execution create"
             )
         require_client_project_id(self.client)
+        self._require_own_project()
         try:
             return self.client.executions.create(  # ty:ignore[unresolved-attribute]
                 tool_key=resolved_key,
@@ -187,6 +259,22 @@ class Execution:
         except PlatformRestrictionError as exc:
             self._retain_rejected_execution(exc)
             raise
+
+    def _run_project(self) -> str | None:
+        """Project this run, or the run it was duplicated from, belongs to."""
+        dto = getattr(self, "_dto", None) or {}
+        return dto.get("projectId") or self._source_project
+
+    def _require_own_project(self) -> None:
+        """Refuse to act when this run or its inputs belong to another project.
+
+        Raises:
+            DeepOriginException: If they do.
+        """
+        refuse_cross_project(self.client, self._run_project())
+        require_same_project(
+            self.client, [v for k, v in vars(self).items() if k != "client"]
+        )
 
     def _retain_rejected_execution(self, error: PlatformRestrictionError) -> None:
         """Keep lifecycle evidence when a create, confirm, or wait returns a rejected DTO."""
@@ -337,6 +425,7 @@ class Execution:
             raise ValueError(
                 f"Cannot confirm: execution is in {status!r} state, not 'Quoted'."
             )
+        self._require_own_project()
         try:
             dto = self.client.executions.confirm(  # ty:ignore[unresolved-attribute]
                 self._id,
@@ -386,6 +475,7 @@ class Execution:
             A new instance sharing the same domain-specific configuration.
         """
         new = copy.copy(self)
+        new._source_project = self._run_project()
         if hasattr(new, "_id"):
             new._id = None
         new._estimate = None
@@ -819,13 +909,16 @@ class Execution:
 
         instances = []
         for dto in all_dtos:
-            # With no project selected the list spans projects: give such runs
-            # their own client, so listing never selects a project.
+            # With no project selected the list spans projects. Restore each
+            # through a bound client so listing selects nothing, then hand the
+            # run back to the caller's client, which may only read it.
             project_id = dto.get("projectId")
-            scoped = client
             if project_id and client.project_id is None:
-                scoped = client.for_project(project_id)
-            instances.append(cls.from_dto(dto, client=scoped))
+                instance = cls.from_dto(dto, client=client.for_project(project_id))
+                instance.client = client
+            else:
+                instance = cls.from_dto(dto, client=client)
+            instances.append(instance)
 
         if status is not None:
             instances = [i for i in instances if i.status in status]
@@ -946,3 +1039,10 @@ class Execution:
         if self.cost is not None:
             parts.append(f"cost=${self.cost:.2f}")
         return f"<{' '.join(parts)}>"
+
+
+Execution.from_dto = classmethod(_restores_project(Execution.__dict__["from_dto"]))
+for _name in [n for n in vars(Execution) if n.startswith("get_")]:
+    if inspect.isfunction(vars(Execution)[_name]):
+        setattr(Execution, _name, _stamps_run_project(vars(Execution)[_name]))
+del _name

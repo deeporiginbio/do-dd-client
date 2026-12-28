@@ -422,6 +422,7 @@ class Docking(Execution, SyncExecutableMixin, AsyncExecutableMixin, NotebookWatc
         Returns:
             A tuple of (params, metadata).
         """
+        self._require_own_project()
         to_dock = self.ligands if ligand_set is None else ligand_set
         ligands = list(to_dock)
         pocket_center, box_size = self._resolve_docking_box_geometry()

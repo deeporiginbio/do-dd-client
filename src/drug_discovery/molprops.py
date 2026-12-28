@@ -27,6 +27,7 @@ from deeporigin.drug_discovery.execution_mixins import SyncExecutableMixin
 from deeporigin.drug_discovery.structures.ligand import Ligand, LigandSet
 from deeporigin.platform.client import DeepOriginClient
 from deeporigin.platform.constants import TOOL_KEYS_AND_VERSIONS
+from deeporigin.platform.project_scope import require_same_project
 from deeporigin.utils.constants import (
     MOLPROPS_DEFAULT_PROPERTIES,
     MOLPROPS_PROPERTY_KEYS,
@@ -118,6 +119,7 @@ def run_molprops_combined(
         body["approveAmount"] = QUOTE_APPROVE_AMOUNT
         body["sync"] = False
 
+    require_same_project(client, ligand_set)
     raw = client.executions.create(  # ty:ignore[unresolved-attribute]
         tool_key=TOOL_KEYS_AND_VERSIONS["mol_props"]["tool_key"],
         tool_version=tool_version,

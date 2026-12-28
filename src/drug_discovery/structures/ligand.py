@@ -23,6 +23,7 @@ from deeporigin.drug_discovery.constants import LIGANDS_DIR, SUPPORTED_ATOM_SYMB
 from deeporigin.drug_discovery.validation import validate_fragments
 from deeporigin.exceptions import DeepOriginException
 from deeporigin.platform.client import DeepOriginClient
+from deeporigin.platform.project_scope import require_same_project
 from deeporigin.utils.constants import number
 from deeporigin.utils.env import _ensure_do_folder
 from deeporigin.viz.molstar_html import render_ligand_html
@@ -564,6 +565,7 @@ class Ligand(Entity):
             remove_hydrogens=remove_hydrogens,
         )
         ligand.remote_path = remote_path
+        ligand.project_id = client.project_id
         return ligand
 
     def _reload_mol_from_local_sdf_if_applicable(
@@ -1344,7 +1346,8 @@ class Ligand(Entity):
             only the SMILES will be used (no file upload will occur).
         """
         if client is None:
-            client = self._client or DeepOriginClient()
+            client = DeepOriginClient()
+        require_same_project(client, self)
 
         mol_file: str | None = None
         if self.local_path is not None:
@@ -1374,6 +1377,7 @@ class Ligand(Entity):
 
         if "data" in result and "id" in result["data"]:
             self.id = result["data"]["id"]
+            self.project_id = proj_id
 
     def sync(
         self,
@@ -1469,7 +1473,8 @@ class Ligand(Entity):
             )
 
         if client is None:
-            client = self._client or DeepOriginClient()
+            client = DeepOriginClient()
+        require_same_project(client, self)
 
         if remote_path is not None:
             path = remote_path
@@ -2829,10 +2834,8 @@ class LigandSet:
         if not to_upload:
             return
         if client is None:
-            client = (
-                next((x._client for x in self.ligands if x._client), None)
-                or DeepOriginClient()
-            )
+            client = DeepOriginClient()
+        require_same_project(client, self.ligands)
         files: dict[str, str] = {}
         for lig in to_upload:
             stashed_remote_path = lig.remote_path
@@ -2911,10 +2914,8 @@ class LigandSet:
             )
 
         if client is None:
-            client = (
-                next((x._client for x in self.ligands if x._client), None)
-                or DeepOriginClient()
-            )
+            client = DeepOriginClient()
+        require_same_project(client, self.ligands)
 
         from deeporigin.drug_discovery.import_dataset_sync import (
             MAX_SERVED_FILE_LIGAND_RECORDS,

@@ -139,6 +139,10 @@ def create(
 
     Returns:
         The project id (canonical id string from the data platform).
+
+    Raises:
+        DeepOriginException: If the project cannot be created, or ``load`` is
+            true and ``client`` is bound to another project.
     """
 
     if client is None:
@@ -196,7 +200,8 @@ def load(identifier: str, *, client: DeepOriginClient | None = None) -> None:
         client: Platform client to use. Defaults to ``DeepOriginClient()``.
 
     Raises:
-        DeepOriginException: If no matching project exists.
+        DeepOriginException: If no matching project exists, or ``client`` is
+            bound to another project.
     """
 
     if client is None:

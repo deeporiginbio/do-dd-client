@@ -13,6 +13,7 @@ from typing import Any, ClassVar, Literal, Optional
 
 from deeporigin.exceptions import DeepOriginException
 from deeporigin.platform.client import DeepOriginClient
+from deeporigin.platform.project_scope import require_same_project
 
 
 def remember_client(result: Any, client: Any) -> Any:
@@ -44,8 +45,49 @@ def keeps_client(load):
     return wrapper
 
 
+class KeepsClient:
+    """Holds the bound client an object was loaded with, for later reads."""
+
+    # Set only for project-bound clients.
+    _client: ClassVar[Any] = None
+
+    def __getstate__(self) -> dict[str, Any]:
+        """Drop the client, which holds a live connection, when pickling."""
+        return {k: v for k, v in self.__dict__.items() if k != "_client"}
+
+    def __copy__(self) -> Any:
+        """Shallow copy that keeps the client."""
+        clone = object.__new__(type(self))
+        clone.__dict__.update(self.__dict__)
+        return clone
+
+    def __deepcopy__(self, memo: dict) -> Any:
+        """Deep copy that keeps the client (which copies as itself)."""
+        clone = object.__new__(type(self))
+        memo[id(self)] = clone
+        clone.__dict__.update(copy.deepcopy(self.__dict__, memo))
+        return clone
+
+
+def inherit_scope(child: Any, parent: Any) -> Any:
+    """Give an object derived from *parent* the same project and client.
+
+    Args:
+        child: The derived object.
+        parent: The object it came from.
+
+    Returns:
+        *child*.
+    """
+    if parent.project_id is not None:
+        child.project_id = parent.project_id
+    if parent._client is not None:
+        child._client = parent._client
+    return child
+
+
 @dataclass
-class Entity(ABC):
+class Entity(KeepsClient, ABC):
     """
     Represents an entity with file upload capabilities to a remote server.
 
@@ -61,6 +103,11 @@ class Entity(ABC):
     ``tags`` is optional data-platform metadata (jsonb object on the row).
     When set, :meth:`sync` / :meth:`register` include it on create. Provenance
     ``app`` / ``session`` are merged from the client automatically on writes.
+
+    Reads (``download``, ``refresh``, result lookups) on an object loaded through
+    a project-bound client default to that client. Writes (``sync``, ``upload``,
+    ``update``, ``register``) never do: they use ``DeepOriginClient()`` unless
+    you pass ``client``, and refuse an object from another project.
 
     Attributes:
         id: Data platform row id when synced or loaded; ``None`` before first sync.
@@ -78,19 +125,6 @@ class Entity(ABC):
 
     _remote_path_base: ClassVar[str] = ""
     _preferred_ext: ClassVar[str] = ""
-    # Set by keeps_client when loaded through a project-bound client.
-    _client: ClassVar[Any] = None
-
-    def __getstate__(self) -> dict[str, Any]:
-        """Drop the client, which holds a live connection, when pickling."""
-        return {k: v for k, v in self.__dict__.items() if k != "_client"}
-
-    def __deepcopy__(self, memo: dict) -> "Entity":
-        """Copy everything, keeping the client (which copies as itself)."""
-        clone = object.__new__(type(self))
-        memo[id(self)] = clone
-        clone.__dict__.update(copy.deepcopy(self.__dict__, memo))
-        return clone
 
     def resolved_project_id(self, client: DeepOriginClient | None = None) -> str | None:
         """Data platform project id for API calls.
@@ -272,7 +306,8 @@ class Entity(ABC):
             self.remote_path = stashed_remote_path
 
         if client is None:
-            client = self._client or DeepOriginClient()
+            client = DeepOriginClient()
+        require_same_project(client, self)
 
         if remote_path is not None:
             self.remote_path = remote_path

@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import threading
 import time
 from typing import (
     TYPE_CHECKING,
@@ -375,6 +376,9 @@ class DeepOriginClient(metaclass=_DeepOriginMeta):
     _parent: "DeepOriginClient | None" = None
     _bound: bool = False
 
+    # Makes the check and the change of a selected project one step.
+    _project_lock = threading.RLock()
+
     def __new__(cls, **_kwargs: Any) -> "DeepOriginClient":
         """Allocate a bare instance.
 
@@ -607,8 +611,9 @@ class DeepOriginClient(metaclass=_DeepOriginMeta):
 
             run = ProteinPrep.from_id(run_id, client=client.for_project(other_id))
 
-        The returned client shares this one's connection, token and settings, is
-        not cached, and never changes project.
+        The returned client shares this one's connection and token, is not cached,
+        and never changes project. Other settings (``org_key``, ``tag``,
+        ``billing_tag``, retries) are copied as they are now.
 
         Args:
             project_id: Data platform project id.
@@ -706,11 +711,12 @@ class DeepOriginClient(metaclass=_DeepOriginMeta):
         Raises:
             DeepOriginException: If another project is already selected.
         """
-        if value == self._project_id:
-            return
-        if self._project_id is not None:
-            self._refuse_project(value)
-        self._switch_project(value)
+        with self._project_lock:
+            if value == self._project_id:
+                return
+            if self._project_id is not None:
+                self._refuse_project(value)
+            self._switch_project(value)
 
     def _refuse_project(self, value: str | None) -> None:
         """Raise because this client may not move to *value*.
@@ -750,14 +756,15 @@ class DeepOriginClient(metaclass=_DeepOriginMeta):
         Raises:
             DeepOriginException: If this client is bound to another project.
         """
-        if value == self._project_id:
-            return
-        if self._bound:
-            self._refuse_project(value)
-        logging.getLogger(__name__).warning(
-            "Project changed from %s to %s", self._project_id or "none", value
-        )
-        self._project_id = value
+        with self._project_lock:
+            if value == self._project_id:
+                return
+            if self._bound:
+                self._refuse_project(value)
+            logging.getLogger(__name__).warning(
+                "Project changed from %s to %s", self._project_id or "none", value
+            )
+            self._project_id = value
 
     @property
     def token(self) -> str | None:
@@ -965,8 +972,9 @@ class DeepOriginClient(metaclass=_DeepOriginMeta):
             _session=_session,
             _visibility=_visibility,
         )
-        if client.project_id is None:
-            client._project_id = project_id
+        with cls._project_lock:
+            if client.project_id is None and project_id:
+                client.project_id = project_id
         return client
 
     @classmethod

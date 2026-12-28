@@ -59,7 +59,6 @@ from deeporigin.drug_discovery.ligand_results import (
     unique_preserve_order,
 )
 from deeporigin.drug_discovery.notebook_watch_mixin import NotebookWatchMixin
-from deeporigin.drug_discovery.structures.entity import remember_client
 from deeporigin.drug_discovery.structures.ligand import Ligand, LigandSet
 from deeporigin.exceptions import DeepOriginException
 from deeporigin.platform.client import DeepOriginClient
@@ -420,7 +419,7 @@ def _ligands_from_inputs(
             "Cannot rehydrate Admet: stored inputs have no ligands, ligands_file, "
             "or project."
         )
-    return remember_client(ligands_from_rows(rows, label="Admet"), client)
+    return ligands_from_rows(rows, label="Admet")
 
 
 class Admet(
@@ -603,6 +602,7 @@ class Admet(
     def _ensure_ligands_file_uploaded(self) -> str:
         """Upload ligands JSON to UFA once and return the remote path."""
 
+        self._require_own_project()
         if self._remote_ligands_file is None:
             self._remote_ligands_file = upload_ligand_list(
                 ligand_payloads(self._ligands),
@@ -669,6 +669,7 @@ class Admet(
             raise ValueError(
                 "tool_key and tool_version are required for execution create"
             )
+        self._require_own_project()
         return self.client.executions.create(  # ty:ignore[unresolved-attribute]
             tool_key=resolved_key,
             tool_version=resolved_version,

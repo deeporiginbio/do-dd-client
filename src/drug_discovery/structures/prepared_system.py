@@ -3,18 +3,18 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, ClassVar, Optional, Self
+from typing import Any, Optional, Self
 
 from beartype import beartype
 
-from deeporigin.drug_discovery.structures.entity import keeps_client
+from deeporigin.drug_discovery.structures.entity import KeepsClient, keeps_client
 from deeporigin.exceptions import DeepOriginException
 from deeporigin.platform.client import DeepOriginClient
 
 
 @dataclass
 @beartype
-class PreparedSystem:
+class PreparedSystem(KeepsClient):
     """A prepared protein-ligand system (binding/solvation XML and system PDB paths).
 
     Returned by :meth:`SystemPrep.run() <deeporigin.drug_discovery.system_prep.SystemPrep.run>`
@@ -37,10 +37,8 @@ class PreparedSystem:
         retain_waters: Whether waters were retained, if known.
         protonate_protein: Whether protein was protonated, if known.
         compute_job_id: Compute job ID that produced this result, if known.
+        project_id: Data platform project the result belongs to, if known.
     """
-
-    # Set by keeps_client when loaded through a project-bound client.
-    _client: ClassVar[Any] = None
 
     binding_xml_path: str
     solvation_xml_path: str
@@ -57,6 +55,7 @@ class PreparedSystem:
     retain_waters: Optional[bool] = None
     protonate_protein: Optional[bool] = None
     compute_job_id: Optional[str] = None
+    project_id: Optional[str] = None
 
     def __repr__(self) -> str:
         workflow = (
@@ -195,7 +194,9 @@ class PreparedSystem:
         cjid = record.get("compute_job_id")
         if cjid is not None:
             payload["compute_job_id"] = cjid
-        return cls.from_json(payload)
+        system = cls.from_json(payload)
+        system.project_id = record.get("project_id") or payload.get("project_id")
+        return system
 
     @classmethod
     @keeps_client
@@ -226,7 +227,9 @@ class PreparedSystem:
         ).get("data", [])
         if not records:
             raise ValueError(f"No prepared-system result found for id={id!r}.")
-        return cls._from_record(records[0])
+        system = cls._from_record(records[0])
+        system.project_id = system.project_id or client.project_id
+        return system
 
     @classmethod
     @keeps_client
@@ -300,7 +303,9 @@ class PreparedSystem:
         out: list[Self] = []
         for record in records:
             try:
-                out.append(cls._from_record(record))
+                system = cls._from_record(record)
+                system.project_id = system.project_id or client.project_id
+                out.append(system)
             except ValueError:
                 continue
         return out

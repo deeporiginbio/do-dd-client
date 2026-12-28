@@ -76,7 +76,6 @@ from deeporigin.drug_discovery.ligand_results import (
     unique_preserve_order,
 )
 from deeporigin.drug_discovery.notebook_watch_mixin import NotebookWatchMixin
-from deeporigin.drug_discovery.structures.entity import remember_client
 from deeporigin.drug_discovery.structures.ligand import Ligand, LigandSet
 from deeporigin.exceptions import DeepOriginException
 from deeporigin.platform.client import DeepOriginClient
@@ -338,7 +337,7 @@ def _ligands_from_inputs(
     rows = ligand_rows_from_inputs(inputs, client=client, label="Metabolism")
     if not rows:
         raise ValueError("Cannot rehydrate Metabolism: stored inputs have no ligands.")
-    return remember_client(ligands_from_rows(rows, label="Metabolism"), client)
+    return ligands_from_rows(rows, label="Metabolism")
 
 
 def _reject_classmethod_results_call(
@@ -609,6 +608,7 @@ class Metabolism(
         does not re-upload.
         """
 
+        self._require_own_project()
         if self._remote_ligands_file is None:
             self._remote_ligands_file = upload_ligand_list(
                 ligand_payloads(self._ligands),
@@ -679,6 +679,7 @@ class Metabolism(
             raise ValueError(
                 "tool_key and tool_version are required for execution create"
             )
+        self._require_own_project()
         return self.client.executions.create(  # ty:ignore[unresolved-attribute]
             tool_key=resolved_key,
             tool_version=resolved_version,

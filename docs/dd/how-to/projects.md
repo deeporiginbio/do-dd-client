@@ -24,7 +24,18 @@ project to another, and every change is logged. Anything else that needs a
 different project raises, so work never moves without you asking. With no project
 selected, restoring a run selects that run's project.
 
+## What is refused across projects
+
+Writing and running never cross projects on their own. Syncing, uploading,
+updating or registering an object, running a tool on it, and confirming or
+cancelling a run all raise if that object or run belongs to a project other than
+the client's. Switch with `projects.load(...)`, or pass a client bound to the
+other project for that one task. Loading by id is not restricted.
+
 ## Working in a second project
+
+Switching is the normal way to work elsewhere. Use a second client only for a
+specific task, such as comparing against a run in another project.
 
 To read or compare a run from another project without switching, pass a client
 bound to that project:
@@ -40,8 +51,9 @@ run = ProteinPrep.from_id("run-id", client=other)
 protein = run.get_results()  # read from the other project
 ```
 
-`client` stays on its own project. Objects returned through `other` keep using it.
-Anything you run or save from them happens in the other project.
+`client` stays on its own project. Objects returned through `other` use it for
+reads. To run or save anything with them, pass `client=other`; without it the call
+is refused.
 
 Services that handle several projects should give each caller a bound client,
 either `client.for_project(...)` or `DeepOriginClient(..., project_id=...)`.
