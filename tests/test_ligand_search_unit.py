@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import ast
 import inspect
+import math
 from pathlib import Path
 import re
 import warnings
@@ -538,6 +540,95 @@ def test_from_dto_leaves_result_metadata_unset() -> None:
     assert search.results_csv_path is None
 
 
+@pytest.mark.parametrize(
+    ("overrides", "attribute", "default"),
+    [
+        ({"threshold": None}, "threshold", LIGAND_SEARCH_DEFAULT_THRESHOLD),
+        ({"threshold": "abc"}, "threshold", LIGAND_SEARCH_DEFAULT_THRESHOLD),
+        ({"threshold": [0.5]}, "threshold", LIGAND_SEARCH_DEFAULT_THRESHOLD),
+        ({"limit": None}, "limit", LIGAND_SEARCH_DEFAULT_LIMIT),
+        ({"limit": "x"}, "limit", LIGAND_SEARCH_DEFAULT_LIMIT),
+        ({"limit": float("inf")}, "limit", LIGAND_SEARCH_DEFAULT_LIMIT),
+        ({"fingerprint": None}, "fingerprint", LIGAND_SEARCH_DEFAULT_FINGERPRINT),
+        ({"libraries": "onepot"}, "libraries", list(LIGAND_SEARCH_DEFAULT_LIBRARIES)),
+        (
+            {"libraries": {"onepot": 1}},
+            "libraries",
+            list(LIGAND_SEARCH_DEFAULT_LIBRARIES),
+        ),
+        ({"libraries": []}, "libraries", list(LIGAND_SEARCH_DEFAULT_LIBRARIES)),
+        ({"libraries": None}, "libraries", list(LIGAND_SEARCH_DEFAULT_LIBRARIES)),
+    ],
+    ids=[
+        "threshold-none",
+        "threshold-str",
+        "threshold-list",
+        "limit-none",
+        "limit-str",
+        "limit-inf",
+        "fingerprint-none",
+        "libraries-str",
+        "libraries-dict",
+        "libraries-empty",
+        "libraries-none",
+    ],
+)
+def test_from_dto_reads_a_stored_input_of_the_wrong_type_as_absent(
+    overrides: dict, attribute: str, default: object
+) -> None:
+    """One odd stored input takes its default and does not raise.
+
+    Rehydration is meant to survive any stored record, so list() can return the
+    rest. The other stored inputs are still restored.
+    """
+    search = LigandSearch.from_dto(_dto(**overrides))
+    intact = LigandSearch.from_dto(_dto())
+
+    assert getattr(search, attribute) == default
+    for other in ("libraries", "fingerprint", "threshold", "limit"):
+        if other != attribute:
+            assert getattr(search, other) == getattr(intact, other)
+    assert search.query is not None
+    assert search.query.smiles == _QUERY_SMILES
+
+
+@pytest.mark.parametrize(
+    "user_inputs",
+    ["oops", ["x"], 5, {"query": "CCO"}, {"query": ["CCO"]}, {"query": None}],
+    ids=["str", "list", "int", "query-str", "query-list", "query-none"],
+)
+def test_from_dto_with_malformed_stored_inputs_rehydrates_without_a_query(
+    user_inputs: object,
+) -> None:
+    """Inputs that are not the expected objects leave an inspectable record."""
+    search = LigandSearch.from_dto(
+        {"executionId": "e", "tool": _TOOL_BLOCK, "userInputs": user_inputs}
+    )
+    assert search.query is None
+    assert search.id == "e"
+    assert search.libraries == list(LIGAND_SEARCH_DEFAULT_LIBRARIES)
+    assert search.fingerprint == LIGAND_SEARCH_DEFAULT_FINGERPRINT
+    assert search.threshold == LIGAND_SEARCH_DEFAULT_THRESHOLD
+    assert search.limit == LIGAND_SEARCH_DEFAULT_LIMIT
+
+
+def test_from_dto_falls_back_to_legacy_inputs_when_user_inputs_is_not_an_object() -> (
+    None
+):
+    """A junk ``userInputs`` does not hide a usable legacy ``inputs``."""
+    search = LigandSearch.from_dto(
+        {
+            "executionId": "e",
+            "tool": _TOOL_BLOCK,
+            "userInputs": "oops",
+            "inputs": {"query": {"smiles": _QUERY_SMILES}, "limit": 25},
+        }
+    )
+    assert search.query is not None
+    assert search.query.smiles == _QUERY_SMILES
+    assert search.limit == 25
+
+
 def test_repr_names_the_libraries() -> None:
     """repr is useful in a notebook without being noisy."""
     text = repr(LigandSearch(query=_query(ligand_id="lig-7")))
@@ -733,6 +824,48 @@ def test_run_rejects_a_non_positive_timeout_before_submitting(
     assert client.executions.wait_calls == []
 
 
+@pytest.mark.parametrize("poll_interval", [math.nan, math.inf, True, False])
+def test_run_rejects_a_nan_infinite_or_boolean_poll_interval_before_submitting(
+    poll_interval: float,
+) -> None:
+    """A poll interval that is not a real positive number raises up front.
+
+    ``NaN`` passes a ``<= 0`` check and then fails in ``time.sleep`` after the
+    execution has been submitted, so it is refused before anything is created.
+    """
+    running = {**_dto(), "status": "Running"}
+    client = _recording_client(created=running, finished=_completed_dto())
+    with pytest.raises(ValueError, match="poll_interval"):
+        _search(client).run(poll_interval=poll_interval)
+    assert client.executions.create_calls == []
+    assert client.executions.wait_calls == []
+
+
+@pytest.mark.parametrize("timeout", [math.nan, True, False])
+def test_run_rejects_a_nan_or_boolean_timeout_before_submitting(
+    timeout: float,
+) -> None:
+    """A timeout that is not a real positive number raises up front.
+
+    With ``NaN`` the wait never sees its deadline pass, so ``run()`` would block
+    for as long as the search takes instead of timing out.
+    """
+    running = {**_dto(), "status": "Running"}
+    client = _recording_client(created=running, finished=_completed_dto())
+    with pytest.raises(ValueError, match="timeout"):
+        _search(client).run(timeout=timeout)
+    assert client.executions.create_calls == []
+    assert client.executions.wait_calls == []
+
+
+def test_run_still_accepts_an_infinite_timeout() -> None:
+    """``inf`` is a valid way to say no limit and keeps working."""
+    running = {**_dto(), "status": "Running"}
+    client = _recording_client(created=running, finished=_completed_dto())
+    _search(client).run(timeout=math.inf)
+    assert client.executions.wait_calls[0]["timeout"] == math.inf
+
+
 def test_run_validation_does_not_depend_on_the_route() -> None:
     """An execution that finishes within the create call is validated too."""
     client = _recording_client()
@@ -814,6 +947,58 @@ def test_the_module_example_waits_before_reading_results() -> None:
         < lines.index("search.wait()")
         < lines.index("hits = search.get_results()")
     )
+
+
+def _constant_doc(module: object, name: str) -> str:
+    """Return the string literal that documents the module constant ``name``."""
+    nodes = ast.parse(inspect.getsource(module)).body  # ty:ignore[invalid-argument-type]
+    for node, following in zip(nodes, nodes[1:], strict=False):
+        if (
+            isinstance(node, ast.AnnAssign)
+            and isinstance(node.target, ast.Name)
+            and node.target.id == name
+            and isinstance(following, ast.Expr)
+            and isinstance(following.value, ast.Constant)
+        ):
+            return str(following.value.value)
+    raise AssertionError(f"{name} has no docstring literal")
+
+
+def test_the_query_docs_say_the_id_is_sent_not_echoed_in_the_results() -> None:
+    """The query ``id`` goes out as ``ligand_id``; no results column carries it."""
+    from deeporigin.utils.constants import LIGAND_SEARCH_RESULTS_CSV_COLUMNS
+
+    doc = inspect.getdoc(LigandSearch) or ""
+    attribute = " ".join(doc[doc.index("query:") : doc.index("libraries:")].split())
+
+    assert "echoed" not in attribute
+    assert "query_ligand_id" not in attribute
+    assert "sent as the query's ``ligand_id``" in attribute
+    # The claims above only hold if the results really have no such column.
+    assert "query_ligand_id" not in LIGAND_SEARCH_RESULTS_CSV_COLUMNS
+    sent = LigandSearch(query=_query(ligand_id="lig-xyz"))._make_payload()
+    assert sent["inputs"]["query"]["ligand_id"] == "lig-xyz"
+
+
+def test_the_real_library_docs_do_not_describe_how_the_query_is_cut() -> None:
+    """Only ``MCS`` cuts the query; the docs claim neither method nor a mechanism.
+
+    ``ECFP4`` assembles products without cutting, so a description of cutting at
+    breakable bonds, or of reconstructing from synthons, is true of one
+    ``fingerprint`` only.
+    """
+    from deeporigin.drug_discovery import ligand_search
+    from deeporigin.utils import constants
+
+    docs = {
+        "module": ligand_search.__doc__ or "",
+        "constant": _constant_doc(constants, "LIGAND_SEARCH_LIBRARIES"),
+    }
+    for where, doc in docs.items():
+        text = " ".join(doc.split()).lower()
+        assert "enamine_real_synthons" in text, where
+        for phrase in ("breakable", "cutting", "reconstruct"):
+            assert phrase not in text, (where, phrase)
 
 
 # -- rehydrating unparseable stored SMILES -----------------------------------

@@ -2940,7 +2940,8 @@ def create_tools_router(
         ``MOCK_LIGAND_SEARCH_STALL_LIGAND_ID`` never completes.
 
         Raises:
-            HTTPException: 400 when ``limit`` is outside what the tool accepts.
+            HTTPException: 400 when ``limit`` is outside what
+                ``_validate_ligand_search_limit`` accepts.
         """
         execution = _create_blocking_run_dto(
             org_key=org_key,
@@ -2997,9 +2998,12 @@ def create_tools_router(
         return execution
 
     def _validate_ligand_search_limit(inputs: dict[str, Any]) -> None:
-        """Reject a ``limit`` the tool's input schema rejects.
+        """Reject a ``limit`` the ligand-search manifest rejects.
 
-        The ceiling is 100,000, and 1,000 when only Onepot is searched.
+        The ceiling is 100,000, and 1,000 when only Onepot is searched. Those
+        numbers mirror the manifest of the release that raises the ceiling, not
+        the 3.0.x tool deployed today, so this mock cannot show drift against
+        either that tool or the real platform.
         """
         limit = inputs.get("limit", 1000)
         libraries = inputs.get("libraries") or ["enamine_real_synthons"]

@@ -943,9 +943,9 @@ def create_data_platform_router(
         elif (
             not filtered
             and compute_job_eq is not None
-            and ((executions or {}).get(compute_job_eq) or {})
-            .get("tool", {})
-            .get("key")
+            and (((executions or {}).get(compute_job_eq) or {}).get("tool") or {}).get(
+                "key"
+            )
             != "deeporigin.ligand-search"
         ):
             # Fixture IDs won't match dynamic execution IDs; keep legacy behaviour

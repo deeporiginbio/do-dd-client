@@ -8,10 +8,9 @@ search, then executed with a blocking :meth:`run` or an asynchronous
 
 Each library has one way to be searched, so there is no search-mode input:
 
-- ``enamine_real_synthons`` searches Enamine REAL combinatorial space by cutting
-  the query at breakable bonds and reconstructing candidates from compatible
-  synthons. It is scored by the selected ``fingerprint`` (``MCS`` or ``ECFP4``)
-  and keeps hits at or above ``threshold``.
+- ``enamine_real_synthons`` searches Enamine REAL combinatorial space. It is
+  scored by the selected ``fingerprint`` (``MCS`` or ``ECFP4``) and keeps hits at
+  or above ``threshold``.
 - ``onepot`` runs Onepot's own similarity search and takes neither input.
 
 Selecting both searches each in one execution and ranks all hits together by
@@ -56,10 +55,11 @@ never selected by default; pass it explicitly to opt in::
 
 from __future__ import annotations
 
+import math
 import os
 from pathlib import Path
 import tempfile
-from typing import Any, Self
+from typing import Any, Self, TypeVar
 
 from beartype import beartype
 import pandas as pd
@@ -101,6 +101,27 @@ from deeporigin.utils.constants import (
     LIGAND_SEARCH_THRESHOLD_MIN,
 )
 
+_Number = TypeVar("_Number", int, float)
+
+
+def _stored_number(stored: Any, kind: type[_Number], default: _Number) -> _Number:
+    """Read a number from a stored execution input, or fall back to ``default``.
+
+    Args:
+        stored: The stored value, of any type (or ``None`` when absent).
+        kind: ``int`` or ``float``, the type to convert to.
+        default: Returned when ``stored`` is absent or cannot be converted.
+
+    Returns:
+        ``stored`` converted to ``kind``, or ``default``.
+    """
+    if stored is None:
+        return default
+    try:
+        return kind(stored)
+    except (TypeError, ValueError, OverflowError):
+        return default
+
 
 class LigandSearch(
     Execution,
@@ -118,10 +139,10 @@ class LigandSearch(
 
     Attributes:
         query: Query molecule. Its ``smiles`` is sent inline; its ``id`` (when
-            set) is echoed back as ``query_ligand_id`` in the results. ``None``
-            on an instance rehydrated from an execution that stored no usable
-            query SMILES (for example one created with a molblock only, or a
-            SMILES that cannot be parsed).
+            set) is sent as the query's ``ligand_id``. ``None`` on an instance
+            rehydrated from an execution that stored no usable query SMILES (for
+            example one created with a molblock only, or a SMILES that cannot be
+            parsed).
         libraries: Libraries searched by this instance.
         fingerprint: Similarity method used for ``enamine_real_synthons``.
         threshold: Minimum similarity score a ``enamine_real_synthons`` hit must
@@ -445,18 +466,29 @@ class LigandSearch(
             :data:`~deeporigin.utils.constants.LIGAND_SEARCH_RESULTS_CSV_COLUMNS`.
 
         Raises:
-            ValueError: If ``poll_interval`` is not positive, or ``timeout`` is
-                neither ``None`` nor positive. Checked before anything is
+            ValueError: If ``poll_interval`` is not a positive, finite number, or
+                ``timeout`` is neither ``None`` nor a positive number. ``NaN``
+                and booleans are refused too. Checked before anything is
                 submitted, so no execution is created.
             DeepOriginException: If the execution did not complete successfully
                 (the message carries the platform's reason, when it gave one),
                 did not finish within ``timeout``, or no results could be read.
             PlatformRestrictionError: If licensing or billing rejected the run.
         """
-        if poll_interval <= 0:
-            raise ValueError(f"poll_interval must be positive, got {poll_interval!r}.")
-        if timeout is not None and timeout <= 0:
-            raise ValueError(f"timeout must be positive or None, got {timeout!r}.")
+        # Written as "not > 0" so NaN, which compares false both ways, is refused
+        # here instead of blocking or failing after the execution is submitted.
+        if (
+            isinstance(poll_interval, bool)
+            or not poll_interval > 0
+            or poll_interval == math.inf
+        ):
+            raise ValueError(
+                f"poll_interval must be a positive, finite number, got {poll_interval!r}."
+            )
+        if timeout is not None and (isinstance(timeout, bool) or not timeout > 0):
+            raise ValueError(
+                f"timeout must be a positive number or None, got {timeout!r}."
+            )
         dto = self._create_execution(data=self._make_payload(sync=True))
         self.update_from_dto(dto)
 
@@ -780,8 +812,10 @@ class LigandSearch(
         stored no query SMILES (for example one created with a molblock only, or
         a self-test), or one that cannot be parsed, is rehydrated with
         :attr:`query` set to ``None`` rather than refused, so one such execution
-        never breaks :meth:`list`, :meth:`from_id` or :meth:`from_last_run`. Stored inputs are not re-validated: this is a
-        record of what ran.
+        never breaks :meth:`list`, :meth:`from_id` or :meth:`from_last_run`.
+        Stored inputs are not re-validated: this is a record of what ran. An
+        input stored with an unexpected type (for example a ``threshold`` that
+        is not a number) is read as absent and takes the tool's default.
 
         Args:
             dto: Execution payload (same shape as ``client.executions.get``).
@@ -791,9 +825,20 @@ class LigandSearch(
             A ``LigandSearch`` with ``id``, pricing fields, and domain inputs set.
         """
         instance = super().from_dto(dto, client=client)
-        inputs: dict[str, Any] = dto.get("userInputs") or dto.get("inputs") or {}
+        # A stored value of the wrong type is read as absent, not raised on: one
+        # odd record must not stop list() from returning the rest.
+        inputs: dict[str, Any] = next(
+            (
+                stored
+                for stored in (dto.get("userInputs"), dto.get("inputs"))
+                if isinstance(stored, dict) and stored
+            ),
+            {},
+        )
 
-        query_in = inputs.get("query") or {}
+        query_in = inputs.get("query")
+        if not isinstance(query_in, dict):
+            query_in = {}
         smiles = query_in.get("smiles")
         query: Ligand | None = None
         if smiles:
@@ -809,15 +854,19 @@ class LigandSearch(
         libraries = inputs.get("libraries")
         instance._query = query
         instance._libraries = (
-            list(libraries) if libraries else list(LIGAND_SEARCH_DEFAULT_LIBRARIES)
+            list(libraries)
+            if isinstance(libraries, list) and libraries
+            else list(LIGAND_SEARCH_DEFAULT_LIBRARIES)
         )
         instance._fingerprint = str(
             inputs.get("fingerprint") or LIGAND_SEARCH_DEFAULT_FINGERPRINT
         )
-        instance._threshold = float(
-            inputs.get("threshold", LIGAND_SEARCH_DEFAULT_THRESHOLD)
+        instance._threshold = _stored_number(
+            inputs.get("threshold"), float, LIGAND_SEARCH_DEFAULT_THRESHOLD
         )
-        instance._limit = int(inputs.get("limit", LIGAND_SEARCH_DEFAULT_LIMIT))
+        instance._limit = _stored_number(
+            inputs.get("limit"), int, LIGAND_SEARCH_DEFAULT_LIMIT
+        )
         instance._cap_hit = None
         instance._row_count = None
         instance._search_mode = None

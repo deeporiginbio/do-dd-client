@@ -8,6 +8,7 @@ import textwrap
 import threading
 from typing import TYPE_CHECKING
 
+from fastapi.testclient import TestClient
 import pandas as pd
 import pytest
 
@@ -23,6 +24,7 @@ from tests.mock_server.routers.tools import (
     MOCK_LIGAND_SEARCH_NO_POINTER_LIGAND_ID,
     MOCK_LIGAND_SEARCH_STALL_LIGAND_ID,
 )
+from tests.mock_server.server import MockServer
 
 if TYPE_CHECKING:
     from deeporigin.platform.client import DeepOriginClient
@@ -424,7 +426,7 @@ def test_ligand_search_name_reaches_the_stored_execution(
 def test_ligand_search_real_limit_above_one_thousand_is_accepted(
     client: DeepOriginClient,
 ) -> None:
-    """The ceiling the SDK enforces is one the tool accepts."""
+    """The ceiling the SDK enforces is one the mock's modelled tool accepts."""
     _assert_tool_available(client)
     search = LigandSearch(query=_query(), limit=100000, client=client)
 
@@ -450,7 +452,13 @@ def test_ligand_search_real_limit_above_one_thousand_is_accepted(
 def test_ligand_search_validation_agrees_with_what_the_tool_accepts(
     client: DeepOriginClient, libraries: list[str], limit: int
 ) -> None:
-    """The SDK rejects a limit before any request exactly when the tool would."""
+    """The SDK rejects a limit before any request exactly when the mock does.
+
+    The mock mirrors the manifest of the release that raises the ceiling, not
+    the 3.0.x tool deployed today, so this pins the SDK to that stated contract
+    and cannot detect drift against either the deployed tool or the real
+    platform.
+    """
     _assert_tool_available(client)
     cfg = TOOL_KEYS_AND_VERSIONS["ligand_search"]
     body = {
@@ -851,3 +859,28 @@ def test_ligand_search_wait_accepts_whole_second_timeout_and_poll_interval(
 
     assert search.status == "Completed"
     assert len(search.get_results()) == 4
+
+
+# -- the mock server itself ---------------------------------------------------
+
+
+def test_the_mock_result_search_survives_an_execution_with_no_tool_block() -> None:
+    """A stored execution whose ``tool`` is null is not a server error.
+
+    The result search looks up the execution's tool key to decide whether a
+    missing row is a real absence (a ligand search) or a fixture-id mismatch. A
+    null ``tool`` must read as an unknown tool, not raise.
+    """
+    server = MockServer()
+    server._executions["exec-no-tool"] = {
+        "executionId": "exec-no-tool",
+        "status": "Completed",
+        "tool": None,
+    }
+
+    response = TestClient(server.app).post(
+        "/data-platform/mock-org/result-explorer/search",
+        json={"filter": {"compute_job_id": {"eq": "exec-no-tool"}}},
+    )
+
+    assert response.status_code == 200

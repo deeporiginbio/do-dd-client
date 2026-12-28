@@ -511,9 +511,8 @@ ENUMERATOR_AVAILABLE_REACTIONS_COLUMNS: tuple[str, ...] = (
 LIGAND_SEARCH_LIBRARIES: frozenset[str] = frozenset({"enamine_real_synthons", "onepot"})
 """Libraries ``deeporigin.ligand-search`` can search.
 
-``enamine_real_synthons`` searches Enamine REAL combinatorial space by
-reconstructing products from compatible synthons. ``onepot`` queries the Onepot
-service, which is operated by a third party."""
+``enamine_real_synthons`` searches Enamine REAL combinatorial space. ``onepot``
+queries the Onepot service, which is operated by a third party."""
 
 LIGAND_SEARCH_THIRD_PARTY_LIBRARIES: frozenset[str] = frozenset({"onepot"})
 """Libraries whose search sends the query structure outside Deep Origin.
