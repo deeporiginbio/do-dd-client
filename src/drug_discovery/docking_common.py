@@ -720,6 +720,8 @@ def _pose_record_to_row(
     if not isinstance(data, dict):
         data = {}
     row = dict(data)
+    if rec.get("project_id"):
+        row.setdefault("project_id", rec["project_id"])
     _normalize_pose_row_smiles(row)
     job_id = str(rec.get("compute_job_id") or execution_id or "")
     _apply_execution_smiles_fallback(

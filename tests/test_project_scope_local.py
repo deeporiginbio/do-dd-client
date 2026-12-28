@@ -9,6 +9,7 @@ import pytest
 
 from deeporigin import projects
 from deeporigin.drug_discovery import Admet, SecondaryPharmacology
+from deeporigin.drug_discovery.docking_common import _pose_record_to_row
 from deeporigin.drug_discovery.structures.ligand import Ligand, LigandSet
 from deeporigin.drug_discovery.structures.prepared_system import PreparedSystem
 from deeporigin.exceptions import DeepOriginException
@@ -182,3 +183,11 @@ def test_a_remote_file_belongs_to_the_client_that_loaded_it(home) -> None:
 
     with pytest.raises(DeepOriginException, match=_REFUSED):
         loaded.upload()
+
+
+def test_a_pose_keeps_the_project_of_its_row() -> None:
+    record = {"id": "p1", "project_id": "A", "data": {"ligand_id": "l1"}}
+
+    row = _pose_record_to_row(record, smiles_by_job={}, execution_id=None)
+
+    assert row["project_id"] == "A"

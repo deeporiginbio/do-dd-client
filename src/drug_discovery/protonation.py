@@ -9,6 +9,7 @@ from rdkit import Chem
 
 from deeporigin.drug_discovery.execution import Execution
 from deeporigin.drug_discovery.execution_mixins import SyncExecutableMixin
+from deeporigin.drug_discovery.structures.entity import inherit_scope
 from deeporigin.drug_discovery.structures.ligand import Ligand, LigandSet
 from deeporigin.platform.client import DeepOriginClient
 from deeporigin.platform.constants import TOOL_KEYS_AND_VERSIONS
@@ -217,6 +218,7 @@ class Protonation(Execution, SyncExecutableMixin):
             child = Ligand.from_smiles(smi, name=nm)
             child.protonated_at_ph = float(self._ph)
             child.protonation_concentration = float(conc) if conc is not None else None
+            inherit_scope(child, input_first)
             ligands_out.append(child)
 
         result = LigandSet(ligands=ligands_out)
