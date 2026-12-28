@@ -2,9 +2,9 @@
 
 Pure cheminformatics helpers for narrowing a large pool of generated or
 retrieved compounds down to a batch worth running expensive calculations on.
-Nothing here touches the platform: every function takes and returns a
-:class:`pandas.DataFrame`, so it can be unit-tested offline and composed in
-whatever order a caller needs.
+Nothing here touches the platform: every step that works on a pool takes and
+returns a :class:`pandas.DataFrame`, so it can be unit-tested offline and
+composed in whatever order a caller needs.
 
 The steps are independent and usable alone:
 
@@ -328,13 +328,19 @@ def _normalize_inner(
 def _parse_eligible(value: Any) -> Chem.Mol | None:
     """Parse ``value``, or return ``None`` if it is not a usable structure.
 
-    The one definition of "usable" shared by every function in this module: a
-    string that RDKit parses to a molecule with at least one atom, and no more
-    than :data:`~deeporigin.utils.constants.CANDIDATE_MAX_ATOMS`, whose SMILES
-    text is not longer than
+    The one definition of "usable to parse" shared by every function in this
+    module: a string that RDKit parses to a molecule with at least one atom, and
+    no more than :data:`~deeporigin.utils.constants.CANDIDATE_MAX_ATOMS`, whose
+    SMILES text is not longer than
     :data:`~deeporigin.utils.constants.CANDIDATE_MAX_SMILES_CHARS`. An empty
     string parses to an empty molecule rather than failing, so it is checked
     for explicitly. The caller suppresses RDKit's logs around this.
+
+    :func:`normalize_structure`, and so :func:`deduplicate`, go further: they
+    also exclude a structure that parses but fails normalization (RDKit's
+    cleanup rejects some valence errors only after parsing), and one with no
+    carbon unless ``require_carbon`` is turned off. :func:`select_batch` and
+    :func:`pick_diverse` only parse, so they can still take such a row.
     """
     if not isinstance(value, str):
         return None
@@ -450,14 +456,15 @@ def merge_candidates(
     or rename first: ``ligand_set.to_dataframe().rename(columns={"SMILES":
     "smiles"})``.
 
-    A source with no rows does not change the result: a header-only frame (a
-    search that found nothing, read back from an empty CSV, or
-    ``LigandSet.to_dataframe()`` of an empty set) contributes its column names
-    but not its dtypes, so it does not turn numeric columns into object
-    columns. It is also exempt from the ``smiles_column`` check, since it has no
-    structures to lose. Likewise a column that is entirely null in one source is
-    treated as missing there, so a source with no values for a numeric column
-    does not turn that column into an object column.
+    A source with no rows does not change the result: a header-only frame (for
+    example a search that found nothing, read back from a CSV that holds only
+    its header) contributes its column names but not its dtypes, so it does not
+    turn numeric columns into object columns. The frame of an empty
+    ``LigandSet`` has no columns at all, so it simply adds nothing. Either is
+    exempt from the ``smiles_column`` check, since it has no structures to
+    lose. Likewise a column that is entirely null in one source is treated as
+    missing there, so a source with no values for a numeric column does not turn
+    that column into an object column.
 
     Source frames may carry a repeated column label that the pipeline never
     uses, but only if every source has exactly the same labels, since a repeated
@@ -763,13 +770,17 @@ def _prior_counts(work: pd.DataFrame) -> np.ndarray:
 
     Raises:
         ValueError: If the existing count column is not numeric or holds a value
-            below one.
+            below one, a fraction, or infinity.
     """
     if CANDIDATE_DUPLICATE_COUNT_COLUMN not in work.columns:
         return np.ones(len(work), dtype="int64")
     counts = pd.to_numeric(work[CANDIDATE_DUPLICATE_COUNT_COLUMN], errors="raise")
     counts = counts.fillna(1).to_numpy(dtype="float64")
-    if (counts < 1).any() or (counts != np.floor(counts)).any():
+    if (
+        not np.isfinite(counts).all()
+        or (counts < 1).any()
+        or (counts != np.floor(counts)).any()
+    ):
         raise ValueError(
             f"Column {CANDIDATE_DUPLICATE_COUNT_COLUMN!r} already exists and holds "
             "values that are not whole numbers of at least 1, so it cannot be "
@@ -871,10 +882,15 @@ def filter_by_properties(
             ``"error"`` raises. Use ``"error"`` when the pool is supposed to have
             been fully computed; it is checked for every filter before any row is
             judged, so it does not depend on which other filters a row fails.
+            Under ``"drop"`` a missing value is one failure like any other, so
+            ``max_failures`` can absorb it: with ``max_failures=1`` a compound
+            missing one value is kept if every other window passes. To drop every
+            compound with a missing value, leave ``max_failures`` at 0.
         max_failures: How many filters a compound may fail and still be kept.
             The default of 0 requires every filter to pass. Lipinski's rule of
             five, for instance, tolerates one violation: pass the four windows
-            with ``max_failures=1``.
+            with ``max_failures=1``. A missing value counts as a failure only
+            under ``on_missing="drop"``.
         reason_column: When given, no rows are removed. Instead every row is
             returned with this column set to why it would have been dropped (every
             failed window, joined by ``"; "``), or an empty string if it would
@@ -1003,7 +1019,8 @@ def allocate_budget(total: _Int, shares: Mapping[str, _Real]) -> dict[str, int]:
 
     Raises:
         ValueError: If ``total`` is negative, ``shares`` is empty, any share is
-            negative, not a finite number, or all shares are zero.
+            negative, not a finite number, their sum overflows, or all shares
+            are zero.
     """
     total = int(total)
     if total < 0:
@@ -1034,7 +1051,7 @@ def _require_valid_shares(shares: Mapping[str, _Real]) -> dict[str, float]:
 
     Raises:
         ValueError: If ``shares`` is empty, any share is negative, NaN or
-            infinite, or no share is positive.
+            infinite, their sum overflows, or no share is positive.
     """
     if not shares:
         raise ValueError("shares must name at least one strategy.")
@@ -1046,7 +1063,12 @@ def _require_valid_shares(shares: Mapping[str, _Real]) -> dict[str, float]:
         raise ValueError(f"shares must be finite numbers, got {dict(shares)}.")
     if any(value < 0 for value in values.values()):
         raise ValueError(f"shares must not be negative, got {dict(shares)}.")
-    if sum(values.values()) <= 0:
+    total = sum(values.values())
+    if not math.isfinite(total):
+        raise ValueError(
+            f"shares must be finite numbers, but their sum overflows: {dict(shares)}."
+        )
+    if total <= 0:
         raise ValueError("at least one share must be positive.")
     return values
 
@@ -1109,15 +1131,16 @@ def pick_diverse(
         seed: Seed for the picker, from 0 to 2**31 - 1. A negative seed is
             rejected because RDKit treats it as 'random' and the pick would stop
             being repeatable; a larger one overflows RDKit's 32-bit seed.
-        radius: Morgan fingerprint radius.
-        n_bits: Morgan fingerprint length.
+        radius: Morgan fingerprint radius, 0 or more.
+        n_bits: Morgan fingerprint length, 1 or more.
 
     Returns:
         The picked rows, in input order, with their original index.
 
     Raises:
         KeyError: If a named column is not in the frame.
-        ValueError: If ``count`` is negative or ``seed`` is outside 0 to 2**31 - 1.
+        ValueError: If ``count`` is negative, ``seed`` is outside 0 to 2**31 - 1,
+            ``radius`` is negative or ``n_bits`` is below 1.
         TypeError: If ``score_column`` has values but none of them is numeric.
 
     Warns:
@@ -1130,6 +1153,11 @@ def pick_diverse(
     if count < 0:
         raise ValueError(f"count must not be negative, got {count}.")
     _require_valid_seed(seed)
+    if radius < 0 or n_bits < 1:
+        raise ValueError(
+            f"radius must be at least 0 and n_bits at least 1, got {radius} and "
+            f"{n_bits}."
+        )
     _check_score_column(df, score_column, "pick_diverse")
 
     positions, excluded = _diverse_positions(
@@ -1290,9 +1318,12 @@ def select_batch(
         KeyError: If a named column is not in the frame.
         ValueError: If ``budget`` is negative, ``seed`` is outside 0 to
             2**31 - 1, ``shares`` is empty, names an unknown strategy, has a
-            negative or non-finite share or no positive share (whatever the
-            budget and pool size), or ``strategy_column`` already exists.
-        TypeError: If ``score_column`` has values but none of them is numeric.
+            negative or non-finite share, shares that sum to infinity, or no
+            positive share (whatever the budget and pool size), or
+            ``strategy_column`` already exists.
+        TypeError: If ``score_column`` has values but none of them is numeric,
+            or ``group_column`` holds values that cannot be grouped, such as
+            lists (raised when the coverage strategy runs).
 
     Warns:
         UserWarning: If some ``score_column`` values are not numeric, or no row
@@ -1535,8 +1566,14 @@ def _pick_for_coverage(
 
     # Insertion order is the visiting order: best group first.
     queues: dict[Any, list[int]] = {}
-    for label, group in zip(grouped.index, grouped[group_column], strict=True):
-        queues.setdefault(group, []).append(int(label))
+    try:
+        for label, group in zip(grouped.index, grouped[group_column], strict=True):
+            queues.setdefault(group, []).append(int(label))
+    except TypeError as error:
+        raise TypeError(
+            f"Column {group_column!r} holds values that cannot be grouped (for "
+            "example lists). Use a hashable value such as a string or a number."
+        ) from error
     return pd.Index(_round_robin(queues.values(), count))
 
 

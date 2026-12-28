@@ -4,8 +4,8 @@
 compounds down to a fixed-size batch. It runs entirely on your machine with
 [pandas :octicons-link-external-16:](https://pandas.pydata.org/) and
 [RDKit :octicons-link-external-16:](https://www.rdkit.org/): there is no
-authentication step, no call blocks on a remote job, and every function takes and
-returns a `pandas.DataFrame`.
+authentication step, no call blocks on a remote job, and every step that works on
+a pool takes and returns a `pandas.DataFrame`.
 
 The module is imported from its own path, not from `deeporigin.drug_discovery`:
 
@@ -69,7 +69,8 @@ pool = merge_candidates({"search": search, "generated": generated})
 pool = deduplicate(pool, score_column="score")
 
 # 2. Keep compounds within a property window. `on_missing` has no default: say
-#    whether a compound with no value should be dropped, kept, or an error.
+#    whether a compound with no value counts as a failure ("drop"), is ignored
+#    ("keep") or raises an error ("error").
 pool = filter_by_properties(
     pool,
     [PropertyFilter("molecular_weight", minimum=40, maximum=110)],
@@ -110,11 +111,12 @@ pool = merge_candidates({"own": own, "search": hits}, smiles_column="smiles")
 assert len(pool) == 4
 ```
 
-A source with no rows, such as a search that found nothing or
-`LigandSet.to_dataframe()` of an empty set, can be merged as it is, also with
-`smiles_column`: it adds its column names but does not change the type of any
-column. A column with no values at all in one source is treated the same way, so
-a source without scores does not turn a numeric `score` into text.
+A source with no rows can be merged as it is, also with `smiles_column`. A
+header-only frame, such as an empty search result read back from a CSV, adds its
+column names but does not change the type of any column; the frame of an empty
+`LigandSet` has no columns, so it adds nothing. A column with no values at all in
+one source is treated the same way, so a source without scores does not turn a
+numeric `score` into text.
 
 ## How a budget is split
 
@@ -159,8 +161,16 @@ It favours outliers, so filter the pool for drug-likeness first.
   their attachment-point numbers; filter them out first if the pool must hold
   only complete compounds.
 - **Rows with no usable structure are left out with a warning** that counts them:
-  a missing, empty or unparsable value, or one with more than
-  `CANDIDATE_MAX_ATOMS` atoms (500).
+  a missing, empty or unparsable value, one with more than `CANDIDATE_MAX_ATOMS`
+  atoms (500), or one whose SMILES text is longer than `CANDIDATE_MAX_SMILES_CHARS`
+  (5,000 characters, not counting a CX extension). `deduplicate` also leaves out a
+  structure that parses but fails normalization and, unless `require_carbon=False`,
+  one with no carbon atom, such as `[Na+]` or water; `select_batch` and
+  `pick_diverse` only need a structure to parse.
+- **A missing value under `on_missing="drop"` is one failure.** It is counted
+  like a value outside its window, so `max_failures` can absorb it: with
+  `max_failures=1` a compound missing one value is kept if every other window
+  passes. Leave `max_failures` at 0 to drop every compound with a missing value.
 - **Invalid `shares` are rejected immediately**, whatever the size of the pool or
   budget.
 

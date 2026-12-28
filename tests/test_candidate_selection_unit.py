@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import dataclasses
 import subprocess
 import sys
 import textwrap
 import warnings
 
+import numpy as np
 import pandas as pd
 import pytest
 from rdkit import Chem
@@ -27,7 +29,7 @@ from deeporigin.utils.constants import (
 from deeporigin.utils.constants import (
     CANDIDATE_DUPLICATE_COUNT_COLUMN as DUPLICATE_COUNT_COLUMN,
 )
-from deeporigin.utils.constants import CANDIDATE_MAX_ATOMS
+from deeporigin.utils.constants import CANDIDATE_MAX_ATOMS, CANDIDATE_MAX_SMILES_CHARS
 from deeporigin.utils.constants import (
     CANDIDATE_SELECTED_BY_COLUMN as SELECTED_BY_COLUMN,
 )
@@ -572,7 +574,7 @@ def test_custom_shares_are_honoured() -> None:
     assert len(out) == 10
 
 
-# --- regression tests for review findings -----------------------------------
+# -- shares, diversity input, index handling and group order ------------------
 
 
 def _varied_pool(n: int = 14) -> pd.DataFrame:
@@ -832,7 +834,7 @@ def test_default_shares_are_read_only():
         DEFAULT_BUDGET_SHARES["score"] = 1.0
 
 
-# --- review round 1 ---------------------------------------------------------
+# -- tautomers, enhanced stereo and oversized structures ----------------------
 
 # Enantiomer pairs whose RDKit canonical tautomer is a planar form with no
 # stereocentre, so tautomer canonicalization would merge them.
@@ -1286,7 +1288,7 @@ def test_a_long_run_of_tied_scores_is_taken_in_structure_order() -> None:
     assert deduplicate(duplicates, score_column="score")["tag"].tolist() == [0]
 
 
-# -- round 2 review findings ------------------------------------------------------
+# -- CX extensions: enhanced stereo and long text -----------------------------
 
 _RACEMATE_SPELLINGS = {
     "bare": "C[C@H](N)C(=O)O |&1:1|",
@@ -1649,7 +1651,7 @@ def test_fingerprint_radius_and_size_change_the_pick() -> None:
     assert smiles(3, n_bits=16) != smiles(3)
 
 
-# -- review round 4 -----------------------------------------------------------
+# -- merge sources, repeated labels and the reason column ---------------------
 
 
 def test_merge_names_a_source_whose_structure_column_differs() -> None:
@@ -1747,7 +1749,7 @@ def test_reason_column_does_not_overwrite_an_existing_column(reason_column) -> N
     pd.testing.assert_frame_equal(df, original)
 
 
-# -- round 5: merge edge cases, score validation, atom maps ---------------------------
+# -- merge edge cases, score validation, atom maps ----------------------------
 
 
 def test_merge_accepts_a_duplicated_label_the_pipeline_does_not_use() -> None:
@@ -2185,3 +2187,259 @@ def test_equal_anchor_scores_go_to_the_first_structure_in_canonical_order(
         df, 1, score_column="score", higher_is_better=higher_is_better
     )
     assert picked["smiles"].tolist() == ["CCC"]
+
+
+# -- filter_by_properties: a missing value under "drop" is one failure --------
+
+
+def test_a_missing_value_under_drop_is_one_failure_that_max_failures_can_absorb() -> (
+    None
+):
+    """``max_failures`` counts a missing value like a value outside its window.
+
+    So tolerance for one failure also forgives one missing value; leaving it at
+    0 is how to drop every compound with a missing value.
+    """
+    df = pd.DataFrame({"mw": [100.0, None, 900.0], "logp": [1.0, 1.0, 1.0]})
+    windows = [PropertyFilter("mw", maximum=500), PropertyFilter("logp", maximum=5)]
+
+    strict = filter_by_properties(df, windows, on_missing="drop")
+    assert strict.index.tolist() == [0]
+
+    tolerant = filter_by_properties(df, windows, on_missing="drop", max_failures=1)
+    assert tolerant.index.tolist() == [0, 1, 2]
+
+    # Under "keep" a missing value is ignored, not counted, so only the real
+    # failure in the last row is what max_failures forgives.
+    kept = filter_by_properties(df, windows, on_missing="keep")
+    assert kept.index.tolist() == [0, 1]
+
+
+# -- select_batch: coverage and diversity ------------------------------------
+
+#: Thirty structurally unrelated compounds, so the fingerprint settings matter.
+_MIXED_COMPOUNDS = [
+    "CC(=O)Nc1ccc(O)cc1",
+    "CC(=O)Oc1ccccc1C(=O)O",
+    "CC(C)Cc1ccc(C(C)C(=O)O)cc1",
+    "CN1C=NC2=C1C(=O)N(C(=O)N2C)C",
+    "c1ccc2c(c1)ccc1ccccc12",
+    "OC(=O)c1ccccc1O",
+    "CCN(CC)CCNC(=O)c1ccc(N)cc1",
+    "COc1ccc2[nH]cc(CCNC(C)=O)c2c1",
+    "CC(C)NCC(O)COc1cccc2ccccc12",
+    "Clc1ccc(cc1)C(c1ccccc1)N1CCNCC1",
+    "O=C(O)CCCCC1CCSS1",
+    "CCCCCCCCCC(=O)O",
+    "NC(=O)c1cccnc1",
+    "C1CCC(CC1)NC(=O)N",
+    "FC(F)(F)c1cc(ccc1)N",
+    "CC1=CC(=O)C=CC1=O",
+    "c1ccncc1",
+    "OCC1OC(O)C(O)C(O)C1O",
+    "CC(N)Cc1ccccc1",
+    "COC(=O)c1ccccc1",
+    "CCOC(=O)CC(=O)OCC",
+    "Cn1cnc2c1c(=O)[nH]c(=O)n2C",
+    "O=C1NC(=O)c2ccccc12",
+    "c1ccc(cc1)S(N)(=O)=O",
+    "CC(C)(C)c1ccc(O)cc1",
+    "NCCc1c[nH]c2ccc(O)cc12",
+    "CC(=O)NC1=CC=C(C=C1)O",
+    "BrC1=CC=CC=C1",
+    "ClCCCl",
+    "C1=CC=C(C=C1)C(=O)N",
+]
+
+
+def test_coverage_takes_the_best_remaining_compound_of_each_group() -> None:
+    """The member taken from a group is its best, and the order is best group first."""
+    df = pd.DataFrame(
+        {
+            "smiles": ["CCO", "CCN", "CCC"],
+            "score": [0.1, 0.9, 0.5],
+            "group": ["a", "a", "b"],
+        }
+    )
+    out = select_batch(
+        df,
+        2,
+        score_column="score",
+        group_column="group",
+        shares={"coverage": 1.0},
+    )
+    assert sorted(out["smiles"]) == ["CCC", "CCN"]
+    assert set(out[SELECTED_BY_COLUMN]) == {"coverage"}
+
+
+def test_diversity_uses_the_default_fingerprint_settings() -> None:
+    """The batch's diversity share is the pick at radius 2 and 2048 bits."""
+    df = _pool(_MIXED_COMPOUNDS)
+    expected = pick_diverse(df, 6, seed=0, radius=2, n_bits=2048).index
+    out = select_batch(df, 6, shares={"diversity": 1.0}, seed=0)
+    assert out.index.tolist() == sorted(expected)
+
+    # The pool is chosen so that these settings really do change the pick.
+    for settings in ({"radius": 3}, {"n_bits": 1024}):
+        other = pick_diverse(df, 6, seed=0, **settings).index
+        assert sorted(other) != sorted(expected), settings
+
+
+def test_a_score_tie_is_broken_by_canonical_smiles_not_by_spelling() -> None:
+    """Two enantiomers written so raw-string order is the reverse of canonical order."""
+    df = _pool(["C[C@@H](O)N", "C[C@H](O)N"], score=[1.0, 1.0])
+    out = select_batch(df, 1, score_column="score", shares={"score": 1.0})
+    assert out["smiles"].tolist() == ["C[C@H](O)N"]
+
+
+# -- eligibility at the limits -----------------------------------------------
+
+
+def test_the_smiles_length_cap_is_inclusive() -> None:
+    """Text of exactly the cap is parsed; one more character is refused."""
+    unit = "C([H])([H])"
+    repeats = CANDIDATE_MAX_SMILES_CHARS // len(unit)
+    filler = CANDIDATE_MAX_SMILES_CHARS - repeats * len(unit)
+    at_the_cap = unit * repeats + "C" * filler
+    assert len(at_the_cap) == CANDIDATE_MAX_SMILES_CHARS
+    # Within the atom cap, so only the length rule is in play.
+    assert repeats + filler <= CANDIDATE_MAX_ATOMS
+
+    assert normalize_structure(at_the_cap) is not None
+    assert normalize_structure(at_the_cap + "C") is None
+
+
+def test_the_character_cap_and_the_atom_cap_are_separate_rules() -> None:
+    """Explicit hydrogens make a short chain long to write, not large to hold."""
+    wordy = "C([H])([H])" * (CANDIDATE_MAX_ATOMS - 5) + "C"
+    assert len(wordy) > CANDIDATE_MAX_SMILES_CHARS
+    assert Chem.MolFromSmiles(wordy).GetNumAtoms() <= CANDIDATE_MAX_ATOMS
+    assert normalize_structure(wordy) is None
+
+
+def test_a_structure_with_no_carbon_is_excluded_unless_it_is_allowed() -> None:
+    """Water and a bare ion take no slot by default, but can be kept."""
+    for bare in ("O", "[Na+]"):
+        assert normalize_structure(bare) is None
+    assert normalize_structure("O", require_carbon=False) == "O"
+
+    rows = _pool(["CCO", "O", "[Na+]"])
+    with pytest.warns(UserWarning, match="2 of 3 rows.*without carbon"):
+        assert deduplicate(rows)["smiles"].tolist() == ["CCO"]
+    assert len(deduplicate(rows, require_carbon=False)) == 3
+
+
+def test_a_structure_that_parses_but_fails_cleanup_is_unusable_to_deduplicate() -> None:
+    """RDKit parses this, then rejects it as a valence error during cleanup."""
+    parses_only = "[NH4+]\\[Ru]"
+    assert Chem.MolFromSmiles(parses_only) is not None
+    assert normalize_structure(parses_only) is None
+
+    with pytest.warns(UserWarning, match="1 of 2 rows"):
+        out = deduplicate(_pool(["CCO", parses_only]))
+    assert out["smiles"].tolist() == ["CCO"]
+
+
+# -- details of provenance, errors and immutability ---------------------------
+
+
+def test_a_sources_column_of_numpy_arrays_is_accumulated() -> None:
+    df = _pool(
+        ["CCO", "CCO"],
+        sources=[np.array(["a", "b"]), np.array(["c"])],
+    )
+    assert deduplicate(df)[SOURCES_COLUMN].tolist() == [["a", "b", "c"]]
+
+
+def test_the_sources_of_a_compound_are_listed_in_sorted_order() -> None:
+    """Set order depends on the hash seed, so many names make an accident negligible."""
+    names = [f"source-{letter}" for letter in "zyxwvutsrqponmlkjihgfedcba"]
+    out = deduplicate(_pool(["CCO"] * len(names), source=names))
+    assert out[SOURCES_COLUMN].tolist() == [sorted(names)]
+
+
+def test_every_missing_column_is_named_at_once() -> None:
+    with pytest.raises(KeyError) as raised:
+        select_batch(
+            _pool(["CCO"]), 1, score_column="no_score", group_column="no_group"
+        )
+    message = str(raised.value)
+    assert "no_score" in message
+    assert "no_group" in message
+
+
+def test_a_negative_budget_is_rejected_even_for_an_empty_pool() -> None:
+    with pytest.raises(ValueError, match="budget must not be negative"):
+        select_batch(pd.DataFrame({"smiles": []}), -1)
+
+
+def test_a_property_filter_cannot_be_changed_after_it_is_made() -> None:
+    window = PropertyFilter("mw", maximum=500)
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        window.maximum = 600
+
+
+# -- numbers that are finite one at a time but not together ------------------
+
+
+def test_shares_whose_sum_overflows_are_a_named_error() -> None:
+    """1e308 + 1e308 is infinite; this used to surface as a NaN conversion error."""
+    huge = {"score": 1e308, "diversity": 1e308}
+    with pytest.raises(ValueError, match="shares must be finite.*sum overflows"):
+        allocate_budget(100, huge)
+    with pytest.raises(ValueError, match="shares must be finite.*sum overflows"):
+        select_batch(_pool(["CCO", "CCN", "CCC"]), 2, shares=huge)
+
+    # Large but summable shares are still fine.
+    assert allocate_budget(100, {"score": 1e300, "diversity": 1e300}) == {
+        "score": 50,
+        "diversity": 50,
+    }
+
+
+@pytest.mark.parametrize("rows", [["CCO", "CCN"], ["CCO", "CCO"]])
+def test_an_infinite_duplicate_count_is_rejected(rows: list[str]) -> None:
+    """Infinity is not a whole number; it must not wrap or overflow in the cast."""
+    df = _pool(rows, duplicate_count=[float("inf"), 2.0])
+    with pytest.raises(ValueError, match="not whole numbers of at least 1"):
+        deduplicate(df)
+
+
+@pytest.mark.parametrize(
+    ("settings", "got"),
+    [
+        ({"n_bits": 0}, "2 and 0"),
+        ({"n_bits": -5}, "2 and -5"),
+        ({"radius": -1}, "-1 and 2048"),
+    ],
+)
+def test_pick_diverse_rejects_a_fingerprint_that_cannot_exist(settings, got) -> None:
+    """RDKit answers these with an unrelated IndexError or OverflowError."""
+    df = _pool(["CCO", "CCN", "CCC"])
+    with pytest.raises(
+        ValueError, match=f"radius must be at least 0 and n_bits at least 1, got {got}"
+    ):
+        pick_diverse(df, 2, **settings)
+
+
+@pytest.mark.parametrize("settings", [{"radius": 0}, {"n_bits": 1}])
+def test_pick_diverse_accepts_the_smallest_fingerprints(settings) -> None:
+    df = _pool(["CCO", "CCN", "CCC"])
+    assert len(pick_diverse(df, 2, **settings)) == 2
+
+
+def test_a_group_column_of_lists_is_a_named_error() -> None:
+    """Lists cannot be grouped; the error names the column rather than the type."""
+    df = _pool(["CCO", "CCN", "CCC"], group=[["a"], ["a"], ["b"]])
+    with pytest.raises(TypeError, match="Column 'group' holds values that cannot be"):
+        select_batch(df, 2, group_column="group", shares={"coverage": 1.0})
+
+    # Coverage is the only strategy that groups, so nothing else is affected.
+    out = select_batch(
+        df.assign(score=[0.3, 0.2, 0.1]),
+        2,
+        score_column="score",
+        group_column="group",
+        shares={"score": 1.0},
+    )
+    assert out["smiles"].tolist() == ["CCO", "CCN"]
