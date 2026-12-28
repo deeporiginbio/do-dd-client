@@ -376,9 +376,6 @@ class DeepOriginClient(metaclass=_DeepOriginMeta):
     _parent: "DeepOriginClient | None" = None
     _bound: bool = False
 
-    # Makes the check and the change of a selected project one step.
-    _project_lock = threading.RLock()
-
     def __new__(cls, **_kwargs: Any) -> "DeepOriginClient":
         """Allocate a bare instance.
 
@@ -387,6 +384,9 @@ class DeepOriginClient(metaclass=_DeepOriginMeta):
         already know this is a first-time construction, so just allocate.
         """
         return super().__new__(cls)
+
+    # Fallback for mocks built from this class; each real client makes its own.
+    _project_lock = threading.RLock()
 
     @overload
     def __init__(
@@ -494,6 +494,8 @@ class DeepOriginClient(metaclass=_DeepOriginMeta):
         self._project_id = project_id
 
         self._bound = project_id is not None
+        # Makes the check and the change of a selected project one step.
+        self._project_lock = threading.RLock()
         self._init_namespaces()
 
         self.max_retries = max_retries
@@ -711,6 +713,8 @@ class DeepOriginClient(metaclass=_DeepOriginMeta):
         Raises:
             DeepOriginException: If another project is already selected.
         """
+        if value == self._project_id:
+            return
         with self._project_lock:
             if value == self._project_id:
                 return
@@ -972,7 +976,7 @@ class DeepOriginClient(metaclass=_DeepOriginMeta):
             _session=_session,
             _visibility=_visibility,
         )
-        with cls._project_lock:
+        with client._project_lock:
             if client.project_id is None and project_id:
                 client.project_id = project_id
         return client
