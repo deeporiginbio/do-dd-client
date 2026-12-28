@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Optional, Self
+from typing import Any, ClassVar, Optional, Self
 
 from beartype import beartype
 
+from deeporigin.drug_discovery.structures.entity import keeps_client
 from deeporigin.exceptions import DeepOriginException
 from deeporigin.platform.client import DeepOriginClient
 
@@ -37,6 +38,9 @@ class PreparedSystem:
         protonate_protein: Whether protein was protonated, if known.
         compute_job_id: Compute job ID that produced this result, if known.
     """
+
+    # Set by keeps_client when loaded through a project-bound client.
+    _client: ClassVar[Any] = None
 
     binding_xml_path: str
     solvation_xml_path: str
@@ -104,7 +108,7 @@ class PreparedSystem:
                 ) from None
             remote = self.system_pdb_path
 
-        client = DeepOriginClient()
+        client = self._client or DeepOriginClient()
         local_pdb = client.files.download(
             remote_path=remote,
             lazy=True,
@@ -194,12 +198,13 @@ class PreparedSystem:
         return cls.from_json(payload)
 
     @classmethod
+    @keeps_client
     def from_id(
         cls,
         id: str,
         *,
         client: Optional[DeepOriginClient] = None,
-    ) -> Self:
+    ) -> "PreparedSystem":
         """Load one prepared system by its result record ID.
 
         Args:
@@ -224,6 +229,7 @@ class PreparedSystem:
         return cls._from_record(records[0])
 
     @classmethod
+    @keeps_client
     def from_result(
         cls,
         *,
@@ -238,7 +244,7 @@ class PreparedSystem:
         retain_waters: bool | None = None,
         protonate_protein: bool | None = None,
         client: Optional[DeepOriginClient] = None,
-    ) -> list[Self]:
+    ) -> list["PreparedSystem"]:
         """Create PreparedSystem objects from system-prep results in the data platform.
 
         Fetches prepared-system results via the result-explorer API and builds

@@ -43,6 +43,7 @@ from deeporigin.drug_discovery.execution_mixins import (
     SyncExecutableMixin,
 )
 from deeporigin.drug_discovery.notebook_watch_mixin import NotebookWatchMixin
+from deeporigin.drug_discovery.structures.entity import remember_client
 from deeporigin.drug_discovery.structures.ligand import Ligand
 from deeporigin.drug_discovery.structures.pocket import Pocket
 from deeporigin.drug_discovery.structures.pose import (
@@ -2291,6 +2292,7 @@ class ProteinPrep(
                 structure=None,
                 remote_path=file_path,
             )
+            remember_client(instance._protein, client)
         instance._operation_kind = parsed.action
         instance._pdb_id = parsed.pdb_id
         instance._selection = parsed.selection

@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
-from typing import Any, Iterator
+from typing import Any
 
 from deeporigin.exceptions import DeepOriginException
 from deeporigin.platform.client import DeepOriginClient
@@ -81,44 +80,22 @@ def stamp_execution_project_id(
     payload["projectId"] = resolved
 
 
-@contextmanager
-def execution_project_scope(
-    client: DeepOriginClient,
-    dto: dict[str, Any],
-) -> Iterator[None]:
-    """Temporarily align ``client.project_id`` with an execution DTO.
-
-    Tool executions may omit ``projectId`` (org-wide runs) or use a different
-    project than the notebook's current ``projects.load()`` selection. Entity
-    lookups during :meth:`~deeporigin.drug_discovery.execution.Execution.from_dto`
-    should use the execution's scope, not the caller's session project.
-
-    When ``projectId`` is absent from *dto*, the client's project is left unchanged.
-    """
-    if "projectId" not in dto:
-        yield
-        return
-    saved = client.project_id
-    raw = dto.get("projectId")
-    client.project_id = str(raw).strip() if raw else None
-    try:
-        yield
-    finally:
-        client.project_id = saved
-
-
-def adopt_client_project_from_execution_dto(
+def claim_execution_project(
     client: DeepOriginClient,
     dto: dict[str, Any],
 ) -> None:
-    """Set ``client.project_id`` from an execution DTO after :meth:`from_dto`.
+    """Check *client* can restore an execution, before loading anything for it.
 
-    Rehydration uses :func:`execution_project_scope` only while inputs are
-    parsed; follow-up ``results.get`` / entity calls need the execution's
-    project (or explicit org-wide ``None``) on the client. When ``projectId``
-    is absent from *dto*, the client's project is left unchanged.
+    A client with no project selected takes the execution's. A client on another
+    project raises. A DTO without a ``projectId`` changes nothing.
+
+    Args:
+        client: Client the execution is being restored with.
+        dto: Execution payload.
+
+    Raises:
+        DeepOriginException: If the client is on another project.
     """
-    if "projectId" not in dto:
-        return
-    raw = dto.get("projectId")
-    client.project_id = str(raw).strip() if raw else None
+    project_id = str(dto.get("projectId") or "").strip()
+    if project_id:
+        client.project_id = project_id

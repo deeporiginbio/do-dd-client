@@ -5,12 +5,43 @@ The Entity class provides methods to manage file uploads, such as protein struct
 """
 
 from abc import ABC, abstractmethod
+import copy
 from dataclasses import dataclass, field
+import functools
 from pathlib import Path
 from typing import Any, ClassVar, Literal, Optional
 
 from deeporigin.exceptions import DeepOriginException
 from deeporigin.platform.client import DeepOriginClient
+
+
+def remember_client(result: Any, client: Any) -> Any:
+    """Make *result* default to *client* when that client is bound to a project.
+
+    Without this, its methods would fall back to the shared client, which may be
+    on another project.
+
+    Args:
+        result: One object, or an iterable of them.
+        client: The client it was loaded with, if any.
+
+    Returns:
+        *result*.
+    """
+    if getattr(client, "_bound", False) is True:
+        for item in result if hasattr(result, "__iter__") else [result]:
+            item._client = client
+    return result
+
+
+def keeps_client(load):
+    """Apply :func:`remember_client` to a loader taking a ``client`` keyword."""
+
+    @functools.wraps(load)
+    def wrapper(cls, *args: Any, **kwargs: Any) -> Any:
+        return remember_client(load(cls, *args, **kwargs), kwargs.get("client"))
+
+    return wrapper
 
 
 @dataclass
@@ -47,6 +78,19 @@ class Entity(ABC):
 
     _remote_path_base: ClassVar[str] = ""
     _preferred_ext: ClassVar[str] = ""
+    # Set by keeps_client when loaded through a project-bound client.
+    _client: ClassVar[Any] = None
+
+    def __getstate__(self) -> dict[str, Any]:
+        """Drop the client, which holds a live connection, when pickling."""
+        return {k: v for k, v in self.__dict__.items() if k != "_client"}
+
+    def __deepcopy__(self, memo: dict) -> "Entity":
+        """Copy everything, keeping the client (which copies as itself)."""
+        clone = object.__new__(type(self))
+        memo[id(self)] = clone
+        clone.__dict__.update(copy.deepcopy(self.__dict__, memo))
+        return clone
 
     def resolved_project_id(self, client: DeepOriginClient | None = None) -> str | None:
         """Data platform project id for API calls.
@@ -192,7 +236,7 @@ class Entity(ABC):
         if self.remote_path is None:
             raise ValueError("No local_path or remote_path available")
         if client is None:
-            client = DeepOriginClient()
+            client = self._client or DeepOriginClient()
         self.local_path = client.files.download(
             remote_path=self.remote_path,
             lazy=lazy,
@@ -228,7 +272,7 @@ class Entity(ABC):
             self.remote_path = stashed_remote_path
 
         if client is None:
-            client = DeepOriginClient()
+            client = self._client or DeepOriginClient()
 
         if remote_path is not None:
             self.remote_path = remote_path

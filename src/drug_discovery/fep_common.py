@@ -7,6 +7,7 @@ from typing import Any
 
 from beartype import beartype
 
+from deeporigin.drug_discovery.structures.entity import remember_client
 from deeporigin.drug_discovery.structures.pose import Pose
 from deeporigin.drug_discovery.structures.prepared_system import PreparedSystem
 from deeporigin.drug_discovery.structures.protein import Protein
@@ -91,11 +92,14 @@ def _protein_from_tool_input(
     file_path = ref.get("file_path")
     if protein_id is not None and file_path:
         name = str(file_path).rsplit("/", 1)[-1]
-        return Protein(
-            name=name,
-            structure=None,
-            id=str(protein_id),
-            remote_path=str(file_path),
+        return remember_client(
+            Protein(
+                name=name,
+                structure=None,
+                id=str(protein_id),
+                remote_path=str(file_path),
+            ),
+            client,
         )
     if protein_id is not None:
         return Protein.from_id(
@@ -106,11 +110,14 @@ def _protein_from_tool_input(
         )
     if file_path:
         name = str(file_path).rsplit("/", 1)[-1]
-        return Protein(
-            name=name,
-            structure=None,
-            id=None,
-            remote_path=str(file_path),
+        return remember_client(
+            Protein(
+                name=name,
+                structure=None,
+                id=None,
+                remote_path=str(file_path),
+            ),
+            client,
         )
     msg = "Protein input must include 'id' or 'file_path'."
     raise ValueError(msg)

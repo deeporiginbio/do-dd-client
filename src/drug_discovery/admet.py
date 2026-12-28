@@ -59,6 +59,7 @@ from deeporigin.drug_discovery.ligand_results import (
     unique_preserve_order,
 )
 from deeporigin.drug_discovery.notebook_watch_mixin import NotebookWatchMixin
+from deeporigin.drug_discovery.structures.entity import remember_client
 from deeporigin.drug_discovery.structures.ligand import Ligand, LigandSet
 from deeporigin.exceptions import DeepOriginException
 from deeporigin.platform.client import DeepOriginClient
@@ -419,7 +420,7 @@ def _ligands_from_inputs(
             "Cannot rehydrate Admet: stored inputs have no ligands, ligands_file, "
             "or project."
         )
-    return ligands_from_rows(rows, label="Admet")
+    return remember_client(ligands_from_rows(rows, label="Admet"), client)
 
 
 class Admet(

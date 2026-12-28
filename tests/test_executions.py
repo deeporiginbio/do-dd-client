@@ -295,9 +295,9 @@ def test_execution_list_orders_newest_first_and_scopes_by_project() -> None:
 
 
 def test_execution_list_does_not_mutate_client_project_id() -> None:
-    """``list()`` must not adopt the last execution's project on the shared client."""
+    """``list()`` with no project selected must not select any run's project."""
     client = MagicMock()
-    client.project_id = "proj-notebook"
+    client.project_id = None
     client.executions.list.return_value = {
         "data": [
             {
@@ -317,7 +317,7 @@ def test_execution_list_does_not_mutate_client_project_id() -> None:
 
     results = _TestToolExecution.list(client=client)
 
-    assert client.project_id == "proj-notebook"
+    assert client.project_id is None
     assert {r.id for r in results} == {"exec-a", "exec-b"}
 
 

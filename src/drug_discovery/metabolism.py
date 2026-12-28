@@ -76,6 +76,7 @@ from deeporigin.drug_discovery.ligand_results import (
     unique_preserve_order,
 )
 from deeporigin.drug_discovery.notebook_watch_mixin import NotebookWatchMixin
+from deeporigin.drug_discovery.structures.entity import remember_client
 from deeporigin.drug_discovery.structures.ligand import Ligand, LigandSet
 from deeporigin.exceptions import DeepOriginException
 from deeporigin.platform.client import DeepOriginClient
@@ -337,7 +338,7 @@ def _ligands_from_inputs(
     rows = ligand_rows_from_inputs(inputs, client=client, label="Metabolism")
     if not rows:
         raise ValueError("Cannot rehydrate Metabolism: stored inputs have no ligands.")
-    return ligands_from_rows(rows, label="Metabolism")
+    return remember_client(ligands_from_rows(rows, label="Metabolism"), client)
 
 
 def _reject_classmethod_results_call(

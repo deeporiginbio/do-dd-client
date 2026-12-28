@@ -39,7 +39,7 @@ from deeporigin.platform.constants import (
 )
 from deeporigin.utils.env import _ensure_do_folder
 
-from .entity import Entity
+from .entity import Entity, keeps_client
 from .ligand import Ligand, LigandSet
 from .pocket import Pocket
 from .pose import Pose, PoseSet
@@ -151,6 +151,7 @@ class Protein(Entity):
         return cls.from_pdb_id(pdb_id)
 
     @classmethod
+    @keeps_client
     def from_uniprot(
         cls,
         uniprot_accession: str,
@@ -190,6 +191,7 @@ class Protein(Entity):
         return proteins[0]
 
     @classmethod
+    @keeps_client
     def _from_platform_record(
         cls,
         data: dict[str, Any],
@@ -247,6 +249,7 @@ class Protein(Entity):
         return protein
 
     @classmethod
+    @keeps_client
     def from_id(
         cls,
         id: str,
@@ -513,6 +516,7 @@ class Protein(Entity):
             ) from e
 
     @classmethod
+    @keeps_client
     def from_remote_file(
         cls,
         remote_path: str,
@@ -1430,7 +1434,7 @@ class Protein(Entity):
                 "Cannot refresh a protein without a platform id; call sync() first."
             )
         if client is None:
-            client = DeepOriginClient()
+            client = self._client or DeepOriginClient()
 
         data = client.entities.get_protein(id=self.id)
         if data.get("protein_name"):
@@ -1487,7 +1491,7 @@ class Protein(Entity):
                 "Cannot mark_prepared without a platform id; call sync() first."
             )
         if client is None:
-            client = DeepOriginClient()
+            client = self._client or DeepOriginClient()
 
         from deeporigin.platform.project_scope import require_client_project_id
 
@@ -1989,7 +1993,7 @@ class Protein(Entity):
                 owned by import-dataset ``register_protein``).
         """
         if client is None:
-            client = DeepOriginClient()
+            client = self._client or DeepOriginClient()
 
         if remote_path is not None:
             self.remote_path = remote_path
@@ -2059,7 +2063,7 @@ class Protein(Entity):
         """
         if lazy and self.id is not None:
             if client is None:
-                client = DeepOriginClient()
+                client = self._client or DeepOriginClient()
             client_proj = client.project_id
             if client_proj is not None and str(client_proj).strip():
                 from deeporigin.platform.project_scope import require_client_project_id
@@ -2070,7 +2074,7 @@ class Protein(Entity):
             return None
 
         if client is None:
-            client = DeepOriginClient()
+            client = self._client or DeepOriginClient()
 
         from deeporigin.platform.project_scope import require_client_project_id
 
@@ -2169,7 +2173,7 @@ class Protein(Entity):
             )
 
         if client is None:
-            client = DeepOriginClient()
+            client = self._client or DeepOriginClient()
 
         if remote_path is not None:
             path = remote_path

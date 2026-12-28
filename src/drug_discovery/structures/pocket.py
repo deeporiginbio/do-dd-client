@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal, Optional, Self
 import numpy as np
 
 from deeporigin.drug_discovery.constants import POCKETS_BASE_DIR
-from deeporigin.drug_discovery.structures.entity import Entity
+from deeporigin.drug_discovery.structures.entity import Entity, keeps_client
 from deeporigin.drug_discovery.structures.ligand import Ligand
 from deeporigin.exceptions import DeepOriginException
 from deeporigin.platform.client import DeepOriginClient
@@ -269,7 +269,7 @@ class Pocket(Entity):
         if lazy and self.id is not None:
             return
         if client is None:
-            client = DeepOriginClient()
+            client = self._client or DeepOriginClient()
         self.upload(client=client, remote_path=remote_path)
 
     @classmethod
@@ -324,6 +324,7 @@ class Pocket(Entity):
         return pocket
 
     @classmethod
+    @keeps_client
     def from_remote_file(
         cls,
         remote_path: str,

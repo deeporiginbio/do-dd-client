@@ -25,7 +25,6 @@ automatic confirmation is performed.
 from __future__ import annotations
 
 import builtins
-from contextvars import ContextVar
 import copy
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Self
@@ -40,8 +39,7 @@ from deeporigin.platform.constants import (
 from deeporigin.platform.errors import raise_for_platform_restriction
 from deeporigin.platform.executions import quotation_total
 from deeporigin.platform.project_scope import (
-    adopt_client_project_from_execution_dto,
-    execution_project_scope,
+    claim_execution_project,
     require_client_project_id,
 )
 from deeporigin.utils.constants import (
@@ -60,11 +58,6 @@ if TYPE_CHECKING:
 QuoteMode = Literal["sync", "async"]
 
 __all__ = ["Execution", "QuoteMode"]
-
-_ADOPT_CLIENT_PROJECT_AFTER_FROM_DTO: ContextVar[bool] = ContextVar(
-    "adopt_client_project_after_from_dto",
-    default=True,
-)
 
 
 def _default_execution_payload(
@@ -697,37 +690,15 @@ class Execution:
 
             client = DeepOriginClient()
 
-        with execution_project_scope(client, dto):
-            instance = object.__new__(cls)
-            instance.client = client
-            instance.update_from_dto(dto)
+        claim_execution_project(client, dto)
+        instance = object.__new__(cls)
+        instance.client = client
+        instance.update_from_dto(dto)
 
-            post_init = getattr(instance, "_init_after_from_dto", None)
-            if post_init is not None:
-                post_init()
-
-        if _ADOPT_CLIENT_PROJECT_AFTER_FROM_DTO.get():
-            adopt_client_project_from_execution_dto(client, dto)
+        post_init = getattr(instance, "_init_after_from_dto", None)
+        if post_init is not None:
+            post_init()
         return instance
-
-    @classmethod
-    def _from_dto_controlling_adopt(
-        cls,
-        dto: dict[str, Any],
-        *,
-        client: DeepOriginClient,
-        adopt_client_project: bool = True,
-    ) -> Self:
-        """``from_dto()`` with optional suppression of client project adoption.
-
-        Used by :meth:`list` so listing executions does not rewrite
-        ``client.project_id`` from each DTO.
-        """
-        token = _ADOPT_CLIENT_PROJECT_AFTER_FROM_DTO.set(adopt_client_project)
-        try:
-            return cls.from_dto(dto, client=client)
-        finally:
-            _ADOPT_CLIENT_PROJECT_AFTER_FROM_DTO.reset(token)
 
     @classmethod
     def from_id(cls, id: str, *, client: DeepOriginClient | None = None) -> Self:
@@ -848,14 +819,13 @@ class Execution:
 
         instances = []
         for dto in all_dtos:
-            with execution_project_scope(client, dto):
-                instances.append(
-                    cls._from_dto_controlling_adopt(
-                        dto,
-                        client=client,
-                        adopt_client_project=False,
-                    )
-                )
+            # With no project selected the list spans projects: give such runs
+            # their own client, so listing never selects a project.
+            project_id = dto.get("projectId")
+            scoped = client
+            if project_id and client.project_id is None:
+                scoped = client.for_project(project_id)
+            instances.append(cls.from_dto(dto, client=scoped))
 
         if status is not None:
             instances = [i for i in instances if i.status in status]

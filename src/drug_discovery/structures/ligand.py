@@ -27,7 +27,7 @@ from deeporigin.utils.constants import number
 from deeporigin.utils.env import _ensure_do_folder
 from deeporigin.viz.molstar_html import render_ligand_html
 
-from .entity import Entity
+from .entity import Entity, keeps_client
 from .repr_display import (
     REPR_INNER_INDENT,
     fetch_project_display_name,
@@ -523,6 +523,7 @@ class Ligand(Entity):
         return ligands[0]
 
     @classmethod
+    @keeps_client
     def from_remote_file(
         cls,
         remote_path: str,
@@ -635,6 +636,7 @@ class Ligand(Entity):
         return out
 
     @classmethod
+    @keeps_client
     def _from_platform_record(
         cls,
         data: dict[str, Any],
@@ -716,6 +718,7 @@ class Ligand(Entity):
         return ligand
 
     @classmethod
+    @keeps_client
     def from_id(
         cls,
         id: str,
@@ -1341,7 +1344,7 @@ class Ligand(Entity):
             only the SMILES will be used (no file upload will occur).
         """
         if client is None:
-            client = DeepOriginClient()
+            client = self._client or DeepOriginClient()
 
         mol_file: str | None = None
         if self.local_path is not None:
@@ -1424,7 +1427,7 @@ class Ligand(Entity):
         )
 
         if client is None:
-            client = DeepOriginClient()
+            client = self._client or DeepOriginClient()
 
         return load_poses_from_result_explorer(
             None,
@@ -1466,7 +1469,7 @@ class Ligand(Entity):
             )
 
         if client is None:
-            client = DeepOriginClient()
+            client = self._client or DeepOriginClient()
 
         if remote_path is not None:
             path = remote_path
@@ -2746,7 +2749,10 @@ class LigandSet:
         if not pending:
             return
         if client is None:
-            client = DeepOriginClient()
+            client = (
+                next((x._client for x in self.ligands if x._client), None)
+                or DeepOriginClient()
+            )
         remotes = list(
             dict.fromkeys(rp for rp in (lg.remote_path for lg in pending) if rp)
         )
@@ -2823,7 +2829,10 @@ class LigandSet:
         if not to_upload:
             return
         if client is None:
-            client = DeepOriginClient()
+            client = (
+                next((x._client for x in self.ligands if x._client), None)
+                or DeepOriginClient()
+            )
         files: dict[str, str] = {}
         for lig in to_upload:
             stashed_remote_path = lig.remote_path
@@ -2902,7 +2911,10 @@ class LigandSet:
             )
 
         if client is None:
-            client = DeepOriginClient()
+            client = (
+                next((x._client for x in self.ligands if x._client), None)
+                or DeepOriginClient()
+            )
 
         from deeporigin.drug_discovery.import_dataset_sync import (
             MAX_SERVED_FILE_LIGAND_RECORDS,
@@ -3090,6 +3102,7 @@ class LigandSet:
         return cls(ligands=[Ligand.from_smiles(s) for s in smiles])
 
     @classmethod
+    @keeps_client
     def from_ids(
         cls,
         ids: list[str],

@@ -58,6 +58,7 @@ from deeporigin.drug_discovery.protein_prep import (
     _ensure_crystal_ligand_remote,
     _protein_tool_input,
 )
+from deeporigin.drug_discovery.structures.entity import remember_client
 from deeporigin.drug_discovery.structures.ligand import Ligand
 from deeporigin.drug_discovery.structures.pocket import Pocket
 from deeporigin.drug_discovery.structures.protein import Protein
@@ -839,6 +840,7 @@ class PocketFinder(
                 structure=None,
                 remote_path=str(file_path) if file_path else None,
             )
+            remember_client(instance._protein, client)
         instance._mode = parsed["mode"]
         instance._pocket_count = parsed["pocket_count"]
         instance._pocket_min_size = parsed["pocket_min_size"]

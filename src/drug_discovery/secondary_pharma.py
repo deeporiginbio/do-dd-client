@@ -76,6 +76,7 @@ from deeporigin.drug_discovery.ligand_results import (
     resolve_client,
 )
 from deeporigin.drug_discovery.notebook_watch_mixin import NotebookWatchMixin
+from deeporigin.drug_discovery.structures.entity import remember_client
 from deeporigin.drug_discovery.structures.ligand import Ligand, LigandSet
 from deeporigin.drug_discovery.structures.pose import Pose, PoseSet
 from deeporigin.exceptions import DeepOriginException
@@ -204,7 +205,9 @@ def _ligands_from_inputs(
     expected shape for ``self_test`` runs.
     """
     rows = ligand_rows_from_inputs(inputs, client=client, label="SecondaryPharmacology")
-    return ligands_from_rows(rows, label="SecondaryPharmacology")
+    return remember_client(
+        ligands_from_rows(rows, label="SecondaryPharmacology"), client
+    )
 
 
 # Result-explorer stores this table's rows under result_type="panelpose" --

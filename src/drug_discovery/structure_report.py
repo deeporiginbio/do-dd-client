@@ -37,6 +37,7 @@ from deeporigin.drug_discovery.execution import (
 )
 from deeporigin.drug_discovery.execution_mixins import SyncExecutableMixin
 from deeporigin.drug_discovery.protein_prep import _protein_tool_input
+from deeporigin.drug_discovery.structures.entity import remember_client
 from deeporigin.drug_discovery.structures.protein import Protein
 from deeporigin.exceptions import DeepOriginException
 from deeporigin.platform.client import DeepOriginClient
@@ -439,6 +440,7 @@ class StructureReport(Execution, SyncExecutableMixin):
                     structure=None,
                     remote_path=str(file_path) if file_path else None,
                 )
+                remember_client(protein, client)
 
         if isinstance(pdb_raw, str) and pdb_raw.strip():
             pdb_id = _normalize_pdb_id(pdb_raw)

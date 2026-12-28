@@ -8,9 +8,11 @@ from typing import Any, Self
 from deeporigin.drug_discovery.execution import Execution, QuoteMode
 from deeporigin.drug_discovery.execution_mixins import AsyncExecutableMixin
 from deeporigin.drug_discovery.notebook_watch_mixin import NotebookWatchMixin
+from deeporigin.drug_discovery.structures.entity import Entity, remember_client
 from deeporigin.drug_discovery.structures.ligand import Ligand, LigandSet
 from deeporigin.drug_discovery.structures.protein import Protein
 from deeporigin.platform.client import DeepOriginClient
+from deeporigin.platform.project_scope import claim_execution_project
 
 _KNOWN_MODELS: dict[str, str] = {
     "Protein": "protein",
@@ -248,6 +250,7 @@ class ToolExecution(Execution, AsyncExecutableMixin, NotebookWatchMixin):
             client = DeepOriginClient()
         if client.tools is None:
             raise RuntimeError("DeepOriginClient has no tools API")
+        claim_execution_project(client, dto)
         tool_info = dto["tool"]
         definition = client.tools.get(
             tool_key=tool_info["key"],
@@ -261,6 +264,9 @@ class ToolExecution(Execution, AsyncExecutableMixin, NotebookWatchMixin):
         instance.tool_key = tool_info["key"]
         instance.tool_version = tool_info["version"]
         _apply_dto_common_fields(instance, dto, client)
+        for value in inputs.values():
+            if isinstance(value, (Entity, LigandSet)):
+                remember_client(value, client)
         return instance
 
     # ------------------------------------------------------------------

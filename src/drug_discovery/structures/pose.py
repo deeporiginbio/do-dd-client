@@ -14,7 +14,7 @@ import numpy as np
 import pandas as pd
 from rdkit import Chem
 
-from deeporigin.drug_discovery.structures.entity import Entity
+from deeporigin.drug_discovery.structures.entity import Entity, keeps_client
 from deeporigin.drug_discovery.structures.ligand import (
     Ligand,
     LigandSet,
@@ -432,6 +432,7 @@ class Pose(Entity):
         )
 
     @classmethod
+    @keeps_client
     def from_json(
         cls,
         data: list[dict[str, Any]],
@@ -544,6 +545,7 @@ class Pose(Entity):
         )
 
     @classmethod
+    @keeps_client
     def from_id(
         cls,
         id: str,
@@ -585,6 +587,7 @@ class Pose(Entity):
         return cls.from_json([data], client=client)[0]
 
     @classmethod
+    @keeps_client
     def from_sdf(
         cls,
         path: str | Path,
@@ -1255,6 +1258,7 @@ class PoseSet:
         return self.set_protein_id(str(protein_id).strip())
 
     @classmethod
+    @keeps_client
     def from_json(
         cls,
         data: list[dict[str, Any]],
@@ -1320,6 +1324,7 @@ class PoseSet:
         return cls(poses=poses)
 
     @classmethod
+    @keeps_client
     def from_result(
         cls,
         *,
@@ -1444,7 +1449,10 @@ class PoseSet:
         if not pending:
             return
         if client is None:
-            client = DeepOriginClient()
+            client = (
+                next((x._client for x in self.poses if x._client), None)
+                or DeepOriginClient()
+            )
         remotes = list(
             dict.fromkeys(rp for rp in (p.remote_path for p in pending) if rp)
         )
@@ -1755,7 +1763,10 @@ class PoseSet:
             )
 
         if client is None:
-            client = DeepOriginClient()
+            client = (
+                next((x._client for x in self.poses if x._client), None)
+                or DeepOriginClient()
+            )
 
         from deeporigin.drug_discovery.import_dataset_sync import (
             execution_status_reason,

@@ -154,6 +154,15 @@ def create(
         row = rows[0]
         pid = row.get("id") or row.get("canonical_id")
     else:
+        if load and client._bound:
+            raise DeepOriginException(
+                title="Project scope conflict",
+                message=(
+                    f"This client is bound to project {client.project_id!r} and "
+                    "cannot switch to a new one."
+                ),
+                fix="Pass load=False, or use a client with no project.",
+            )
         result = client.projects.create(name=name, description=description)
         data = result.get("data") or {}
         pid = data.get("id") or data.get("canonical_id")
@@ -171,7 +180,7 @@ def create(
             level="danger",
         )
     if load:
-        client.project_id = str(pid)
+        client._switch_project(str(pid))
 
     return str(pid)
 
@@ -199,13 +208,13 @@ def load(identifier: str, *, client: DeepOriginClient | None = None) -> None:
     for row in rows:
         rid = str(row.get("id", ""))
         if rid == ident:
-            client.project_id = rid
+            client._switch_project(rid)
             return
         if str(row.get("name", "")) == ident:
-            client.project_id = str(row["id"])
+            client._switch_project(str(row["id"]))
             return
         if str(row.get("slug", "")) == ident:
-            client.project_id = str(row["id"])
+            client._switch_project(str(row["id"]))
             return
 
     raise DeepOriginException(

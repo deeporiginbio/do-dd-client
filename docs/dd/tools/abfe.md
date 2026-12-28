@@ -59,12 +59,11 @@ from deeporigin.drug_discovery.abfe import ABFE
 from deeporigin.platform.client import DeepOriginClient
 
 client = DeepOriginClient()
-client.project_id = None  # or match the execution's projectId
 abfe = ABFE.from_id("your-execution-uuid", client=client)
 abfe.show_trajectory(step="binding", window=1)
 ```
 
-:meth:`ABFE.from_id` copies ``projectId`` from the execution onto ``client.project_id`` when present, so result-explorer queries use the same project scope as the run.
+With no project selected, `ABFE.from_id` selects the run's project. If another project is selected it raises; pass `client=client.for_project(...)` to open the run without switching (see [Projects](../how-to/projects.md)).
 
 ```{.python notest}
 # Post-prep MD trajectory

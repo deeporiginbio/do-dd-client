@@ -50,6 +50,7 @@ import pandas as pd
 
 from deeporigin.drug_discovery.execution import Execution
 from deeporigin.drug_discovery.execution_mixins import SyncExecutableMixin
+from deeporigin.drug_discovery.structures.entity import remember_client
 from deeporigin.drug_discovery.structures.ligand import Ligand
 from deeporigin.exceptions import DeepOriginException
 from deeporigin.platform.client import DeepOriginClient
@@ -490,6 +491,7 @@ class Enumerator(Execution, SyncExecutableMixin):
         ligand = Ligand.from_smiles(str(smiles))
         if ligand_in.get("id") is not None:
             ligand.id = str(ligand_in["id"])
+        remember_client(ligand, instance.client)
 
         job_type = str(inputs.get("job_type") or "")
         if job_type not in ENUMERATOR_JOB_TYPES:
