@@ -104,6 +104,22 @@ from deeporigin.utils.constants import (
 _Number = TypeVar("_Number", int, float)
 
 
+def _is_positive_number(value: float | int) -> bool:
+    """Return whether ``value`` is a real number above zero.
+
+    ``NaN`` and booleans are not. ``NaN`` compares false against everything, so
+    a ``value <= 0`` refusal would let it through, to block or to fail only after
+    a search has been submitted.
+
+    Args:
+        value: The number to check.
+
+    Returns:
+        ``True`` for a positive ``int`` or ``float`` (including infinity).
+    """
+    return not isinstance(value, bool) and value > 0
+
+
 def _stored_number(stored: Any, kind: type[_Number], default: _Number) -> _Number:
     """Read a number from a stored execution input, or fall back to ``default``.
 
@@ -475,17 +491,11 @@ class LigandSearch(
                 did not finish within ``timeout``, or no results could be read.
             PlatformRestrictionError: If licensing or billing rejected the run.
         """
-        # Written as "not > 0" so NaN, which compares false both ways, is refused
-        # here instead of blocking or failing after the execution is submitted.
-        if (
-            isinstance(poll_interval, bool)
-            or not poll_interval > 0
-            or poll_interval == math.inf
-        ):
+        if not _is_positive_number(poll_interval) or poll_interval == math.inf:
             raise ValueError(
                 f"poll_interval must be a positive, finite number, got {poll_interval!r}."
             )
-        if timeout is not None and (isinstance(timeout, bool) or not timeout > 0):
+        if timeout is not None and not _is_positive_number(timeout):
             raise ValueError(
                 f"timeout must be a positive number or None, got {timeout!r}."
             )
