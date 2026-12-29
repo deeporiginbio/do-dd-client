@@ -846,6 +846,35 @@ def test_confirm_lost_race_releases_the_reservation_and_counts_the_quote_once() 
     assert statuses_of(outcome) == ["scored"] * 5
 
 
+def test_a_confirm_whose_outcome_cannot_be_read_back_is_never_cancelled() -> None:
+    """A confirm that landed with a lost answer, then reads that fail: the shard may be running and paid, so it is not cancelled."""
+    platform = FakePlatform()
+    platform.confirm_script[:] = ["lost_response"]
+    real_get = platform.executions.get
+
+    def get(execution_id: str) -> dict[str, Any]:
+        if platform.of("confirm"):
+            raise httpx.ConnectError("the network is down")
+        return real_get(execution_id)
+
+    platform.executions.get = get  # type: ignore[method-assign]
+    ledger = CostLedger(1000.0)
+
+    with pytest.raises(StageError) as info:
+        run_dock(platform, candidates_of(5), ledger=ledger)
+
+    first, second = platform.exec_id("r0-s0"), platform.exec_id("r0-s1")
+    message = info.value.user_message
+    assert first in message and "could not be read back" in message
+    assert "check" in (info.value.footer or "").lower()
+    assert platform.statuses()[first] == "Running", "the confirm had landed"
+    assert [c.execution_id for c in platform.of("cancel")] == [second], (
+        "only the quote that was never confirmed is cancelled"
+    )
+    assert platform.confirms_of(first) == 1
+    assert ledger.reserved == 0.0
+
+
 def test_failed_quotation_answer_to_a_confirm_stops_the_round() -> None:
     """A confirm answered with a refused quotation is an error that names the shard."""
     platform = FakePlatform()

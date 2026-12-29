@@ -2226,7 +2226,8 @@ class _Driver:
         """Cancel the quotes of the shards that were never confirmed.
 
         Does nothing when the caller asked for the quotes to be kept. A shard
-        whose confirm did not take effect is left as it is.
+        whose confirm was sent, and not seen to be refused, is left as it is:
+        the platform may be running it.
 
         Args:
             shards: The shards of the round.
@@ -2337,6 +2338,10 @@ class _Driver:
     def _send_confirm(self, shard: _Shard) -> tuple[str | None, bool]:
         """Send one confirm, once, without the client's retries.
 
+        From the moment the confirm is sent the shard is held: the platform may
+        act on it whatever comes back, so a stop must not cancel it unless the
+        platform is seen to have refused it.
+
         Args:
             shard: A parked shard.
 
@@ -2348,11 +2353,13 @@ class _Driver:
             PlatformRestrictionError: If the platform refuses the confirm.
         """
         self._token()
+        shard.hold = True
         try:
             answer = self._client.executions.confirm(
                 shard.execution_id, retry=False, timeout=_CONFIRM_TIMEOUT_SECONDS
             )
         except PlatformRestrictionError:
+            shard.hold = False
             raise
         except (DeepOriginException, httpx.TransportError) as error:
             logger.warning("confirming %s raised an error: %s", shard.label, error)
@@ -2363,12 +2370,32 @@ class _Driver:
         """Read an execution's status from the platform.
 
         Args:
-            shard: The shard.
+            shard: The shard, whose confirm was sent.
 
         Returns:
             The status, or ``None`` when the answer shows none.
+
+        Raises:
+            PlatformRestrictionError: If the platform refuses the read.
+            StageError: If the status cannot be read: the confirm may have taken
+                effect, so the execution is to be checked before anything is
+                done with it.
         """
-        dto = self._client.executions.get(shard.execution_id)
+        try:
+            dto = self._client.executions.get(shard.execution_id)
+        except PlatformRestrictionError:
+            raise
+        except (DeepOriginException, httpx.TransportError) as error:
+            raise StageError(
+                f"The confirm of {shard.label} was sent, but its outcome could not "
+                f"be read back ({error}). It may be running and billed.",
+                stage=_DOCK_STAGE,
+                fix=(
+                    f"Check the status of execution {shard.execution_id} on the "
+                    "platform before doing anything else with it, then call again "
+                    "with the same run id: it is adopted whatever its state."
+                ),
+            ) from error
         shard.status_reason = dto.get(_DTO_STATUS_REASON)
         return _status_of(dto)
 
@@ -2388,7 +2415,9 @@ class _Driver:
             confirm landed with a lost answer, or another driver's did).
 
         Raises:
-            StageError: If the execution is still only a quote.
+            StageError: If the execution is still only a quote, in which case the
+                shard stays held, or if its status cannot be read after the
+                confirm was sent.
         """
         for _ in range(_CONFIRM_ATTEMPTS):
             status, raised = self._send_confirm(shard)
@@ -2399,7 +2428,6 @@ class _Driver:
                 return str(status), False
             if not raised:
                 break
-        shard.hold = True
         raise StageError(
             f"The confirm of {shard.label} did not take effect: the platform still "
             "reports it as quoted, so it was not treated as running. It stays "
