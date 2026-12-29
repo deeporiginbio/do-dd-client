@@ -107,8 +107,9 @@ parks as a quote is cancelled and refused.
 
 `plan()` runs the free steps: the searches and the enumerations (in parallel),
 the assembly of at most `budget` candidates, and a local screen for structures
-the docking tool would reject. It registers no ligand and creates no docking
-execution, and what it finds is kept, so a later `run()` does not repeat it.
+the docking tool would reject. It registers no ligand and confirms nothing. The
+only quote it can make is the probe of `probe_price=True`, which it cancels.
+What it finds is kept, so a later `run()` does not repeat it.
 
 ```{.python notest}
 plan = workflow.plan(probe_price=True)
@@ -147,7 +148,7 @@ pd.DataFrame([dataclasses.asdict(stage) for stage in plan.stages])
 | `n_failed` | Rows that were tried and could not be done |
 | `n_skipped` | Rows deliberately not attempted, for example because of the cost cap |
 | `reasons` | Reason code to number of rows. The counts add up: `n_in = n_out + n_dropped + n_failed + n_skipped`, and the reasons add up to the rows that did not come out |
-| `notes` | Remarks that are not row counts, for example `capped:s1` or the failing check of a rejected structure |
+| `notes` | Remarks that are not row counts, for example `capped:s1` (an enumeration reached its target count), `adopted:2` (executions found on the platform instead of created) or `check:unsupported_element=1` (how many structures failed that check) |
 
 The reasons you will meet:
 
@@ -162,7 +163,8 @@ The reasons you will meet:
 | `below_budget` | It passed every check but did not make the cut to `budget` |
 | `dock_preflight_rejected` | The docking tool would reject the structure (or did). The failing check is in the `detail` column of `workflow.dropped` |
 | `registration_unresolved` | A candidate could not be matched to a project ligand |
-| `no_pose`, `execution_failed`, `cost_cap`, `ingestion_pending` | A candidate was docked and got no pose, its docking failed, it was not docked because of the cap, or its results were not stored in time |
+| `execution_failed` | A search or an enumeration failed, after the attempts allowed |
+| `no_pose`, `cost_cap`, `ingestion_pending` | A candidate was docked and got no pose, it was not docked because of the cap, or its results were not stored in time |
 | `update_failed`, `annotate_skipped_existing` | Annotation: a rename that failed, or a ligand the project already had that was left alone |
 
 `workflow.dropped` lists the candidates that were removed, one row each, with
@@ -581,8 +583,8 @@ first, confirm within a cap, read back by ligand), `read_scores` and
 
 ## Third-party library
 
-Searching `onepot` sends the structure of the hit to Onepot, a third party. It
-is never selected by default; pass it explicitly to opt in:
+Searching `onepot` sends the query structure, here the hit, to Onepot, a third
+party. It is never selected by default; pass it explicitly to opt in:
 
 ```{.python notest}
 from deeporigin.drug_discovery.candidate_workflow import SearchSettings
