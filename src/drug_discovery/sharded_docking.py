@@ -2314,6 +2314,10 @@ class _Driver:
     def _reserve(self, shard: _Shard) -> bool:
         """Set a shard's quote aside in the ledger.
 
+        The gate has already refused a round that has a parked shard without a
+        readable quote, so none gets here. Were one to, the ledger would refuse
+        the missing amount before anything is confirmed.
+
         Args:
             shard: A parked shard.
 
@@ -2322,13 +2326,9 @@ class _Driver:
             and already set aside.
 
         Raises:
-            StageError: If the shard has no readable quote.
+            ValueError: If the shard has no quote, which the ledger does not take
+                as an amount.
         """
-        if shard.quote is None:
-            raise StageError(
-                f"No readable quote for {shard.label}, so it was not confirmed.",
-                stage=_DOCK_STAGE,
-            )
         return self._ledger.reserve(shard.quote)
 
     def _skip_for_cap(self, shard: _Shard) -> None:
