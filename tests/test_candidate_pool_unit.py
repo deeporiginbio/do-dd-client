@@ -607,13 +607,10 @@ def test_reason_and_stage_vocabulary_is_complete() -> None:
         "fixed_core_lost",
         "below_budget",
         "dock_preflight_rejected",
-        "db_unparsable",
         "registration_unresolved",
         "no_pose",
         "cost_cap",
         "execution_failed",
-        "empty_result",
-        "shard_split",
         "ingestion_pending",
         "update_failed",
         "annotate_skipped_existing",
@@ -1309,6 +1306,71 @@ def test_assembly_is_repeatable_and_row_order_independent() -> None:
         assert _stage(result).reasons == _stage(reference).reasons
 
 
+def test_the_seed_of_the_assembly_reaches_the_batch_selection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The cut to the budget is told the caller's seed, so a resume can repeat it."""
+    real = candidate_pool.select_batch
+    seen: list[int] = []
+
+    def spy(*args, **kwargs):
+        seen.append(kwargs["seed"])
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(candidate_pool, "select_batch", spy)
+
+    _run(_pool_of_many(), budget=15, seed=11)
+
+    assert seen == [11]
+
+
+def test_the_same_inputs_give_the_same_table_across_calls_with_other_seeds_set_between() -> (
+    None
+):
+    """A second call with the same seed repeats the table, whatever ran in between."""
+    first = _run(_pool_of_many(), budget=15, seed=7)
+    _run(_pool_of_many(), budget=15, seed=8)
+
+    second = _run(_pool_of_many(), budget=15, seed=7)
+
+    pd.testing.assert_frame_equal(first.candidates, second.candidates)
+
+
+def test_the_diversity_share_is_measured_on_the_normalised_structure() -> None:
+    """Rows written with counter-ions are picked as the plain spellings of the same structures."""
+    substituents = ["Cl", "Br", "F", "C", "CC", "OC"]
+    plain = [_para(x) for x in substituents]
+    written = [p + ".[Na+].[Cl-]" if i % 2 else p for i, p in enumerate(plain)]
+
+    def picked(smiles: list[str]) -> list[str]:
+        result = _run(
+            {ENUM_S1: _enum(smiles)},
+            budget=3,
+            shares={"diversity": 1.0},
+            property_filters=(),
+        )
+        return sorted(result.candidates["structure_key"])
+
+    assert picked(written) == picked(plain)
+
+
+def test_a_row_written_as_a_salt_is_judged_on_its_normalised_structure_by_the_fixed_core() -> (
+    None
+):
+    """A carboxylate sodium salt has the acid core once it is normalised, so it is kept."""
+    salt = "O=C([O-])c1ccc(NC(C)=O)cc1.[Na+]"
+
+    result = _run(
+        {ENUM_S1: _enum([salt])},
+        budget=5,
+        property_filters=(),
+        fixed_core="C(=O)[OH]",
+    )
+
+    assert result.candidates["smiles"].tolist() == [salt]
+    assert result.candidates["structure_key"].tolist() == ["CC(=O)Nc1ccc(C(=O)O)cc1"]
+
+
 def test_survivor_among_equal_rows_does_not_depend_on_row_order() -> None:
     """With no scores and no row ids, the first spelling in text order is kept in any row order."""
     spellings = ["Clc1ccc(NC(C)=O)cc1", "CC(=O)Nc1ccc(Cl)cc1", "c1cc(Cl)ccc1NC(C)=O"]
@@ -1793,3 +1855,28 @@ def test_module_imports_no_platform_or_client_code() -> None:
         "deeporigin.utils.constants",
     }
     assert not {"requests", "httpx"} & imported
+
+
+def test_the_checks_that_the_workflow_reuses_are_public_and_refuse_what_they_should() -> (
+    None
+):
+    """The input checks of the assembly are part of the module's public names, so other modules need no private ones."""
+    for name in (
+        "checked_core",
+        "checked_exclude",
+        "checked_filters",
+        "checked_shares",
+    ):
+        assert name in candidate_pool.__all__
+        assert callable(getattr(candidate_pool, name))
+
+    with pytest.raises(ValueError, match="unknown strategies"):
+        candidate_pool.checked_shares(10, {"no_such_strategy": 1.0})
+    with pytest.raises(ValueError, match="not one string"):
+        candidate_pool.checked_exclude("CCO")
+    with pytest.raises(ValueError, match="PropertyFilter"):
+        candidate_pool.checked_filters(["not a window"])
+    with pytest.raises(ValueError, match="fixed_core_scope"):
+        candidate_pool.checked_core("C", "smarts", "nowhere")
+    assert candidate_pool.checked_filters(None) is DEFAULT_PROPERTY_FILTERS
+    assert candidate_pool.checked_exclude(None) == ()

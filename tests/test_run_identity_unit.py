@@ -20,7 +20,7 @@ from deeporigin.drug_discovery.run_identity import (
     EXECUTION_STEP_ENUM,
     EXECUTION_STEP_SEARCH,
     EXECUTION_STEPS,
-    _counts_toward_cost,
+    counts_toward_cost,
     execution_name,
     is_create_rejection,
     list_run_executions,
@@ -832,7 +832,7 @@ def test_select_ignores_cancelled_match_with_unknown_started_at_but_counts_it_in
     rows = frame(make_dto(execution_id="unknown", status=CANCELLED, started=ABSENT))
 
     assert pick(rows, adopt_failed=True) is None
-    assert _counts_toward_cost(rows.iloc[0]) is True
+    assert counts_toward_cost(rows.iloc[0]) is True
 
 
 @pytest.mark.parametrize("status", [FAILED_QUOTATION, INSUFFICIENT_FUNDS])
@@ -1007,15 +1007,15 @@ def test_counts_toward_cost_table(status: str, started: Any, expected: bool) -> 
     """A quote counts once confirmed; a cancelled one only if it may have run."""
     row = frame(make_dto(status=status, started=started)).iloc[0]
 
-    assert _counts_toward_cost(row) is expected
-    assert _counts_toward_cost(row.to_dict()) is expected
+    assert counts_toward_cost(row) is expected
+    assert counts_toward_cost(row.to_dict()) is expected
 
 
 def test_counts_toward_cost_treats_a_missing_marker_as_a_null_start() -> None:
     """A start that arrives as NaN (for example through a float column) is a null start."""
     row = {"status": CANCELLED, "started_known": True, "started_at": float("nan")}
 
-    assert _counts_toward_cost(row) is False
+    assert counts_toward_cost(row) is False
 
 
 def test_list_runs_groups_by_session_and_counts_cost() -> None:

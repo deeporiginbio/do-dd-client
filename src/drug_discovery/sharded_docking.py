@@ -45,7 +45,7 @@ and its rules are the reason this module exists:
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from concurrent import futures
 from dataclasses import dataclass, field
 import functools
@@ -67,12 +67,12 @@ from deeporigin.drug_discovery.constrained_docking import ConstrainedDocking
 from deeporigin.drug_discovery.docking_common import resolve_docking_box_geometry
 from deeporigin.drug_discovery.run_identity import (
     EXECUTION_STEP_DOCK,
-    _committed_cost,
-    _counts_toward_cost,
-    _ordered,
+    committed_cost,
+    counts_toward_cost,
     execution_name,
     is_create_rejection,
     list_run_executions,
+    order_executions,
     param_hash,
     rejection_check_names,
     select_execution,
@@ -83,6 +83,7 @@ from deeporigin.exceptions import (
     ApprovalError,
     DeepOriginException,
     PlatformRestrictionError,
+    RunMismatchError,
     StageError,
 )
 from deeporigin.platform.constants import TERMINAL_STATES
@@ -107,10 +108,12 @@ from deeporigin.utils.constants import (
     CANDIDATE_REASON_DOCK_PREFLIGHT_REJECTED,
     CANDIDATE_REASON_INGESTION_PENDING,
     CANDIDATE_REASON_NO_POSE,
+    CANDIDATE_REASON_REGISTRATION_UNRESOLVED,
     CANDIDATE_STRUCTURE_KEY_COLUMN,
     DATA_PLATFORM_INGESTION_TIMEOUT_SECONDS,
     DOCKING_ENTITY_RESOLUTION_CHECK,
     DOCKING_PER_LIGAND_CHECKS,
+    DOCKING_REJECTED_TOLERATED,
     LIGAND_ID_QUERY_BATCH_SIZE,
 )
 
@@ -125,6 +128,7 @@ __all__ = [
     "dock_in_shards",
     "plan_shards",
     "read_scores",
+    "sync_inputs",
 ]
 
 logger = logging.getLogger(__name__)
@@ -189,6 +193,7 @@ _EFFORT = "effort"
 _CONSTRAINT_ENERGY = "constraint_energy"
 _MCS_SMARTS = "mcs_smarts"
 _MCS_SMILES = "mcs_smiles"
+_POSE_RESULT_ID = "pose_result_id"
 _HTTP_STATUS = "http_status"
 _DTO_STATUS_REASON = "statusReason"
 _LEDGER_COLUMNS = (_STEP, _STATUS, _QUOTE, "started_known", "started_at")
@@ -288,6 +293,33 @@ def _check_isolation_settings(max_rejected_fraction: Any, prescreen: Any) -> Non
         raise ValueError(f"prescreen must be True or False, got {prescreen!r}")
 
 
+def _checked_elements(value: Any) -> tuple[str, ...] | None:
+    """Check the allowed elements of the local screen and return them as a tuple.
+
+    Args:
+        value: ``None``, or a collection of element symbols.
+
+    Returns:
+        ``None``, or the distinct symbols, sorted.
+
+    Raises:
+        ValueError: If a single string is given, or a symbol is not a non-empty
+            string.
+    """
+    if value is None:
+        return None
+    if isinstance(value, str) or not isinstance(value, Collection):
+        raise ValueError(
+            f"allowed_elements must be None or a collection of element symbols, "
+            f"got {value!r}"
+        )
+    if not all(isinstance(symbol, str) and symbol for symbol in value):
+        raise ValueError(
+            f"allowed_elements must hold non-empty element symbols, got {value!r}"
+        )
+    return tuple(sorted(set(value)))
+
+
 @dataclass(frozen=True, kw_only=True)
 class DockingSettings:
     """How the candidates are docked.
@@ -316,19 +348,27 @@ class DockingSettings:
             again. 0 means never.
         shard_timeout_seconds: How long to wait for one execution to finish,
             greater than zero.
-        max_isolation_creates: The most executions that may be created in one
-            round to find out which ligands of a shard the tool rejected. Each
-            one is rejected or quoted without cost, but a fault that hits every
-            shard must not turn into one create per ligand. 0 allows no
-            isolation at all.
+        max_isolation_creates: The most executions that may be created, for each
+            shard of a round, to find out which of its ligands the tool
+            rejected. Each one is rejected or quoted without cost, but a fault
+            that hits every shard must not turn into one create per ligand. 0
+            allows no isolation at all.
         max_rejected_fraction: The largest share of a round's ligands that may
             end rejected by the tool's input checks, from 0 to 1. A round with
             more is stopped before anything is confirmed, because that many
-            rejections point at a fault and not at a few molecules.
+            rejections point at a fault and not at a few molecules. A round
+            may always have up to
+            :data:`~deeporigin.utils.constants.DOCKING_REJECTED_TOLERATED`
+            rejected ligands, whatever the share, unless this is 0.
         prescreen: Whether the candidates are screened locally for the tool's
             input checks (:func:`~deeporigin.drug_discovery.docking_prescreen.screen_for_docking`)
             before they are registered. It is read by the code that prepares
             the candidates, not by :func:`dock_in_shards`.
+        allowed_elements: The element symbols that the local screen accepts, or
+            ``None`` for the list of the docking tool that the SDK carries
+            (:data:`~deeporigin.utils.constants.DOCKING_SUPPORTED_ELEMENTS`).
+            Give it when the tool accepts more elements than that list. Read by
+            the code that prepares the candidates, like ``prescreen``.
     """
 
     effort: int | None = None
@@ -344,6 +384,7 @@ class DockingSettings:
     max_isolation_creates: int = 400
     max_rejected_fraction: float = 0.05
     prescreen: bool = True
+    allowed_elements: tuple[str, ...] | None = None
 
     def __post_init__(self) -> None:
         """Check every field and name the first one that is not valid.
@@ -354,8 +395,9 @@ class DockingSettings:
             ValueError: If an integer field holds a ``bool`` or another type, a
                 field is out of range, a text field is not a string,
                 ``max_rejected_fraction`` is not a number from 0 to 1,
-                ``prescreen`` is not a ``bool``, or both ``mcs_smarts`` and
-                ``mcs_smiles`` are set.
+                ``prescreen`` is not a ``bool``, ``allowed_elements`` is not
+                ``None`` or a collection of element symbols, or both
+                ``mcs_smarts`` and ``mcs_smiles`` are set.
         """
         for name, minimum, maximum, optional in _INTEGER_SETTINGS:
             value = getattr(self, name)
@@ -375,6 +417,9 @@ class DockingSettings:
         if self.mcs_smarts is not None and self.mcs_smiles is not None:
             raise ValueError("mcs_smarts and mcs_smiles are mutually exclusive")
         _check_isolation_settings(self.max_rejected_fraction, self.prescreen)
+        object.__setattr__(
+            self, "allowed_elements", _checked_elements(self.allowed_elements)
+        )
 
 
 def _unique_ids(values: Sequence[str], name: str) -> list[str]:
@@ -638,13 +683,19 @@ class CostLedger:
             cap: The limit, or ``None`` for none.
 
         Returns:
-            The ledger, with nothing reserved.
+            The ledger, with nothing reserved. The committed total that the
+            executions show is also its floor, as if each of those quotes had
+            been recorded with :meth:`confirm`: a later listing that shows less
+            (one that is blind to executions this listing showed) cannot lower
+            it.
 
         Raises:
             ValueError: If ``cap`` is invalid or ``rows`` lacks a needed column.
         """
         ledger = cls(cap)
-        ledger.rederive(rows)
+        derived = ledger.rederive(rows)
+        with ledger._lock:
+            ledger._confirmed = derived
         return ledger
 
 
@@ -679,7 +730,7 @@ def _unquoted_confirmed(rows: pd.DataFrame) -> int:
     return sum(
         1
         for _, row in docking.iterrows()
-        if _counts_toward_cost(row)
+        if counts_toward_cost(row)
         and not _never_quoted(row)
         and bool(pd.isna(row[_QUOTE]))
     )
@@ -714,7 +765,7 @@ def _committed_from(rows: pd.DataFrame) -> float:
             "nothing to the committed cost, so the total may be too low",
             unquoted,
         )
-    return _committed_cost(rows)
+    return committed_cost(rows)
 
 
 # -- read-back by ligand -----------------------------------------------------
@@ -1053,8 +1104,11 @@ _INDEX = "index"
 _STATUS_REASON = "status_reason"
 _STARTED_AT = "started_at"
 _STARTED_KNOWN = "started_known"
+_HASH = "hash"
+_LAYOUT_NAMES_LISTED = 5
 
 _QUOTED = "Quoted"
+_COMPLETED = "Completed"
 _FAILED = "Failed"
 _CANCELLED = "Cancelled"
 _FAILED_QUOTATION = "FailedQuotation"
@@ -1145,7 +1199,8 @@ class DockOutcome:
             ``dock_execution_id``, ``dock_tool_version`` and ``dock_round``
             (0 for the first pass, later rounds dock again the ligands that had no
             pose). A candidate without a ``ligand_id`` is never docked: it keeps
-            the status it came with, or ``pending``.
+            the status it came with, or is ``skipped`` with the reason
+            ``registration_unresolved``.
         dropped: The candidates that ended ``failed``, ``skipped`` or ``pending``
             with a reason, with the columns ``smiles``, ``source``, ``stage``,
             ``reason`` and ``detail`` (all of ``object`` dtype). The detail of a
@@ -1166,9 +1221,10 @@ class DockOutcome:
             executions after docking.
         executions: The docking executions of the run, with the columns ``name``,
             ``execution_id``, ``status``, ``quote``, ``round`` and ``shard``.
-        has_gaps: Whether any candidate ended ``failed`` or ``skipped``. A
-            candidate that is only ``pending`` (its result not readable yet) is
-            not a gap, and nothing is docked again on its account.
+        has_gaps: Whether any candidate ended ``failed`` or ``skipped``, a
+            candidate without a ligand id included. A candidate that is only
+            ``pending`` (its result not readable yet) is not a gap, and nothing
+            is docked again on its account.
         free_docked: Scored candidates whose pose was docked without the
             constraint. They are scored rows, not dropped ones.
     """
@@ -1282,8 +1338,25 @@ def _tool_defaults() -> dict[str, Any]:
     return {name: parameters[name].default for name in _DEFAULTED_SETTINGS}
 
 
+def _pose_result_id(pose: Any) -> Any:
+    """Return the platform pose-result id the docking input carries for the reference pose.
+
+    Args:
+        pose: The reference pose.
+
+    Returns:
+        The ``pose_result_id`` property, or ``None`` when there is none.
+    """
+    properties = getattr(pose, "properties", None)
+    return properties.get(_POSE_RESULT_ID) if isinstance(properties, Mapping) else None
+
+
 def _fixed_params(
-    protein: Any, pocket: Any, reference_ligand: Any, settings: DockingSettings
+    protein: Any,
+    pocket: Any,
+    reference_ligand: Any,
+    reference_pose: Any,
+    settings: DockingSettings,
 ) -> dict[str, Any]:
     """Collect what every shard of a run has in common and a name must record.
 
@@ -1291,12 +1364,14 @@ def _fixed_params(
         protein: The target protein, with a platform id.
         pocket: The binding pocket.
         reference_ligand: The reference ligand, with a platform id.
+        reference_pose: The reference pose, already on the platform.
         settings: The docking settings.
 
     Returns:
         The parameters shared by all shards: protein, pocket geometry, reference
-        ligand, effort, constraint energy, tool version and the constraint
-        override. A setting left unset is recorded as the tool class's default.
+        ligand (its id and file), reference pose (its file and result id),
+        effort, constraint energy, tool version and the constraint override. A
+        setting left unset is recorded as the tool class's default.
     """
     center, box = resolve_docking_box_geometry(pocket, use_inferred_obb=False)
     defaults = _tool_defaults()
@@ -1310,6 +1385,11 @@ def _fixed_params(
         "protein": protein.id,
         "pocket": {"center": center, "box": box},
         "reference_ligand": reference_ligand.id,
+        "reference_ligand_file": reference_ligand.remote_path,
+        "reference_pose": {
+            "file": reference_pose.remote_path,
+            "id": _pose_result_id(reference_pose),
+        },
         **chosen,
         _MCS_SMARTS: settings.mcs_smarts,
         _MCS_SMILES: settings.mcs_smiles,
@@ -1398,7 +1478,7 @@ def _live_groups(rows: pd.DataFrame) -> dict[str, list[tuple[str, str]]]:
     docking = _docking_rows(rows)
     live = docking[~docking[_STATUS].isin(_DEAD_STATUSES)]
     groups: dict[str, list[tuple[str, str]]] = {}
-    for _, row in _ordered(live).iterrows():
+    for _, row in order_executions(live).iterrows():
         groups.setdefault(row[_NAME], []).append((row[_EXECUTION_ID], row[_STATUS]))
     return groups
 
@@ -1612,7 +1692,7 @@ def _check_run(client: Any, run_id: str, project_id: str) -> None:
         raise ValueError("the client's project is not project_id")
 
 
-def _sync_inputs(client: Any, protein: Any, reference_ligand: Any, pose: Any) -> None:
+def sync_inputs(client: Any, protein: Any, reference_ligand: Any, pose: Any) -> None:
     """Register the protein and the reference structures on the platform, once.
 
     Done in the calling thread before any shard is made, so that the threads
@@ -1795,7 +1875,7 @@ def _stored_rejection(shard: _Shard, rows: pd.DataFrame) -> Any:
         & (docking[_HASH] == shard.digest)
         & (docking[_STATUS] == _FAILED)
     ]
-    for _, row in _ordered(same).iterrows():
+    for _, row in order_executions(same).iterrows():
         reason = row[_STATUS_REASON]
         if is_create_rejection(reason) and _ligand_checks(reason) is not None:
             return reason
@@ -1909,6 +1989,7 @@ class _Driver:
         self._zero_fail: dict[str, list[tuple[str | None, str]]] = {}
         self._cap_reached = False
         self._round_mark = 0
+        self._round_shards = 1
         self.scores: dict[str, dict[str, Any]] = {}
         self.unread: set[str] = set()
         self.capped: set[str] = set()
@@ -1954,10 +2035,12 @@ class _Driver:
             StageError: If the list does not show an execution that this call
                 created or has seen listed before.
         """
+        with self._seen_lock:
+            expected = self._seen | self._own_ids
         rows = list_run_executions(
             self._client, run_id=self._ctx.run_id, project_id=self._ctx.project_id
         )
-        self._require_visible(rows)
+        self._require_visible(rows, expected)
         return rows
 
     def listing(self) -> pd.DataFrame:
@@ -1981,7 +2064,7 @@ class _Driver:
         with self._seen_lock:
             self._seen.update(_listed_ids(rows))
 
-    def _require_visible(self, rows: pd.DataFrame) -> None:
+    def _require_visible(self, rows: pd.DataFrame, expected: set[str]) -> None:
         """Check that a listing shows every execution this call created or saw listed.
 
         Executions are not removed while a run goes on, so one that is missing
@@ -1989,16 +2072,22 @@ class _Driver:
         reason, the cost ledger would count too little and a round would be
         docked again, so the call stops here, before any confirm.
 
+        The expected set is taken before the listing is read: a worker thread of
+        this call may create an execution while the read is in flight, and a
+        listing that was read before that create cannot show it.
+
         Args:
             rows: A fresh listing of the run's executions.
+            expected: The ids this call had created or seen listed before the
+                listing was read.
 
         Raises:
             StageError: If an execution that was created or seen before is not in
                 ``rows``; the message names the run id and the missing ids.
         """
         shown = _listed_ids(rows)
+        missing = sorted(expected - shown)
         with self._seen_lock:
-            missing = sorted((self._seen | self._own_ids) - shown)
             self._seen |= shown
         if not missing:
             return
@@ -2120,11 +2209,16 @@ class _Driver:
         """
         self._round_mark = self.n_isolation
         shards = self._plan(round_no, ligand_ids)
+        self._round_shards = max(1, len(shards))
         try:
             leaves = self._quote_all(shards)
             self._confirm_and_wait(round_no, leaves)
-        except Exception:
-            self._cancel_parked(_leaves(shards))
+        except Exception as error:
+            self._stop.set()
+            self._pool.shutdown(wait=True, cancel_futures=True)
+            left = self._cancel_parked(_leaves(shards))
+            if left:
+                _name_parked(error, left)
             raise
         self._read_round(round_no, ligand_ids, leaves)
         logger.info(
@@ -2191,6 +2285,7 @@ class _Driver:
         """
         rows = self._list()
         self._ledger.rederive(rows)
+        self._require_known_layout(shards, rows)
         self._collect(
             [self._pool.submit(self._prepare, shard, rows) for shard in shards]
         )
@@ -2229,8 +2324,162 @@ class _Driver:
             self._adopt_parts(shard, row, rows)
         elif row is not None:
             self._take(shard, row)
+        elif (moved := self._find_moved(shard, rows)) is not None:
+            logger.info(
+                "dock: %s is for the same ligands as %s, which an earlier shard "
+                "layout made; adopting it",
+                shard.name,
+                moved[_NAME],
+            )
+            self._take(shard, moved)
         else:
             self._create(shard, rows)
+
+    def _find_moved(self, shard: _Shard, rows: pd.DataFrame) -> pd.Series | None:
+        """Find an execution of exactly this shard's ligands that another layout made.
+
+        The hash in a name holds the ligands, the round and the inputs every shard
+        shares, but not the shard's position or the shard size. So an execution
+        with this hash at another position was made for the same ligands, for
+        instance a part of a larger shard that an earlier call had to split.
+
+        Args:
+            shard: The shard, with its name and hash set.
+            rows: The run's executions.
+
+        Returns:
+            The oldest such execution that may be adopted, or ``None``.
+        """
+        docking = _docking_rows(rows)
+        same = docking[docking[_HASH] == shard.digest]
+        found = [
+            row
+            for index in same[_INDEX].drop_duplicates()
+            if (
+                row := select_execution(
+                    same,
+                    step=EXECUTION_STEP_DOCK,
+                    index=index,
+                    hash=shard.digest,
+                    adopt_failed=True,
+                )
+            )
+            is not None
+        ]
+        if not found:
+            return None
+        return order_executions(pd.DataFrame(found)).iloc[0]
+
+    def _layout_hashes(self, shard: _Shard) -> set[str]:
+        """Return the hashes of a shard and of every part it could be split into.
+
+        A shard is split in halves when the platform finds it too large and when
+        the tool's input checks reject it, so the halves go down to one ligand.
+
+        Args:
+            shard: A planned shard or one of its parts.
+
+        Returns:
+            The hash of the shard, and of its two halves, and so on.
+        """
+        self._identify(shard)
+        hashes = {shard.digest}
+        if len(shard.ligand_ids) >= 2:
+            for part in self._parts(shard):
+                hashes |= self._layout_hashes(part)
+        return hashes
+
+    def _needs_create(self, shard: _Shard, rows: pd.DataFrame) -> bool:
+        """Tell whether preparing a shard would create an execution, without doing it.
+
+        Mirrors the choices of :meth:`_prepare`.
+
+        Args:
+            shard: The shard.
+            rows: The run's executions.
+
+        Returns:
+            ``True`` if a create would be sent for the shard or for one of its parts.
+
+        Raises:
+            RunMismatchError: If the shard's position or one of its parts' exists
+                in the run under other inputs.
+        """
+        self._identify(shard)
+        row = self._find(shard, rows)
+        if row is not None and row[_STATUS] != _QUOTED:
+            return False
+        rejected = row is None and _stored_rejection(shard, rows) is not None
+        if rejected or self._has_parts(shard, rows):
+            return len(shard.ligand_ids) > 1 and any(
+                self._needs_create(part, rows) for part in self._parts(shard)
+            )
+        if row is not None:
+            return False
+        return self._find_moved(shard, rows) is None
+
+    def _require_known_layout(self, shards: list[_Shard], rows: pd.DataFrame) -> None:
+        """Refuse a shard layout that would dock again what another layout paid for.
+
+        Executions are named by position and by the hash of their ligands. A call
+        with another shard size can plan shards at positions that do not exist yet
+        (an earlier call may have split its shards into parts), so the names alone
+        would not tell that the ligands were docked already. If the round holds a
+        paid execution that no shard of this call's plan, or part of one, accounts
+        for, and this call would create an execution, nothing is created.
+
+        Args:
+            shards: The planned shards of the round.
+            rows: The run's executions.
+
+        Raises:
+            RunMismatchError: If the round has paid executions that this layout
+                does not contain and would create one of its own.
+        """
+        if rows.empty or not shards:
+            return
+        round_no = shards[0].round
+        for shard in shards:
+            self._identify(shard)
+        shown = {shard.digest for shard in shards}
+        unknown = [
+            row
+            for _, row in _docking_rows(rows).iterrows()
+            if _round_of(row[_INDEX]) == round_no
+            and counts_toward_cost(row)
+            and not _never_quoted(row)
+            and row[_HASH] not in shown
+        ]
+        if not unknown:
+            return
+        planned: set[str] = set()
+        for shard in shards:
+            planned |= self._layout_hashes(shard)
+        unknown = [row for row in unknown if row[_HASH] not in planned]
+        if not unknown or not any(self._needs_create(s, rows) for s in shards):
+            return
+        names = [str(row[_NAME]) for row in unknown]
+        listed = ", ".join(names[:_LAYOUT_NAMES_LISTED])
+        more = (
+            f" and {len(names) - _LAYOUT_NAMES_LISTED} more"
+            if len(names) > _LAYOUT_NAMES_LISTED
+            else ""
+        )
+        raise RunMismatchError(
+            f"Round {round_no} of run {self._ctx.run_id} already has {len(names)} "
+            f"paid docking execution(s) that the shards of this call do not "
+            f"contain: {listed}{more}. This call plans shards of up to "
+            f"{self._ctx.settings.shard_size} ligands, and the ligands of those "
+            "executions may be docked again in a shard that does not exist yet. "
+            "Nothing was created or confirmed.",
+            step=EXECUTION_STEP_DOCK,
+            index=str(unknown[0][_INDEX]),
+            fix=(
+                "Call again with the shard_size and the candidates of the first "
+                "call: its executions are then adopted and nothing is paid twice. "
+                "Or use a new run id."
+            ),
+        )
 
     def _identify(self, shard: _Shard) -> None:
         """Give a shard its name and the hash of its inputs.
@@ -2603,21 +2852,24 @@ class _Driver:
             self.n_isolation += 2
             used = self.n_isolation - self._round_mark
             found = dict(self.quarantined)
-        limit = self._ctx.settings.max_isolation_creates
+        per_shard = self._ctx.settings.max_isolation_creates
+        limit = per_shard * self._round_shards
         if used <= limit:
             return
         raise StageError(
             f"Finding which ligands the docking tool rejects needs more than the "
-            f"{limit} creates that max_isolation_creates allows in one round "
-            f"(stopped at {shard.label}); {len(found)} ligand(s) are found so far"
+            f"{limit} creates that max_isolation_creates allows in this round "
+            f"({per_shard} for each of its {self._round_shards} shard(s); stopped "
+            f"at {shard.label}); {len(found)} ligand(s) are found so far"
             f"{_checks_summary(found)}. Nothing was spent.",
             stage=_DOCK_STAGE,
             fix=(
                 "If many ligands fail the same check, remove them from the "
-                "candidates. Otherwise raise max_isolation_creates and call again "
-                "with the same run id: the limit counts the splits found from "
-                "earlier calls too, and shards that were rejected are not created "
-                "again."
+                "candidates and use a new run id: the shards change, and this run "
+                "id refuses them. Otherwise raise max_isolation_creates and call "
+                "again with the same run id: the limit counts the splits found "
+                "from earlier calls too, and shards that were rejected are not "
+                "created again."
             ),
         )
 
@@ -2652,19 +2904,25 @@ class _Driver:
             len(in_round),
             self.n_isolation - self._round_mark,
         )
-        if len(found) <= allowed * len(in_round) + _TOLERANCE:
+        tolerated = DOCKING_REJECTED_TOLERATED if allowed > 0 else 0
+        if len(found) <= max(allowed * len(in_round) + _TOLERANCE, tolerated):
             return
+        always = (
+            f" and than the {tolerated} that are always allowed" if tolerated else ""
+        )
         raise StageError(
             f"The docking tool's input checks reject {len(found)} of the "
             f"{len(in_round)} ligands of this round ({len(found) / len(in_round):.1%}),"
             f" more than the {allowed:.1%} that max_rejected_fraction allows"
-            f"{_checks_summary(found)}. Nothing was confirmed or spent.",
+            f"{always}{_checks_summary(found)}. Nothing was confirmed or spent.",
             stage=_DOCK_STAGE,
             fix=(
                 "That many rejections point at a fault. If they are only a few "
-                "molecules, raise max_rejected_fraction; otherwise remove the "
-                "ligands the checks name. Then call again with the same run id: "
-                "rejected shards are found by name and are not created again."
+                "molecules, raise max_rejected_fraction and call again with the "
+                "same run id: rejected shards are found by name and are not "
+                "created again. To remove the ligands the checks name from the "
+                "candidates, use a new run id: the shards change, and this run id "
+                "refuses them."
             ),
         )
 
@@ -2729,7 +2987,14 @@ class _Driver:
             cap,
         )
         if parked and committed + total > cap + _TOLERANCE:
-            self.refused = {ligand for shard in leaves for ligand in shard.ligand_ids}
+            paid = [shard for shard in leaves if _is_paid(shard)]
+            self.refused = {
+                ligand
+                for shard in leaves
+                if shard not in paid
+                for ligand in shard.ligand_ids
+            }
+            self._read_paid(paid)
             raise ApprovalError(
                 f"The quotes for docking come to {total:.2f}, the run has already "
                 f"committed {committed:.2f} and the cap is {cap:.2f}. Nothing was "
@@ -2739,10 +3004,71 @@ class _Driver:
                 cap=cap,
                 stage=_DOCK_STAGE,
                 fix=(
-                    "Raise max_cost, or dock fewer candidates, and call again with the "
-                    "same run id: the quotes are made again at no cost."
+                    "Raise max_cost and call again with the same run id: the quotes "
+                    "are made again at no cost. Docking other candidates changes the "
+                    "shards that this run id already names, so it needs a new run id."
                 ),
             )
+
+    def _read_paid(self, paid: list[_Shard]) -> None:
+        """Read the scores of the shards of a refused round that are already paid for.
+
+        A round that the cap refuses can hold shards that an earlier call
+        confirmed and this call adopted. Their ligands have scores on the
+        platform, so a shard that is still running is waited for, as it would be
+        under a higher cap, and all of them are read here; they are not reported
+        as left undocked. Nothing is created or confirmed. A shard that does not
+        finish in time, or whose results cannot be read, does not hide the
+        refusal: its ligands without a score are pending.
+
+        Args:
+            paid: The shards of the round whose execution was confirmed.
+        """
+        if not paid:
+            return
+        self._collect([self._pool.submit(self._await_paid, shard) for shard in paid])
+        readable = [shard for shard in paid if shard.status in _FINISHED_STATUSES]
+        ligand_ids = [ligand for shard in readable for ligand in shard.ligand_ids]
+        for shard in paid:
+            if shard not in readable:
+                self.unread.update(shard.ligand_ids)
+        if not readable:
+            return
+        try:
+            frame = read_scores(
+                self._client,
+                ligand_ids=ligand_ids,
+                execution_ids=[shard.execution_id for shard in readable],
+                protein_id=self._ctx.protein_id,
+            )
+        except Exception as error:
+            logger.warning(
+                "dock: could not read the results of %d shard(s) that are already "
+                "paid for; their ligands stay pending: %s",
+                len(readable),
+                error,
+            )
+            self.unread.update(ligand_ids)
+            return
+        for record in frame.to_dict("records"):
+            self.scores[record[_LIGAND_ID]] = record
+        for shard in readable:
+            if shard.unread:
+                self.unread.update(x for x in shard.ligand_ids if x not in self.scores)
+
+    def _await_paid(self, shard: _Shard) -> None:
+        """Wait for a paid shard of a refused round, and leave a late one unread.
+
+        Runs in a worker thread.
+
+        Args:
+            shard: A shard whose execution was confirmed.
+        """
+        try:
+            self._await(shard)
+        except StageError as error:
+            logger.warning("dock: %s", error.user_message)
+            shard.unread = True
 
     # cancelling
 
@@ -2763,7 +3089,7 @@ class _Driver:
         logger.debug("dock: cancelled quote %s", execution_id)
         return True
 
-    def _cancel_parked(self, shards: list[_Shard]) -> None:
+    def _cancel_parked(self, shards: list[_Shard]) -> list[str]:
         """Cancel the quotes of the shards that were never confirmed.
 
         Does nothing when the caller asked for the quotes to be kept. A shard
@@ -2772,13 +3098,21 @@ class _Driver:
 
         Args:
             shards: The shards of the round.
+
+        Returns:
+            The ids of the quotes that the platform did not let go, so that the
+            error of the stop can name them.
         """
         if not self._ctx.cancel_quoted_on_stop:
-            return
+            return []
+        left: list[str] = []
         for shard in shards:
             if shard.status == _QUOTED and shard.execution_id and not shard.hold:
                 if self._cancel_id(shard.execution_id):
                     shard.status = _CANCELLED
+                else:
+                    left.append(shard.execution_id)
+        return left
 
     # confirming in waves
 
@@ -3186,6 +3520,24 @@ class _Driver:
             )
 
 
+def _is_paid(shard: _Shard) -> bool:
+    """Tell whether a shard's execution was confirmed, so that it has been paid for.
+
+    Args:
+        shard: A shard.
+
+    Returns:
+        ``True`` for an execution that is running or has ended after it started;
+        a quote that was never confirmed, a refused one and a cancelled one that
+        never started are not.
+    """
+    if shard.execution_id is None or shard.status is None:
+        return False
+    if shard.status == _CANCELLED:
+        return shard.started
+    return shard.status != _QUOTED and shard.status not in _REFUSED_STATUSES
+
+
 def _too_large(error: Exception, count: int) -> bool:
     """Return whether a create error means that the request was too large.
 
@@ -3292,7 +3644,8 @@ def _dock_columns(candidates: pd.DataFrame, verdicts: _Verdicts) -> pd.DataFrame
         A frame on the candidates' index with the columns and dtypes of
         :data:`~deeporigin.utils.constants.CANDIDATE_DOCK_TABLE_DTYPES`. A
         candidate without a ligand id keeps what the table already held in those
-        columns, with ``pending`` as its status when it held none.
+        columns; when it held no status it is ``skipped`` with the reason
+        ``registration_unresolved``, because it has no ligand to dock.
     """
     names = list(CANDIDATE_DOCK_TABLE_DTYPES)
     columns: dict[str, list[Any]] = {name: [None] * len(candidates) for name in names}
@@ -3305,8 +3658,12 @@ def _dock_columns(candidates: pd.DataFrame, verdicts: _Verdicts) -> pd.DataFrame
             columns[name][position] = values[position]
         if _is_blank(columns[CANDIDATE_DOCK_STATUS_COLUMN][position]):
             columns[CANDIDATE_DOCK_STATUS_COLUMN][position] = (
-                CANDIDATE_DOCK_STATUS_PENDING
+                CANDIDATE_DOCK_STATUS_SKIPPED
             )
+            if _is_blank(columns[CANDIDATE_DOCK_REASON_COLUMN][position]):
+                columns[CANDIDATE_DOCK_REASON_COLUMN][position] = (
+                    CANDIDATE_REASON_REGISTRATION_UNRESOLVED
+                )
     return pd.DataFrame(
         {
             name: pd.Series(
@@ -3604,6 +3961,27 @@ def _verdicts(driver: _Driver, rows: pd.DataFrame) -> _Verdicts:
     )
 
 
+def _name_parked(error: Exception, execution_ids: list[str]) -> None:
+    """Say in the error of a stop which quotes could not be cancelled.
+
+    A quote costs nothing, but one that stays parked is not wanted by anyone, so
+    the text that the caller sees names it.
+
+    Args:
+        error: The error the call is stopping with.
+        execution_ids: The ids of the quotes that are still parked.
+    """
+    text = (
+        "These quotes could not be cancelled and are still parked, at no cost: "
+        + ", ".join(execution_ids)
+        + "."
+    )
+    logger.warning("dock: %s", text)
+    if isinstance(error, DeepOriginException):
+        error.body = f"{error.body} {text}".strip()
+        error.args = (error.body,)
+
+
 def _partial_outcome(error: ApprovalError, outcome: DockOutcome) -> ApprovalError:
     """Attach what was known when the round was stopped to the error.
 
@@ -3708,7 +4086,9 @@ def dock_in_shards(
         reference_pose: The 3D reference pose of that ligand.
         candidates: The candidates to dock, most important first. Needs a
             ``ligand_id`` column and a ``structure_key`` (else ``smiles``)
-            column. A row without a ligand id is never docked.
+            column. A row without a ligand id is never docked; it ends
+            ``skipped`` with the reason ``registration_unresolved`` unless the
+            table already gives it a status.
         run_id: The run id.
         project_id: The project the run works in.
         max_cost: The most the run may commit in total, quotes of earlier calls
@@ -3758,7 +4138,7 @@ def dock_in_shards(
         raise ValueError("the ledger's cap must equal max_cost")
     ids, structures = _candidate_ids(candidates)
     if ids:
-        _sync_inputs(client, protein, reference_ligand, reference_pose)
+        sync_inputs(client, protein, reference_ligand, reference_pose)
     ctx = _Context(
         client=client,
         protein=protein,
@@ -3775,7 +4155,9 @@ def dock_in_shards(
         poll_interval=float(poll_interval),
         ingestion_timeout=float(ingestion_timeout),
         docking_factory=docking_factory,
-        fixed_params=_fixed_params(protein, pocket, reference_ligand, settings)
+        fixed_params=_fixed_params(
+            protein, pocket, reference_ligand, reference_pose, settings
+        )
         if ids
         else {},
         structures=structures,

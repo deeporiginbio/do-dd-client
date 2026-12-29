@@ -77,6 +77,7 @@ from deeporigin.utils.constants import (
     CANDIDATE_SOURCES_COLUMN,
     CANDIDATE_STRUCTURE_KEY_COLUMN,
     CANDIDATE_TABLE_DTYPES,
+    RUN_ID_PATTERN,
 )
 
 __all__ = [
@@ -85,6 +86,10 @@ __all__ = [
     "StageCount",
     "assemble_candidates",
     "attachment_sites",
+    "checked_core",
+    "checked_exclude",
+    "checked_filters",
+    "checked_shares",
     "enumeration_to_candidates",
     "search_hits_to_candidates",
 ]
@@ -155,7 +160,7 @@ _FORMAT_SMILES = "smiles"
 _CORE_FORMATS = (_FORMAT_SMARTS, _FORMAT_SMILES)
 _SCOPE_ENUMERATION = "enumeration"
 _SCOPE_ALL = "all"
-_RUN_ID_PATTERN = re.compile(r"[A-Za-z0-9]{8}[A-Za-z0-9-]{0,56}")
+_RUN_ID = re.compile(RUN_ID_PATTERN)
 _RUN_PREFIX_LENGTH = 8
 
 # Property windows read from the text `filter_by_properties` writes.
@@ -372,8 +377,34 @@ def _column(frame: pd.DataFrame, name: str) -> pd.Series:
     """
     column = frame[name]
     if isinstance(column, pd.DataFrame):
-        raise ValueError(f"column {name!r} appears more than once.")
+        raise _column_error(name, "appears more than once.")
     return column.reset_index(drop=True)
+
+
+def _column_error(name: str, problem: str) -> ValueError:
+    """Build the error for a column that cannot be used.
+
+    Args:
+        name: The column's label.
+        problem: What is wrong with it.
+
+    Returns:
+        The error to raise.
+    """
+    return ValueError(f"column {name!r} {problem}")
+
+
+def _hit_error(hit_smiles: str, problem: str) -> ValueError:
+    """Build the error for a hit structure that cannot be used.
+
+    Args:
+        hit_smiles: The hit as it was given.
+        problem: What is wrong with it.
+
+    Returns:
+        The error to raise.
+    """
+    return ValueError(f"the hit {hit_smiles!r} {problem}")
 
 
 def _parse_flag(value: object, name: str) -> object:
@@ -393,7 +424,7 @@ def _parse_flag(value: object, name: str) -> object:
         return True
     if text in _FALSE_TEXT:
         return False
-    raise ValueError(f"column {name!r} holds {value!r}, which is not true or false.")
+    raise _column_error(name, f"holds {value!r}, which is not true or false.")
 
 
 def _convert(series: pd.Series, dtype: str, name: str) -> pd.Series:
@@ -410,8 +441,8 @@ def _convert(series: pd.Series, dtype: str, name: str) -> pd.Series:
     try:
         return pd.to_numeric(series, errors="raise").astype(dtype)
     except (ValueError, TypeError) as error:
-        raise ValueError(
-            f"column {name!r} must hold numbers that fit {dtype}: {error}"
+        raise _column_error(
+            name, f"must hold numbers that fit {dtype}: {error}"
         ) from error
 
 
@@ -672,7 +703,7 @@ def _parse_single_component(hit_smiles: str) -> Chem.Mol:
     with rdBase.BlockLogs():
         mol = Chem.MolFromSmiles(hit_smiles)
     if mol is None:
-        raise ValueError(f"the hit {hit_smiles!r} could not be parsed")
+        raise _hit_error(hit_smiles, "could not be parsed")
     if "." in hit_smiles or len(Chem.GetMolFrags(mol)) > 1:
         raise ValueError("the hit must be a single component")
     return mol
@@ -710,9 +741,7 @@ def _checked_core_query(
     query = _core_query(core, core_format)
     key = normalize_structure(hit_smiles)
     if key is None:
-        raise ValueError(
-            f"the hit {hit_smiles!r} cannot be normalized to check the core"
-        )
+        raise _hit_error(hit_smiles, "cannot be normalized to check the core")
     # Whatever follows a space is an extension block, which the decomposition refuses.
     frame = pd.DataFrame({_SMILES: [key.split(" ", 1)[0]]})
     result = decompose_rgroups(
@@ -998,9 +1027,9 @@ def assemble_candidates(
     """
     budget = _checked_budget(budget)
     seed = _checked_seed(seed)
-    _checked_shares(budget, shares)
+    checked_shares(budget, shares)
     hit_key = _checked_hit(hit_smiles)
-    core_query = _checked_core(fixed_core, fixed_core_format, fixed_core_scope)
+    core_query = checked_core(fixed_core, fixed_core_format, fixed_core_scope)
     run_prefix = _checked_run_id(run_id)
     request = _Request(
         sources=_checked_sources(sources),
@@ -1009,10 +1038,10 @@ def assemble_candidates(
         run_prefix=run_prefix,
         seed=seed,
         shares=None if shares is None else dict(shares),
-        filters=_checked_filters(property_filters),
+        filters=checked_filters(property_filters),
         core_query=core_query,
         core_scope=fixed_core_scope,
-        exclude=_checked_exclude(exclude),
+        exclude=checked_exclude(exclude),
     )
     result = _assemble(request)
     if result.candidates.empty:
@@ -1023,10 +1052,18 @@ def assemble_candidates(
 # -- validating ----------------------------------------------------------------
 
 
-def _checked_core(
+def checked_core(
     core: str | None, core_format: str, core_scope: str
 ) -> Chem.Mol | None:
     """Return the fixed core as a query without attachment points, or ``None``.
+
+    Args:
+        core: The fixed core as text, or ``None`` for no fixed core.
+        core_format: How the core is written, ``"smarts"`` or ``"smiles"``.
+        core_scope: Which candidates the core applies to.
+
+    Returns:
+        The core as a query molecule, or ``None`` when there is no core.
 
     Raises:
         ValueError: If the scope is unknown or the core cannot be used.
@@ -1045,7 +1082,7 @@ def _checked_run_id(run_id: object) -> str:
     Raises:
         ValueError: If the run id does not have the required form.
     """
-    if not isinstance(run_id, str) or not _RUN_ID_PATTERN.fullmatch(run_id):
+    if not isinstance(run_id, str) or not _RUN_ID.fullmatch(run_id):
         raise ValueError(
             "run_id must be 8 to 64 characters of letters, digits and hyphens, "
             f"the first 8 of them letters or digits, got {run_id!r}."
@@ -1079,8 +1116,12 @@ def _checked_seed(seed: object) -> int:
     return int(seed)
 
 
-def _checked_shares(budget: int, shares: Mapping[str, float] | None) -> None:
+def checked_shares(budget: int, shares: Mapping[str, float] | None) -> None:
     """Check that the shares can split the budget.
+
+    Args:
+        budget: The number of candidates the pool is cut to.
+        shares: The share of each selection strategy, or ``None`` for the default.
 
     Raises:
         ValueError: If they cannot.
@@ -1117,7 +1158,7 @@ def _checked_hit(hit_smiles: object) -> str:
     with rdBase.BlockLogs():
         readable = key is not None and Chem.MolFromSmiles(key) is not None
     if not readable:
-        raise ValueError(f"the hit {hit_smiles!r} cannot be parsed")
+        raise _hit_error(hit_smiles, "cannot be parsed")
     return key
 
 
@@ -1139,10 +1180,16 @@ def _checked_sources(sources: object) -> Mapping[str, pd.DataFrame]:
     return sources
 
 
-def _checked_filters(
+def checked_filters(
     property_filters: Sequence[PropertyFilter] | None,
 ) -> tuple[PropertyFilter, ...]:
     """Return the windows to apply.
+
+    Args:
+        property_filters: The windows the caller gave, or ``None`` for the defaults.
+
+    Returns:
+        The windows, as a tuple.
 
     Raises:
         ValueError: If an entry is not a window on a numeric column of the table.
@@ -1163,8 +1210,14 @@ def _checked_filters(
     return filters
 
 
-def _checked_exclude(exclude: Iterable[str] | None) -> tuple[Any, ...]:
+def checked_exclude(exclude: Iterable[str] | None) -> tuple[Any, ...]:
     """Return the structures to exclude as a tuple.
+
+    Args:
+        exclude: The structures to leave out, or ``None``.
+
+    Returns:
+        The structures, as a tuple.
 
     Raises:
         ValueError: If ``exclude`` is a single string, which would be read letter by letter.

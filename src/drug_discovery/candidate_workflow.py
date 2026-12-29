@@ -54,12 +54,12 @@ from deeporigin import auth
 from deeporigin.drug_discovery.candidate_pool import (
     DEFAULT_PROPERTY_FILTERS,
     StageCount,
-    _checked_core,
-    _checked_exclude,
-    _checked_filters,
-    _checked_shares,
     assemble_candidates,
     attachment_sites,
+    checked_core,
+    checked_exclude,
+    checked_filters,
+    checked_shares,
     enumeration_to_candidates,
     search_hits_to_candidates,
 )
@@ -89,10 +89,10 @@ from deeporigin.drug_discovery.sharded_docking import (
     CostLedger,
     DockingSettings,
     DockOutcome,
-    _sync_inputs,
     dock_in_shards,
     plan_shards,
     read_scores,
+    sync_inputs,
 )
 from deeporigin.drug_discovery.structures.ligand import Ligand, LigandSet
 from deeporigin.drug_discovery.structures.pocket import Pocket
@@ -179,6 +179,7 @@ logger = logging.getLogger(__name__)
     _STAGE_ANNOTATE,
 ) = CANDIDATE_STAGES
 
+_GOT = ", got "
 _STATE_NOT_STARTED = "not_started"
 _STATE_AWAITING_APPROVAL = "awaiting_approval"
 _STATE_RUNNING = "running"
@@ -313,7 +314,7 @@ def _plain_int(
             )
             if text is not None
         )
-        raise ValueError(f"{name} must be {bounds}, got {number}")
+        raise ValueError(f"{name} must be {bounds}{_GOT}{number}")
     return number
 
 
@@ -493,8 +494,8 @@ class EnumerationSettings:
             )
         if self.job_type not in ENUMERATOR_MMP_JOB_TYPES:
             raise ValueError(
-                f"enumeration.job_type must be one of {sorted(ENUMERATOR_MMP_JOB_TYPES)}, "
-                f"got {self.job_type!r}"
+                f"enumeration.job_type must be one of "
+                f"{sorted(ENUMERATOR_MMP_JOB_TYPES)}{_GOT}{self.job_type!r}"
             )
         for name in (_TARGET_COUNT, _SEED):
             object.__setattr__(
@@ -1155,8 +1156,8 @@ class _StepRunner:
             The outcome: the results, or the reasons it failed for good.
         """
         failures: list[str] = []
-        while slot.dto is not None:
-            dto = self._settle(slot)
+        while (found := slot.dto) is not None:
+            dto = self._settle(slot, found)
             if is_success_status(normalize_platform_status(dto.get(_COL_STATUS))):
                 return _StepOutcome(
                     slot.step,
@@ -1202,11 +1203,12 @@ class _StepRunner:
             f"({_reason_text(dto.get('statusReason'))})"
         )
 
-    def _settle(self, slot: _Slot) -> dict[str, Any]:
+    def _settle(self, slot: _Slot, dto: dict[str, Any]) -> dict[str, Any]:
         """Refuse a parked quote and wait for an execution to finish.
 
         Args:
             slot: The slot holding the execution.
+            dto: The execution the slot holds.
 
         Returns:
             The DTO of the execution in a terminal state.
@@ -1214,8 +1216,6 @@ class _StepRunner:
         Raises:
             ApprovalError: If the execution is parked as a quote.
         """
-        assert slot.dto is not None
-        dto = slot.dto
         self._refuse_quote(slot.step, dto)
         if dto.get(_COL_STATUS) not in TERMINAL_STATES:
             dto = self._wait(slot.step, str(dto[_EXECUTION_ID]))
@@ -1612,7 +1612,11 @@ def _execution_notes(rows: pd.DataFrame) -> list[str]:
             "cancelled: they finish by themselves"
         )
     if not (rows[_COL_STEP] == EXECUTION_STEP_DOCK).any():
-        notes.append("no docking execution exists yet: only the free steps have run")
+        notes.append(
+            "the listing shows no docking execution, only the free steps: that is "
+            "what the platform listed, and a listing that lags or hides executions "
+            "looks the same as a run that has not docked yet"
+        )
     return notes
 
 
@@ -1802,7 +1806,7 @@ class CandidateWorkflow:
         )
         self._seed = _plain_int(_SEED, seed, minimum=0, maximum=CANDIDATE_MAX_SEED)
         self._shares = None if shares is None else dict(shares)
-        _checked_shares(self._budget, self._shares)
+        checked_shares(self._budget, self._shares)
         self._search = _checked_settings("search settings", search, SearchSettings)
         self._enumeration = _checked_settings(
             "enumeration settings", enumeration, EnumerationSettings
@@ -1815,10 +1819,10 @@ class CandidateWorkflow:
         self._fixed_core_scope = _checked_choice(
             "fixed_core_scope", fixed_core_scope, _SCOPES
         )
-        self._property_filters = _checked_filters(property_filters)
-        self._exclude = _checked_exclude(exclude)
+        self._property_filters = checked_filters(property_filters)
+        self._exclude = checked_exclude(exclude)
         self._fixed_core = core if fixed_core is None else fixed_core
-        _checked_core(self._fixed_core, self._core_format, self._fixed_core_scope)
+        checked_core(self._fixed_core, self._core_format, self._fixed_core_scope)
         self._protein = protein
         self._pocket = pocket
         self._reference_ligand = reference_ligand
@@ -2125,7 +2129,9 @@ class CandidateWorkflow:
             logger.warning("%s", filtered)
         if self._docking.prescreen:
             logger.info("starting prescreen: %d candidate(s)", len(candidates))
-            screened = screen_for_docking(candidates)
+            screened = screen_for_docking(
+                candidates, allowed_elements=self._docking.allowed_elements
+            )
             self._record(screened.stages[0])
             dropped = _join_dropped(dropped, screened.dropped)
             candidates = screened.candidates
@@ -2875,9 +2881,7 @@ class CandidateWorkflow:
             StageError: If the probe did not park as a quote.
         """
         client = self._client
-        _sync_inputs(
-            client, self._protein, self._reference_ligand, self._reference_pose
-        )
+        sync_inputs(client, self._protein, self._reference_ligand, self._reference_pose)
         settings = self._docking
         chosen = {
             name: getattr(settings, name)
@@ -2939,12 +2943,14 @@ class CandidateWorkflow:
         """Read what the platform shows about the run. Nothing is created.
 
         The state, the committed and the quoted cost are derived from the
-        executions of the run on the platform. ``has_gaps`` and ``free_docked``
-        are the ones the last :meth:`run` on this instance found, without a read
-        of the results (``None`` before one). With ``deep=True`` the docking
-        scores of the candidates this instance has registered are read as well
-        and replace them when they can be read; an instance that has registered
-        no candidates says so in the notes.
+        executions of the run as the platform lists them, which is taken at face
+        value: a listing that hides executions shows less than the run holds, and
+        a note says when only free steps are listed. ``has_gaps`` and
+        ``free_docked`` are the ones the last :meth:`run` on this instance found,
+        without a read of the results (``None`` before one). With ``deep=True``
+        the docking scores of the candidates this instance has registered are
+        read as well and replace them when they can be read; an instance that has
+        registered no candidates says so in the notes.
 
         Args:
             deep: Whether to read the docking results too (slower).
@@ -3060,6 +3066,9 @@ class CandidateWorkflow:
         the notes. An execution that is already confirmed and running is
         cancelled too, but what it has already used may still be charged.
 
+        It acts on the executions the platform lists for the run: one that the
+        listing does not show is not cancelled.
+
         Returns:
             The status after cancelling, with a note for every execution that
             could not be cancelled.
@@ -3123,7 +3132,8 @@ class CandidateWorkflow:
 
         This is the way back to a run id that was not written down: the
         executions of every run carry its name, so they are grouped by the run
-        they belong to.
+        they belong to. The runs are those that the platform's listing shows; an
+        execution it leaves out is not counted.
 
         Args:
             client: The platform client. Defaults to ``DeepOriginClient()``.
@@ -3168,7 +3178,7 @@ def _checked_settings(name: str, value: Any, cls: type) -> Any:
     if value is None:
         return cls()
     if not isinstance(value, cls):
-        raise ValueError(f"{name} must be a {cls.__name__}, got {type(value).__name__}")
+        raise ValueError(f"{name} must be a {cls.__name__}{_GOT}{type(value).__name__}")
     return value
 
 
@@ -3207,7 +3217,7 @@ def _checked_choice(name: str, value: Any, allowed: Sequence[str]) -> str:
         ValueError: If it is not one of them.
     """
     if value not in allowed:
-        raise ValueError(f"{name} must be one of {list(allowed)}, got {value!r}")
+        raise ValueError(f"{name} must be one of {list(allowed)}{_GOT}{value!r}")
     return value
 
 
@@ -3265,17 +3275,18 @@ def _steps_stage(
         notes for empty results, cut-short results and executions that were found
         instead of created.
     """
-    done = [outcome for outcome in outcomes if outcome.result is not None]
+    done = [
+        (outcome, outcome.result) for outcome in outcomes if outcome.result is not None
+    ]
     failed = len(outcomes) - len(done)
     notes = []
     adopted = sum(1 for outcome in outcomes if outcome.adopted)
     if adopted:
         notes.append(f"adopted:{adopted}")
-    for outcome in done:
-        assert outcome.result is not None
-        if outcome.result.frame.empty:
+    for outcome, result in done:
+        if result.frame.empty:
             notes.append(f"empty_result:{outcome.step.label}")
-        if outcome.result.cap_hit:
+        if result.cap_hit:
             notes.append(f"{cap_note}:{outcome.step.label}")
     return StageCount(
         stage,
@@ -3366,10 +3377,10 @@ def _rows_of(outcome: _StepOutcome) -> pd.DataFrame:
         outcome: The outcome of a step that completed.
 
     Returns:
-        Its results.
+        Its results; empty for a step that has none.
     """
-    assert outcome.result is not None
-    return outcome.result.frame
+    result = outcome.result
+    return result.frame if result is not None else pd.DataFrame()
 
 
 def _filtered_warning(stage: StageCount) -> str | None:

@@ -47,10 +47,13 @@ __all__ = [
     "EXECUTION_STEP_DOCK",
     "EXECUTION_STEP_ENUM",
     "EXECUTION_STEP_SEARCH",
+    "committed_cost",
+    "counts_toward_cost",
     "execution_name",
     "is_create_rejection",
     "list_run_executions",
     "list_runs",
+    "order_executions",
     "param_hash",
     "parse_execution_name",
     "rejection_check_names",
@@ -117,6 +120,7 @@ _HASH_COLUMN = "hash"
 _STATUS_REASON = "status_reason"
 _TOOL_KEY = "tool_key"
 _SESSION = "session"
+_COMMITTED_COST_COLUMN = "committed_cost"
 _RUN8_COLUMN = "run8"
 _PROJECT_ID = "project_id"
 _RUN_ID_COLUMN = "run_id"
@@ -149,7 +153,7 @@ _RUN_DTYPES: dict[str, str] = {
     "n_executions": "int64",
     "first_created": _TEXT,
     "states": _TEXT,
-    "committed_cost": "float64",
+    _COMMITTED_COST_COLUMN: "float64",
     "n_docking": "int64",
 }
 """Columns of the runs found in a project, with their pandas dtypes."""
@@ -390,7 +394,7 @@ def _frame(records: list[dict[str, Any]], dtypes: Mapping[str, str]) -> pd.DataF
     return frame.astype(dict(dtypes))
 
 
-def _ordered(frame: pd.DataFrame) -> pd.DataFrame:
+def order_executions(frame: pd.DataFrame) -> pd.DataFrame:
     """Sort executions by creation time, then id, oldest first.
 
     The creation time is an ISO string on the platform and is compared as a
@@ -533,7 +537,7 @@ def list_run_executions(
             seen.add(execution_id)
         records.append(record)
     logger.debug("run %s: %d executions of the run listed", run_id[:8], len(records))
-    return _ordered(_frame(records, _RECORD_DTYPES))[list(_EXECUTION_DTYPES)]
+    return order_executions(_frame(records, _RECORD_DTYPES))[list(_EXECUTION_DTYPES)]
 
 
 def _started(row: Mapping[str, Any]) -> bool:
@@ -548,7 +552,7 @@ def _started(row: Mapping[str, Any]) -> bool:
     return bool(row[_STARTED_KNOWN]) and not _is_missing(row[_STARTED_AT])
 
 
-def _counts_toward_cost(row: Mapping[str, Any] | pd.Series) -> bool:
+def counts_toward_cost(row: Mapping[str, Any] | pd.Series) -> bool:
     """Return whether the quote of a docking execution counts as committed cost.
 
     A quote counts once it was confirmed, so a status that never left the quote
@@ -573,7 +577,7 @@ def _counts_toward_cost(row: Mapping[str, Any] | pd.Series) -> bool:
     return True
 
 
-def _committed_cost(rows: pd.DataFrame) -> float:
+def committed_cost(rows: pd.DataFrame) -> float:
     """Sum the quotes of the docking executions that count as committed.
 
     Args:
@@ -584,7 +588,7 @@ def _committed_cost(rows: pd.DataFrame) -> float:
     """
     total = 0.0
     for _, row in rows[rows[_STEP] == EXECUTION_STEP_DOCK].iterrows():
-        if _counts_toward_cost(row) and not _is_missing(row[_QUOTE]):
+        if counts_toward_cost(row) and not _is_missing(row[_QUOTE]):
             total += float(row[_QUOTE])
     return total
 
@@ -608,7 +612,7 @@ def _run_summary(session: str, rows: pd.DataFrame) -> dict[str, Any]:
         "n_executions": len(rows),
         "first_created": rows[_CREATED_AT].iloc[0],
         "states": dict(sorted(states.items())),
-        "committed_cost": _committed_cost(rows),
+        _COMMITTED_COST_COLUMN: committed_cost(rows),
         "n_docking": int((rows[_STEP] == EXECUTION_STEP_DOCK).sum()),
     }
 
@@ -640,7 +644,7 @@ def list_runs(
         ``first_created`` (the platform's ISO string of the oldest execution),
         ``states`` (a dictionary from status to number of executions),
         ``committed_cost`` (the quotes of the docking executions that were
-        confirmed, see :func:`_counts_toward_cost`) and ``n_docking``.
+        confirmed, see :func:`counts_toward_cost`) and ``n_docking``.
 
     Raises:
         StageError: If the platform's answer is not a list of executions, or
@@ -657,7 +661,7 @@ def list_runs(
         for record in map(_record, _listed(response))
         if record is not None and isinstance(record[_SESSION], str) and record[_SESSION]
     ]
-    frame = _ordered(_frame(records, _RECORD_DTYPES))
+    frame = order_executions(_frame(records, _RECORD_DTYPES))
     runs = [
         _run_summary(str(session), rows)
         for session, rows in frame.groupby(_SESSION, sort=False)
@@ -798,7 +802,7 @@ def select_execution(
     matches = rows[(rows[_STEP] == step) & (rows[_INDEX] == index)]
     if matches.empty:
         return None
-    same = _ordered(matches[matches[_HASH_COLUMN] == hash])
+    same = order_executions(matches[matches[_HASH_COLUMN] == hash])
     if same.empty:
         raise RunMismatchError(
             f"step {step!r} ({index!r}) already exists in this run with other "

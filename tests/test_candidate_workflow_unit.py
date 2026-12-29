@@ -74,6 +74,7 @@ from deeporigin.exceptions import (
 from deeporigin.platform import DeepOriginClient
 from deeporigin.utils.constants import (
     CANDIDATE_DOCK_TABLE_DTYPES,
+    DOCKING_SUPPORTED_ELEMENTS,
     LIGAND_TAG_PARENT,
     LIGAND_TAG_RANK,
     LIGAND_TAG_RUN_NAME,
@@ -2022,6 +2023,28 @@ def test_plan_skips_the_screen_when_asked(monkeypatch: pytest.MonkeyPatch) -> No
     assert BORON in plan.candidates["smiles"].tolist()
 
 
+def test_plan_screens_with_the_elements_of_the_docking_settings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An element the settings add is let through the screen, and the default list still removes it."""
+    elements = sorted(DOCKING_SUPPORTED_ELEMENTS | {"B"})
+    wider = make_workflow(docking=DockingSettings(allowed_elements=elements))
+    scripted_steps(
+        monkeypatch,
+        [outcome_of(search_step("MCS"), [*pool("O", 4), BORON])],
+        [],
+    )
+    assert BORON in wider.plan().candidates["smiles"].tolist()
+
+    default = make_workflow()
+    scripted_steps(
+        monkeypatch,
+        [outcome_of(search_step("MCS"), [*pool("O", 4), BORON])],
+        [],
+    )
+    assert BORON not in default.plan().candidates["smiles"].tolist()
+
+
 def test_plan_stops_when_the_screen_leaves_nothing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2376,7 +2399,7 @@ def test_plan_probe_refuses_inputs_that_are_not_on_the_platform_before_any_reque
     calls = scripted_steps(monkeypatch, [], [])
     monkeypatch.setattr(
         candidate_workflow,
-        "_sync_inputs",
+        "sync_inputs",
         lambda *args: pytest.fail("nothing may be uploaded or registered by a plan"),
     )
     on_platform = {
@@ -2544,7 +2567,7 @@ def probe(monkeypatch: pytest.MonkeyPatch) -> type[FakeDocking]:
     FakeDocking.estimate_error = None
     FakeDocking.cancel_error = None
     monkeypatch.setattr(candidate_workflow, "ConstrainedDocking", FakeDocking)
-    monkeypatch.setattr(candidate_workflow, "_sync_inputs", lambda *args: None)
+    monkeypatch.setattr(candidate_workflow, "sync_inputs", lambda *args: None)
     return FakeDocking
 
 
@@ -2620,7 +2643,7 @@ def test_plan_creates_no_ligand_and_no_paid_execution(
         )
         monkeypatch.setattr(
             candidate_workflow,
-            "_sync_inputs",
+            "sync_inputs",
             lambda *args: pytest.fail("a plan uploaded or registered something"),
         )
 
@@ -3096,7 +3119,12 @@ def test_status_notes_what_the_totals_do_not_show() -> None:
 
     assert any("more than one live execution" in note for note in notes)
     assert any("cannot be cancelled" in note for note in notes)
-    assert any("only the free steps have run" in note for note in notes)
+    listing_note = next(note for note in notes if "no docking execution" in note)
+    assert listing_note.startswith("the listing shows no docking execution")
+    assert "exists" not in listing_note and "have run" not in listing_note, (
+        "a listing that shows nothing is not proof that nothing exists"
+    )
+    assert "lags or hides" in listing_note
 
 
 def test_status_says_when_the_token_has_no_readable_expiry() -> None:
@@ -3400,6 +3428,15 @@ def test_find_runs_defaults_to_the_clients_project_and_needs_one(
     CandidateWorkflow.find_runs(client=client)
 
     assert seen == [OTHER_PROJECT]
+
+
+def test_a_step_that_has_no_result_has_no_rows() -> None:
+    """A step that did not complete yields an empty table, not a failed assertion."""
+    outcome = _StepOutcome(step_of(EXECUTION_STEP_SEARCH, "mcs"), None, False)
+
+    rows = candidate_workflow._rows_of(outcome)
+
+    assert rows.empty
 
 
 # -- running: fakes ---------------------------------------------------------------

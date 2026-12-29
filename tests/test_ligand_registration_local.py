@@ -5,6 +5,7 @@ from __future__ import annotations
 import pandas as pd
 import pytest
 
+from deeporigin.drug_discovery import ligand_registration
 from deeporigin.drug_discovery.ligand_registration import (
     find_ligands,
     register_ligands,
@@ -36,6 +37,17 @@ CREATED = CANDIDATE_REGISTRATION_CREATED
 EXISTING = CANDIDATE_REGISTRATION_EXISTING
 UNRESOLVED = CANDIDATE_REGISTRATION_UNRESOLVED
 UNPARSABLE = "this is not a structure"
+
+
+@pytest.fixture(autouse=True)
+def whole_first_chunk(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Send the first chunk whole: most tests here script the requests by position.
+
+    The tests of the single-row first chunk put the real value back.
+    """
+    monkeypatch.setattr(
+        ligand_registration, "LIGAND_REGISTRATION_FIRST_CHUNK_ROWS", 10**6
+    )
 
 
 def register(client: DeepOriginClient, candidates: pd.DataFrame, run_id: str, **kwargs):
@@ -152,7 +164,7 @@ def test_mock_unparsable_row_is_skipped_and_reported() -> None:
     candidates.loc[2, "structure_key"] = UNPARSABLE
 
     with pytest.raises(RegistrationError) as info:
-        register(rc, candidates, run_id)
+        register(rc, candidates, run_id, max_unresolved_fraction=0.0)
     assert info.value.unresolved == 1 and info.value.registered == 4
 
     outcome = register(rc, candidates, run_id, max_unresolved_fraction=0.5)

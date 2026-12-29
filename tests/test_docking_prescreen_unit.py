@@ -408,3 +408,38 @@ def test_docking_settings_isolation_fields_validate() -> None:
     for bad in (1, 0, "yes", None):
         with pytest.raises(ValueError, match="prescreen"):
             DockingSettings(prescreen=bad)
+
+
+def test_docking_settings_allowed_elements_default_and_validation() -> None:
+    """The screen's element list is the tool's own unless the settings carry another, as sorted distinct symbols."""
+    assert DockingSettings().allowed_elements is None
+
+    chosen = DockingSettings(allowed_elements=["N", "C", "Se", "C"])
+    assert chosen.allowed_elements == ("C", "N", "Se")
+    assert DockingSettings(allowed_elements=["O"]).allowed_elements == ("O",)
+    assert DockingSettings(allowed_elements=()).allowed_elements == ()
+
+    for bad in ("CNO", 7, ["C", ""], ["C", 6], [None]):
+        with pytest.raises(ValueError, match="allowed_elements"):
+            DockingSettings(allowed_elements=bad)
+
+
+def test_the_screen_takes_the_elements_of_the_settings() -> None:
+    """An element that the settings add is accepted, and one that they leave out is rejected."""
+    frame = pd.DataFrame({"structure_key": ["CC[Ge]C", "CCO"]})
+
+    default = screen_for_docking(frame)
+    widened = screen_for_docking(
+        frame,
+        allowed_elements=DockingSettings(
+            allowed_elements=["C", "O", "Ge"]
+        ).allowed_elements,
+    )
+    narrowed = screen_for_docking(
+        frame,
+        allowed_elements=DockingSettings(allowed_elements=["C"]).allowed_elements,
+    )
+
+    assert list(default.candidates["structure_key"]) == ["CCO"]
+    assert list(widened.candidates["structure_key"]) == ["CC[Ge]C", "CCO"]
+    assert narrowed.candidates.empty
