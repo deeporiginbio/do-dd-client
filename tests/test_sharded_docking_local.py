@@ -24,7 +24,12 @@ from deeporigin.drug_discovery.sharded_docking import (
     dock_in_shards,
 )
 from deeporigin.drug_discovery.structures.ligand import LigandSet
-from deeporigin.exceptions import DeepOriginException, StageError
+from deeporigin.exceptions import (
+    ApprovalError,
+    DeepOriginException,
+    RunMismatchError,
+    StageError,
+)
 from deeporigin.platform import DeepOriginClient
 from deeporigin.platform.executions import Executions
 from tests.ligand_registration_helpers import (
@@ -847,6 +852,112 @@ def test_isolation_is_found_again_without_new_creates_on_mock(
 
     assert {dto["executionId"] for dto in docking_executions(client, run)} == before
     pd.testing.assert_frame_equal(first.table, again.table)
+
+
+def test_mock_resume_with_a_smaller_shard_size_after_a_split_pays_nothing_twice(
+    client, registered_protein, unregistered_pocket, run, mock_faults: MockFaults
+) -> None:
+    """Shards of 4 are the parts that 413 made of shards of 8: they are adopted, not docked again."""
+    mock_faults.docking_create_413_above = 4
+    candidates = candidates_of(24)
+    first = dock_with(
+        client,
+        registered_protein,
+        unregistered_pocket,
+        run,
+        candidates,
+        settings=DockingSettings(shard_size=8),
+        max_cost=24 * _QUOTE_PER_LIGAND,
+    )
+    executions = [dto["executionId"] for dto in docking_executions(client, run)]
+    assert len(executions) == 6
+    committed = first.committed_cost
+    assert committed == pytest.approx(24 * _QUOTE_PER_LIGAND)
+
+    again = dock_with(
+        client,
+        registered_protein,
+        unregistered_pocket,
+        run,
+        candidates,
+        settings=DockingSettings(shard_size=4),
+        max_cost=24 * _QUOTE_PER_LIGAND,
+    )
+
+    assert [dto["executionId"] for dto in docking_executions(client, run)] == executions
+    assert again.committed_cost == pytest.approx(committed)
+    assert list(again.table["pose_score"]) == list(first.table["pose_score"])
+    assert (again.table["dock_status"] == "scored").all()
+
+
+def test_mock_resume_with_a_shard_size_that_matches_no_part_is_refused_before_any_create(
+    client, registered_protein, unregistered_pocket, run, mock_faults: MockFaults
+) -> None:
+    """Shards of 6 would dock ligands that parts of 4 paid for: refused, nothing created."""
+    mock_faults.docking_create_413_above = 4
+    candidates = candidates_of(24)
+    dock_with(
+        client,
+        registered_protein,
+        unregistered_pocket,
+        run,
+        candidates,
+        settings=DockingSettings(shard_size=8),
+        max_cost=24 * _QUOTE_PER_LIGAND,
+    )
+    executions = [dto["executionId"] for dto in docking_executions(client, run)]
+
+    with pytest.raises(RunMismatchError, match="paid docking execution"):
+        dock_with(
+            client,
+            registered_protein,
+            unregistered_pocket,
+            run,
+            candidates,
+            settings=DockingSettings(shard_size=6),
+            max_cost=1000.0,
+        )
+
+    assert [dto["executionId"] for dto in docking_executions(client, run)] == executions
+
+
+def test_mock_a_refused_round_keeps_the_scores_of_the_shard_that_is_already_paid(
+    client, registered_protein, unregistered_pocket, run
+) -> None:
+    """Four ligands are docked and paid; adding eight more under a cap that cannot hold them stops the call.
+
+    The partial table of the stop shows the four with the scores the platform
+    holds, and only the eight that were not docked as skipped.
+    """
+    ids = new_ligand_ids(12)
+    first = dock_with(
+        client,
+        registered_protein,
+        unregistered_pocket,
+        run,
+        candidates_of(4, ids[:4]),
+        max_cost=10.0,
+    )
+    paid = first.committed_cost
+    assert paid == pytest.approx(4 * _QUOTE_PER_LIGAND)
+
+    with pytest.raises(ApprovalError) as caught:
+        dock_with(
+            client,
+            registered_protein,
+            unregistered_pocket,
+            run,
+            candidates_of(12, ids),
+            max_cost=paid + 4 * _QUOTE_PER_LIGAND,
+        )
+
+    table = caught.value.outcome.table
+    assert list(table["dock_status"]) == ["scored"] * 4 + ["skipped"] * 8
+    assert list(table["pose_score"].iloc[:4]) == list(first.table["pose_score"])
+    assert table["pose_score"].iloc[4:].isna().all()
+    assert len(docking_executions(client, run)) == 1 + 2, (
+        "one paid, two cancelled quotes"
+    )
 
 
 def hide_docking_rows(monkeypatch: pytest.MonkeyPatch) -> None:

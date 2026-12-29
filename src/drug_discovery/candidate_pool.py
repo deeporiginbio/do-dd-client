@@ -77,6 +77,7 @@ from deeporigin.utils.constants import (
     CANDIDATE_SOURCES_COLUMN,
     CANDIDATE_STRUCTURE_KEY_COLUMN,
     CANDIDATE_TABLE_DTYPES,
+    RUN_ID_PATTERN,
 )
 
 __all__ = [
@@ -155,7 +156,7 @@ _FORMAT_SMILES = "smiles"
 _CORE_FORMATS = (_FORMAT_SMARTS, _FORMAT_SMILES)
 _SCOPE_ENUMERATION = "enumeration"
 _SCOPE_ALL = "all"
-_RUN_ID_PATTERN = re.compile(r"[A-Za-z0-9]{8}[A-Za-z0-9-]{0,56}")
+_RUN_ID = re.compile(RUN_ID_PATTERN)
 _RUN_PREFIX_LENGTH = 8
 
 # Property windows read from the text `filter_by_properties` writes.
@@ -372,8 +373,34 @@ def _column(frame: pd.DataFrame, name: str) -> pd.Series:
     """
     column = frame[name]
     if isinstance(column, pd.DataFrame):
-        raise ValueError(f"column {name!r} appears more than once.")
+        raise _column_error(name, "appears more than once.")
     return column.reset_index(drop=True)
+
+
+def _column_error(name: str, problem: str) -> ValueError:
+    """Build the error for a column that cannot be used.
+
+    Args:
+        name: The column's label.
+        problem: What is wrong with it.
+
+    Returns:
+        The error to raise.
+    """
+    return ValueError(f"column {name!r} {problem}")
+
+
+def _hit_error(hit_smiles: str, problem: str) -> ValueError:
+    """Build the error for a hit structure that cannot be used.
+
+    Args:
+        hit_smiles: The hit as it was given.
+        problem: What is wrong with it.
+
+    Returns:
+        The error to raise.
+    """
+    return ValueError(f"the hit {hit_smiles!r} {problem}")
 
 
 def _parse_flag(value: object, name: str) -> object:
@@ -393,7 +420,7 @@ def _parse_flag(value: object, name: str) -> object:
         return True
     if text in _FALSE_TEXT:
         return False
-    raise ValueError(f"column {name!r} holds {value!r}, which is not true or false.")
+    raise _column_error(name, f"holds {value!r}, which is not true or false.")
 
 
 def _convert(series: pd.Series, dtype: str, name: str) -> pd.Series:
@@ -410,8 +437,8 @@ def _convert(series: pd.Series, dtype: str, name: str) -> pd.Series:
     try:
         return pd.to_numeric(series, errors="raise").astype(dtype)
     except (ValueError, TypeError) as error:
-        raise ValueError(
-            f"column {name!r} must hold numbers that fit {dtype}: {error}"
+        raise _column_error(
+            name, f"must hold numbers that fit {dtype}: {error}"
         ) from error
 
 
@@ -672,7 +699,7 @@ def _parse_single_component(hit_smiles: str) -> Chem.Mol:
     with rdBase.BlockLogs():
         mol = Chem.MolFromSmiles(hit_smiles)
     if mol is None:
-        raise ValueError(f"the hit {hit_smiles!r} could not be parsed")
+        raise _hit_error(hit_smiles, "could not be parsed")
     if "." in hit_smiles or len(Chem.GetMolFrags(mol)) > 1:
         raise ValueError("the hit must be a single component")
     return mol
@@ -710,9 +737,7 @@ def _checked_core_query(
     query = _core_query(core, core_format)
     key = normalize_structure(hit_smiles)
     if key is None:
-        raise ValueError(
-            f"the hit {hit_smiles!r} cannot be normalized to check the core"
-        )
+        raise _hit_error(hit_smiles, "cannot be normalized to check the core")
     # Whatever follows a space is an extension block, which the decomposition refuses.
     frame = pd.DataFrame({_SMILES: [key.split(" ", 1)[0]]})
     result = decompose_rgroups(
@@ -1045,7 +1070,7 @@ def _checked_run_id(run_id: object) -> str:
     Raises:
         ValueError: If the run id does not have the required form.
     """
-    if not isinstance(run_id, str) or not _RUN_ID_PATTERN.fullmatch(run_id):
+    if not isinstance(run_id, str) or not _RUN_ID.fullmatch(run_id):
         raise ValueError(
             "run_id must be 8 to 64 characters of letters, digits and hyphens, "
             f"the first 8 of them letters or digits, got {run_id!r}."
@@ -1117,7 +1142,7 @@ def _checked_hit(hit_smiles: object) -> str:
     with rdBase.BlockLogs():
         readable = key is not None and Chem.MolFromSmiles(key) is not None
     if not readable:
-        raise ValueError(f"the hit {hit_smiles!r} cannot be parsed")
+        raise _hit_error(hit_smiles, "cannot be parsed")
     return key
 
 
