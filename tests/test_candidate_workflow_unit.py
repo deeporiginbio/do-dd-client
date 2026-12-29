@@ -2280,6 +2280,31 @@ def test_probe_without_a_price_is_unavailable(
     assert any("no price" in warning for warning in plan.warnings)
 
 
+def test_plan_probe_checks_the_token_again_before_it_creates_the_quote(
+    monkeypatch: pytest.MonkeyPatch, probe: type[FakeDocking]
+) -> None:
+    """The free steps can take hours: the token is checked again just before the quote is created."""
+    workflow = probed_workflow(monkeypatch)
+    holder = SimpleNamespace(token=unsigned_token(time.time() + 10**6))
+    workflow._guard = _TokenGuard(
+        holder, margin_seconds=900.0, min_start_seconds=7200.0
+    )
+    scripted = CandidateWorkflow._run_free_steps
+
+    def free_steps_that_outlast_the_token(self: CandidateWorkflow) -> Any:
+        holder.token = unsigned_token(time.time() + 60)
+        return scripted(self)
+
+    monkeypatch.setattr(
+        CandidateWorkflow, "_run_free_steps", free_steps_that_outlast_the_token
+    )
+
+    with pytest.raises(TokenExpiryError):
+        workflow.plan(probe_price=True)
+
+    assert all(docking.calls == [] for docking in probe.instances)
+
+
 def test_probe_is_cancelled_even_when_reading_the_quote_fails(
     monkeypatch: pytest.MonkeyPatch, probe: type[FakeDocking]
 ) -> None:

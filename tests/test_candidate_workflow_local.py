@@ -436,9 +436,8 @@ def test_find_runs_on_mock(
 
     runs = CandidateWorkflow.find_runs(client=base, project_id=project)
 
-    assert sorted(runs["run_id"]) == sorted([first[0], second[0]]) or set(
-        runs["run8"]
-    ) == {first[0][:8], second[0][:8]}
+    assert sorted(runs["run_id"]) == sorted([first[0], second[0]])
+    assert set(runs["run8"]) == {first[0][:8], second[0][:8]}
     counts = dict(zip(runs["run8"], runs["n_executions"], strict=True))
     assert counts == {first[0][:8]: 4, second[0][:8]: 2}
     assert runs["committed_cost"].eq(0.0).all()
