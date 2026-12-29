@@ -3,16 +3,20 @@
 from __future__ import annotations
 
 import dataclasses
+from decimal import Decimal
+from fractions import Fraction
 import subprocess
 import sys
 import textwrap
 import warnings
 
+from beartype.roar import BeartypeCallHintParamViolation
 import numpy as np
 import pandas as pd
 import pytest
 from rdkit import Chem
 
+from deeporigin.drug_discovery import candidate_selection
 from deeporigin.drug_discovery.candidate_selection import (
     PropertyFilter,
     allocate_budget,
@@ -684,16 +688,12 @@ def test_diversity_is_measured_on_the_structure_as_written(function) -> None:
 
 def test_the_usage_example_runs_and_diversifies_the_normalized_structure() -> None:
     """The module's usage example is the first thing a caller copies; it must work."""
-    from deeporigin.drug_discovery import candidate_selection
-
     doc = candidate_selection.__doc__
     example = textwrap.dedent(doc.split("Usage::")[1].split("\n\nDiversity")[0])
     assert 'smiles_column="structure_key"' in example
     properties = {"molecular_weight": 150.0, "logp": 1.0}
-    hits = _pool(
-        [s + ".Cl" for s in _AMINES], similarity=range(len(_AMINES)), **properties
-    )
-    analogues = _pool(_AMINES[:4], similarity=range(4), **properties)
+    hits = _pool([s + ".Cl" for s in _AMINES], score=range(len(_AMINES)), **properties)
+    analogues = _pool(_AMINES[:4], score=range(4), **properties)
     scope = {"search_hits": hits, "analogues": analogues}
     exec(  # noqa: S102 - the module's own documentation, run as a test
         example.replace("budget=2000", "budget=5"), scope
@@ -789,9 +789,29 @@ def test_listed_counter_ion_is_stripped_and_the_drug_is_kept():
     assert normalize_structure("Cc1ccc(cc1)S(=O)(=O)O.CCN") == "CCN"
 
 
-def test_genuine_two_component_mixture_is_not_reduced():
+def test_a_mixture_of_compounds_off_the_salt_list_is_not_reduced():
     assert normalize_structure("CCO.CCN") == normalize_structure("CCN.CCO")
     assert "." in normalize_structure("CCO.CCN")
+
+
+@pytest.mark.parametrize(
+    ("mixture", "reduced"),
+    [
+        ("CCO.CC(=O)O", "CCO"),
+        ("CC(=O)O.CCO", "CCO"),
+        ("c1ccccc1.CC(=O)O", "c1ccccc1"),
+        ("CCO.O", "CCO"),
+        ("FC(F)(F)C(=O)O.CCN", "CCN"),
+    ],
+)
+def test_a_listed_component_of_a_real_mixture_is_removed(mixture, reduced) -> None:
+    """RDKit's salt list does not know whether a second species is a counter-ion.
+
+    Acetic acid, water and trifluoroacetic acid are on it, so they go even when
+    they are the second compound of a mixture; ``strip_salts=False`` keeps both.
+    """
+    assert normalize_structure(mixture) == reduced
+    assert "." in normalize_structure(mixture, strip_salts=False)
 
 
 def test_hydrochloride_still_matches_free_base():
@@ -2114,6 +2134,21 @@ def test_a_repeated_score_label_is_refused_by_every_function() -> None:
         select_batch(doubled, 1, score_column="s")
 
 
+def test_a_repeated_label_of_another_type_is_not_mistaken_for_a_named_column() -> None:
+    """The integer label 1 and the column named "1" are different labels."""
+    frame = pd.DataFrame(
+        [["CCO", 5, 6, 1.0], ["CCN", 7, 8, 2.0]], columns=["smiles", 1, 1, "1"]
+    )
+    assert deduplicate(frame, score_column="1")["smiles"].tolist() == ["CCO", "CCN"]
+    assert pick_diverse(frame, 1, score_column="1")["smiles"].tolist() == ["CCN"]
+    assert select_batch(frame, 1, score_column="1")["smiles"].tolist() == ["CCN"]
+
+    # A label that really is repeated is still refused, and named as written.
+    twice = pd.DataFrame([["CCO", 1.0, 2.0, 3]], columns=["smiles", "1", "1", 1])
+    with pytest.raises(ValueError, match=r"\['1'\] appear more than once"):
+        deduplicate(twice, score_column="1")
+
+
 def test_a_non_string_source_is_an_error_not_a_lost_source() -> None:
     for values in ([1, 2, 1], [b"a", b"b", b"a"]):
         df = _pool(["CCO", "OCC", "CCN"], source=values)
@@ -2443,3 +2478,452 @@ def test_a_group_column_of_lists_is_a_named_error() -> None:
         shares={"score": 1.0},
     )
     assert out["smiles"].tolist() == ["CCO", "CCN"]
+
+
+# -- text RDKit will not read, and sources that are not frames ----------------
+
+#: Bytes that are not UTF-8, decoded the way a lenient reader does, leave a lone
+#: surrogate that RDKit cannot take: it raises instead of returning no molecule.
+_LONE_SURROGATES = [
+    b"CC\xffO".decode("utf-8", "surrogateescape"),
+    "CC\ud800O",
+]
+
+
+@pytest.mark.parametrize("surrogate", _LONE_SURROGATES)
+def test_text_rdkit_cannot_read_is_an_unusable_structure_everywhere(surrogate) -> None:
+    """One bad cell must be left out with the documented warning, not abort the call."""
+    pool = _pool(["CCO", surrogate, "CCN", "CCC"], score=[4.0, 3.0, 2.0, 1.0])
+    assert normalize_structure(surrogate) is None
+
+    with pytest.warns(UserWarning, match="deduplicate: 1 of 4 rows have no usable"):
+        assert deduplicate(pool)["smiles"].tolist() == ["CCO", "CCN", "CCC"]
+
+    for budget in (2, 10):
+        with pytest.warns(
+            UserWarning, match="select_batch: 1 of 4 rows have no usable"
+        ):
+            batch = select_batch(pool, budget, score_column="score")
+        assert surrogate not in set(batch["smiles"])
+        assert len(batch) == min(budget, 3)
+        with pytest.warns(
+            UserWarning, match="pick_diverse: 1 of 4 rows have no usable"
+        ):
+            picked = pick_diverse(pool, budget)
+        assert surrogate not in set(picked["smiles"])
+        assert len(picked) == min(budget, 3)
+
+    # Keeping unparsable rows keeps this one too, and then nothing is excluded.
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert len(select_batch(pool, 4, drop_unparsable=False)) == 4
+
+
+class _NotAFrame:
+    """Stands in for a LigandSet: it has no ``copy`` and does have ``to_dataframe``."""
+
+    def to_dataframe(self) -> pd.DataFrame:
+        return pd.DataFrame({"smiles": ["CCO"]})
+
+
+@pytest.mark.parametrize("position", [0, 1, 2])
+@pytest.mark.parametrize("shape", ["mapping", "list"])
+def test_merge_names_a_source_that_is_not_a_frame_wherever_it_sits(
+    shape, position
+) -> None:
+    """The runtime type check only samples a container, so every source is checked."""
+    frames = [_pool(["CCO"]), _pool(["CCN"]), _pool(["CCC"])]
+    frames[position] = _NotAFrame()
+    supplied = (
+        {f"source {i}": frame for i, frame in enumerate(frames)}
+        if shape == "mapping"
+        else frames
+    )
+    name = f"source {position}" if shape == "mapping" else f"frame {position}"
+    with pytest.raises(
+        TypeError, match=rf"Source '{name}' is a _NotAFrame, not a DataFrame\. Call its"
+    ):
+        merge_candidates(supplied)
+
+
+def test_merge_does_not_suggest_to_dataframe_for_an_object_without_one() -> None:
+    with pytest.raises(TypeError, match=r"is a list, not a DataFrame\.$"):
+        merge_candidates({"a": _pool(["CCO"]), "b": ["CCN"], "c": _pool(["CCC"])})
+
+
+@pytest.mark.parametrize(
+    "single",
+    [
+        pd.DataFrame({"smiles": ["CCO"], "score": [1.0]}),
+        pd.Series(["CCO", "CCN"]),
+        "CCO",
+        b"CCO",
+    ],
+    ids=["DataFrame", "Series", "str", "bytes"],
+)
+def test_merge_says_so_when_given_one_frame_instead_of_a_list_of_them(single) -> None:
+    """Iterating a lone frame yields its column names, which is not what was meant."""
+    with pytest.raises(
+        TypeError,
+        match=rf"frames must be a mapping .* or a list of DataFrames, not a "
+        rf"{type(single).__name__}\. .*list",
+    ):
+        merge_candidates(single)
+    # The same frame wrapped in a list is the documented way to pass it.
+    if isinstance(single, pd.DataFrame):
+        assert merge_candidates([single]).equals(single)
+
+
+# -- property windows: arguments are checked when the window is made ----------
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "message"),
+    [
+        ({"column": ["mw"], "maximum": 5}, r"PropertyFilter\.column must be a column"),
+        ({"column": 5, "maximum": 5}, r"PropertyFilter\.column must be a column"),
+        (
+            {"column": "mw", "maximum": "500"},
+            r"PropertyFilter\.maximum on 'mw' must be a number or None, got str",
+        ),
+        (
+            {"column": "mw", "minimum": "1", "maximum": 5},
+            r"PropertyFilter\.minimum on 'mw' must be a number or None, got str",
+        ),
+        (
+            {"column": "mw", "maximum": True},
+            r"PropertyFilter\.maximum on 'mw' must be a number or None, got bool",
+        ),
+        (
+            {"column": "mw", "minimum": pd.NA},
+            r"PropertyFilter\.minimum on 'mw' must be a number or None, got NAType",
+        ),
+        (
+            {"column": "mw", "maximum": np.array([1, 2])},
+            r"PropertyFilter\.maximum on 'mw' must be a number or None, got ndarray",
+        ),
+        # Only int, float and numpy numbers are accepted, as annotated. Other
+        # number types were once let through by accident and are now refused.
+        (
+            {"column": "mw", "maximum": Decimal("500")},
+            r"PropertyFilter\.maximum on 'mw' must be a number or None, got Decimal",
+        ),
+        (
+            {"column": "mw", "minimum": Fraction(1, 2)},
+            r"PropertyFilter\.minimum on 'mw' must be a number or None, got Fraction",
+        ),
+        (
+            {"column": "mw", "maximum": np.array(500.0)},
+            r"PropertyFilter\.maximum on 'mw' must be a number or None, got ndarray",
+        ),
+        (
+            {"column": "mw", "maximum": np.bool_(True)},
+            r"PropertyFilter\.maximum on 'mw' must be a number or None, got bool",
+        ),
+    ],
+)
+def test_a_property_window_with_a_bad_argument_is_refused_when_it_is_made(
+    kwargs, message
+) -> None:
+    """These used to build, then fail inside filter_by_properties naming no filter."""
+    with pytest.raises(TypeError, match=message):
+        PropertyFilter(**kwargs)
+
+
+def test_a_bound_too_large_for_a_float_is_a_named_error() -> None:
+    with pytest.raises(
+        ValueError, match=r"PropertyFilter\.maximum on 'mw' is too large"
+    ):
+        PropertyFilter("mw", maximum=10**400)
+
+
+def test_numpy_numbers_are_still_accepted_as_bounds() -> None:
+    df = pd.DataFrame({"mw": [100.0, 500.0, 900.0]})
+    window = PropertyFilter("mw", minimum=np.int64(200), maximum=np.float32(600))
+    assert filter_by_properties(df, [window], on_missing="drop").index.tolist() == [1]
+
+
+def test_a_minimum_only_window_keeps_everything_at_or_above_it() -> None:
+    """The maximum branch must stay conditional: a missing maximum is no limit."""
+    df = pd.DataFrame({"mw": [100.0, 500.0, 900.0, None]})
+    window = PropertyFilter("mw", minimum=500)
+    dropped = filter_by_properties(df, [window], on_missing="drop")
+    kept = filter_by_properties(df, [window], on_missing="keep")
+    assert dropped.index.tolist() == [1, 2]
+    assert kept.index.tolist() == [1, 2, 3]
+
+
+@pytest.mark.parametrize("policy", ["Drop", "ignore", None])
+def test_an_unknown_missing_value_policy_is_refused(policy) -> None:
+    """A typo must not quietly behave like "keep"."""
+    df = pd.DataFrame({"mw": [100.0, None]})
+    with pytest.raises(BeartypeCallHintParamViolation):
+        filter_by_properties(df, [PropertyFilter("mw", maximum=500)], on_missing=policy)
+
+
+def test_the_reason_column_leaves_a_row_the_tolerance_keeps_empty() -> None:
+    """A kept row is explained by nothing, even though it failed one window."""
+    df = pd.DataFrame({"mw": [300.0, 600.0, 700.0], "logp": [1.0, 2.0, 9.0]})
+    out = filter_by_properties(
+        df,
+        [PropertyFilter("mw", maximum=500), PropertyFilter("logp", maximum=5)],
+        on_missing="drop",
+        max_failures=1,
+        reason_column="why",
+    )
+    assert out["why"].tolist() == ["", "", "failed mw <= 500; failed logp <= 5"]
+
+
+# -- the budget split: ties, the second pass of coverage, huge shares ---------
+
+
+def test_equal_remainders_give_the_extra_slot_to_the_name_that_sorts_last() -> None:
+    equal = {"score": 1.0, "diversity": 1.0, "coverage": 1.0}
+    assert allocate_budget(1, equal) == {"score": 1, "diversity": 0, "coverage": 0}
+    assert allocate_budget(2, equal) == {"score": 1, "diversity": 1, "coverage": 0}
+    assert allocate_budget(4, equal) == {"score": 2, "diversity": 1, "coverage": 1}
+    assert allocate_budget(10, equal) == {"score": 4, "diversity": 3, "coverage": 3}
+    assert allocate_budget(1, {"a": 1, "b": 1}) == {"a": 0, "b": 1}
+
+
+def test_a_large_group_takes_the_coverage_share_the_small_ones_leave() -> None:
+    """Every group is visited once, best first, then the large one soaks up the rest."""
+    pool = _pool(
+        ["CCO", "CCN", "CCC", "CCCC", "c1ccccc1", "CCS"],
+        score=[0.9, 0.8, 0.7, 0.6, 0.5, 0.4],
+        group=["a", "a", "a", "a", "b", "c"],
+    )
+    for budget, expected in [
+        (3, ["CCO", "c1ccccc1", "CCS"]),
+        (4, ["CCO", "CCN", "c1ccccc1", "CCS"]),
+        (5, ["CCO", "CCN", "CCC", "c1ccccc1", "CCS"]),
+    ]:
+        batch = select_batch(
+            pool,
+            budget,
+            score_column="score",
+            group_column="group",
+            shares={"coverage": 1.0},
+        )
+        assert batch["smiles"].tolist() == expected
+        assert set(batch[SELECTED_BY_COLUMN]) == {"coverage"}
+
+
+def _round_robin_by_the_book(queues: list[list[int]], count: int) -> list[int]:
+    """The plain nested loop: one from each queue per depth, skipping empty ones."""
+    chosen: list[int] = []
+    for depth in range(max((len(queue) for queue in queues), default=0)):
+        for queue in queues:
+            if depth < len(queue):
+                chosen.append(queue[depth])
+                if len(chosen) == count:
+                    return chosen
+    return chosen
+
+
+def test_the_round_robin_matches_the_plain_nested_loop() -> None:
+    rng = np.random.default_rng(0)
+    for _ in range(300):
+        sizes = rng.integers(0, 6, size=int(rng.integers(0, 8)))
+        queues = [list(range(int(size))) for size in sizes]
+        for count in (1, 3, 7, 20, 1000):
+            assert candidate_selection._round_robin(
+                queues, count
+            ) == _round_robin_by_the_book(queues, count)
+
+
+class _CountedQueue(list):
+    """A queue that counts how often anyone asks how long it is."""
+
+    asked = 0
+
+    def __len__(self) -> int:
+        type(self).asked += 1
+        return super().__len__()
+
+
+def test_the_round_robin_does_not_rescan_exhausted_queues() -> None:
+    """Thousands of one-member groups next to one huge group must stay linear.
+
+    Asking every queue at every depth costs the longest queue times the number of
+    queues (here about 270,000 asks); leaving an exhausted queue out of the
+    rotation costs about the number of rows taken.
+    """
+    singles = 300
+    queues = [_CountedQueue([i]) for i in range(singles)]
+    queues.append(_CountedQueue(range(singles, 4 * singles)))
+    taken = 3 * singles
+    _CountedQueue.asked = 0
+    chosen = candidate_selection._round_robin(queues, taken)
+    assert len(chosen) == taken
+    assert _CountedQueue.asked < 10 * taken
+
+
+def test_a_single_huge_share_does_not_overflow() -> None:
+    """total * share overflowed even though the sum of the shares was finite."""
+    assert allocate_budget(5, {"score": 1e308, "diversity": 0.0}) == {
+        "score": 5,
+        "diversity": 0,
+    }
+    assert allocate_budget(18, {"a": 1e307, "b": 1e307}) == {"a": 9, "b": 9}
+    out = select_batch(
+        _big_pool(30),
+        20,
+        score_column="score",
+        shares={"score": 1e308, "diversity": 0.0},
+    )
+    assert len(out) == 20
+    assert set(out[SELECTED_BY_COLUMN]) == {"score"}
+
+
+def test_a_whole_number_share_too_large_for_a_float_is_a_named_error() -> None:
+    with pytest.raises(ValueError, match="shares must be finite.*share 'a'"):
+        allocate_budget(4, {"a": 10**400, "b": 1})
+    with pytest.raises(ValueError, match="shares must be finite.*share 'score'"):
+        select_batch(_big_pool(30), 5, shares={"score": 10**400})
+
+
+# -- provenance carried in from an earlier deduplicate ------------------------
+
+
+@pytest.mark.parametrize("carried", [(("b", "a")), {"b", "a"}, np.array(["b", "a"])])
+def test_carried_sources_are_accepted_as_a_tuple_a_set_or_an_array(carried) -> None:
+    pool = _pool(["CCO"])
+    pool[SOURCES_COLUMN] = pd.Series([carried], dtype=object)
+    assert deduplicate(pool)[SOURCES_COLUMN].tolist() == [["a", "b"]]
+
+
+def test_null_members_of_a_carried_sources_list_record_nothing() -> None:
+    pool = _pool(["CCO"])
+    pool[SOURCES_COLUMN] = pd.Series([["a", None, float("nan")]], dtype=object)
+    assert deduplicate(pool)[SOURCES_COLUMN].tolist() == [["a"]]
+
+
+@pytest.mark.parametrize(
+    "carried",
+    [["a", 1, None, 2.5], [1, 2], np.array([1, 2]), [["a"]], ("a", 7), {"a", 3}],
+)
+def test_a_carried_source_that_is_not_a_name_is_an_error_not_a_lost_source(
+    carried,
+) -> None:
+    """Ids carried in place of names used to vanish and leave empty provenance."""
+    pool = _pool(["CCO"])
+    pool[SOURCES_COLUMN] = pd.Series([carried], dtype=object)
+    with pytest.raises(TypeError, match="holds .* values rather than source names"):
+        deduplicate(pool)
+
+
+# -- each distinct structure string is normalized once ------------------------
+
+
+def test_deduplicate_normalizes_each_distinct_string_once(monkeypatch) -> None:
+    """Overlapping hit lists repeat strings; the repeats must cost nothing."""
+    seen: list[str] = []
+    real = candidate_selection.normalize_structure
+
+    def counting(value, **options):
+        seen.append(value)
+        return real(value, **options)
+
+    monkeypatch.setattr(candidate_selection, "normalize_structure", counting)
+    rows = ["CCO", "CCN", "CCO", "CCN.Cl", "CCO", "CCN", "not a smiles", "not a smiles"]
+    pool = _pool(rows, score=[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0])
+    pool.loc[8] = [None, 9.0]
+    with pytest.warns(UserWarning, match="3 of 9 rows have no usable structure"):
+        out = deduplicate(pool, score_column="score")
+
+    assert sorted(seen) == sorted(set(rows))
+    assert out[STRUCTURE_KEY_COLUMN].tolist() == ["CCO", "CCN"]
+    assert out[DUPLICATE_COUNT_COLUMN].tolist() == [3, 3]
+    assert out["score"].tolist() == [5.0, 6.0]
+
+
+# -- small behaviours that nothing else pinned ---------------------------------
+
+
+def test_neutralizing_does_not_depend_on_stripping_salts() -> None:
+    """The two switches are independent, as documented."""
+    assert normalize_structure("CC(=O)[O-]", strip_salts=False) == normalize_structure(
+        "CC(=O)O", strip_salts=False
+    )
+
+
+def test_pick_diverse_prefers_the_higher_score_by_default() -> None:
+    df = _pool(["CCO", "CCN", "CCC", "CCCC"], score=[1.0, 2.0, 3.0, 4.0])
+    assert pick_diverse(df, 1, score_column="score")["smiles"].tolist() == ["CCCC"]
+    assert pick_diverse(df, 1, score_column="score", higher_is_better=False)[
+        "smiles"
+    ].tolist() == ["CCO"]
+
+
+_READY = "--imports finished--"
+
+_QUIET = f"_READY = {_READY!r}\n" + textwrap.dedent(
+    """
+    import sys
+    import warnings
+
+    import pandas as pd
+
+    from deeporigin.drug_discovery.candidate_selection import (
+        deduplicate, normalize_structure, pick_diverse, select_batch,
+    )
+
+    warnings.simplefilter("ignore")
+    sys.stderr.write(_READY + "\\n")
+    sys.stderr.flush()
+    pool = pd.DataFrame({"smiles": ["CCO", "C(C", "not a smiles", "CCN", "CCC"]})
+    assert normalize_structure("C(C") is None
+    assert len(deduplicate(pool)) == 3
+    assert len(pick_diverse(pool, 2)) == 2
+    assert len(select_batch(pool, 2)) == 2
+    """
+)
+
+
+def test_unparsable_structures_write_nothing_to_stderr() -> None:
+    """RDKit logs each parse failure to stderr; the module keeps that out of a user's log.
+
+    RDKit writes below Python's own streams, so this is checked in a child
+    process, where everything it writes lands in the captured stderr. Whatever
+    the imports print is the environment's business, so the child marks where
+    they end and only what follows the mark must be empty.
+    """
+    result = subprocess.run(
+        [sys.executable, "-c", _QUIET],
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr[-500:]
+    _imports, mark, after = result.stderr.partition(f"{_READY}\n")
+    assert mark, f"the child never finished its imports: {result.stderr[-500:]!r}"
+    assert after == ""
+
+
+# -- leaving the query out of a pool built from a similarity search -----------
+
+
+def test_the_documented_way_to_leave_the_query_out_of_a_batch_works() -> None:
+    """A search over a library that holds the query returns it as its best hit."""
+    query = "CCN"
+    hits = _pool(
+        ["CCN.Cl", "CCCN", "CCCCN", "NCCO", "NC1CC1"],
+        score=[1.0, 0.8, 0.7, 0.6, 0.5],
+    )
+    pool = deduplicate(hits, score_column="score")
+
+    def best_two(frame):
+        return select_batch(
+            frame,
+            2,
+            score_column="score",
+            smiles_column="structure_key",
+            shares={"score": 1.0},
+        )
+
+    assert "CCN" in best_two(pool)["structure_key"].tolist()
+
+    pool = pool[pool["structure_key"] != normalize_structure(query)]
+    assert best_two(pool)["structure_key"].tolist() == ["CCCN", "CCCCN"]
