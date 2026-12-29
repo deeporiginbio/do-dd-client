@@ -1295,6 +1295,7 @@ class _StepFactory:
         indices = [int(atom) for atom in atoms]
         params = {
             "hit": self._hit.smiles,
+            "job_type": settings.job_type,
             "replace_ix": indices,
             "radius": settings.radius,
             "max_fragment_size": settings.max_fragment_size,

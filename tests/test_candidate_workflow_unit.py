@@ -1124,7 +1124,7 @@ def test_search_hash_follows_the_inputs_that_change_the_results() -> None:
 
 
 def test_enumeration_hash_follows_the_inputs_that_change_the_products() -> None:
-    """Another site, radius, count or seed is another step."""
+    """Another site, job type, radius, count or seed is another step."""
     sites = {"s1": (0, 1, 2, 3)}
 
     def digest(site: str = "s1", **kwargs: Any) -> str:
@@ -1137,6 +1137,14 @@ def test_enumeration_hash_follows_the_inputs_that_change_the_products() -> None:
     assert digest(seed=3) != base
     assert digest(max_fragment_size=5) != base
     assert digest(max_parallel_sites=2) == base
+    # a scaffold takes one attachment atom, so the two job types are compared on one
+    single = (8,)
+    analogue = factory_of(base_client()).enumeration_step("s2", single)
+    scaffold = factory_of(
+        base_client(), enumeration=EnumerationSettings(job_type="SCAFFOLD")
+    ).enumeration_step("s2", single)
+    assert scaffold.digest != analogue.digest
+    assert scaffold.name != analogue.name
     other = factory_of(base_client()).enumeration_step("s2", (8,))
     assert (
         other.name

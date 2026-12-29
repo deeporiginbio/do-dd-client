@@ -39,6 +39,8 @@ from tests.test_sharded_docking_local import (
 )
 
 HIT = "CC(=O)Nc1ccc(O)cc1"
+SINGLE_ATOM_SITES_HIT = "Cc1ccc(O)cc1"
+"""A hit whose two groups outside the core are one atom each, as a scaffold needs."""
 CORE = "c1ccccc1"
 BUDGET = 25
 _PROTEIN_REMOTE_PATH = "testing/brd.pdb"
@@ -261,6 +263,23 @@ def test_resuming_with_other_inputs_is_refused_and_creates_nothing(
     workflow_for(run, base).plan()
     created = {dto["executionId"] for dto in stored(run)}
     changed = workflow_for(run, base, search=SearchSettings(threshold=0.7))
+
+    with pytest.raises(RunMismatchError):
+        changed.plan()
+
+    assert {dto["executionId"] for dto in stored(run)} == created
+
+
+def test_resuming_with_another_job_type_is_refused_and_creates_nothing(
+    run: tuple[str, str], base: DeepOriginClient
+) -> None:
+    """An enumeration made for one job type is not adopted by a run that asks for another."""
+    hit = {"reference_ligand": Ligand.from_smiles(SINGLE_ATOM_SITES_HIT)}
+    workflow_for(run, base, **hit).plan()
+    created = {dto["executionId"] for dto in stored(run)}
+    changed = workflow_for(
+        run, base, enumeration=EnumerationSettings(job_type="SCAFFOLD"), **hit
+    )
 
     with pytest.raises(RunMismatchError):
         changed.plan()
