@@ -255,6 +255,13 @@ nothing, and the next call adopts them. Call `run()` again with the same run id.
 Waits are made in slices of up to 60 seconds, so a plain script may need a
 moment to exit after Ctrl-C.
 
+**A listing that lags.** A run finds its executions, and counts what it has
+spent, from the platform's listing of the run. If that listing does not show an
+execution the run has just created or found, `run()` stops with a `StageError`
+that names the run id and the missing execution ids, before it registers or
+confirms anything: a run that cannot see its own work would create and quote it
+again. Wait a moment and call again with the same run id.
+
 **One live call per run id.** The platform does not keep execution names
 unique. The workflow settles duplicates it can see, keeping the oldest and
 cancelling its own younger quote, but two callers working on one run id at the
