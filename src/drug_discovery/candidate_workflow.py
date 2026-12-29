@@ -50,12 +50,12 @@ from deeporigin import auth
 from deeporigin.drug_discovery.candidate_pool import (
     DEFAULT_PROPERTY_FILTERS,
     StageCount,
-    _checked_core,
-    _checked_exclude,
-    _checked_filters,
-    _checked_shares,
     assemble_candidates,
     attachment_sites,
+    checked_core,
+    checked_exclude,
+    checked_filters,
+    checked_shares,
     enumeration_to_candidates,
     search_hits_to_candidates,
 )
@@ -1658,7 +1658,7 @@ class CandidateWorkflow:
         )
         self._seed = _plain_int(_SEED, seed, minimum=0, maximum=CANDIDATE_MAX_SEED)
         self._shares = None if shares is None else dict(shares)
-        _checked_shares(self._budget, self._shares)
+        checked_shares(self._budget, self._shares)
         self._search = _checked_settings("search settings", search, SearchSettings)
         self._enumeration = _checked_settings(
             "enumeration settings", enumeration, EnumerationSettings
@@ -1671,10 +1671,10 @@ class CandidateWorkflow:
         self._fixed_core_scope = _checked_choice(
             "fixed_core_scope", fixed_core_scope, _SCOPES
         )
-        self._property_filters = _checked_filters(property_filters)
-        self._exclude = _checked_exclude(exclude)
+        self._property_filters = checked_filters(property_filters)
+        self._exclude = checked_exclude(exclude)
         self._fixed_core = core if fixed_core is None else fixed_core
-        _checked_core(self._fixed_core, self._core_format, self._fixed_core_scope)
+        checked_core(self._fixed_core, self._core_format, self._fixed_core_scope)
         self._protein = protein
         self._pocket = pocket
         self._reference_ligand = reference_ligand
