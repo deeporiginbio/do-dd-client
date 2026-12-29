@@ -2126,3 +2126,43 @@ def test_secondary_pharma_panel_members_are_looked_up_once_per_run_object(
         reloaded.get_results()
 
     assert fetch.call_count <= 1
+
+
+def test_secondary_pharma_failed_start_leaves_recompute_unset(
+    client: DeepOriginClient,
+) -> None:
+    """A ``start(recompute=True)`` that raises before submitting changes nothing."""
+    job = SecondaryPharmacology(
+        ligands=[Ligand.from_smiles("CCO")], method="ligand-ml", client=client
+    )
+    with pytest.raises(ValueError, match="use run"):
+        job.start(recompute=True)
+    assert job._recompute is False
+
+
+def test_secondary_pharma_stored_rows_are_read_again_after_a_project_switch(
+    client: DeepOriginClient,
+) -> None:
+    """The stored-rows cache belongs to one project, so a switch reads again."""
+    ligand = Ligand.from_smiles("CCCCCCCCCCCCCCCCCCCO")
+    _ligand_ml_job(ligand, client).run()
+    job = _ligand_ml_job(ligand, client)
+    job.run()
+    members = job._members()
+
+    original = client.project_id
+    with patch.object(
+        SecondaryPharmacology,
+        "_fetch_frame",
+        wraps=SecondaryPharmacology._fetch_frame,
+    ) as spy:
+        try:
+            job._stored_rows(members)
+            job._stored_rows(members)
+            assert spy.call_count == 0, "same project: served from the cache"
+            client.project_id = "another-project"
+            job._stored_rows(members)
+        finally:
+            client.project_id = original
+
+    assert spy.call_count == 1

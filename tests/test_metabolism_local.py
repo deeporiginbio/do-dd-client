@@ -458,3 +458,25 @@ def test_metabolism_run_warns_when_some_already_scored(
     ]
     assert matching
     assert "sync path may recompute" in str(matching[0].message)
+
+
+def test_metabolism_force_is_a_deprecated_alias_of_recompute(
+    client: DeepOriginClient,
+) -> None:
+    """``run(force=True)`` and ``start(force=True)`` recompute and warn."""
+    _assert_tool_available(client)
+    ligand = Ligand.from_smiles("CCO")
+    ligand.id = "lig-force-alias"
+    Metabolism(ligands=ligand, client=client).run()
+
+    ran = Metabolism(ligands=ligand, client=client)
+    with pytest.warns(FutureWarning, match="recompute="):
+        ran.run(force=True)
+    assert ran._recompute is True
+    assert ran.id is not None
+
+    started = Metabolism(ligands=ligand, client=client)
+    with pytest.warns(FutureWarning, match="recompute="):
+        started.start(force=True)
+    assert started._recompute is True
+    assert started.id is not None

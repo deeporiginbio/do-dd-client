@@ -352,8 +352,8 @@ def test_rows_for_ligand_ids_uses_metabolism_page_size() -> None:
     assert METABOLISM_RESULT_EXPLORER_PAGE_SIZE == 1000
 
 
-def test_metabolism_force_is_a_deprecated_alias_of_recompute() -> None:
-    """``force=True`` still recomputes, and says to use ``recompute=``."""
+def test_resolve_recompute_warns_for_force() -> None:
+    """The shared helper maps ``force=`` to ``recompute`` and warns."""
     from deeporigin.utils.deprecation import resolve_recompute
 
     with pytest.warns(FutureWarning, match="recompute="):

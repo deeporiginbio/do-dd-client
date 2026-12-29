@@ -1178,11 +1178,13 @@ class SecondaryPharmacology(
         if self._self_test or not self._ligands:
             return []
         # One index read per run object: plot, gap checks and poses all ask again.
-        # Results another run stores later show on a fresh object (or from_id).
+        # Results another run stores later show on a fresh object (or from_id). The
+        # client's project is part of the key: the lookup is scoped to it.
         key = (
             tuple(lig.id for lig in self._ligands),
             tuple(members),
             self._id,
+            self.client.project_id,
         )
         cached = getattr(self, "_stored_cache", None)
         if cached is not None and cached[0] == key:
@@ -1550,11 +1552,11 @@ class SecondaryPharmacology(
         recompute: bool = False,
     ) -> None:
         """Submit the docking path as a persisted async execution."""
-        self._recompute = recompute
         self._ensure_method("docking", alternative_call="run")
         self._reject_quote(approve_amount=approve_amount, call="start")
         self._validate_effort()
         self._ensure_uniprots_for_run()
+        self._recompute = recompute
         self._ensure_platform_inputs()
         payload = self._make_payload(approve_amount=approve_amount, sync=False)
         execution_dto = self._create_execution(data=payload)
@@ -2085,10 +2087,11 @@ class SecondaryPharmacology(
         Raises:
             DeepOriginException: If a named panel version's catalog can't be loaded.
         """
+        members = self._members()
         return {
             (lig.id, uniprot)
             for lig in self._ligands
-            for uniprot in self._members()
+            for uniprot in members
             if lig.id is not None
         }
 
