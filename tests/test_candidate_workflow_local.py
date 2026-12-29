@@ -489,7 +489,7 @@ def test_enumeration_can_be_switched_off(
 def test_status_on_mock_after_plan(
     run: tuple[str, str], base: DeepOriginClient
 ) -> None:
-    """After the free steps the run is finished, nothing is committed, and the status says only the free steps ran."""
+    """After the free steps the run is finished, nothing is committed, and the status says that only the free steps are listed."""
     workflow = workflow_for(run, base)
     workflow.plan()
     before = len(stored(run))
@@ -501,7 +501,9 @@ def test_status_on_mock_after_plan(
     assert status.quoted_cost == 0.0
     assert status.max_cost is None
     assert len(status.executions) == 4
-    assert any("only the free steps have run" in note for note in status.notes)
+    assert any(
+        "the listing shows no docking execution" in note for note in status.notes
+    )
     assert [stage.stage for stage in status.stages][:3] == [
         "decompose",
         "search",
