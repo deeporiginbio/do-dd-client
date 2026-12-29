@@ -7,7 +7,7 @@ import itertools
 import json
 import logging
 import random
-from types import MappingProxyType
+from types import MappingProxyType, SimpleNamespace
 from typing import Any
 import uuid
 
@@ -31,7 +31,8 @@ from deeporigin.drug_discovery.run_identity import (
     select_execution,
     validate_run_id,
 )
-from deeporigin.exceptions import RunMismatchError, WorkflowError
+from deeporigin.exceptions import RunMismatchError, StageError, WorkflowError
+from deeporigin.platform.executions import Executions
 from deeporigin.utils.constants import EXECUTION_NAME_PREFIX
 
 RUN_ID = "abcd1234-5678-4abc-8def-000000000001"
@@ -563,6 +564,150 @@ def test_listing_never_logs_above_debug_and_needs_only_the_list_call(
         "list",
         "rows",
     ]
+
+
+# -- a listing that cannot be trusted ---------------------------------------------
+
+UNUSABLE_ANSWERS = [
+    pytest.param({}, id="empty-object"),
+    pytest.param({"data": None}, id="data-none"),
+    pytest.param({"data": "no"}, id="data-not-a-list"),
+    pytest.param([], id="a-bare-list"),
+    pytest.param(None, id="nothing"),
+    pytest.param("no", id="text"),
+]
+
+
+class ScriptedExecutions:
+    """A listing that answers whatever it was told to, whatever it is asked."""
+
+    def __init__(self, answer: Any) -> None:
+        """Keep the ``answer`` to give."""
+        self.answer = answer
+
+    def list(self, **kwargs: Any) -> Any:
+        """Return the answer."""
+        return self.answer
+
+
+class ScriptedClient:
+    """A client whose executions listing is a :class:`ScriptedExecutions`."""
+
+    def __init__(self, answer: Any) -> None:
+        """Build the endpoint over ``answer``."""
+        self.executions = ScriptedExecutions(answer)
+
+
+class CappedPlatform:
+    """The transport of the real executions endpoint, with a page cap of its own.
+
+    It serves at most ``cap`` rows of a page whatever page size is asked for, and
+    reports how many rows exist in all, as the platform's list does.
+    """
+
+    org_key = "org"
+
+    def __init__(self, rows: list[Any], cap: int) -> None:
+        """Keep the rows and the cap, and a record of the requests."""
+        self.rows = rows
+        self.cap = cap
+        self.requests: list[dict[str, Any]] = []
+
+    def get_json(
+        self, path: str, params: dict[str, Any] | None = None, **_: Any
+    ) -> Any:
+        """Answer one page of the listing."""
+        params = params or {}
+        self.requests.append(dict(params))
+        size = min(int(params.get("pageSize", self.cap)), self.cap)
+        start = int(params.get("page", 0)) * size
+        return {"data": self.rows[start : start + size], "count": len(self.rows)}
+
+
+@pytest.mark.parametrize("answer", UNUSABLE_ANSWERS)
+def test_an_unusable_listing_answer_stops_the_run_listing(answer: Any) -> None:
+    """An answer that is not a list of executions is not read as "no executions"."""
+    with pytest.raises(StageError, match="did not come back as a list") as caught:
+        list_run_executions(ScriptedClient(answer), run_id=RUN_ID, project_id=PROJECT)
+
+    assert "nothing was started or confirmed" in str(caught.value)
+    assert "same run id" in (caught.value.footer or "")
+
+
+@pytest.mark.parametrize("answer", UNUSABLE_ANSWERS)
+def test_an_unusable_listing_answer_stops_the_listing_of_runs(answer: Any) -> None:
+    """Finding runs refuses such an answer too, instead of reporting a project with none."""
+    with pytest.raises(StageError, match="did not come back as a list"):
+        list_runs(ScriptedClient(answer), project_id=PROJECT)
+
+
+def test_an_empty_list_is_a_listing() -> None:
+    """``data`` as an empty list means there is nothing: no error, an empty frame."""
+    client = ScriptedClient({"data": [], "count": 0})
+
+    assert list_run_executions(client, run_id=RUN_ID, project_id=PROJECT).empty
+    assert list_runs(client, project_id=PROJECT).empty
+
+
+@pytest.mark.parametrize(
+    "count", [None, 2, 1, True, "7"], ids=["absent", "equal", "smaller", "bool", "text"]
+)
+def test_a_count_that_the_rows_reach_or_that_says_nothing_is_accepted(
+    count: Any,
+) -> None:
+    """Only a count above the number of rows received is a short listing."""
+    answer: dict[str, Any] = {"data": [make_dto(), make_dto(execution_id="e-2")]}
+    if count is not None:
+        answer["count"] = count
+
+    rows = list_run_executions(
+        ScriptedClient(answer), run_id=RUN_ID, project_id=PROJECT
+    )
+
+    assert len(rows) == 2
+
+
+def test_a_short_listing_stops_the_run_listing_and_the_listing_of_runs() -> None:
+    """Fewer rows than the count is a platform that served a smaller page."""
+    answer = {"data": [make_dto()], "count": 5}
+
+    with pytest.raises(StageError, match=r"holds 1 of the 5 executions"):
+        list_run_executions(ScriptedClient(answer), run_id=RUN_ID, project_id=PROJECT)
+    with pytest.raises(StageError, match=r"holds 1 of the 5 executions"):
+        list_runs(ScriptedClient(answer), project_id=PROJECT)
+
+
+def test_a_platform_that_caps_the_page_below_the_page_size_asked_for_is_caught() -> (
+    None
+):
+    """The fetch-all helper stops after a short first page; the count says it was short.
+
+    Five executions exist, the platform serves two a page whatever the page size
+    asked for, and the helper takes a count below the page size for "all of it".
+    Without the check the run would see two of its five executions.
+    """
+    rows = [make_dto(execution_id=f"e-{i}", created=T0) for i in range(5)]
+    platform = CappedPlatform(rows, cap=2)
+    client = SimpleNamespace(executions=Executions(platform))  # type: ignore[arg-type]
+
+    with pytest.raises(StageError, match=r"holds 2 of the 5 executions") as caught:
+        list_run_executions(client, run_id=RUN_ID, project_id=PROJECT)
+
+    assert "page size" in (caught.value.footer or "")
+    assert platform.requests[0]["pageSize"] == 1000
+
+
+def test_a_platform_that_serves_every_row_is_read_whole_through_the_real_helper() -> (
+    None
+):
+    """With no cap below the page size, the real helper and the listing agree."""
+    rows = [make_dto(execution_id=f"e-{i}", created=T0) for i in range(5)]
+    platform = CappedPlatform(rows, cap=1000)
+    client = SimpleNamespace(executions=Executions(platform))  # type: ignore[arg-type]
+
+    listed = list_run_executions(client, run_id=RUN_ID, project_id=PROJECT)
+
+    assert sorted(ids_of(listed)) == [f"e-{i}" for i in range(5)]
 
 
 # -- choosing the execution to adopt --------------------------------------------
