@@ -85,6 +85,10 @@ __all__ = [
     "StageCount",
     "assemble_candidates",
     "attachment_sites",
+    "checked_core",
+    "checked_exclude",
+    "checked_filters",
+    "checked_shares",
     "enumeration_to_candidates",
     "search_hits_to_candidates",
 ]
@@ -1022,9 +1026,9 @@ def assemble_candidates(
     """
     budget = _checked_budget(budget)
     seed = _checked_seed(seed)
-    _checked_shares(budget, shares)
+    checked_shares(budget, shares)
     hit_key = _checked_hit(hit_smiles)
-    core_query = _checked_core(fixed_core, fixed_core_format, fixed_core_scope)
+    core_query = checked_core(fixed_core, fixed_core_format, fixed_core_scope)
     run_prefix = _checked_run_id(run_id)
     request = _Request(
         sources=_checked_sources(sources),
@@ -1033,10 +1037,10 @@ def assemble_candidates(
         run_prefix=run_prefix,
         seed=seed,
         shares=None if shares is None else dict(shares),
-        filters=_checked_filters(property_filters),
+        filters=checked_filters(property_filters),
         core_query=core_query,
         core_scope=fixed_core_scope,
-        exclude=_checked_exclude(exclude),
+        exclude=checked_exclude(exclude),
     )
     result = _assemble(request)
     if result.candidates.empty:
@@ -1047,10 +1051,18 @@ def assemble_candidates(
 # -- validating ----------------------------------------------------------------
 
 
-def _checked_core(
+def checked_core(
     core: str | None, core_format: str, core_scope: str
 ) -> Chem.Mol | None:
     """Return the fixed core as a query without attachment points, or ``None``.
+
+    Args:
+        core: The fixed core as text, or ``None`` for no fixed core.
+        core_format: How the core is written, ``"smarts"`` or ``"smiles"``.
+        core_scope: Which candidates the core applies to.
+
+    Returns:
+        The core as a query molecule, or ``None`` when there is no core.
 
     Raises:
         ValueError: If the scope is unknown or the core cannot be used.
@@ -1103,8 +1115,12 @@ def _checked_seed(seed: object) -> int:
     return int(seed)
 
 
-def _checked_shares(budget: int, shares: Mapping[str, float] | None) -> None:
+def checked_shares(budget: int, shares: Mapping[str, float] | None) -> None:
     """Check that the shares can split the budget.
+
+    Args:
+        budget: The number of candidates the pool is cut to.
+        shares: The share of each selection strategy, or ``None`` for the default.
 
     Raises:
         ValueError: If they cannot.
@@ -1163,10 +1179,16 @@ def _checked_sources(sources: object) -> Mapping[str, pd.DataFrame]:
     return sources
 
 
-def _checked_filters(
+def checked_filters(
     property_filters: Sequence[PropertyFilter] | None,
 ) -> tuple[PropertyFilter, ...]:
     """Return the windows to apply.
+
+    Args:
+        property_filters: The windows the caller gave, or ``None`` for the defaults.
+
+    Returns:
+        The windows, as a tuple.
 
     Raises:
         ValueError: If an entry is not a window on a numeric column of the table.
@@ -1187,8 +1209,14 @@ def _checked_filters(
     return filters
 
 
-def _checked_exclude(exclude: Iterable[str] | None) -> tuple[Any, ...]:
+def checked_exclude(exclude: Iterable[str] | None) -> tuple[Any, ...]:
     """Return the structures to exclude as a tuple.
+
+    Args:
+        exclude: The structures to leave out, or ``None``.
+
+    Returns:
+        The structures, as a tuple.
 
     Raises:
         ValueError: If ``exclude`` is a single string, which would be read letter by letter.
