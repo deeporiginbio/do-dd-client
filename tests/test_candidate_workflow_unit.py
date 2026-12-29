@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import _thread
 import base64
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import replace
 import json
 import logging
@@ -79,6 +79,8 @@ HIT = "CC(=O)Nc1ccc(O)cc1"
 CORE = "c1ccccc1"
 SEARCH_PARAMS = {"hit": HIT, "mode": "ECFP4"}
 ENUM_PARAMS = {"hit": HIT, "replace_ix": [0, 1, 2, 3]}
+OTHER_HIT = "CC(=O)Nc1ccc(N)cc1"
+"""A hit that has the same groups outside the core as ``HIT``, so only the hit differs."""
 BORON = "CC(=O)Nc1ccc(B(O)O)cc1"
 """A structure the docking tool cannot take: it has an element that is not allowed."""
 TIMEOUT = 5.0
@@ -1095,14 +1097,18 @@ def test_runner_leaves_at_once_when_it_is_told_to_stop() -> None:
 
 
 def factory_of(
-    client: Any, *, search: SearchSettings | None = None, **kwargs: Any
+    client: Any,
+    *,
+    search: SearchSettings | None = None,
+    hit: str = HIT,
+    **kwargs: Any,
 ) -> _StepFactory:
-    """Build a step factory over a client."""
+    """Build a step factory over a client, for the hit given (the default hit otherwise)."""
     return _StepFactory(
         client=client,
         run_id=RUN_ID,
         project_id=PROJECT,
-        hit=hit_ligand(),
+        hit=hit_ligand(hit),
         search=search or SearchSettings(),
         enumeration=kwargs.get("enumeration") or EnumerationSettings(),
     )
@@ -1141,6 +1147,18 @@ def test_search_hash_follows_the_inputs_that_change_the_results() -> None:
     assert digest(timeout_seconds=1.0) == base
 
 
+def test_search_hash_follows_the_hit() -> None:
+    """The hit is the query: a run id that is reused with another hit must not adopt the searches made for the first."""
+    client = base_client()
+
+    def digest(hit: str, mode: str = "MCS") -> str:
+        return factory_of(client, hit=hit).search_step(mode).digest
+
+    assert digest(OTHER_HIT) != digest(HIT)
+    assert digest(OTHER_HIT, "ECFP4") != digest(HIT, "ECFP4")
+    assert digest(HIT) == digest(HIT)
+
+
 def test_enumeration_hash_follows_the_inputs_that_change_the_products() -> None:
     """Another site, job type, radius, count or seed is another step."""
     sites = {"s1": (0, 1, 2, 3)}
@@ -1168,6 +1186,26 @@ def test_enumeration_hash_follows_the_inputs_that_change_the_products() -> None:
         other.name
         != factory_of(base_client()).enumeration_step("s1", (0, 1, 2, 3)).name
     )
+
+
+def test_enumeration_hash_follows_the_hit_the_site_atoms_and_the_tool_version() -> None:
+    """Another hit, other atoms under the same site label, or another tool version is another step."""
+    client = base_client()
+    atoms = (0, 1, 2, 3)
+
+    def digest(hit: str = HIT, site_atoms: Sequence[int] = atoms, **kwargs: Any) -> str:
+        factory = factory_of(client, hit=hit, enumeration=EnumerationSettings(**kwargs))
+        return factory.enumeration_step("s1", site_atoms).digest
+
+    base = digest()
+    assert digest(hit=OTHER_HIT) != base
+    assert digest(site_atoms=(0,)) != base
+    assert digest(site_atoms=(0, 1, 2, 4)) != base
+    assert digest(site_atoms=(0, 1)) != digest(site_atoms=(0,))
+    assert digest(tool_version="9.9.9") != base
+    assert digest(tool_version="9.9.9") != digest(tool_version="9.9.8")
+    assert digest() == base
+    assert digest(site_atoms=list(atoms)) == base
 
 
 def test_search_is_created_under_its_name_with_an_approval_of_zero(

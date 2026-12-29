@@ -39,9 +39,13 @@ from tests.test_sharded_docking_local import (
 )
 
 HIT = "CC(=O)Nc1ccc(O)cc1"
+OTHER_HIT = "CC(=O)Nc1ccc(N)cc1"
+"""A hit with the same groups outside the core as ``HIT``, so only the hit differs."""
 SINGLE_ATOM_SITES_HIT = "Cc1ccc(O)cc1"
 """A hit whose two groups outside the core are one atom each, as a scaffold needs."""
 CORE = "c1ccccc1"
+SMALLER_CORE = "CC(=O)Nc1ccccc1"
+"""A core of ``HIT`` that leaves one site, one atom, where ``CORE`` leaves a group of four atoms there."""
 BUDGET = 25
 _PROTEIN_REMOTE_PATH = "testing/brd.pdb"
 _QUOTE_PER_LIGAND = 0.2
@@ -332,6 +336,69 @@ def test_resuming_with_another_job_type_is_refused_and_creates_nothing(
     with pytest.raises(RunMismatchError):
         changed.plan()
 
+    assert {dto["executionId"] for dto in stored(run)} == created
+
+
+def resumed_workflow(
+    run: tuple[str, str],
+    base: DeepOriginClient,
+    *,
+    hit: str = HIT,
+    core: str = CORE,
+    **enumeration: Any,
+) -> CandidateWorkflow:
+    """Build a workflow for the run with the hit, the core and the enumeration settings given."""
+    return workflow_for(
+        run,
+        base,
+        reference_ligand=Ligand.from_smiles(hit),
+        core=core,
+        enumeration=EnumerationSettings(**enumeration),
+    )
+
+
+@pytest.mark.parametrize(
+    ("first", "changed", "steps"),
+    [
+        pytest.param(
+            {"enabled": False},
+            {"enabled": False, "hit": OTHER_HIT},
+            {EXECUTION_STEP_SEARCH},
+            id="hit-searches-only",
+        ),
+        pytest.param(
+            {},
+            {"hit": OTHER_HIT},
+            {EXECUTION_STEP_SEARCH, EXECUTION_STEP_ENUM},
+            id="hit",
+        ),
+        pytest.param(
+            {}, {"core": SMALLER_CORE}, {EXECUTION_STEP_ENUM}, id="core-and-site-atoms"
+        ),
+        pytest.param(
+            {},
+            {"tool_version": "9.9.9"},
+            {EXECUTION_STEP_ENUM},
+            id="enumerator-tool-version",
+        ),
+    ],
+)
+def test_resuming_with_another_hit_core_or_enumerator_version_is_refused_and_creates_nothing(
+    run: tuple[str, str],
+    base: DeepOriginClient,
+    first: dict[str, Any],
+    changed: dict[str, Any],
+    steps: set[str],
+) -> None:
+    """A run id used again with another hit, another group left to enumerate or another tool version does not adopt the first run's executions."""
+    resumed_workflow(run, base, **first).plan()
+    created = {dto["executionId"] for dto in stored(run)}
+    again = resumed_workflow(run, base, **changed)
+
+    with pytest.raises(RunMismatchError) as raised:
+        again.plan()
+
+    assert raised.value.step in steps
     assert {dto["executionId"] for dto in stored(run)} == created
 
 
