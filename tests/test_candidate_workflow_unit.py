@@ -1941,6 +1941,34 @@ def test_second_plan_repeats_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
     assert "changed" not in workflow.candidates["smiles"].tolist()
 
 
+def test_candidates_and_dropped_are_copies_of_the_tables_the_run_keeps(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Changing a table that was read changes neither the next read nor the table kept for registration."""
+    workflow = make_workflow()
+    scripted_steps(
+        monkeypatch, [outcome_of(search_step("MCS"), [*pool("O", 4), BORON])], []
+    )
+    workflow.plan()
+    kept = workflow._table.copy()
+    kept_dropped = workflow.dropped.copy()
+    assert not kept.empty
+    assert not kept_dropped.empty
+
+    table = workflow.candidates
+    table["extra"] = 1
+    table.loc[table.index[0], "smiles"] = "changed"
+    listed = workflow.dropped
+    listed["extra"] = 1
+    listed.loc[listed.index[0], "smiles"] = "changed"
+
+    assert workflow.candidates.equals(kept)
+    assert workflow._table.equals(kept)
+    assert workflow.dropped.equals(kept_dropped)
+    assert workflow._dropped.equals(kept_dropped)
+    assert "extra" not in workflow.candidates.columns
+
+
 def test_plan_counts_the_shards_the_docking_would_make(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
