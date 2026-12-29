@@ -846,6 +846,33 @@ def test_confirm_lost_race_releases_the_reservation_and_counts_the_quote_once() 
     assert statuses_of(outcome) == ["scored"] * 5
 
 
+def test_a_lost_race_makes_the_wave_see_what_was_spent_by_others_meanwhile() -> None:
+    """After a confirm that landed elsewhere the ledger is read from the platform again, before the next shard of the wave."""
+    platform = FakePlatform()  # two shards of 4 in one wave, quotes of 4 each
+    platform.confirm_script[:] = ["lost_race"]
+    # the first listing after the first confirm is the one that re-derives the ledger
+    spend = platform.on_list(
+        spend_elsewhere(platform, 3.0), when=lambda: len(platform.of("confirm")) >= 1
+    )
+
+    outcome = run_dock(
+        platform,
+        candidates_of(8),
+        settings=DockingSettings(shard_size=4, max_parallel_shards=2),
+        max_cost=10.0,
+    )
+
+    assert spend.fired
+    first, second = platform.exec_id("r0-s0"), platform.exec_id("r0-s1")
+    assert platform.confirms_of(first) == 1 and platform.confirms_of(second) == 0, (
+        "4 quoted, 3 spent elsewhere and 4 more is over the cap of 10"
+    )
+    assert [c.execution_id for c in platform.of("cancel")] == [second]
+    assert statuses_of(outcome) == ["scored"] * 4 + ["skipped"] * 4
+    assert outcome.committed_cost == pytest.approx(7.0)
+    assert_stage_adds_up(outcome)
+
+
 def test_a_confirm_whose_outcome_cannot_be_read_back_is_never_cancelled() -> None:
     """A confirm that landed with a lost answer, then reads that fail: the shard may be running and paid, so it is not cancelled."""
     platform = FakePlatform()
