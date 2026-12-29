@@ -516,13 +516,19 @@ class CostLedger:
             cap: The limit, or ``None`` for none.
 
         Returns:
-            The ledger, with nothing reserved.
+            The ledger, with nothing reserved. The committed total that the
+            executions show is also its floor, as if each of those quotes had
+            been recorded with :meth:`confirm`: a later listing that shows less
+            (one that is blind to executions this listing showed) cannot lower
+            it.
 
         Raises:
             ValueError: If ``cap`` is invalid or ``rows`` lacks a needed column.
         """
         ledger = cls(cap)
-        ledger.rederive(rows)
+        derived = ledger.rederive(rows)
+        with ledger._lock:
+            ledger._confirmed = derived
         return ledger
 
 

@@ -1198,12 +1198,39 @@ def test_ledger_rederive_takes_the_listing_when_it_shows_more_than_was_confirmed
 
 
 def test_ledger_without_a_confirm_is_replaced_by_the_listing_as_before() -> None:
-    """The floor starts at zero, so a ledger that confirmed nothing follows the listing down."""
+    """A ledger that was never given a listing or a confirm follows the listings down."""
+    ledger = CostLedger(100.0)
+
+    assert ledger.rederive(executions([{"status": "Completed", "quote": 80.0}])) == 80.0
+    assert ledger.rederive(no_executions()) == 0.0
+
+
+def test_ledger_derived_from_a_listing_keeps_what_that_listing_showed() -> None:
+    """The committed total of the first listing is the floor: a blind later listing cannot lower it."""
     ledger = CostLedger.from_executions(
         executions([{"status": "Completed", "quote": 80.0}]), cap=100.0
     )
 
-    assert ledger.rederive(no_executions()) == 0.0
+    assert ledger.rederive(no_executions()) == 80.0
+    assert ledger.committed == 80.0
+
+
+def test_ledger_derived_from_a_listing_still_follows_a_listing_that_shows_more() -> (
+    None
+):
+    """The floor does not stop the total from rising with what the platform shows."""
+    ledger = CostLedger.from_executions(
+        executions([{"status": "Completed", "quote": 80.0}]), cap=100.0
+    )
+
+    shown = executions(
+        [
+            {"status": "Completed", "quote": 80.0},
+            {"status": "Running", "quote": 5.0},
+        ]
+    )
+
+    assert ledger.rederive(shown) == 85.0
 
 
 def test_ledger_confirms_add_up_and_never_free_reservations_below_zero() -> None:
