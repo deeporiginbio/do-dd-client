@@ -11,6 +11,10 @@ do and cost can be read before anything is registered or paid for:
   for what the docking tool would reject and returns the candidates that would
   be docked, the stage counts and, when asked, a price estimate. It creates no
   ligand and no paid execution.
+- :meth:`CandidateWorkflow.run` registers the candidates as ligands of the
+  project, docks them in shards within a spending cap that the caller gives,
+  ranks them on the docking pose score and annotates the final batch. Only
+  docking costs money, and only what fits under the cap is confirmed.
 - :meth:`CandidateWorkflow.status` and :meth:`CandidateWorkflow.cancel` read and
   stop what the run has on the platform.
 - :meth:`CandidateWorkflow.find_runs` lists the runs of a project, which is the
@@ -59,10 +63,17 @@ from deeporigin.drug_discovery.candidate_pool import (
     enumeration_to_candidates,
     search_hits_to_candidates,
 )
-from deeporigin.drug_discovery.candidate_selection import PropertyFilter
+from deeporigin.drug_discovery.candidate_selection import (
+    PropertyFilter,
+    normalize_structure,
+)
 from deeporigin.drug_discovery.constrained_docking import ConstrainedDocking
 from deeporigin.drug_discovery.docking_prescreen import screen_for_docking
 from deeporigin.drug_discovery.enumerator import Enumerator
+from deeporigin.drug_discovery.ligand_registration import (
+    RegistrationOutcome,
+    register_ligands,
+)
 from deeporigin.drug_discovery.ligand_search import LigandSearch
 from deeporigin.drug_discovery.run_identity import (
     EXECUTION_STEP_DOCK,
@@ -77,7 +88,9 @@ from deeporigin.drug_discovery.run_identity import (
 from deeporigin.drug_discovery.sharded_docking import (
     CostLedger,
     DockingSettings,
+    DockOutcome,
     _sync_inputs,
+    dock_in_shards,
     plan_shards,
     read_scores,
 )
@@ -101,21 +114,37 @@ from deeporigin.platform.constants import (
     is_success_status,
     normalize_platform_status,
 )
+from deeporigin.platform.tags import merge_entity_tags
 from deeporigin.utils.constants import (
+    CANDIDATE_BINDING_ENERGY_COLUMN,
+    CANDIDATE_DOCK_CONSTRAINED_COLUMN,
+    CANDIDATE_DOCK_STATUS_COLUMN,
+    CANDIDATE_DOCK_STATUS_SCORED,
+    CANDIDATE_DOCK_TABLE_DTYPES,
+    CANDIDATE_DOCK_TOOL_VERSION_COLUMN,
     CANDIDATE_MAX_SEED,
+    CANDIDATE_POSE_SCORE_COLUMN,
+    CANDIDATE_REASON_ANNOTATE_SKIPPED_EXISTING,
     CANDIDATE_REASON_BELOW_BUDGET,
     CANDIDATE_REASON_DUPLICATE,
     CANDIDATE_REASON_EXECUTION_FAILED,
     CANDIDATE_REASON_NO_POSE,
+    CANDIDATE_REASON_UPDATE_FAILED,
+    CANDIDATE_REGISTRATION_CREATED,
+    CANDIDATE_REGISTRATION_UNRESOLVED,
     CANDIDATE_STAGES,
     CANDIDATE_TABLE_DTYPES,
     DATA_PLATFORM_INGESTION_TIMEOUT_SECONDS,
     ENUMERATOR_MMP_JOB_TYPES,
     ENUMERATOR_RADIUS_MIN,
+    LIGAND_REGISTRATION_MAX_CHUNK_SIZE,
     LIGAND_SEARCH_DEFAULT_LIBRARIES,
     LIGAND_SEARCH_DEFAULT_LIMIT,
     LIGAND_SEARCH_DEFAULT_THRESHOLD,
     LIGAND_SEARCH_FINGERPRINTS,
+    LIGAND_TAG_PARENT,
+    LIGAND_TAG_RANK,
+    LIGAND_TAG_RUN_NAME,
 )
 
 __all__ = [
@@ -180,6 +209,22 @@ _COL_LIGAND_ID = "ligand_id"
 _COL_CONSTRAINED = "constrained"
 
 _COL_SMILES = "smiles"
+_COL_CANDIDATE_ID = "candidate_id"
+_COL_REGISTRATION = "registration"
+_COL_RANK = "rank"
+_DTYPE_INT = "Int64"
+_DTYPE_BOOL = "boolean"
+_COL_FINAL = "final"
+_ANNOTATION_CHUNK_SIZE = 200
+"""Ligands per update request when the final batch is annotated."""
+_LATER_COLUMNS = {
+    _COL_LIGAND_ID: "object",
+    _COL_REGISTRATION: "object",
+    **CANDIDATE_DOCK_TABLE_DTYPES,
+    _COL_RANK: _DTYPE_INT,
+    _COL_FINAL: _DTYPE_BOOL,
+}
+"""The columns that the steps after the assembly add to the candidate table, with their dtypes."""
 _DROPPED_COLUMNS = (_COL_SMILES, "source", "stage", "reason", "detail")
 _TOOL_VERSION = "tool_version"
 _EXECUTION_ID = "executionId"
@@ -200,8 +245,13 @@ CoreFormat = Literal["smarts", "smiles"]
 """How the core is written: SMARTS or SMILES."""
 CoreScope = Literal["enumeration", "all"]
 """Which candidates the fixed core applies to."""
+IngestionPolicy = Literal["stop", "read_partial"]
+"""What to do when the results of a docking execution are not stored in time."""
+FreeDockedPolicy = Literal["list_apart", "rank"]
+"""What to do with a candidate that was docked without the constraint."""
 _FORMATS = get_args(CoreFormat)
 _SCOPES = get_args(CoreScope)
+_FREE_DOCKED_RANK = "rank"
 
 _LIGAND_SEARCH_VERSION = TOOL_KEYS_AND_VERSIONS["ligand_search"][_TOOL_VERSION]
 _ENUMERATOR_VERSION = TOOL_KEYS_AND_VERSIONS["enumerator"][_TOOL_VERSION]
@@ -469,7 +519,7 @@ class EnumerationSettings:
 
 @dataclass(frozen=True, kw_only=True)
 class RunLimits:
-    """Time and attempt limits of a run.
+    """Time, attempt and safety limits of a run.
 
     Attributes:
         ingestion_timeout_seconds: How long to wait for the platform to finish
@@ -482,6 +532,27 @@ class RunLimits:
         min_token_seconds_at_start: The time the access token must still be valid
             for when a run starts.
         poll_interval_seconds: Seconds between status checks while waiting.
+        max_unresolved_fraction: The largest share of the candidates that may
+            end registration without a platform ligand, from 0 to 1. A larger
+            share stops the run before docking.
+        ligand_headroom: How many new ligands the project may take, or ``None``
+            for no limit. Registering more than that stops the run before the
+            first one is written.
+        registration_chunk_size: Candidates per registration request, from 1 to
+            1000.
+        cancel_quoted_on_stop: Whether docking quotes that are parked when the
+            run stops on the spending cap or on an error are cancelled. A quote
+            costs nothing either way.
+        allow_mixed_tool_versions: Whether to rank scores that come from more
+            than one version of the docking tool. They are not comparable, so
+            the default refuses.
+        on_ingestion_timeout: What to do when the results of a docking execution
+            are not stored in time: ``"stop"`` ends the run with an error (a
+            second call waits again), ``"read_partial"`` reads what is visible
+            and leaves the others pending.
+        free_docked: What to do with a candidate the docking tool docked without
+            the constraint: ``"list_apart"`` keeps its score but does not rank
+            it, ``"rank"`` ranks it with the others.
     """
 
     ingestion_timeout_seconds: float = DATA_PLATFORM_INGESTION_TIMEOUT_SECONDS
@@ -489,12 +560,20 @@ class RunLimits:
     token_margin_seconds: float = 900.0
     min_token_seconds_at_start: float = 7_200.0
     poll_interval_seconds: float = 5.0
+    max_unresolved_fraction: float = 0.02
+    ligand_headroom: int | None = None
+    registration_chunk_size: int = 500
+    cancel_quoted_on_stop: bool = True
+    allow_mixed_tool_versions: bool = False
+    on_ingestion_timeout: IngestionPolicy = "stop"
+    free_docked: FreeDockedPolicy = "list_apart"
 
     def __post_init__(self) -> None:
         """Check every field and normalise the types.
 
         Raises:
-            ValueError: If a field is not a number in its range.
+            ValueError: If a field is not a number in its range, a switch is not
+                a ``bool`` or a policy is not one of its choices.
         """
         object.__setattr__(
             self,
@@ -516,6 +595,60 @@ class RunLimits:
                     f"limits.{name}", getattr(self, name), positive=positive
                 ),
             )
+        self._check_registration_limits()
+        self._check_run_policies()
+
+    def _check_registration_limits(self) -> None:
+        """Check the limits of the registration step.
+
+        Raises:
+            ValueError: If one is not a number in its range.
+        """
+        fraction = _finite_number(
+            "limits.max_unresolved_fraction", self.max_unresolved_fraction
+        )
+        if fraction > 1:
+            raise ValueError(
+                f"limits.max_unresolved_fraction must be at most 1, got {fraction}"
+            )
+        object.__setattr__(self, "max_unresolved_fraction", fraction)
+        object.__setattr__(
+            self,
+            "ligand_headroom",
+            _plain_int(
+                "limits.ligand_headroom", self.ligand_headroom, minimum=0, optional=True
+            ),
+        )
+        object.__setattr__(
+            self,
+            "registration_chunk_size",
+            _plain_int(
+                "limits.registration_chunk_size",
+                self.registration_chunk_size,
+                minimum=1,
+                maximum=LIGAND_REGISTRATION_MAX_CHUNK_SIZE,
+            ),
+        )
+
+    def _check_run_policies(self) -> None:
+        """Check the switches and the policies that apply while docking and ranking.
+
+        Raises:
+            ValueError: If a switch is not a ``bool`` or a policy is not allowed.
+        """
+        for name in ("cancel_quoted_on_stop", "allow_mixed_tool_versions"):
+            if not isinstance(getattr(self, name), bool):
+                raise ValueError(
+                    f"limits.{name} must be a bool, got {getattr(self, name)!r}"
+                )
+        _checked_choice(
+            "limits.on_ingestion_timeout",
+            self.on_ingestion_timeout,
+            get_args(IngestionPolicy),
+        )
+        _checked_choice(
+            "limits.free_docked", self.free_docked, get_args(FreeDockedPolicy)
+        )
 
 
 # -- results ---------------------------------------------------------------------
@@ -1503,12 +1636,13 @@ def _empty_candidates() -> pd.DataFrame:
     """Return the candidate table with no row.
 
     Returns:
-        A frame with every column of the candidate table and its dtype.
+        A frame with every column of the candidate table, those of the steps
+        after the assembly included, and its dtype.
     """
     return pd.DataFrame(
         {
             column: pd.Series(dtype=dtype)
-            for column, dtype in CANDIDATE_TABLE_DTYPES.items()
+            for column, dtype in {**CANDIDATE_TABLE_DTYPES, **_LATER_COLUMNS}.items()
         }
     )
 
@@ -1703,6 +1837,8 @@ class CandidateWorkflow:
         self._free: _FreeState | None = None
         self._price = _Price()
         self._max_cost: float | None = None
+        self._has_gaps: bool | None = None
+        self._free_docked: int | None = None
         self._mark = time.perf_counter()
 
     # -- construction checks -----------------------------------------------------
@@ -1768,7 +1904,8 @@ class CandidateWorkflow:
         """A copy of the candidate table at the latest completed stage.
 
         An empty table (with the table's columns) before any stage has produced
-        candidates.
+        candidates. After docking, a candidate that ended without a score stays
+        here with its ``dock_status`` and ``dock_reason``.
         """
         return _empty_candidates() if self._table is None else self._table.copy()
 
@@ -1778,7 +1915,9 @@ class CandidateWorkflow:
 
         The columns are ``smiles``, ``source``, ``stage``, ``reason`` and
         ``detail``. Candidates merged into another of the same structure are
-        counted in the stage counts and not listed.
+        counted in the stage counts and not listed. A candidate that could not be
+        registered is listed here; one that was registered and ended without a
+        docking score is not: it stays in :attr:`candidates`.
         """
         return self._dropped.copy()
 
@@ -1911,7 +2050,7 @@ class CandidateWorkflow:
             self._free = self._compute_free_state()
         return self._free
 
-    def _require_free_steps_listed(self) -> None:
+    def _require_free_steps_listed(self, rows: pd.DataFrame | None = None) -> None:
         """Check that the platform's listing shows the free steps this instance used.
 
         The run finds its executions, and counts what it has spent, from the
@@ -1919,13 +2058,17 @@ class CandidateWorkflow:
         this instance created or adopted, the run would not see its own work, so
         nothing paid may start. Nothing is checked before the free steps have run.
 
+        Args:
+            rows: The run's listing, when the caller has just read it. The
+                listing is read here when it is not given.
+
         Raises:
             StageError: If an execution that was read is not in the listing; the
                 message names the run id and the missing execution ids.
         """
         if self._free is None or not self._free.execution_ids:
             return
-        listed = set(self._list()[_COL_EXECUTION_ID])
+        listed = set((self._list() if rows is None else rows)[_COL_EXECUTION_ID])
         missing = sorted(set(self._free.execution_ids) - listed)
         if missing:
             raise StageError(
@@ -2209,6 +2352,431 @@ class CandidateWorkflow:
             exclude=self._exclude,
         )
 
+    # -- running -----------------------------------------------------------------
+
+    def run(self, *, max_cost: float, unit_price: float | None = None) -> pd.DataFrame:
+        """Register the candidates, dock them within a spending cap, rank and annotate.
+
+        The steps, in order: the free steps and the local screen of :meth:`plan`
+        (kept from an earlier call on this instance, or found on the platform by
+        name, or created), a check that the estimated docking cost fits the cap,
+        registering every candidate as a ligand of the project, docking them in
+        shards, ranking them and annotating the final batch.
+
+        ``max_cost`` bounds what the run may commit to docking, in total and for
+        the run id, so a resumed run cannot spend it twice. Every docking
+        execution is first created as a quote that costs nothing. If the quotes
+        and what the run has already committed are above ``max_cost``, nothing is
+        confirmed and :class:`~deeporigin.exceptions.ApprovalError` is raised.
+        Raising the cap and calling again quotes the work again.
+
+        Registering creates up to ``budget`` ligands in the project, and ligands
+        cannot be deleted from here. So, before the first one is written, the
+        estimated cost is compared with the cap when a price is known (the
+        ``unit_price`` argument, else the price that an earlier :meth:`plan` on
+        this instance read from its unit price or its probe quote): an estimate
+        above the cap raises :class:`~deeporigin.exceptions.ApprovalError` and
+        nothing is registered, and the message says it is an estimate. When no
+        price is known a warning is logged instead, before the first write,
+        saying how many ligands will be registered, in which project and under
+        which cap. The estimate is not the limit: the quotes of the docking
+        executions are, and they are checked as above. The comparison is skipped
+        when the run already has a docking execution, because registering is then
+        done.
+
+        Candidates are ranked on the docking pose score alone, higher is better,
+        and the best ``final_size`` are the final batch. No model is applied.
+        Scores that come from more than one version of the docking tool are not
+        comparable, so ranking them raises unless
+        ``RunLimits.allow_mixed_tool_versions`` is set. A candidate that the tool
+        docked without the constraint (``dock_constrained`` is false) keeps its
+        score and is counted, but is not ranked and is not in the final batch
+        unless ``RunLimits.free_docked`` is ``"rank"``; if every scored candidate
+        is like that, the run raises instead of returning an empty batch. One
+        whose flag is unknown is ranked. Candidates that share one ligand are
+        ranked once.
+
+        Annotation changes only ligands this run created: each final candidate's
+        ligand gets the name ``<run_name>-<rank>`` and tags for the run name, the
+        hit and the rank. A ligand the project already had (``registration`` is
+        ``existing``) keeps its name and tags and is never written to, whatever
+        its rank. The run name tag is also how a later call knows the run
+        annotated the ligand.
+
+        Calling again with the same run id and the same inputs, on this or on a
+        new instance, resumes: the free steps and the docking executions are
+        found by name and adopted, the ligands are found again by lookup and
+        nothing is created twice, only the docking that has no result is created
+        and quoted again, and a run that is fully docked spends nothing. Other
+        inputs raise :class:`~deeporigin.exceptions.RunMismatchError`. Keep one
+        live call per run id. The candidate table, the dropped candidates and the
+        stage counts stay on the instance after every stage, also when a stage
+        raises.
+
+        Args:
+            max_cost: The most the run may commit to docking in total. A finite
+                number above zero.
+            unit_price: The price of docking one candidate, for the estimate
+                check before registering. A finite number above zero; the price
+                from an earlier plan is used when it is not given.
+
+        Returns:
+            A copy of the final batch, best first: the candidates with
+            ``final`` true, with every column of the candidate table.
+
+        Raises:
+            ValueError: If ``max_cost`` or ``unit_price`` is not a finite number
+                above zero. Nothing was done.
+            TokenExpiryError: If the access token is too close to its expiry.
+            ApprovalError: If the estimate, or the docking quotes, are above the
+                cap. Nothing was confirmed.
+            RegistrationError: If the project has no room for the new ligands
+                (``RunLimits.ligand_headroom``), or too many candidates could not
+                be matched to a ligand.
+            StageError: If a step failed or was interrupted, the scores come from
+                several tool versions, or every scored candidate was docked
+                without the constraint.
+            RunMismatchError: If a step of this run id exists with other inputs.
+            PlatformRestrictionError: If the platform refuses a request.
+        """
+        cap = _finite_number("max_cost", max_cost, positive=True)
+        price = (
+            None
+            if unit_price is None
+            else _finite_number("unit_price", unit_price, positive=True)
+        )
+        self._guard.check(self._guard.min_start_seconds)
+        self._max_cost = cap
+        free = self._free_state()
+        self._restart_from(free)
+        rows = self._list()
+        self._require_free_steps_listed(rows)
+        self._check_affordable(free.candidates, cap, price, rows)
+        registered = self._register(free.candidates)
+        self._dock(registered, cap, rows)
+        self._rank()
+        self._annotate()
+        return self._final_batch()
+
+    def ranked(self) -> pd.DataFrame:
+        """Return the candidates of the latest run that were ranked, best first.
+
+        These are the scored candidates that count for ranking, with ``rank``
+        filled (``final`` marks the cut), and after them the scored candidates
+        that the tool docked without the constraint when they were listed apart.
+        Before docking has finished on this instance, and when ranking was
+        refused, the table is empty (with the table's columns).
+
+        Returns:
+            A copy of those candidates.
+        """
+        table = self._table
+        if table is None or _COL_RANK not in table:
+            return _empty_candidates()
+        return _ranked_view(table)
+
+    def _restart_from(self, free: _FreeState) -> None:
+        """Start the state of a run from the result of the free steps.
+
+        A second call on the same instance must not stack its stage counts on the
+        first call's.
+
+        Args:
+            free: What the free steps and the local screen produced.
+        """
+        self._stages = free.stages
+        self._table = free.candidates.copy()
+        self._dropped = free.dropped.copy()
+        self._has_gaps = None
+        self._free_docked = None
+
+    def _check_affordable(
+        self,
+        candidates: pd.DataFrame,
+        cap: float,
+        unit_price: float | None,
+        rows: pd.DataFrame,
+    ) -> None:
+        """Refuse to register candidates whose estimated docking cost is above the cap.
+
+        Args:
+            candidates: The candidates that would be registered.
+            cap: The spending cap.
+            unit_price: The caller's price of one candidate, or ``None``.
+            rows: The run's executions. The check is skipped when it holds a
+                docking execution: the registration is done and the quotes decide.
+
+        Raises:
+            ApprovalError: If a price is known and the estimate is above the cap.
+        """
+        if not rows.empty and (rows[_COL_STEP] == EXECUTION_STEP_DOCK).any():
+            return
+        count = len(candidates)
+        per_ligand, basis = (
+            (unit_price, _BASIS_CALLER)
+            if unit_price is not None
+            else (self._price.per_ligand, self._price.basis)
+        )
+        if per_ligand is None:
+            logger.warning(
+                "no price is known for docking, so nothing can be compared with the "
+                "cap before registering: %d ligand(s) will be registered in project "
+                "%s, and the docking quotes are checked against the cap of %g "
+                "afterwards",
+                count,
+                self._project_id,
+                cap,
+            )
+            return
+        estimate = per_ligand * count
+        if estimate <= cap:
+            return
+        raise ApprovalError(
+            f"The estimated cost of docking {count} candidates is {estimate:g}, "
+            f"above the cap of {cap:g}. It is an estimate: {per_ligand:g} per "
+            f"candidate ({basis}) times {count}. {count} ligand(s) would have been "
+            f"registered in project {self._project_id}, so nothing was registered "
+            "and nothing was spent.",
+            quoted=estimate,
+            committed=0.0,
+            cap=cap,
+            stage=_STAGE_REGISTER,
+            fix=(
+                f"Raise max_cost to at least {estimate:g}, or lower budget (now "
+                f"{self._budget}) to register and dock fewer candidates."
+            ),
+        )
+
+    def _register(self, candidates: pd.DataFrame) -> pd.DataFrame:
+        """Register the candidates as ligands of the project.
+
+        Args:
+            candidates: The candidates to register.
+
+        Returns:
+            The candidates that have a ligand, with ``ligand_id`` and
+            ``registration``. The ones that could not be matched are listed in
+            the dropped candidates.
+
+        Raises:
+            RegistrationError: If the project has no room, or too many candidates
+                could not be matched. The candidates that were matched stay on
+                the instance.
+            StageError: If no candidate could be matched.
+        """
+        self._guard.check()
+        limits = self._limits
+        try:
+            outcome = register_ligands(
+                self._client,
+                candidates,
+                project_id=self._project_id,
+                run_id=self._run_id,
+                chunk_size=limits.registration_chunk_size,
+                ligand_headroom=limits.ligand_headroom,
+                max_unresolved_fraction=limits.max_unresolved_fraction,
+            )
+        except RegistrationError as error:
+            if isinstance(error.outcome, RegistrationOutcome):
+                self._keep_registration(error.outcome)
+            raise
+        registered = self._keep_registration(outcome)
+        if registered.empty:
+            raise StageError(
+                f"None of the {len(candidates)} candidates could be matched to a "
+                f"ligand of project {self._project_id}, so nothing can be docked.",
+                stage=_STAGE_REGISTER,
+                fix="Look at dropped for the candidates and the reason.",
+            )
+        return registered
+
+    def _keep_registration(self, outcome: RegistrationOutcome) -> pd.DataFrame:
+        """Keep what registering produced on the instance.
+
+        Args:
+            outcome: The result of the registration.
+
+        Returns:
+            The candidates that have a ligand.
+        """
+        self._record(outcome.stages[0])
+        self._dropped = _join_dropped(self._dropped, outcome.dropped)
+        table = outcome.table
+        registered = table[
+            table[_COL_REGISTRATION] != CANDIDATE_REGISTRATION_UNRESOLVED
+        ].reset_index(drop=True)
+        self._table = registered
+        shared = int(registered[_COL_LIGAND_ID].duplicated().sum())
+        if shared:
+            logger.warning(
+                "%d candidate(s) share a ligand with another candidate (the platform "
+                "treats their structures as one molecule): each ligand is docked, "
+                "ranked and annotated once",
+                shared,
+            )
+        return registered
+
+    def _dock(self, candidates: pd.DataFrame, cap: float, rows: pd.DataFrame) -> None:
+        """Dock the registered candidates within the cap.
+
+        Args:
+            candidates: The candidates, most important first, with ligand ids.
+            cap: The spending cap.
+            rows: The run's executions, which the cost ledger starts from.
+
+        Raises:
+            ApprovalError: If the quotes are above the cap. The partial result is
+                kept on the instance.
+            StageError: If docking could not finish or was interrupted.
+        """
+        limits = self._limits
+        try:
+            outcome = dock_in_shards(
+                self._client,
+                protein=self._protein,
+                pocket=self._pocket,
+                reference_ligand=self._reference_ligand,
+                reference_pose=self._reference_pose,
+                candidates=candidates,
+                run_id=self._run_id,
+                project_id=self._project_id,
+                max_cost=cap,
+                settings=self._docking,
+                token_check=self._guard.check,
+                ledger=CostLedger.from_executions(rows, cap),
+                cancel_quoted_on_stop=limits.cancel_quoted_on_stop,
+                on_ingestion_timeout=limits.on_ingestion_timeout,
+                poll_interval=limits.poll_interval_seconds,
+                ingestion_timeout=limits.ingestion_timeout_seconds,
+            )
+        except ApprovalError as error:
+            if isinstance(error.outcome, DockOutcome):
+                self._keep_docking(error.outcome)
+            raise
+        self._keep_docking(outcome)
+
+    def _keep_docking(self, outcome: DockOutcome) -> None:
+        """Keep what docking produced on the instance.
+
+        The candidates that ended without a score stay in the table with their
+        docking status and reason: they are not removed from it.
+
+        Args:
+            outcome: The result of docking.
+        """
+        table = outcome.table
+        self._table = table
+        self._record(outcome.stages[0])
+        self._has_gaps = outcome.has_gaps
+        self._free_docked = int((_scored_mask(table) & _free_docked_mask(table)).sum())
+        if outcome.has_gaps:
+            gaps = table[CANDIDATE_DOCK_STATUS_COLUMN].value_counts()
+            logger.warning(
+                "docking left candidates without a score: %s",
+                ", ".join(f"{status}: {count}" for status, count in gaps.items()),
+            )
+
+    def _rank(self) -> None:
+        """Rank the scored candidates and mark the final batch.
+
+        Raises:
+            StageError: If the scores come from several tool versions, or every
+                scored candidate was docked without the constraint.
+        """
+        assert self._table is not None
+        ranked, stage = _rank_table(
+            self._table,
+            final_size=self._final_size,
+            free_docked=self._limits.free_docked,
+            allow_mixed=self._limits.allow_mixed_tool_versions,
+        )
+        self._table = ranked
+        self._record(stage)
+        free = int((_scored_mask(ranked) & _free_docked_mask(ranked)).sum())
+        if free and self._limits.free_docked != _FREE_DOCKED_RANK:
+            logger.warning(
+                "%d scored candidate(s) were docked without the constraint and are "
+                "listed apart, not ranked (RunLimits(free_docked=%r) ranks them)",
+                free,
+                _FREE_DOCKED_RANK,
+            )
+        if not _scored_mask(ranked).any():
+            logger.warning(
+                "no candidate has a docking score, so the final batch is empty: "
+                "look at dock_status and dock_reason in the candidates"
+            )
+
+    def _annotate(self) -> None:
+        """Rename and tag the ligands of the final batch that this run created.
+
+        A ligand the project already had is never written to; it is counted. A
+        request that fails is sent once more, and what still fails is counted and
+        logged, not raised.
+
+        Raises:
+            PlatformRestrictionError: If the platform refuses the update.
+        """
+        assert self._table is not None
+        final = self._table[self._table[_COL_FINAL].fillna(False).astype(bool)]
+        owned = final[final[_COL_REGISTRATION] == CANDIDATE_REGISTRATION_CREATED]
+        skipped = len(final) - len(owned)
+        if skipped:
+            logger.info(
+                "%d candidate(s) of the final batch are ligands the project already "
+                "had: they keep their name and tags",
+                skipped,
+            )
+        parent = self._parent_label()
+        updates = [
+            _annotation_update(
+                self._client, row, run_name=self._run_name, parent=parent
+            )
+            for _, row in owned.sort_values(_COL_RANK).iterrows()
+        ]
+        updated = _send_updates(self._client, updates)
+        failed = len(updates) - updated
+        if failed:
+            logger.warning(
+                "%d ligand(s) of the final batch could not be renamed and tagged; "
+                "their ranks are in the returned table",
+                failed,
+            )
+        reasons = {
+            reason: number
+            for reason, number in (
+                (CANDIDATE_REASON_ANNOTATE_SKIPPED_EXISTING, skipped),
+                (CANDIDATE_REASON_UPDATE_FAILED, failed),
+            )
+            if number
+        }
+        self._record(
+            StageCount(
+                _STAGE_ANNOTATE, len(final), updated, 0, failed, skipped, reasons
+            )
+        )
+
+    def _parent_label(self) -> str:
+        """Name the hit for the tag that says what a candidate was derived from.
+
+        Returns:
+            The hit's ligand id when it has one, else its normalised structure.
+        """
+        ligand_id = getattr(self._reference_ligand, "id", None)
+        if isinstance(ligand_id, str) and ligand_id:
+            return ligand_id
+        return normalize_structure(self._hit_smiles) or self._hit_smiles
+
+    def _final_batch(self) -> pd.DataFrame:
+        """Return the final batch of the table.
+
+        Returns:
+            A copy of the candidates with ``final`` true, best first.
+        """
+        assert self._table is not None
+        table = self._table
+        final = table[table[_COL_FINAL].fillna(False).astype(bool)]
+        return final.sort_values(_COL_RANK).reset_index(drop=True)
+
     # -- price -------------------------------------------------------------------
 
     def _estimate(
@@ -2319,10 +2887,12 @@ class CandidateWorkflow:
         """Read what the platform shows about the run. Nothing is created.
 
         The state, the committed and the quoted cost are derived from the
-        executions of the run on the platform. With ``deep=True`` the docking
-        scores of the candidates this instance has registered are read as well, to
-        fill ``has_gaps`` and ``free_docked``; an instance that has registered no
-        candidates leaves them unknown and says so in the notes.
+        executions of the run on the platform. ``has_gaps`` and ``free_docked``
+        are the ones the last :meth:`run` on this instance found, without a read
+        of the results (``None`` before one). With ``deep=True`` the docking
+        scores of the candidates this instance has registered are read as well
+        and replace them when they can be read; an instance that has registered
+        no candidates says so in the notes.
 
         Args:
             deep: Whether to read the docking results too (slower).
@@ -2345,11 +2915,13 @@ class CandidateWorkflow:
         state = _derive_state(rows)
         notes = _execution_notes(rows)
         stages = self._stages
-        has_gaps: bool | None = None
-        free_docked: int | None = None
+        has_gaps, free_docked = self._has_gaps, self._free_docked
         if deep:
-            has_gaps, free_docked, extra, deep_notes = self._deep(rows, state)
-            stages = stages + extra
+            read_gaps, read_free, extra, deep_notes = self._deep(rows, state)
+            has_gaps = has_gaps if read_gaps is None else read_gaps
+            free_docked = free_docked if read_free is None else read_free
+            if extra:
+                stages = tuple(s for s in stages if s.stage != _STAGE_DOCK) + extra
             notes.extend(deep_notes)
         if self._guard.seconds_left() is None:
             notes.append(
@@ -2807,3 +3379,285 @@ def _empty_after_prescreen(stage: StageCount) -> StageError:
         stage=_STAGE_PRESCREEN,
         fix="Check the structures of the pool, or set docking.prescreen to False.",
     )
+
+
+# -- ranking -------------------------------------------------------------------
+
+
+def _scored_mask(table: pd.DataFrame) -> pd.Series:
+    """Say which candidates have a docking score.
+
+    Args:
+        table: A candidate table with the docking columns.
+
+    Returns:
+        A boolean series: the candidate's docking status is ``scored`` and its
+        pose score is a number (a score of 0.0 is a score).
+    """
+    return (
+        table[CANDIDATE_DOCK_STATUS_COLUMN] == CANDIDATE_DOCK_STATUS_SCORED
+    ) & table[CANDIDATE_POSE_SCORE_COLUMN].notna()
+
+
+def _free_docked_mask(table: pd.DataFrame) -> pd.Series:
+    """Say which candidates the docking tool docked without the constraint.
+
+    Args:
+        table: A candidate table with the docking columns.
+
+    Returns:
+        A boolean series, true where ``dock_constrained`` is false. A missing
+        value says nothing, so it is not true; neither is a table without the
+        column.
+    """
+    if CANDIDATE_DOCK_CONSTRAINED_COLUMN not in table:
+        return pd.Series(False, index=table.index)
+    constrained = table[CANDIDATE_DOCK_CONSTRAINED_COLUMN].astype(_DTYPE_BOOL)
+    return constrained.eq(False).fillna(False).astype(bool)
+
+
+def _tool_versions(scored: pd.DataFrame, allow_mixed: bool) -> pd.Series:
+    """Count the docking tool versions the scores come from.
+
+    Args:
+        scored: The scored candidates.
+        allow_mixed: Whether scores of several versions may be ranked together.
+
+    Returns:
+        The number of candidates per version, most frequent first.
+
+    Raises:
+        StageError: If there is more than one version and ``allow_mixed`` is false.
+    """
+    if CANDIDATE_DOCK_TOOL_VERSION_COLUMN not in scored:
+        return pd.Series(dtype=int)
+    counts = scored[CANDIDATE_DOCK_TOOL_VERSION_COLUMN].dropna().value_counts()
+    if len(counts) > 1 and not allow_mixed:
+        listing = ", ".join(
+            f"{version}: {number}" for version, number in sorted(counts.items())
+        )
+        raise StageError(
+            "The scores come from more than one version of the docking tool "
+            f"({listing}), and scores of different versions are not comparable, "
+            "so nothing was ranked.",
+            stage=_STAGE_RANK,
+            fix=(
+                "Dock again with one version (docking.tool_version), or set "
+                "limits.allow_mixed_tool_versions=True to rank them together anyway."
+            ),
+        )
+    return counts
+
+
+def _all_free_docked_error(n_scored: int) -> StageError:
+    """Build the error for a run in which no scored candidate can be ranked.
+
+    Args:
+        n_scored: How many candidates have a score.
+
+    Returns:
+        The error.
+    """
+    return StageError(
+        f"All {n_scored} scored candidates were docked without the constraint: the "
+        "docking tool could not apply the constraint from the hit to any of them "
+        "(it did not find the hit's common structure in them). Such scores say "
+        "little about whether a candidate keeps the binding mode of the hit, so "
+        "none was ranked, and the final batch would have been empty.",
+        stage=_STAGE_RANK,
+        fix=(
+            "Set limits=RunLimits(free_docked='rank') to rank them anyway, or "
+            "check that the candidates keep the part of the hit the constraint "
+            "is taken from."
+        ),
+    )
+
+
+def _ranking_order(rows: pd.DataFrame) -> pd.Index:
+    """Put candidates in ranking order, one per ligand.
+
+    Args:
+        rows: The scored candidates that count for ranking.
+
+    Returns:
+        Their index labels, best first: by pose score, higher first, then binding
+        energy, lower first (a missing one last), then candidate id. Of
+        candidates that share a ligand only the first is kept.
+    """
+    ordered = rows.sort_values(
+        [
+            CANDIDATE_POSE_SCORE_COLUMN,
+            CANDIDATE_BINDING_ENERGY_COLUMN,
+            _COL_CANDIDATE_ID,
+        ],
+        ascending=[False, True, True],
+        na_position="last",
+        kind="stable",
+    )
+    return ordered.index[~ordered[_COL_LIGAND_ID].duplicated(keep="first")]
+
+
+def _rank_table(
+    table: pd.DataFrame, *, final_size: int, free_docked: str, allow_mixed: bool
+) -> tuple[pd.DataFrame, StageCount]:
+    """Rank the scored candidates on the docking pose score alone.
+
+    Nothing else enters the order: not the similarity to the hit, and no other
+    score. Higher pose score is better.
+
+    Args:
+        table: The candidates with the docking columns.
+        final_size: How many of the best are the final batch.
+        free_docked: ``"rank"`` ranks candidates docked without the constraint
+            too; ``"list_apart"`` leaves them unranked.
+        allow_mixed: Whether scores of several tool versions may be ranked.
+
+    Returns:
+        The table with ``rank`` (``Int64``, missing for a candidate that is not
+        ranked) and ``final`` (``boolean``), and the stage count.
+
+    Raises:
+        StageError: If the scores come from several tool versions and
+            ``allow_mixed`` is false, or if there are scored candidates and none
+            of them can be ranked.
+    """
+    out = table.reset_index(drop=True)
+    scored = _scored_mask(out)
+    versions = _tool_versions(out[scored], allow_mixed)
+    free = _free_docked_mask(out)
+    counts = scored & (~free | (free_docked == _FREE_DOCKED_RANK))
+    if scored.any() and not counts.any():
+        raise _all_free_docked_error(int(scored.sum()))
+    order = _ranking_order(out[counts])
+    ranks = pd.Series(pd.NA, index=out.index, dtype=_DTYPE_INT)
+    ranks.loc[order] = pd.Series(
+        range(1, len(order) + 1), index=order, dtype=_DTYPE_INT
+    )
+    out[_COL_RANK] = ranks
+    out[_COL_FINAL] = (ranks <= final_size).fillna(False).astype(_DTYPE_BOOL)
+    notes = [f"ranked:{len(order)}", f"final:{int(out[_COL_FINAL].sum())}"]
+    apart = int((scored & free & ranks.isna()).sum())
+    if apart:
+        notes.append(f"listed_apart:{apart}")
+    shared = int(counts.sum()) - len(order)
+    if shared:
+        notes.append(f"shared_ligand:{shared}")
+    if len(versions) > 1:
+        notes.append(f"mixed_tool_versions:{len(versions)}")
+    count = int(scored.sum())
+    return out, StageCount(_STAGE_RANK, count, count, 0, 0, 0, {}, tuple(notes))
+
+
+def _ranked_view(table: pd.DataFrame) -> pd.DataFrame:
+    """Return the ranked candidates, best first, then those listed apart.
+
+    Args:
+        table: A candidate table with ``rank``.
+
+    Returns:
+        A copy of the ranked candidates, followed by the scored candidates that
+        were docked without the constraint and not ranked (one per ligand).
+    """
+    ranked = table[table[_COL_RANK].notna()].sort_values(_COL_RANK)
+    apart = table[
+        _scored_mask(table) & _free_docked_mask(table) & table[_COL_RANK].isna()
+    ]
+    apart = apart.loc[_ranking_order(apart)] if not apart.empty else apart
+    parts = [part for part in (ranked, apart) if not part.empty]
+    if not parts:
+        return table.iloc[0:0].copy()
+    return pd.concat(parts, ignore_index=True)
+
+
+# -- annotation ----------------------------------------------------------------
+
+
+def _annotation_update(
+    client: DeepOriginClient, row: pd.Series, *, run_name: str, parent: str
+) -> dict[str, Any]:
+    """Build the update that names and tags the ligand of one ranked candidate.
+
+    The whole tags object is sent, with the run's provenance in it, so the tags
+    the registration wrote are kept if the platform replaces the object.
+
+    Args:
+        client: The run's client, which supplies the provenance tags.
+        row: A ranked candidate that the run owns.
+        run_name: The label of the run.
+        parent: What the candidate was derived from.
+
+    Returns:
+        An update entry: the ligand id and the fields to set.
+    """
+    rank = int(row[_COL_RANK])
+    tags = merge_entity_tags(
+        client,
+        {
+            LIGAND_TAG_RUN_NAME: run_name,
+            LIGAND_TAG_PARENT: parent,
+            LIGAND_TAG_RANK: rank,
+        },
+        always=True,
+    )
+    return {
+        "id": str(row[_COL_LIGAND_ID]),
+        "set": {"name": f"{run_name}-{rank:04d}", "tags": tags},
+    }
+
+
+def _send_updates(client: DeepOriginClient, updates: Sequence[dict[str, Any]]) -> int:
+    """Send ligand updates in chunks, one chunk after the other.
+
+    Args:
+        client: The run's client.
+        updates: The update entries.
+
+    Returns:
+        How many ligands the platform updated.
+
+    Raises:
+        PlatformRestrictionError: If the platform refuses an update.
+    """
+    updated = 0
+    for start in range(0, len(updates), _ANNOTATION_CHUNK_SIZE):
+        updated += _send_update_chunk(
+            client, list(updates[start : start + _ANNOTATION_CHUNK_SIZE])
+        )
+    return updated
+
+
+def _send_update_chunk(client: DeepOriginClient, chunk: list[dict[str, Any]]) -> int:
+    """Send one chunk of ligand updates, and once more if it fails.
+
+    Args:
+        client: The run's client.
+        chunk: The update entries of the chunk.
+
+    Returns:
+        How many ligands the platform updated: all of them when it answers
+        without naming the ones it updated, none when both attempts fail.
+
+    Raises:
+        PlatformRestrictionError: If the platform refuses the update.
+    """
+    for attempt in (1, 2):
+        try:
+            response = client.entities.batch_update(
+                "ligands", updates=chunk, returning=["id"]
+            )
+        except PlatformRestrictionError:
+            raise
+        except (DeepOriginException, httpx.TransportError) as error:
+            logger.warning(
+                "updating %d ligand(s) failed (attempt %d of 2): %s",
+                len(chunk),
+                attempt,
+                error,
+            )
+            continue
+        data = response.get("data") if isinstance(response, Mapping) else None
+        if not isinstance(data, list):
+            return len(chunk)
+        updated = {item.get("id") for item in data if isinstance(item, Mapping)}
+        return sum(1 for entry in chunk if entry["id"] in updated)
+    return 0
