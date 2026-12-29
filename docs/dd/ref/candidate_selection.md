@@ -173,6 +173,16 @@ It favours outliers, so filter the pool for drug-likeness first.
   passes. Leave `max_failures` at 0 to drop every compound with a missing value.
 - **Invalid `shares` are rejected immediately**, whatever the size of the pool or
   budget.
+- **A similarity search returns its own query.** When the library holds the query
+  compound, it comes back as a hit with the best score, so it takes the first pick
+  of the score share. After `deduplicate`, leave it out with
+  `pool = pool[pool["structure_key"] != normalize_structure(query_smiles)]`, where
+  `normalize_structure` comes from this module. It applies the same normalization
+  as `deduplicate` (pass it the same options), so a query written as a salt or in
+  another spelling still matches.
+- **Property columns must be named the same way in every source.** A row from a
+  source that lacks a filtered column has no value for it, so
+  `on_missing="drop"` removes it. Rename the columns to match before merging.
 
 ## API reference
 
