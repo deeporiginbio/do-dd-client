@@ -1266,6 +1266,42 @@ def test_timeout_that_keeps_happening_stops_at_depth_three() -> None:
     assert_stage_invariant(outcome)
 
 
+@pytest.mark.parametrize(
+    ("n_candidates", "n_lost", "sizes"),
+    [
+        pytest.param(4, 1, [4, 2, 2], id="first-half"),
+        pytest.param(8, 2, [8, 4, 2, 2, 4], id="second-level"),
+        pytest.param(16, 3, [16, 8, 4, 2, 2, 4, 8], id="third-level"),
+    ],
+)
+def test_a_part_that_timed_out_after_it_landed_is_looked_up_at_every_depth(
+    n_candidates: int, n_lost: int, sizes: list[int]
+) -> None:
+    """A re-sent part that landed before its timeout is looked up, not sent a second time."""
+    fake = FakeEntities()
+    calls = {"made": 0}
+
+    def fault(rows: list[dict[str, Any]]) -> Fault | None:
+        calls["made"] += 1
+        if calls["made"] <= n_lost:
+            return Fault(httpx.ReadTimeout("timed out"))  # nothing landed
+        if calls["made"] == n_lost + 1:
+            return Fault(httpx.ReadTimeout("timed out"), lands=lambda row: True)
+        return None
+
+    fake.fault = fault
+
+    outcome = register(fake, make_candidates(n_candidates))
+
+    assert [len(call) for call in fake.creates] == sizes
+    assert set(outcome.table["registration"]) == {CREATED}
+    assert len(fake.records) == n_candidates
+    assert {record["version"] for record in fake.records} == {1}
+    assert outcome.n_overwritten == 0
+    assert f"timeouts:{n_lost + 1}" in outcome.stages[0].notes
+    assert_stage_invariant(outcome)
+
+
 def test_single_row_that_landed_without_an_echo_is_looked_up() -> None:
     """In the fallback, a row whose answer holds no record gets the look-up too."""
     fake = FakeEntities()
