@@ -8,7 +8,7 @@ import textwrap
 import threading
 from typing import TYPE_CHECKING
 
-from fastapi.testclient import TestClient
+import httpx
 import pandas as pd
 import pytest
 
@@ -454,10 +454,9 @@ def test_ligand_search_validation_agrees_with_what_the_tool_accepts(
 ) -> None:
     """The SDK rejects a limit before any request exactly when the mock does.
 
-    The mock mirrors the manifest of the release that raises the ceiling, not
-    the 3.0.x tool deployed today, so this pins the SDK to that stated contract
-    and cannot detect drift against either the deployed tool or the real
-    platform.
+    The mock models a ceiling of 100,000 (1,000 when only onepot is searched);
+    it is not checked against a deployed tool, so this test cannot detect
+    drift.
     """
     _assert_tool_available(client)
     cfg = TOOL_KEYS_AND_VERSIONS["ligand_search"]
@@ -878,9 +877,15 @@ def test_the_mock_result_search_survives_an_execution_with_no_tool_block() -> No
         "tool": None,
     }
 
-    response = TestClient(server.app).post(
-        "/data-platform/mock-org/result-explorer/search",
-        json={"filter": {"compute_job_id": {"eq": "exec-no-tool"}}},
-    )
+    async def post() -> httpx.Response:
+        # Not starlette's TestClient: it warns, and may stop importing, when
+        # the optional httpx2 package is absent.
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=server.app), base_url="http://mock"
+        ) as http:
+            return await http.post(
+                "/data-platform/mock-org/result-explorer/search",
+                json={"filter": {"compute_job_id": {"eq": "exec-no-tool"}}},
+            )
 
-    assert response.status_code == 200
+    assert asyncio.run(post()).status_code == 200
