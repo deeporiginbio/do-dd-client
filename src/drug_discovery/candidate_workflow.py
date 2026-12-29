@@ -80,7 +80,9 @@ from deeporigin.drug_discovery.sharded_docking import (
     plan_shards,
     read_scores,
 )
-from deeporigin.drug_discovery.structures.ligand import LigandSet
+from deeporigin.drug_discovery.structures.ligand import Ligand, LigandSet
+from deeporigin.drug_discovery.structures.pocket import Pocket
+from deeporigin.drug_discovery.structures.protein import Protein
 from deeporigin.exceptions import (
     ApprovalError,
     DeepOriginException,
@@ -1560,10 +1562,10 @@ class CandidateWorkflow:
     def __init__(
         self,
         *,
-        protein: Any,
-        pocket: Any,
-        reference_ligand: Any,
-        reference_pose: Any,
+        protein: Protein,
+        pocket: Pocket,
+        reference_ligand: Ligand,
+        reference_pose: Ligand,
         core: str,
         budget: int,
         run_id: str,
