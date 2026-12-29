@@ -2712,6 +2712,16 @@ def test_resume_with_changed_parameters_is_refused() -> None:
     assert platform.of("confirm") == []
 
 
+def pose_entity(path: str, result_id: str | None) -> SimpleNamespace:
+    """Return a stand-in for a synced reference pose with the given file and result id."""
+    return SimpleNamespace(
+        id=REFERENCE_ID,
+        remote_path=path,
+        sync=lambda **kwargs: None,
+        properties={} if result_id is None else {"pose_result_id": result_id},
+    )
+
+
 CHANGED_INPUTS = {
     "effort": {"settings": DockingSettings(shard_size=4, effort=3)},
     "constraint_energy": {
@@ -2722,6 +2732,13 @@ CHANGED_INPUTS = {
     "tool_version": {"settings": DockingSettings(shard_size=4, tool_version="9.9")},
     "protein": {"protein": entity("protein-2")},
     "reference_ligand": {"reference_ligand": entity("reference-2")},
+    "reference_ligand_file": {
+        "reference_ligand": SimpleNamespace(
+            id=REFERENCE_ID, remote_path="files/other", sync=lambda **kwargs: None
+        )
+    },
+    "reference_pose_file": {"reference_pose": pose_entity("files/other-pose", None)},
+    "reference_pose_id": {"reference_pose": pose_entity("files/x", "p2")},
     "pocket_centre": {"pocket": moved_pocket()},
     "pocket_box": {"pocket": resized_pocket()},
 }
@@ -2742,6 +2759,26 @@ def test_resume_under_any_changed_input_is_refused_and_confirms_nothing(
 
     assert platform.of("confirm") == []
     assert set(platform.statuses().values()) == {"Quoted"}
+
+
+def test_a_finished_run_called_again_with_another_reference_pose_is_refused() -> None:
+    """The results of one pose are never returned for another: nothing is created or confirmed."""
+    platform = FakePlatform()
+    run_dock(platform, candidates_of(9), max_cost=9.0)
+    creates, confirms = len(platform.of("create")), len(platform.of("confirm"))
+
+    with pytest.raises(RunMismatchError, match="other inputs"):
+        run_dock(
+            platform,
+            candidates_of(9),
+            max_cost=9.0,
+            reference_pose=pose_entity("files/other-pose", "p9"),
+        )
+
+    assert (len(platform.of("create")), len(platform.of("confirm"))) == (
+        creates,
+        confirms,
+    )
 
 
 def test_resume_of_a_finished_run_with_a_lower_cap_reads_it_and_spends_nothing() -> (

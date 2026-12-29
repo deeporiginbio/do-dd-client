@@ -178,6 +178,7 @@ _EFFORT = "effort"
 _CONSTRAINT_ENERGY = "constraint_energy"
 _MCS_SMARTS = "mcs_smarts"
 _MCS_SMILES = "mcs_smiles"
+_POSE_RESULT_ID = "pose_result_id"
 _HTTP_STATUS = "http_status"
 _DTO_STATUS_REASON = "statusReason"
 _LEDGER_COLUMNS = (_STEP, _STATUS, _QUOTE, "started_known", "started_at")
@@ -1197,8 +1198,25 @@ def _tool_defaults() -> dict[str, Any]:
     return {name: parameters[name].default for name in _DEFAULTED_SETTINGS}
 
 
+def _pose_result_id(pose: Any) -> Any:
+    """Return the platform pose-result id the docking input carries for the reference pose.
+
+    Args:
+        pose: The reference pose.
+
+    Returns:
+        The ``pose_result_id`` property, or ``None`` when there is none.
+    """
+    properties = getattr(pose, "properties", None)
+    return properties.get(_POSE_RESULT_ID) if isinstance(properties, Mapping) else None
+
+
 def _fixed_params(
-    protein: Any, pocket: Any, reference_ligand: Any, settings: DockingSettings
+    protein: Any,
+    pocket: Any,
+    reference_ligand: Any,
+    reference_pose: Any,
+    settings: DockingSettings,
 ) -> dict[str, Any]:
     """Collect what every shard of a run has in common and a name must record.
 
@@ -1206,12 +1224,14 @@ def _fixed_params(
         protein: The target protein, with a platform id.
         pocket: The binding pocket.
         reference_ligand: The reference ligand, with a platform id.
+        reference_pose: The reference pose, already on the platform.
         settings: The docking settings.
 
     Returns:
         The parameters shared by all shards: protein, pocket geometry, reference
-        ligand, effort, constraint energy, tool version and the constraint
-        override. A setting left unset is recorded as the tool class's default.
+        ligand (its id and file), reference pose (its file and result id),
+        effort, constraint energy, tool version and the constraint override. A
+        setting left unset is recorded as the tool class's default.
     """
     center, box = resolve_docking_box_geometry(pocket, use_inferred_obb=False)
     defaults = _tool_defaults()
@@ -1225,6 +1245,11 @@ def _fixed_params(
         "protein": protein.id,
         "pocket": {"center": center, "box": box},
         "reference_ligand": reference_ligand.id,
+        "reference_ligand_file": reference_ligand.remote_path,
+        "reference_pose": {
+            "file": reference_pose.remote_path,
+            "id": _pose_result_id(reference_pose),
+        },
         **chosen,
         _MCS_SMARTS: settings.mcs_smarts,
         _MCS_SMILES: settings.mcs_smiles,
@@ -3344,7 +3369,9 @@ def dock_in_shards(
         poll_interval=float(poll_interval),
         ingestion_timeout=float(ingestion_timeout),
         docking_factory=docking_factory,
-        fixed_params=_fixed_params(protein, pocket, reference_ligand, settings)
+        fixed_params=_fixed_params(
+            protein, pocket, reference_ligand, reference_pose, settings
+        )
         if ids
         else {},
         structures=structures,
