@@ -19,6 +19,19 @@ from tests.ligand_registration_helpers import (
 from tests.mock_server.faults import MockFaults
 
 UNPARSABLE = "this is not a structure"
+PAGE_LIMIT = 1000
+MANY = 1203
+
+
+def distinct_structures(n: int) -> list[str]:
+    """Return ``n`` distinct, parsable structures."""
+    return [f"{'C' * (1 + i // 20)}{'N' * (1 + i % 20)}" for i in range(n)]
+
+
+def fill_project(client, structures: list[str]) -> None:
+    """Create ``structures`` in the client's project, 600 rows per request."""
+    for start in range(0, len(structures), 600):
+        create_rows(client, structures[start : start + 600])
 
 
 def test_mock_batch_create_answers_out_of_order_with_ids_and_meta() -> None:
@@ -60,6 +73,22 @@ def test_mock_batch_create_merges_an_existing_structure_into_a_new_version() -> 
     assert merged["id"] == first["id"] and merged["version"] == 2
     assert merged["tags"]["session"] == other._session
     assert response["meta"] == {"inserted": 1, "updated": 1, "already_existed": 0}
+
+
+def test_mock_merge_keeps_the_stored_spelling_of_the_structure() -> None:
+    """A merge changes the name and the tags only: the stored text stays what was first sent."""
+    project = new_project_id()
+    rc = run_client(new_run_id(), project)
+    first = create_rows(rc, [ETHANOL], name="old")["data"][0]
+    other = run_client(new_run_id(), project)
+
+    merged = create_rows(other, [ETHANOL_OTHER_SPELLING], name="new")["data"][0]
+
+    assert (merged["id"], merged["version"], merged["name"]) == (first["id"], 2, "new")
+    assert merged["smiles"] == ETHANOL
+    stored = other.entities.get_ligand(first["id"])
+    assert (stored["smiles"], stored["name"]) == (ETHANOL, "new")
+    assert [r["id"] for r in project_ligands(other)] == [first["id"]]
 
 
 def test_mock_batch_create_of_unchanged_rows_changes_nothing() -> None:
@@ -124,6 +153,21 @@ def test_mock_faults_drop_and_unecho(mock_faults: MockFaults) -> None:
     assert len(response["data"]) == 1  # one dropped, one stored but not echoed
     assert response["meta"]["inserted"] == 2
     assert {r["smiles"] for r in project_ligands(rc)} == {ETHANOL, "CCCCO"}
+
+
+def test_mock_drop_fault_also_matches_the_canonical_form_of_a_row(
+    mock_faults: MockFaults,
+) -> None:
+    """A structure listed in its canonical form is skipped when the row spells it another way."""
+    project = new_project_id()
+    rc = run_client(new_run_id(), project)
+    assert Chem.CanonSmiles(ETHANOL_OTHER_SPELLING) == ETHANOL
+    mock_faults.registration_drop_canonical = {ETHANOL}
+
+    response = create_rows(rc, [ETHANOL_OTHER_SPELLING, "CCCO"])
+
+    assert [r["smiles"] for r in response["data"]] == ["CCCO"]
+    assert [r["smiles"] for r in project_ligands(rc)] == ["CCCO"]
 
 
 def test_mock_fault_timeout_once_stores_the_rows_then_answers_504(
@@ -212,14 +256,27 @@ def test_mock_search_pages_beyond_one_thousand_rows() -> None:
     """Cursor paging walks past the platform's page limit without losing or repeating rows."""
     project = new_project_id()
     rc = run_client(new_run_id(), project)
-    structures = [f"{'C' * (1 + i // 20)}{'N' * (1 + i % 20)}" for i in range(1203)]
-    for start in range(0, len(structures), 600):
-        create_rows(rc, structures[start : start + 600])
+    fill_project(rc, distinct_structures(MANY))
 
     rows = project_ligands(rc)
 
-    assert len(rows) == 1203
-    assert len({r["id"] for r in rows}) == 1203
+    assert len(rows) == MANY
+    assert len({r["id"] for r in rows}) == MANY
+
+
+def test_mock_search_page_never_holds_more_than_one_thousand_rows() -> None:
+    """A request for a bigger page is cut to the platform's limit and points to the rest."""
+    project = new_project_id()
+    rc = run_client(new_run_id(), project)
+    fill_project(rc, distinct_structures(MANY))
+
+    page = rc.entities.search(
+        "ligands", filter_dict={"project_id": project}, limit=5 * PAGE_LIMIT
+    )
+
+    assert len(page["data"]) == PAGE_LIMIT
+    assert page["count"] == MANY
+    assert page["meta"]["nextCursor"] == str(PAGE_LIMIT)
 
 
 def test_batch_create_retry_switch(mock_faults: MockFaults) -> None:
