@@ -2264,32 +2264,76 @@ def test_the_isolation_limit_counts_each_round_on_its_own() -> None:
     )
 
 
+_REJECTED_OF_EIGHT = ["L001", "L003", "L006"]
+
+
 @pytest.mark.parametrize(
-    ("fraction", "stops"),
-    [(0.05, True), (0.124, True), (0.125, False), (1.0, False)],
+    ("fraction", "rejected", "stops"),
+    [
+        (0.05, _REJECTED_OF_EIGHT[:1], False),
+        (0.05, _REJECTED_OF_EIGHT[:2], False),
+        (0.05, _REJECTED_OF_EIGHT, True),
+        (0.0, _REJECTED_OF_EIGHT[:1], True),
+        (0.374, _REJECTED_OF_EIGHT, True),
+        (0.375, _REJECTED_OF_EIGHT, False),
+        (1.0, _REJECTED_OF_EIGHT, False),
+    ],
 )
-def test_rejected_fraction_above_the_bound_stops(fraction: float, stops: bool) -> None:
-    """One of eight ligands rejected is 12.5 percent: more than the bound stops the round before anything is confirmed, the bound itself does not."""
-    platform = FakePlatform(rejections={"L003": UNSUPPORTED_ELEMENT})
+def test_rejected_fraction_above_the_bound_stops(
+    fraction: float, rejected: list[str], stops: bool
+) -> None:
+    """More rejected ligands than the share allows, and than the two that are always allowed, stop the round before anything is confirmed."""
+    platform = FakePlatform(rejections=dict.fromkeys(rejected, UNSUPPORTED_ELEMENT))
     settings = DockingSettings(shard_size=8, max_rejected_fraction=fraction)
 
     if not stops:
         outcome = run_dock(platform, candidates_of(8), settings=settings)
-        assert statuses_of(outcome).count("scored") == 7
+        assert statuses_of(outcome).count("scored") == 8 - len(rejected)
         return
     with pytest.raises(StageError) as info:
         run_dock(platform, candidates_of(8), settings=settings)
 
     message = info.value.user_message
-    assert "reject 1 of the 8 ligands" in message
+    assert f"reject {len(rejected)} of the 8 ligands" in message
     assert "max_rejected_fraction" in message
-    assert "ligand_pdbqt_unsupported_elements=1" in message
+    assert f"ligand_pdbqt_unsupported_elements={len(rejected)}" in message
     assert "Nothing was confirmed or spent" in message
     assert platform.of("confirm") == []
-    assert all(dto["status"] != "Running" for dto in platform.dtos.values())
-    assert len(platform.of("cancel")) == 3, (
-        "the quotes of the good halves are cancelled"
+    assert set(platform.statuses().values()) <= {"Cancelled", "Failed"}
+
+
+def test_the_isolation_budget_grows_with_the_shards_of_the_round() -> None:
+    """Each shard of a round has its own budget: a fault in every shard is not stopped by a limit sized for one."""
+    platform = FakePlatform(
+        rejections={"L001": UNSUPPORTED_ELEMENT, "L009": UNSUPPORTED_ELEMENT}
     )
+    settings = DockingSettings(
+        shard_size=8, max_isolation_creates=6, max_rejected_fraction=0.5
+    )
+
+    outcome = run_dock(platform, candidates_of(16), settings=settings)
+
+    isolation = len(platform.of("create")) - 2
+    assert isolation > 6, "more creates than one shard's budget"
+    assert f"isolation_creates:{isolation}" in outcome.stages[0].notes
+    assert statuses_of(outcome).count("scored") == 14
+
+
+def test_the_budget_of_a_round_stops_a_fault_that_hits_every_shard() -> None:
+    """Every ligand rejected costs about two creates each, far above the budget of the shards, and stops the call."""
+    platform = FakePlatform(
+        rejections={f"L{i:03d}": UNSUPPORTED_ELEMENT for i in range(32)}
+    )
+    settings = DockingSettings(
+        shard_size=16, max_isolation_creates=4, max_rejected_fraction=1.0
+    )
+
+    with pytest.raises(StageError) as info:
+        run_dock(platform, candidates_of(32), settings=settings)
+
+    message = info.value.user_message
+    assert "8 creates" in message and "4 for each of its 2 shard(s)" in message
+    assert platform.of("confirm") == []
 
 
 def test_rejected_fraction_is_counted_for_the_round_not_the_run() -> None:

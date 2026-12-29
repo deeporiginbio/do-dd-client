@@ -45,7 +45,7 @@ and its rules are the reason this module exists:
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from concurrent import futures
 from dataclasses import dataclass, field
 import functools
@@ -112,6 +112,7 @@ from deeporigin.utils.constants import (
     DATA_PLATFORM_INGESTION_TIMEOUT_SECONDS,
     DOCKING_ENTITY_RESOLUTION_CHECK,
     DOCKING_PER_LIGAND_CHECKS,
+    DOCKING_REJECTED_TOLERATED,
     LIGAND_ID_QUERY_BATCH_SIZE,
 )
 
@@ -291,6 +292,33 @@ def _check_isolation_settings(max_rejected_fraction: Any, prescreen: Any) -> Non
         raise ValueError(f"prescreen must be True or False, got {prescreen!r}")
 
 
+def _checked_elements(value: Any) -> tuple[str, ...] | None:
+    """Check the allowed elements of the local screen and return them as a tuple.
+
+    Args:
+        value: ``None``, or a collection of element symbols.
+
+    Returns:
+        ``None``, or the distinct symbols, sorted.
+
+    Raises:
+        ValueError: If a single string is given, or a symbol is not a non-empty
+            string.
+    """
+    if value is None:
+        return None
+    if isinstance(value, str) or not isinstance(value, Collection):
+        raise ValueError(
+            f"allowed_elements must be None or a collection of element symbols, "
+            f"got {value!r}"
+        )
+    if not all(isinstance(symbol, str) and symbol for symbol in value):
+        raise ValueError(
+            f"allowed_elements must hold non-empty element symbols, got {value!r}"
+        )
+    return tuple(sorted(set(value)))
+
+
 @dataclass(frozen=True, kw_only=True)
 class DockingSettings:
     """How the candidates are docked.
@@ -319,19 +347,27 @@ class DockingSettings:
             again. 0 means never.
         shard_timeout_seconds: How long to wait for one execution to finish,
             greater than zero.
-        max_isolation_creates: The most executions that may be created in one
-            round to find out which ligands of a shard the tool rejected. Each
-            one is rejected or quoted without cost, but a fault that hits every
-            shard must not turn into one create per ligand. 0 allows no
-            isolation at all.
+        max_isolation_creates: The most executions that may be created, for each
+            shard of a round, to find out which of its ligands the tool
+            rejected. Each one is rejected or quoted without cost, but a fault
+            that hits every shard must not turn into one create per ligand. 0
+            allows no isolation at all.
         max_rejected_fraction: The largest share of a round's ligands that may
             end rejected by the tool's input checks, from 0 to 1. A round with
             more is stopped before anything is confirmed, because that many
-            rejections point at a fault and not at a few molecules.
+            rejections point at a fault and not at a few molecules. A round
+            may always have up to
+            :data:`~deeporigin.utils.constants.DOCKING_REJECTED_TOLERATED`
+            rejected ligands, whatever the share, unless this is 0.
         prescreen: Whether the candidates are screened locally for the tool's
             input checks (:func:`~deeporigin.drug_discovery.docking_prescreen.screen_for_docking`)
             before they are registered. It is read by the code that prepares
             the candidates, not by :func:`dock_in_shards`.
+        allowed_elements: The element symbols that the local screen accepts, or
+            ``None`` for the list of the docking tool that the SDK carries
+            (:data:`~deeporigin.utils.constants.DOCKING_SUPPORTED_ELEMENTS`).
+            Give it when the tool accepts more elements than that list. Read by
+            the code that prepares the candidates, like ``prescreen``.
     """
 
     effort: int | None = None
@@ -347,6 +383,7 @@ class DockingSettings:
     max_isolation_creates: int = 400
     max_rejected_fraction: float = 0.05
     prescreen: bool = True
+    allowed_elements: tuple[str, ...] | None = None
 
     def __post_init__(self) -> None:
         """Check every field and name the first one that is not valid.
@@ -357,8 +394,9 @@ class DockingSettings:
             ValueError: If an integer field holds a ``bool`` or another type, a
                 field is out of range, a text field is not a string,
                 ``max_rejected_fraction`` is not a number from 0 to 1,
-                ``prescreen`` is not a ``bool``, or both ``mcs_smarts`` and
-                ``mcs_smiles`` are set.
+                ``prescreen`` is not a ``bool``, ``allowed_elements`` is not
+                ``None`` or a collection of element symbols, or both
+                ``mcs_smarts`` and ``mcs_smiles`` are set.
         """
         for name, minimum, maximum, optional in _INTEGER_SETTINGS:
             value = getattr(self, name)
@@ -378,6 +416,9 @@ class DockingSettings:
         if self.mcs_smarts is not None and self.mcs_smiles is not None:
             raise ValueError("mcs_smarts and mcs_smiles are mutually exclusive")
         _check_isolation_settings(self.max_rejected_fraction, self.prescreen)
+        object.__setattr__(
+            self, "allowed_elements", _checked_elements(self.allowed_elements)
+        )
 
 
 def _unique_ids(values: Sequence[str], name: str) -> list[str]:
@@ -1945,6 +1986,7 @@ class _Driver:
         self._zero_fail: dict[str, list[tuple[str | None, str]]] = {}
         self._cap_reached = False
         self._round_mark = 0
+        self._round_shards = 1
         self.scores: dict[str, dict[str, Any]] = {}
         self.unread: set[str] = set()
         self.capped: set[str] = set()
@@ -2164,6 +2206,7 @@ class _Driver:
         """
         self._round_mark = self.n_isolation
         shards = self._plan(round_no, ligand_ids)
+        self._round_shards = max(1, len(shards))
         try:
             leaves = self._quote_all(shards)
             self._confirm_and_wait(round_no, leaves)
@@ -2806,13 +2849,15 @@ class _Driver:
             self.n_isolation += 2
             used = self.n_isolation - self._round_mark
             found = dict(self.quarantined)
-        limit = self._ctx.settings.max_isolation_creates
+        per_shard = self._ctx.settings.max_isolation_creates
+        limit = per_shard * self._round_shards
         if used <= limit:
             return
         raise StageError(
             f"Finding which ligands the docking tool rejects needs more than the "
-            f"{limit} creates that max_isolation_creates allows in one round "
-            f"(stopped at {shard.label}); {len(found)} ligand(s) are found so far"
+            f"{limit} creates that max_isolation_creates allows in this round "
+            f"({per_shard} for each of its {self._round_shards} shard(s); stopped "
+            f"at {shard.label}); {len(found)} ligand(s) are found so far"
             f"{_checks_summary(found)}. Nothing was spent.",
             stage=_DOCK_STAGE,
             fix=(
@@ -2855,13 +2900,17 @@ class _Driver:
             len(in_round),
             self.n_isolation - self._round_mark,
         )
-        if len(found) <= allowed * len(in_round) + _TOLERANCE:
+        tolerated = DOCKING_REJECTED_TOLERATED if allowed > 0 else 0
+        if len(found) <= max(allowed * len(in_round) + _TOLERANCE, tolerated):
             return
+        always = (
+            f" and than the {tolerated} that are always allowed" if tolerated else ""
+        )
         raise StageError(
             f"The docking tool's input checks reject {len(found)} of the "
             f"{len(in_round)} ligands of this round ({len(found) / len(in_round):.1%}),"
             f" more than the {allowed:.1%} that max_rejected_fraction allows"
-            f"{_checks_summary(found)}. Nothing was confirmed or spent.",
+            f"{always}{_checks_summary(found)}. Nothing was confirmed or spent.",
             stage=_DOCK_STAGE,
             fix=(
                 "That many rejections point at a fault. If they are only a few "

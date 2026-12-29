@@ -891,6 +891,13 @@ all in this set can be isolated by splitting the request. A check that is not in
 it, or :data:`DOCKING_ENTITY_RESOLUTION_CHECK` for something other than a
 ligand, says that the request itself is wrong, and splitting it would not help."""
 
+DOCKING_REJECTED_TOLERATED = 2
+"""Ligands per round that the tool's input checks may reject without stopping it.
+
+The share of a round that may be rejected only means something for a round of
+some size: one rejected ligand is more than 5 percent of any round below twenty.
+Up to this many are accepted whatever the share, unless the share allowed is zero."""
+
 _TEXT_DTYPE = "object"
 _FLOAT_DTYPE = "float64"
 _NULLABLE_INT_DTYPE = "Int64"
