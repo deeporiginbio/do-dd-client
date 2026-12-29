@@ -771,6 +771,44 @@ _DOCKING_SCORE_HIGH = 15.0
 _DOCKING_OTHER_POSE_PENALTY = 1.5
 
 
+_HTTP_TOO_LARGE = 413
+_HTTP_GATEWAY_TIMEOUT = 504
+_HTTP_CONFLICT = 409
+
+
+def _raise_docking_create_too_large(body: dict[str, Any]) -> None:
+    """Refuse a constrained docking create that has too many ligands (fault).
+
+    Args:
+        body: The create request's body.
+
+    Raises:
+        HTTPException: With status 413 when ``docking_create_413_above`` is set
+            and the request has more ligands than that. Nothing is stored.
+    """
+    limit = MOCK_FAULTS.docking_create_413_above
+    ligands = (body.get("inputs") or {}).get("ligands") or []
+    if limit is not None and len(ligands) > limit:
+        raise HTTPException(
+            status_code=_HTTP_TOO_LARGE,
+            detail="injected fault: the request is too large",
+        )
+
+
+def _is_async_docking_create(tool_key: str, body: dict[str, Any]) -> bool:
+    """Say whether a create request is an asynchronous constrained docking run.
+
+    Args:
+        tool_key: The tool of the request.
+        body: The request's body.
+
+    Returns:
+        ``True`` for constrained docking without the ``sync`` input.
+    """
+    inputs = body.get("inputs") or {}
+    return tool_key == _CONSTRAINED_DOCKING_TOOL_KEY and inputs.get("sync") is not True
+
+
 def _scale_docking_quotation(quotation: dict[str, Any], n_ligands: int) -> None:
     """Scale a one-ligand docking quote to ``n_ligands`` ligands, in place.
 
@@ -1207,6 +1245,9 @@ def create_tools_router(
         APIRouter instance with tools-related routes.
     """
     router = APIRouter()
+    # Constrained docking executions that end Failed with no pose rows
+    # (``MOCK_FAULTS.docking_zero_pose_fail``), by execution id.
+    zero_pose_execution_ids: set[str] = set()
     # Execution id -> SDF record indexes left out of result-explorer.
     rejected_pose_record_indexes: dict[str, set[int]] = {}
     # Queued ligand-search execution id -> result row published on completion
@@ -3480,6 +3521,13 @@ def create_tools_router(
                         "code": "ExecutionFailed",
                         "message": "injected fault: the run stopped part of the way",
                     }
+                if eid in zero_pose_execution_ids:
+                    outputs["poses"] = []
+                    execution["status"] = "Failed"
+                    execution["statusReason"] = {
+                        "code": "ExecutionFailed",
+                        "message": "injected fault: the run failed as a whole",
+                    }
             elif isinstance(poses, list):
                 for pose in poses:
                     if isinstance(pose, dict):
@@ -4296,6 +4344,43 @@ def create_tools_router(
 
         return _normalize_execution(execution.copy())
 
+    def _docking_confirm_fault_or_refusal(
+        execution: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        """Apply the confirm rules that are particular to constrained docking.
+
+        Like the platform, a confirm acts only on an execution that is still
+        ``Quoted``: it compares the status and swaps it in one step, so a second
+        confirm of the same execution is refused. The faults
+        ``docking_confirm_status_once`` and ``docking_confirm_noop_once`` come
+        first.
+
+        Args:
+            execution: The stored execution being confirmed.
+
+        Returns:
+            The response to send when the confirm does not go on (a no-op
+            confirm answers 200 with the execution unchanged), or ``None`` when
+            it goes on.
+
+        Raises:
+            HTTPException: With the status of ``docking_confirm_status_once``
+                (once), or 409 when the execution is not ``Quoted``.
+        """
+        status = MOCK_FAULTS.docking_confirm_status_once
+        if status is not None:
+            MOCK_FAULTS.docking_confirm_status_once = None
+            raise HTTPException(status_code=status, detail="injected fault")
+        if MOCK_FAULTS.docking_confirm_noop_once:
+            MOCK_FAULTS.docking_confirm_noop_once = False
+            return _normalize_execution(execution.copy())
+        if execution.get("status") != "Quoted":
+            raise HTTPException(
+                status_code=_HTTP_CONFLICT,
+                detail="ToolExecutionNotAllowed: the execution is not quoted",
+            )
+        return None
+
     @router.patch("/tools/{org_key}/tools/executions/{execution_id}:confirm")
     def confirm_execution(org_key: str, execution_id: str) -> dict[str, Any]:
         """Confirm an execution."""
@@ -4305,6 +4390,11 @@ def create_tools_router(
             )
 
         execution = executions[execution_id]
+        tool_key = (execution.get("tool") or {}).get("key")
+        if tool_key == _CONSTRAINED_DOCKING_TOOL_KEY:
+            early = _docking_confirm_fault_or_refusal(execution)
+            if early is not None:
+                return early
         if org_key in confirmation_rejections:
             execution["status"] = "InsufficientFunds"
             execution["statusReason"] = copy.deepcopy(confirmation_rejections[org_key])
@@ -4879,8 +4969,11 @@ def create_tools_router(
         whose response was lost by both. Stamped here, once, because
         ``_run_tool`` returns from many branches.
         """
-        result = await _run_tool(org_key, tool_key, tool_version, request)
         body = await request.json()
+        is_docking_create = _is_async_docking_create(tool_key, body)
+        if is_docking_create:
+            _raise_docking_create_too_large(body)
+        result = await _run_tool(org_key, tool_key, tool_version, request)
         identity = {
             "correlationId": request.headers.get("x-correlation-id"),
             "session": body.get("session"),
@@ -4890,6 +4983,28 @@ def create_tools_router(
         if stored is not None:
             stored.update(identity)
         result.update(identity)
+        if is_docking_create and stored is not None:
+            _apply_docking_create_faults(result["executionId"])
         return result
+
+    def _apply_docking_create_faults(execution_id: str) -> None:
+        """Apply the faults that act after a constrained docking execution is stored.
+
+        Args:
+            execution_id: The execution that was just created.
+
+        Raises:
+            HTTPException: With status 504 when ``docking_create_timeout_once``
+                is set (once): the execution exists but its response is lost.
+        """
+        if MOCK_FAULTS.docking_zero_pose_fail > 0:
+            MOCK_FAULTS.docking_zero_pose_fail -= 1
+            zero_pose_execution_ids.add(execution_id)
+        if MOCK_FAULTS.docking_create_timeout_once:
+            MOCK_FAULTS.docking_create_timeout_once = False
+            raise HTTPException(
+                status_code=_HTTP_GATEWAY_TIMEOUT,
+                detail="injected fault: timeout",
+            )
 
     return router

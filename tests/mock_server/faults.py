@@ -52,6 +52,26 @@ class MockFaults:
         docking_price_per_ligand: When set, the price of one ligand in the quote
             of a constrained docking run, in place of the default of the quote
             fixture. The quote total is this price times the number of ligands.
+        docking_create_413_above: When set, creating a constrained docking
+            execution with more ligands than this answers HTTP 413 and stores
+            nothing. This simulates a request that is too large.
+        docking_create_timeout_once: When true, the next constrained docking
+            create stores its execution and then answers with a gateway timeout
+            (HTTP 504), once. This simulates a request that landed whose answer
+            was lost.
+        docking_ingestion_delay_s: Seconds after which a constrained docking
+            execution that has ended counts as ingested. Until then its data
+            platform row reads ``DataIngesting`` and its pose rows are not
+            readable. Zero (the default) means no delay.
+        docking_confirm_status_once: When set, the next confirm of a constrained
+            docking execution answers with this HTTP status without acting,
+            once.
+        docking_confirm_noop_once: When true, the next confirm of a constrained
+            docking execution answers 200 with the execution still ``Quoted``,
+            once. This simulates a confirm that did not take effect.
+        docking_zero_pose_fail: The number of the next constrained docking
+            creates whose executions end ``Failed`` with a status reason and no
+            pose rows at all. This simulates a run that fails as a whole.
     """
 
     registration_drop_canonical: set[str] = field(default_factory=set)
@@ -64,6 +84,12 @@ class MockFaults:
     docking_fail_execution_after: int | None = None
     docking_free_dock_ligands: set[str] = field(default_factory=set)
     docking_price_per_ligand: float | None = None
+    docking_create_413_above: int | None = None
+    docking_create_timeout_once: bool = False
+    docking_ingestion_delay_s: float = 0.0
+    docking_confirm_status_once: int | None = None
+    docking_confirm_noop_once: bool = False
+    docking_zero_pose_fail: int = 0
 
     def reset(self) -> None:
         """Put every field back to its default."""
@@ -77,6 +103,12 @@ class MockFaults:
         self.docking_fail_execution_after = None
         self.docking_free_dock_ligands = set()
         self.docking_price_per_ligand = None
+        self.docking_create_413_above = None
+        self.docking_create_timeout_once = False
+        self.docking_ingestion_delay_s = 0.0
+        self.docking_confirm_status_once = None
+        self.docking_confirm_noop_once = False
+        self.docking_zero_pose_fail = 0
 
 
 MOCK_FAULTS = MockFaults()

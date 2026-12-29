@@ -40,6 +40,7 @@ _SEARCH_MAX_PAGE_SIZE = 1000
 _HTTP_BAD_REQUEST = 400
 _HTTP_CONFLICT = 409
 _HTTP_GATEWAY_TIMEOUT = 504
+_CONSTRAINED_DOCKING_TOOL_KEY = "deeporigin.constrained-docking"
 
 
 def _base_default_project_record() -> dict[str, Any]:
@@ -895,16 +896,40 @@ def create_data_platform_router(
     )
     _dp_ingestion_polls: dict[str, int] = {}
 
+    def _docking_ingesting(raw: dict[str, Any]) -> bool:
+        """Return True while an ended constrained docking run is still being ingested.
+
+        Applies only with ``MOCK_FAULTS.docking_ingestion_delay_s`` above zero: a
+        constrained docking execution that has ended counts as ingested that
+        many seconds after its ``completedAt``.
+
+        Args:
+            raw: The stored execution.
+
+        Returns:
+            Whether the run has ended and its ingestion delay has not passed.
+        """
+        delay = MOCK_FAULTS.docking_ingestion_delay_s
+        tool_key = (raw.get("tool") or {}).get("key")
+        completed = raw.get("completedAt")
+        if delay <= 0 or tool_key != _CONSTRAINED_DOCKING_TOOL_KEY or not completed:
+            return False
+        ended = datetime.fromisoformat(str(completed).replace("Z", "+00:00"))
+        return (datetime.now(timezone.utc) - ended).total_seconds() < delay
+
     def _ingestion_pending(compute_job_id: Any) -> bool:
-        """Return True while a deferred sync run's result rows are not ingested.
+        """Return True while a run's result rows are not ingested.
 
         Rows of a run marked ``resultsHiddenUntilIngested`` stay hidden until an
         ``executions/search`` read has reported its row ``Completed`` (the
-        second read, see ``search_executions``).
+        second read, see ``search_executions``). Rows of a constrained docking
+        run stay hidden during its ingestion delay (``_docking_ingesting``).
         """
         if not isinstance(compute_job_id, str):
             return False
         raw = (executions or {}).get(compute_job_id)
+        if raw and _docking_ingesting(raw):
+            return True
         if not raw or not raw.get("resultsHiddenUntilIngested"):
             return False
         return _dp_ingestion_polls.get(compute_job_id, 0) < 2
@@ -1238,7 +1263,9 @@ def create_data_platform_router(
                 polls = _dp_ingestion_polls.get(eid, 0)
                 _dp_ingestion_polls[eid] = polls + 1
             dp_status = raw.get("dataPlatformStatus")
-            if dp_status in ("Completed", "Failed"):
+            if _docking_ingesting(raw):
+                row_status = "DataIngesting"
+            elif dp_status in ("Completed", "Failed"):
                 row_status = dp_status
             elif dp_status == "DataIngesting" and polls < 1:
                 row_status = "DataIngesting"
