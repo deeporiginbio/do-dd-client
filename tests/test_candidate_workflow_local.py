@@ -290,6 +290,35 @@ def test_plan_then_plan_again_creates_no_new_execution(
     assert {dto["executionId"] for dto in stored(run)} == created
 
 
+def test_a_capped_result_is_noted_when_it_is_made_and_again_when_it_is_read_back(
+    run: tuple[str, str], base: DeepOriginClient
+) -> None:
+    """A search or enumeration the tool cut short says so in its stage, and so does the same one found again by a new instance."""
+    settings: dict[str, Any] = {
+        "search": SearchSettings(limit=10),
+        "enumeration": EnumerationSettings(target_count=3, seed=1),
+    }
+    first = workflow_for(run, base, **settings)
+    made = first.plan()
+    created = {dto["executionId"] for dto in stored(run)}
+    again = workflow_for(run, base, **settings)
+
+    read_back = again.plan()
+
+    assert {dto["executionId"] for dto in stored(run)} == created
+    assert_nothing_is_lost(first, made)
+    assert_nothing_is_lost(again, read_back)
+    for plan, adopted in ((made, False), (read_back, True)):
+        search = next(s for s in plan.stages if s.stage == "search")
+        enumerate_ = next(s for s in plan.stages if s.stage == "enumerate")
+        assert {"truncated:ECFP4", "truncated:MCS"} <= set(search.notes)
+        assert {"capped:s1", "capped:s2"} <= set(enumerate_.notes)
+        assert ("adopted:2" in search.notes) is adopted
+        assert ("adopted:2" in enumerate_.notes) is adopted
+        for site in ("s1", "s2"):
+            assert any(f"site {site}" in warning for warning in plan.warnings)
+
+
 def test_empty_search_mode_on_mock(
     run: tuple[str, str], base: DeepOriginClient, mock_faults: MockFaults
 ) -> None:
