@@ -981,6 +981,11 @@ def test_ledger_reserve_release_and_remaining() -> None:
     assert ledger.cap == 100.0
     assert ledger.committed == 0.0
     assert ledger.remaining == 100.0
+    for name in ("cap", "committed", "reserved", "remaining"):
+        with pytest.raises(AttributeError):
+            setattr(
+                ledger, name, 1.0
+            )  # read-only: only reserve, release and rederive change it
     assert ledger.reserve(40.0) is True
     assert (ledger.reserved, ledger.remaining) == (40.0, 60.0)
     assert ledger.reserve(60.5) is False
@@ -1128,7 +1133,7 @@ def test_cap_stop_then_raised_cap_does_not_double_count() -> None:
     assert raised.remaining == 50.0
 
 
-def test_ledger_rederive_replaces_the_total_and_clears_reservations() -> None:
+def test_ledger_rederive_clears_reservations() -> None:
     """A re-derivation takes the platform's total and drops every reservation."""
     ledger = CostLedger(100.0)
     ledger.reserve(30.0)
