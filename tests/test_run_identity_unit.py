@@ -7,9 +7,11 @@ import itertools
 import json
 import logging
 import random
+from types import MappingProxyType
 from typing import Any
 import uuid
 
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -272,12 +274,37 @@ def test_hash_changes_with_parameters_and_ignores_key_order() -> None:
     assert param_hash(base) != param_hash({**base, "nested": {"b": [2, 1], "a": None}})
 
 
+def test_hash_and_name_are_pinned_across_versions() -> None:
+    """Fixed inputs give fixed values, so a run resumed after an upgrade finds its executions."""
+    assert param_hash({}) == "bf21a9"
+    assert param_hash({"a": 1}) == "9f89c7"
+    params = {"mode": "ecfp4", "limit": 10, "hit": "CCO"}
+    assert param_hash(params) == "76022f"
+    assert (
+        execution_name(
+            "0123abcd-ffff-4000-8000-0123456789ab", "search", "ecfp4", params
+        )
+        == "cw:0123abcd:search:ecfp4:76022f"
+    )
+
+
 def test_hash_is_stable_for_values_json_cannot_hold() -> None:
     """Sets are hashed as sorted lists and other mappings as dictionaries, whatever their order."""
     tags_a = {"tags": {"x", "y", "z"}, "frozen": frozenset({"q", "p"})}
     tags_b = {"frozen": frozenset({"p", "q"}), "tags": {"z", "y", "x"}}
 
     assert param_hash(tags_a) == param_hash(tags_b)
+    assert param_hash({"inner": MappingProxyType({"b": 1, "a": 2})}) == param_hash(
+        {"inner": MappingProxyType({"a": 2, "b": 1})}
+    )
+    assert param_hash(MappingProxyType({"b": 1, "a": 2})) == param_hash(
+        {"a": 2, "b": 1}
+    )
+    assert param_hash(
+        {"n": np.int64(3), "x": np.float64(1.5), "b": np.bool_(True)}
+    ) == (param_hash({"n": 3, "x": 1.5, "b": True}))
+    assert param_hash({"v": np.array([1, 2])}) == param_hash({"v": [1, 2]})
+    assert param_hash({"v": np.int64(3)}) != param_hash({"v": 4})
     assert param_hash({"v": range(3)}) == param_hash({"v": range(3)})
     assert param_hash({"v": 1.5}) != param_hash({"v": 2.5})
 
@@ -404,6 +431,21 @@ def test_list_run_executions_keeps_a_repeated_execution_once() -> None:
     rows = frame(once, dict(once), make_dto(execution_id="other"))
 
     assert sorted(ids_of(rows)) == ["dup", "other"]
+
+
+def test_list_run_executions_keeps_rows_without_an_execution_id_last() -> None:
+    """A row that carries no id cannot be told from a repeat, so none is dropped, and it sorts last."""
+    anonymous = make_dto(execution_id="x", created=T0)
+    del anonymous["executionId"]
+
+    rows = frame(
+        make_dto(execution_id="b", created=T0),
+        anonymous,
+        dict(anonymous),
+        make_dto(execution_id="a", created=T0),
+    )
+
+    assert ids_of(rows) == ["a", "b", None, None]
 
 
 def test_list_run_executions_columns_values_and_dtypes() -> None:
@@ -705,6 +747,7 @@ def test_select_adopts_the_matching_hash_when_another_hash_exists_too() -> None:
 def test_select_returns_none_without_a_match() -> None:
     """No execution of the step and position: nothing to adopt, nothing refused."""
     assert pick(frame()) is None
+    assert pick(pd.DataFrame()) is None  # no column at all
     assert pick(frame(make_dto(index="r0-s2"))) is None
     assert pick(frame(make_dto(step=EXECUTION_STEP_ENUM))) is None
 

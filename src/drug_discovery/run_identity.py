@@ -32,6 +32,7 @@ import logging
 import re
 from typing import TYPE_CHECKING, Any
 
+import numpy as np
 import pandas as pd
 
 from deeporigin.exceptions import RunMismatchError
@@ -101,6 +102,7 @@ _CREATE_REJECTION_CODE = "SubmissionFailed"
 _UNNAMED_CHECK = "unknown"
 _UNKNOWN_STATE = "unknown"
 
+_TEXT = "object"
 _NAME = "name"
 _EXECUTION_ID = "execution_id"
 _STATUS = "status"
@@ -119,33 +121,33 @@ _PROJECT_ID = "project_id"
 _RUN_ID_COLUMN = "run_id"
 
 _EXECUTION_DTYPES: dict[str, str] = {
-    _NAME: "object",
-    _EXECUTION_ID: "object",
-    _STATUS: "object",
-    _CREATED_AT: "object",
-    _STARTED_AT: "object",
+    _NAME: _TEXT,
+    _EXECUTION_ID: _TEXT,
+    _STATUS: _TEXT,
+    _CREATED_AT: _TEXT,
+    _STARTED_AT: _TEXT,
     _STARTED_KNOWN: "bool",
     _QUOTE: "float64",
-    _STEP: "object",
-    _INDEX: "object",
-    _HASH_COLUMN: "object",
-    _STATUS_REASON: "object",
-    _TOOL_KEY: "object",
+    _STEP: _TEXT,
+    _INDEX: _TEXT,
+    _HASH_COLUMN: _TEXT,
+    _STATUS_REASON: _TEXT,
+    _TOOL_KEY: _TEXT,
 }
 """Columns of the executions of one run, with their pandas dtypes."""
 _RECORD_DTYPES: dict[str, str] = {
     **_EXECUTION_DTYPES,
-    _SESSION: "object",
-    _RUN8_COLUMN: "object",
-    _PROJECT_ID: "object",
+    _SESSION: _TEXT,
+    _RUN8_COLUMN: _TEXT,
+    _PROJECT_ID: _TEXT,
 }
 """The same columns plus the three a listing is checked against."""
 _RUN_DTYPES: dict[str, str] = {
-    _RUN_ID_COLUMN: "object",
-    _RUN8_COLUMN: "object",
+    _RUN_ID_COLUMN: _TEXT,
+    _RUN8_COLUMN: _TEXT,
     "n_executions": "int64",
-    "first_created": "object",
-    "states": "object",
+    "first_created": _TEXT,
+    "states": _TEXT,
     "committed_cost": "float64",
     "n_docking": "int64",
 }
@@ -180,11 +182,16 @@ def _json_default(value: Any) -> Any:
         value: A value of a parameter mapping that is not JSON native.
 
     Returns:
-        A dictionary for a mapping, a sorted list for a set, and the text of
-        the value for anything else.
+        A dictionary for a mapping, a sorted list for a set, the plain Python
+        value for a NumPy scalar or array (so ``numpy.int64(3)`` hashes as ``3``),
+        and the text of the value for anything else.
     """
     if isinstance(value, Mapping):
         return dict(value)
+    if isinstance(value, np.generic):
+        return value.item()
+    if isinstance(value, np.ndarray):
+        return value.tolist()
     if isinstance(value, set | frozenset):
         return sorted(value, key=str)
     return str(value)
@@ -196,7 +203,8 @@ def param_hash(params: Mapping[str, Any]) -> str:
     The hash is the first 6 hex characters of the SHA-1 of the parameters as
     JSON with sorted keys and no spaces, so the same mapping in another key
     order gives the same hash and any changed value gives another one. Values
-    that JSON cannot hold are written as text (sets as sorted lists).
+    that JSON cannot hold are written as text, except sets (sorted lists),
+    mappings and NumPy values (their plain Python equivalents).
 
     Args:
         params: The inputs that define the step.
@@ -336,13 +344,14 @@ def _record(dto: Mapping[str, Any]) -> dict[str, Any] | None:
         The row (every column of :data:`_RECORD_DTYPES`), or ``None`` when the
         name does not parse.
     """
-    parsed = parse_execution_name(dto.get("name"))
+    name = dto.get(_NAME)
+    parsed = parse_execution_name(name)
     if parsed is None:
         return None
     run8, step, index, digest = parsed
     tool = dto.get("tool")
     return {
-        _NAME: dto["name"],
+        _NAME: name,
         _EXECUTION_ID: dto.get("executionId"),
         _STATUS: dto.get("status"),
         _CREATED_AT: dto.get("createdAt"),
@@ -744,6 +753,8 @@ def select_execution(
     Raises:
         RunMismatchError: If the step exists under another hash only.
     """
+    if rows.empty:
+        return None
     matches = rows[(rows[_STEP] == step) & (rows[_INDEX] == index)]
     if matches.empty:
         return None
