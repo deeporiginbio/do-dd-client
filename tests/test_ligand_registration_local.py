@@ -11,6 +11,7 @@ from deeporigin.drug_discovery.ligand_registration import (
 )
 from deeporigin.exceptions import RegistrationError
 from deeporigin.platform import DeepOriginClient
+from deeporigin.platform.entities import Entities
 from deeporigin.utils.constants import (
     CANDIDATE_REGISTRATION_CREATED,
     CANDIDATE_REGISTRATION_EXISTING,
@@ -346,7 +347,7 @@ def test_mock_merge_into_existing_ligand_is_not_owned(mock_faults: MockFaults) -
         }
     )
 
-    first = register(rc, candidates, run_id)
+    first = register(rc, candidates, run_id, allow_merges=True)
 
     assert first.table.loc[0, "ligand_id"] == seeded["id"]
     assert first.table.loc[0, "registration"] == EXISTING
@@ -358,7 +359,8 @@ def test_mock_merge_into_existing_ligand_is_not_owned(mock_faults: MockFaults) -
     assert LIGAND_TAG_RUN_NAME not in merged["tags"]
 
     # the merge left this run's session on the ligand, which must not make it owned
-    second = register(rc, candidates, run_id)
+    # (the look-ups still miss it, so the call merges again and must be allowed to)
+    second = register(rc, candidates, run_id, allow_merges=True)
     assert second.table.loc[0, "registration"] == EXISTING
     assert second.table.loc[0, "ligand_id"] == seeded["id"]
 
@@ -415,3 +417,106 @@ def test_more_than_a_thousand_candidates_register_and_read_back() -> None:
     assert len(project_ligands(rc)) == n
     rerun = register(rc, candidates, run_id)
     pd.testing.assert_series_equal(outcome.table["ligand_id"], rerun.table["ligand_id"])
+
+
+USERS_NAME = "a scientist's ligand"
+
+
+def seed_users_ligand(project: str, structure: str) -> dict:
+    """Create a ligand of somebody else in the project, with a name and a tag to keep."""
+    return create_rows(
+        run_client(new_run_id(), project),
+        [structure],
+        name=USERS_NAME,
+        tags={"note": "keep me"},
+    )["data"][0]
+
+
+def users_ligand_is_untouched(rc: DeepOriginClient, ligand_id: str) -> bool:
+    """Tell whether the seeded ligand still has its own name, tag and version."""
+    stored = rc.entities.get_ligand(ligand_id)
+    return (
+        stored["name"] == USERS_NAME
+        and stored["tags"]["note"] == "keep me"
+        and stored["version"] == 1
+    )
+
+
+def one_candidate_of(structure: str) -> pd.DataFrame:
+    """Return a table of one candidate for ``structure``."""
+    return pd.DataFrame(
+        {
+            "candidate_id": ["abcdefgh-000000"],
+            "structure_key": [structure],
+            "source": ["s"],
+        }
+    )
+
+
+@pytest.mark.parametrize("answer", [{}, {"data": None}])
+def test_an_unusable_lookup_answer_leaves_a_users_ligand_alone_on_mock(
+    monkeypatch: pytest.MonkeyPatch, answer: dict
+) -> None:
+    """An answer that is not a listing stops the call before the mock can merge anything."""
+    run_id, project = new_run_id(), new_project_id()
+    rc = run_client(run_id, project)
+    seeded = seed_users_ligand(project, ETHANOL)
+    monkeypatch.setattr(Entities, "search_ligands", lambda self, **kwargs: answer)
+
+    with pytest.raises(RegistrationError, match="not a list of ligands"):
+        register(rc, one_candidate_of(ETHANOL), run_id)
+
+    monkeypatch.undo()
+    assert users_ligand_is_untouched(rc, seeded["id"])
+    assert len(project_ligands(rc)) == 1
+
+
+def test_a_lookup_blind_to_structures_leaves_a_users_ligand_alone_on_mock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Empty answers for a structure the project has are caught by asking for a known ligand."""
+    run_id, project = new_run_id(), new_project_id()
+    rc = run_client(run_id, project)
+    seeded = seed_users_ligand(project, ETHANOL)
+    real = Entities.search_ligands
+
+    def blind(self, **kwargs):
+        by_structure = kwargs.get("smiles_list") is not None or "props" in (
+            kwargs.get("filter_dict") or {}
+        )
+        return {"data": [], "count": 0} if by_structure else real(self, **kwargs)
+
+    monkeypatch.setattr(Entities, "search_ligands", blind)
+
+    with pytest.raises(RegistrationError, match="did not find ligand"):
+        register(rc, one_candidate_of(ETHANOL), run_id)
+
+    monkeypatch.undo()
+    assert users_ligand_is_untouched(rc, seeded["id"])
+
+
+def test_a_search_blind_to_everything_costs_one_merge_and_no_more_on_mock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When nothing can reveal the blindness, the chunk that merged is the last one sent."""
+    run_id, project = new_run_id(), new_project_id()
+    rc = run_client(run_id, project)
+    seeded = seed_users_ligand(project, ETHANOL)
+    monkeypatch.setattr(
+        Entities, "search_ligands", lambda self, **kwargs: {"data": [], "count": 0}
+    )
+    candidates = pd.DataFrame(
+        {
+            "candidate_id": ["abcdefgh-000000", "abcdefgh-000001"],
+            "structure_key": [ETHANOL, "CCCO"],
+            "source": ["s"] * 2,
+        }
+    )
+
+    with pytest.raises(RegistrationError, match="merged into by a create") as caught:
+        register(rc, candidates, run_id, chunk_size=1)
+
+    monkeypatch.undo()
+    assert (caught.value.registered, caught.value.unresolved) == (1, 1)
+    assert rc.entities.get_ligand(seeded["id"])["version"] == 2
+    assert len(project_ligands(rc)) == 1  # the second candidate was never sent
