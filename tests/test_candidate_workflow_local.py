@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import time
 from typing import Any
 
@@ -33,6 +34,8 @@ from deeporigin.exceptions import (
     TokenExpiryError,
 )
 from deeporigin.platform import DeepOriginClient
+from deeporigin.platform.entities import Entities
+from deeporigin.platform.executions import Executions
 from deeporigin.utils.constants import LIGAND_TAG_RANK, LIGAND_TAG_RUN_NAME
 from tests.ligand_registration_helpers import (
     create_rows,
@@ -691,6 +694,7 @@ SHARD_SIZE = 4
 CAP = 1000.0
 _HIT_ID = "brd-2"
 _RUN_LIMITS = RunLimits(poll_interval_seconds=0.1, ingestion_timeout_seconds=60.0)
+MERGING_LIMITS = dataclasses.replace(_RUN_LIMITS, allow_ligand_merges=True)
 
 
 def docking_workflow(
@@ -1256,7 +1260,12 @@ def test_a_merged_ligand_stays_existing_through_the_run_and_a_second_call_on_moc
 ) -> None:
     """A ligand the registration merged into stays the project's: ranked, never renamed, and not owned by the run on a second call."""
     workflow = docking_workflow(
-        run, base, registered_protein, unregistered_pocket, final_size=RUN_BUDGET
+        run,
+        base,
+        registered_protein,
+        unregistered_pocket,
+        final_size=RUN_BUDGET,
+        limits=MERGING_LIMITS,
     )
     candidates = workflow.plan().candidates
     structure = candidates.loc[2, "structure_key"]
@@ -1276,7 +1285,12 @@ def test_a_merged_ligand_stays_existing_through_the_run_and_a_second_call_on_moc
         workflow.run_name
     )
     again = docking_workflow(
-        run, base, registered_protein, unregistered_pocket, final_size=RUN_BUDGET
+        run,
+        base,
+        registered_protein,
+        unregistered_pocket,
+        final_size=RUN_BUDGET,
+        limits=MERGING_LIMITS,
     )
 
     second = again.run(max_cost=CAP)
@@ -1287,3 +1301,236 @@ def test_a_merged_ligand_stays_existing_through_the_run_and_a_second_call_on_moc
     mine = second[second["registration"] == "created"]
     assert len(mine) == len(second) - 1
     assert_run_invariant(again)
+
+
+# -- a listing or a look-up that cannot be trusted ----------------------------------
+
+
+def paid_executions(run: tuple[str, str]) -> list[dict[str, Any]]:
+    """Return the run's docking executions that were confirmed: the ones that cost something."""
+    return [
+        dto for dto in docking_rows(run) if dto["status"] not in {"Quoted", "Cancelled"}
+    ]
+
+
+def test_a_listing_blind_to_docking_rows_stops_the_run_before_any_confirm_on_mock(
+    run: tuple[str, str],
+    base: DeepOriginClient,
+    registered_protein: Protein,
+    unregistered_pocket: Any,
+    mock_faults: MockFaults,
+) -> None:
+    """With the free steps visible and the docking rows hidden, the cap would count nothing.
+
+    Without the check the run docks every ligand, cannot read what it paid for,
+    docks the gap again twice, and spends about three times the cap.
+    """
+    probe = docking_workflow(run, base, registered_protein, unregistered_pocket)
+    cap = len(probe.plan().candidates) * _QUOTE_PER_LIGAND + 0.05
+    mock_faults.listing_hidden_name_parts = {f":{EXECUTION_STEP_DOCK}:"}
+    workflow = docking_workflow(
+        run,
+        base,
+        registered_protein,
+        unregistered_pocket,
+        docking=DockingSettings(shard_size=SHARD_SIZE, max_gap_rounds=2),
+    )
+
+    with pytest.raises(StageError, match="does not show") as raised:
+        workflow.run(max_cost=cap)
+
+    mock_faults.listing_hidden_name_parts = set()
+    assert raised.value.stage == "dock"
+    assert docking_rows(run), "the quotes were made"
+    assert paid_executions(run) == []
+    assert {dto["status"] for dto in docking_rows(run)} == {"Cancelled"}
+
+
+def blind_to_docking_after_registration(
+    monkeypatch: pytest.MonkeyPatch, mock_faults: MockFaults, how: str
+) -> None:
+    """Turn the listing blind once registration is done: hide the docking rows, or answer nothing usable."""
+
+    def go_blind(outcome: Any) -> None:
+        if how == "hidden_docking_rows":
+            mock_faults.listing_hidden_name_parts = {f":{EXECUTION_STEP_DOCK}:"}
+        else:
+            monkeypatch.setattr(Executions, "list", lambda self, **kwargs: {})
+
+    after_registration(monkeypatch, go_blind)
+
+
+@pytest.mark.parametrize("how", ["hidden_docking_rows", "malformed_answer"])
+def test_a_paid_run_called_again_under_a_blind_listing_is_not_docked_again_on_mock(
+    run: tuple[str, str],
+    base: DeepOriginClient,
+    registered_protein: Protein,
+    unregistered_pocket: Any,
+    mock_faults: MockFaults,
+    monkeypatch: pytest.MonkeyPatch,
+    how: str,
+) -> None:
+    """A finished run that is called again, with a listing that goes blind after registration, pays nothing more."""
+    first = docking_workflow(run, base, registered_protein, unregistered_pocket)
+    first.run(max_cost=2.5)
+    paid = {dto["executionId"] for dto in paid_executions(run)}
+    assert paid and first.status().committed_cost == pytest.approx(
+        len(first.candidates) * _QUOTE_PER_LIGAND
+    )
+    second = docking_workflow(run, base, registered_protein, unregistered_pocket)
+    blind_to_docking_after_registration(monkeypatch, mock_faults, how)
+
+    with pytest.raises(
+        StageError, match="no longer shows|does not show|did not come back as a list"
+    ):
+        second.run(max_cost=2.5)
+
+    monkeypatch.undo()
+    mock_faults.listing_hidden_name_parts = set()
+    assert {dto["executionId"] for dto in paid_executions(run)} == paid
+
+
+def test_a_malformed_listing_answer_stops_a_resumed_run_before_any_step_on_mock(
+    run: tuple[str, str],
+    base: DeepOriginClient,
+    registered_protein: Protein,
+    unregistered_pocket: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An answer that is not a list is not read as "the run has no executions": nothing is created."""
+    docking_workflow(run, base, registered_protein, unregistered_pocket).plan()
+    free_steps = {dto["executionId"] for dto in stored(run)}
+    again = docking_workflow(run, base, registered_protein, unregistered_pocket)
+    monkeypatch.setattr(Executions, "list", lambda self, **kwargs: {})
+
+    with pytest.raises(StageError, match="did not come back as a list"):
+        again.run(max_cost=CAP)
+
+    monkeypatch.undo()
+    assert {dto["executionId"] for dto in stored(run)} == free_steps
+    assert docking_rows(run) == []
+    assert project_ligands(run_client(*run)) == []
+
+
+def seed_a_users_ligand(
+    run: tuple[str, str], base: DeepOriginClient, workflow: CandidateWorkflow
+) -> dict[str, Any]:
+    """Create, in the run's project, a ligand of somebody else that a candidate of the run also is."""
+    structure = workflow.plan().candidates.loc[3, "structure_key"]
+    owner = run_client(DeepOriginClient.from_local()._session, run[1])
+    return create_rows(
+        owner, [structure], name="a scientist's ligand", tags={"note": "keep me"}
+    )["data"][0]
+
+
+def users_ligand_is_untouched(run: tuple[str, str], ligand_id: str) -> bool:
+    """Tell whether the seeded ligand still has its own name, tag and version."""
+    stored_ligand = run_client(*run).entities.get_ligand(ligand_id)
+    return (
+        stored_ligand["name"] == "a scientist's ligand"
+        and stored_ligand["tags"]["note"] == "keep me"
+        and stored_ligand["version"] == 1
+    )
+
+
+@pytest.mark.parametrize("answer", [{}, {"data": None}])
+def test_an_unusable_ligand_lookup_stops_the_run_before_it_writes_on_mock(
+    run: tuple[str, str],
+    base: DeepOriginClient,
+    registered_protein: Protein,
+    unregistered_pocket: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    answer: dict,
+) -> None:
+    """A look-up that answers nothing usable does not let the run create into a structure the project has."""
+    workflow = docking_workflow(run, base, registered_protein, unregistered_pocket)
+    seeded = seed_a_users_ligand(run, base, workflow)
+    monkeypatch.setattr(Entities, "search_ligands", lambda self, **kwargs: answer)
+
+    with pytest.raises(RegistrationError, match="not a list of ligands"):
+        workflow.run(max_cost=CAP)
+
+    monkeypatch.undo()
+    assert users_ligand_is_untouched(run, seeded["id"])
+    assert len(project_ligands(run_client(*run))) == 1
+    assert docking_rows(run) == []
+
+
+def test_a_lookup_blind_to_structures_stops_the_run_before_it_writes_on_mock(
+    run: tuple[str, str],
+    base: DeepOriginClient,
+    registered_protein: Protein,
+    unregistered_pocket: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Empty answers for a structure the project has are caught by asking for a ligand the project is known to have."""
+    workflow = docking_workflow(run, base, registered_protein, unregistered_pocket)
+    seeded = seed_a_users_ligand(run, base, workflow)
+    real = Entities.search_ligands
+
+    def blind(self, **kwargs):
+        by_structure = kwargs.get("smiles_list") is not None or "props" in (
+            kwargs.get("filter_dict") or {}
+        )
+        return {"data": [], "count": 0} if by_structure else real(self, **kwargs)
+
+    monkeypatch.setattr(Entities, "search_ligands", blind)
+
+    with pytest.raises(RegistrationError, match="did not find ligand"):
+        workflow.run(max_cost=CAP)
+
+    monkeypatch.undo()
+    assert users_ligand_is_untouched(run, seeded["id"])
+    assert len(project_ligands(run_client(*run))) == 1
+    assert docking_rows(run) == []
+
+
+def test_a_search_blind_to_everything_costs_one_merge_and_a_rerun_goes_on_on_mock(
+    run: tuple[str, str],
+    base: DeepOriginClient,
+    registered_protein: Protein,
+    unregistered_pocket: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When nothing can reveal the blindness, the chunk that merged is the last one and nothing is docked.
+
+    Called again with a working search, the run finds the ligand it merged into
+    as an existing one and finishes.
+    """
+    workflow = docking_workflow(
+        run,
+        base,
+        registered_protein,
+        unregistered_pocket,
+        final_size=RUN_BUDGET,
+        limits=dataclasses.replace(_RUN_LIMITS, registration_chunk_size=2),
+    )
+    seeded = seed_a_users_ligand(run, base, workflow)
+    monkeypatch.setattr(
+        Entities, "search_ligands", lambda self, **kwargs: {"data": [], "count": 0}
+    )
+
+    with pytest.raises(RegistrationError, match="merged into by a create") as raised:
+        workflow.run(max_cost=CAP)
+
+    monkeypatch.undo()
+    assert raised.value.outcome.n_overwritten == 1
+    assert run_client(*run).entities.get_ligand(seeded["id"])["version"] == 2
+    assert docking_rows(run) == []
+    assert len(project_ligands(run_client(*run))) < RUN_BUDGET, (
+        "later chunks were not sent"
+    )
+    again = docking_workflow(
+        run,
+        base,
+        registered_protein,
+        unregistered_pocket,
+        final_size=RUN_BUDGET,
+        limits=dataclasses.replace(_RUN_LIMITS, registration_chunk_size=2),
+    )
+
+    final = again.run(max_cost=CAP)
+
+    row = final[final["ligand_id"] == seeded["id"]]
+    assert row["registration"].item() == "existing"
+    assert run_client(*run).entities.get_ligand(seeded["id"])["version"] == 2

@@ -199,6 +199,7 @@ _HTTP_CONFLICT = 409
 
 _COL_NAME = "name"
 _COL_EXECUTION_ID = "execution_id"
+_MISSING_LISTED = 5
 _COL_STATUS = "status"
 _COL_QUOTE = "quote"
 _COL_STEP = "step"
@@ -553,6 +554,10 @@ class RunLimits:
         free_docked: What to do with a candidate the docking tool docked without
             the constraint: ``"list_apart"`` keeps its score but does not rank
             it, ``"rank"`` ranks it with the others.
+        allow_ligand_merges: Whether registration goes on after a create merged
+            into a ligand that the project already had, which overwrites that
+            ligand's name and tags. The default stops the run after the chunk
+            that merged, with the partial result.
     """
 
     ingestion_timeout_seconds: float = DATA_PLATFORM_INGESTION_TIMEOUT_SECONDS
@@ -567,6 +572,7 @@ class RunLimits:
     allow_mixed_tool_versions: bool = False
     on_ingestion_timeout: IngestionPolicy = "stop"
     free_docked: FreeDockedPolicy = "list_apart"
+    allow_ligand_merges: bool = False
 
     def __post_init__(self) -> None:
         """Check every field and normalise the types.
@@ -636,7 +642,11 @@ class RunLimits:
         Raises:
             ValueError: If a switch is not a ``bool`` or a policy is not allowed.
         """
-        for name in ("cancel_quoted_on_stop", "allow_mixed_tool_versions"):
+        for name in (
+            "cancel_quoted_on_stop",
+            "allow_mixed_tool_versions",
+            "allow_ligand_merges",
+        ):
             if not isinstance(getattr(self, name), bool):
                 raise ValueError(
                     f"limits.{name} must be a bool, got {getattr(self, name)!r}"
@@ -2575,6 +2585,7 @@ class CandidateWorkflow:
                 chunk_size=limits.registration_chunk_size,
                 ligand_headroom=limits.ligand_headroom,
                 max_unresolved_fraction=limits.max_unresolved_fraction,
+                allow_merges=limits.allow_ligand_merges,
             )
         except RegistrationError as error:
             if isinstance(error.outcome, RegistrationOutcome):
@@ -2627,9 +2638,12 @@ class CandidateWorkflow:
         Raises:
             ApprovalError: If the quotes are above the cap. The partial result is
                 kept on the instance.
-            StageError: If docking could not finish or was interrupted.
+            StageError: If docking could not finish or was interrupted, or the
+                listing no longer shows an execution it showed at the start of
+                the call.
         """
         limits = self._limits
+        rows = self._require_still_listed(rows)
         try:
             outcome = dock_in_shards(
                 self._client,
@@ -2654,6 +2668,44 @@ class CandidateWorkflow:
                 self._keep_docking(error.outcome)
             raise
         self._keep_docking(outcome)
+
+    def _require_still_listed(self, before: pd.DataFrame) -> pd.DataFrame:
+        """Read the listing again and check that it still shows what it showed before.
+
+        Registering the candidates takes time, and everything the run has spent
+        so far, free steps and earlier docking, is counted from the listing.
+        Executions are not removed, so one that the listing showed at the start
+        of the call and no longer shows means a blind or lagging listing, and
+        docking would count too little against the cap. The docking call checks
+        the executions it creates itself; this checks the ones that came before.
+
+        Args:
+            before: The listing the call read before registering.
+
+        Returns:
+            The fresh listing.
+
+        Raises:
+            StageError: If an execution of ``before`` is missing from the fresh
+                listing; the message names the run id and the missing ids.
+        """
+        fresh = self._list()
+        missing = sorted(set(before[_COL_EXECUTION_ID]) - set(fresh[_COL_EXECUTION_ID]))
+        if missing:
+            raise StageError(
+                f"The listing of run {self._run_id} no longer shows {len(missing)} "
+                f"execution(s) that it showed before the candidates were "
+                f"registered: {', '.join(missing[:_MISSING_LISTED])}"
+                f"{' and more' if len(missing) > _MISSING_LISTED else ''}. A run "
+                "that cannot see all of its executions cannot count what it has "
+                "spent, so no docking was started.",
+                stage=_STAGE_DOCK,
+                fix=(
+                    "Wait a moment and call again with the same run id: the "
+                    "registered ligands are found and not written again."
+                ),
+            )
+        return fresh
 
     def _keep_docking(self, outcome: DockOutcome) -> None:
         """Keep what docking produced on the instance.
