@@ -2443,6 +2443,92 @@ def probed_workflow(
     return workflow
 
 
+class ExecutionsOnlyPlatform(FakePlatform):
+    """A client that has an executions endpoint and nothing else: any other endpoint fails the test."""
+
+    def __getattr__(self, name: str) -> Any:
+        """Fail when a plan reaches for an endpoint that registers or uploads something."""
+        if name.startswith("__"):
+            raise AttributeError(name)
+        pytest.fail(f"a plan used the platform's {name!r}")
+
+
+@pytest.mark.parametrize("probe_price", [False, True], ids=["plain", "probe"])
+def test_plan_creates_no_ligand_and_no_paid_execution(
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+    probe_price: bool,
+) -> None:
+    """The free steps run for real over a platform that has only executions: nothing is registered, uploaded, docked or confirmed."""
+    hit = hit_ligand()
+    hit.id = "hit-ligand-1"
+    workflow = make_workflow(
+        reference_ligand=hit,
+        reference_pose=SimpleNamespace(remote_path="poses/hit.sdf"),
+    )
+    platform = ExecutionsOnlyPlatform()
+    workflow._client = platform
+
+    def made(kind: str, name: str, products: list[str]) -> tuple[dict, _Read]:
+        dto = make_dto(
+            run_id=RUN_ID,
+            step=kind,
+            index=parse_execution_name(name)[2],
+            name=name,
+            status=COMPLETED,
+            session=RUN_ID,
+            project=PROJECT,
+        )
+        platform.executions.rows.append(dto)
+        return dto, _Read(pd.DataFrame({"smiles": products}), None)
+
+    monkeypatch.setattr(
+        _StepFactory,
+        "_create_search",
+        lambda self, mode, name: made(EXECUTION_STEP_SEARCH, name, pool("O", 5)),
+    )
+    monkeypatch.setattr(
+        _StepFactory,
+        "_create_enumeration",
+        lambda self, indices, name: made(EXECUTION_STEP_ENUM, name, pool("F", 4)),
+    )
+    if probe_price:
+        docking_class = request.getfixturevalue("probe")
+    else:
+        docking_class = None
+        monkeypatch.setattr(
+            candidate_workflow,
+            "ConstrainedDocking",
+            lambda **kwargs: pytest.fail("a plain plan made a docking execution"),
+        )
+        monkeypatch.setattr(
+            candidate_workflow,
+            "_sync_inputs",
+            lambda *args: pytest.fail("a plan uploaded or registered something"),
+        )
+
+    plan = workflow.plan(probe_price=probe_price)
+
+    assert len(plan.candidates) > 0
+    assert "ligand_id" not in plan.candidates.columns
+    assert hit.id == "hit-ligand-1"
+    rows = platform.executions.rows
+    assert {parse_execution_name(row["name"])[1] for row in rows} == {
+        EXECUTION_STEP_SEARCH,
+        EXECUTION_STEP_ENUM,
+    }
+    assert not {"cancel", "create", "confirm"} & set(platform.executions.kinds())
+    if docking_class is None:
+        return
+    [docking] = docking_class.instances
+    assert docking.calls == [
+        ("start", {"quote": True}),
+        ("sync", None),
+        ("cancel", None),
+    ]
+    assert parse_execution_name(docking.kwargs["name"]) is None
+
+
 def test_plan_probe_quotes_cancels_and_never_confirms(
     monkeypatch: pytest.MonkeyPatch, probe: type[FakeDocking]
 ) -> None:
