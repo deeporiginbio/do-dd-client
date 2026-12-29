@@ -617,8 +617,26 @@ class CostLedger:
         return ledger
 
 
+def _never_quoted(row: pd.Series) -> bool:
+    """Return whether the platform rejected an execution before it was quoted.
+
+    Such an execution is stored as ``Failed`` without a quote and costs nothing,
+    so a missing quote on it is no sign of hidden spending.
+
+    Args:
+        row: An execution row, with or without the ``status_reason`` column.
+
+    Returns:
+        ``True`` for a create-time rejection of the inputs.
+    """
+    return _STATUS_REASON in row.index and is_create_rejection(row[_STATUS_REASON])
+
+
 def _unquoted_confirmed(rows: pd.DataFrame) -> int:
     """Count the docking executions that count as confirmed but have no readable quote.
+
+    An execution the platform rejected at create time is not one of them: it was
+    never quoted and nothing was confirmed.
 
     Args:
         rows: Executions with the ledger columns.
@@ -630,7 +648,9 @@ def _unquoted_confirmed(rows: pd.DataFrame) -> int:
     return sum(
         1
         for _, row in docking.iterrows()
-        if _counts_toward_cost(row) and bool(pd.isna(row[_QUOTE]))
+        if _counts_toward_cost(row)
+        and not _never_quoted(row)
+        and bool(pd.isna(row[_QUOTE]))
     )
 
 
