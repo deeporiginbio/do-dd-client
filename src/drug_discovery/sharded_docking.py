@@ -1096,6 +1096,22 @@ class _Shard:
             return self.name or self.index
         return f"{self.name} ({self.execution_id})"
 
+    def could_be_a_part(self, index: Any) -> bool:
+        """Return whether an execution position could be that of a part of this shard.
+
+        A part's position is this shard's position with one more digit, and a
+        part of a part has two more, so a position that does not begin like this
+        shard's own cannot be one. This is a quick test that leaves the hash to
+        the caller.
+
+        Args:
+            index: The position part of an execution name, such as ``r0-s0-01``.
+
+        Returns:
+            ``False`` for a position that cannot belong to a part of this shard.
+        """
+        return isinstance(index, str) and index.startswith(f"{self.base}-{self.path}")
+
 
 def _leaves(shards: Sequence[_Shard]) -> list[_Shard]:
     """Return the shards that have an execution of their own, in order.
@@ -1828,6 +1844,23 @@ class _Driver:
         """
         if self._stop.is_set():
             return
+        self._identify(shard)
+        row = self._find(shard, rows)
+        if row is not None and row[_STATUS] != _QUOTED:
+            self._take(shard, row)
+        elif self._has_parts(shard, rows):
+            self._adopt_parts(shard, row, rows)
+        elif row is not None:
+            self._take(shard, row)
+        else:
+            self._create(shard)
+
+    def _identify(self, shard: _Shard) -> None:
+        """Give a shard its name and the hash of its inputs.
+
+        Args:
+            shard: The shard, with its round, position and ligands set.
+        """
         params = {
             **self._ctx.fixed_params,
             "ligands": _ids_digest(shard.ligand_ids),
@@ -1837,18 +1870,91 @@ class _Driver:
         shard.name = execution_name(
             self._ctx.run_id, EXECUTION_STEP_DOCK, shard.index, params
         )
-        row = select_execution(
+
+    @staticmethod
+    def _find(shard: _Shard, rows: pd.DataFrame) -> pd.Series | None:
+        """Find the execution that a shard may adopt.
+
+        Args:
+            shard: The shard, with its name and hash set.
+            rows: The run's executions.
+
+        Returns:
+            The row, or ``None`` when there is none.
+
+        Raises:
+            RunMismatchError: If the position exists in the run under other inputs.
+        """
+        return select_execution(
             rows,
             step=EXECUTION_STEP_DOCK,
             index=shard.index,
             hash=shard.digest,
             adopt_failed=True,
         )
-        if row is not None:
-            _adopt(shard, row)
-            logger.debug("dock: adopted %s as %s", shard.label, shard.status)
-        else:
-            self._create(shard)
+
+    def _take(self, shard: _Shard, row: pd.Series) -> None:
+        """Point a shard at the execution that exists for it.
+
+        Args:
+            shard: The shard.
+            row: The execution's row of the run's listing.
+        """
+        _adopt(shard, row)
+        logger.debug("dock: adopted %s as %s", shard.label, shard.status)
+
+    def _has_parts(self, shard: _Shard, rows: pd.DataFrame) -> bool:
+        """Return whether an earlier call already split this shard into parts.
+
+        A shard is split in two halves at fixed positions, so the executions of
+        its parts, or of their parts, are found by name. A shard that is too small
+        to split has none.
+
+        Args:
+            shard: The shard, with its name and hash set.
+            rows: The run's executions.
+
+        Returns:
+            ``True`` if an execution of a part exists that the shard may adopt.
+
+        Raises:
+            RunMismatchError: If a part exists in the run under other inputs.
+        """
+        if rows.empty or len(shard.ligand_ids) < 2 * MIN_SHARD_SIZE:
+            return False
+        if not _docking_rows(rows)[_INDEX].map(shard.could_be_a_part).any():
+            return False
+        for part in self._parts(shard):
+            self._identify(part)
+            if self._find(part, rows) is not None or self._has_parts(part, rows):
+                return True
+        return False
+
+    def _adopt_parts(
+        self, shard: _Shard, parent: pd.Series | None, rows: pd.DataFrame
+    ) -> None:
+        """Use the parts an earlier call made of a shard, and drop a late parent quote.
+
+        An execution of the whole shard that is still only a quote can exist next
+        to its parts when its create landed after the split. It is never
+        confirmed, and it is cancelled unless quotes are to be kept.
+
+        Args:
+            shard: The shard.
+            parent: The row of the whole shard's quote, or ``None``.
+            rows: The run's executions.
+        """
+        logger.info(
+            "dock: %s was split by an earlier call; adopting its parts", shard.name
+        )
+        if parent is not None:
+            logger.warning(
+                "dock: %s also exists as a quote of the whole shard; it is not used",
+                shard.label,
+            )
+            if self._ctx.cancel_quoted_on_stop:
+                self._cancel_id(parent[_EXECUTION_ID])
+        self._split(shard, rows)
 
     def _make_docking(self, shard: _Shard) -> Any:
         """Build the docking object for a shard.
@@ -1923,13 +2029,7 @@ class _Driver:
                 large, or cannot be made smaller.
         """
         rows = self._list()
-        row = select_execution(
-            rows,
-            step=EXECUTION_STEP_DOCK,
-            index=shard.index,
-            hash=shard.digest,
-            adopt_failed=True,
-        )
+        row = self._find(shard, rows)
         if row is not None:
             logger.warning(
                 "creating %s raised an error, but the execution exists: adopting it",
@@ -1937,6 +2037,11 @@ class _Driver:
             )
             _adopt(shard, row)
         elif _too_large(error, len(shard.ligand_ids)):
+            logger.warning(
+                "dock: %s with %d ligands is too large; splitting it in two",
+                shard.name,
+                len(shard.ligand_ids),
+            )
             self._split(shard, rows)
         else:
             raise StageError(
@@ -1960,24 +2065,38 @@ class _Driver:
                 "platform and is too small to split further.",
                 stage=_DOCK_STAGE,
             )
-        half = (count + 1) // 2
-        logger.warning(
-            "dock: %s with %d ligands is too large; splitting it in two",
-            shard.name,
-            count,
-        )
-        for suffix, part in (
-            ("0", shard.ligand_ids[:half]),
-            ("1", shard.ligand_ids[half:]),
-        ):
-            child = _Shard(
+        shard.children.extend(self._parts(shard))
+        for child in shard.children:
+            self._prepare(child, rows)
+
+    @staticmethod
+    def _parts(shard: _Shard) -> list[_Shard]:
+        """Make the two halves a shard is split into.
+
+        The first half gets the extra ligand of an odd count. The halves are
+        always the same for the same ligands, so an execution that an earlier
+        call made for one is found by its name.
+
+        Args:
+            shard: The shard to split.
+
+        Returns:
+            The two parts, at the positions ``<path>0`` and ``<path>1``, not yet
+            named.
+        """
+        half = (len(shard.ligand_ids) + 1) // 2
+        return [
+            _Shard(
                 round=shard.round,
                 base=shard.base,
                 ligand_ids=part,
                 path=shard.path + suffix,
             )
-            shard.children.append(child)
-            self._prepare(child, rows)
+            for suffix, part in (
+                ("0", shard.ligand_ids[:half]),
+                ("1", shard.ligand_ids[half:]),
+            )
+        ]
 
     def _read_created(self, shard: _Shard) -> None:
         """Read the execution that was just created and check that it is a quote.

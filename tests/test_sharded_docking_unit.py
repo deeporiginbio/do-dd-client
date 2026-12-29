@@ -2075,6 +2075,127 @@ def test_adopted_shard_after_a_create_error_is_not_split_even_when_large() -> No
     assert statuses_of(outcome) == ["scored"] * 120
 
 
+def split_run(kind: str) -> tuple[FakePlatform, pd.DataFrame, DockingSettings]:
+    """Return a platform, candidates and settings for a call that splits its large shard.
+
+    ``timeout`` splits one shard of 120 ligands after a create that timed out and
+    did not land; ``refused`` splits one shard of 32 ligands twice over, because
+    the platform refuses a create of more than 8.
+    """
+    if kind == "timeout":
+        platform = FakePlatform()
+        platform.create_script[:] = ["timeout_504"]
+        return platform, candidates_of(120), DockingSettings(shard_size=120)
+    return (
+        FakePlatform(max_create_ligands=8),
+        candidates_of(32),
+        DockingSettings(shard_size=32),
+    )
+
+
+@pytest.mark.parametrize("kind", ["timeout", "refused"])
+def test_recall_after_a_split_adopts_the_parts_and_creates_nothing(kind: str) -> None:
+    """Calling a finished run again finds the parts of the split shard: nothing is created, confirmed or paid for again."""
+    platform, candidates, settings = split_run(kind)
+    first = run_dock(platform, candidates, settings=settings)
+    calls = len(platform.of("create")), len(platform.of("confirm"))
+
+    again = run_dock(platform, candidates, settings=settings)
+
+    assert (len(platform.of("create")), len(platform.of("confirm"))) == calls
+    assert again.committed_cost == pytest.approx(first.committed_cost)
+    assert again.committed_cost == pytest.approx(len(candidates))
+    pd.testing.assert_frame_equal(first.table, again.table)
+    assert again.stages[0].notes == first.stages[0].notes
+
+
+@pytest.mark.parametrize("kind", ["timeout", "refused"])
+def test_recall_after_a_split_under_a_cap_equal_to_the_first_spend_is_not_refused(
+    kind: str,
+) -> None:
+    """The parent shard is not quoted again next to its parts, so the cap that fitted the first call fits the second."""
+    platform, candidates, settings = split_run(kind)
+    cap = float(len(candidates))
+    run_dock(platform, candidates, settings=settings, max_cost=cap)
+
+    again = run_dock(platform, candidates, settings=settings, max_cost=cap)
+
+    assert statuses_of(again) == ["scored"] * len(candidates)
+    assert again.committed_cost == pytest.approx(cap)
+
+
+def test_a_parent_quote_that_lands_after_the_split_is_cancelled_and_never_confirmed() -> (
+    None
+):
+    """A create that landed late next to its own parts is a stale quote: a later call cancels it instead of confirming it."""
+    platform, candidates, settings = split_run("timeout")
+    run_dock(platform, candidates, settings=settings)
+    confirms = len(platform.of("confirm"))
+    parent = next(c for c in platform.of("create") if len(c.ligands) == 120)
+    late = platform.store(parent.name, list(parent.ligands))["executionId"]
+
+    again = run_dock(platform, candidates, settings=settings)
+
+    assert platform.confirms_of(late) == 0
+    assert len(platform.of("confirm")) == confirms
+    assert [c.execution_id for c in platform.of("cancel")] == [late]
+    assert platform.statuses()[late] == "Cancelled"
+    assert len(platform.of("create")) == 3
+    assert again.committed_cost == pytest.approx(120.0)
+    assert statuses_of(again) == ["scored"] * 120
+
+
+def test_a_late_parent_quote_is_left_alone_but_never_confirmed_when_quotes_are_kept() -> (
+    None
+):
+    """With cancel_quoted_on_stop off no quote is cancelled, and the stale parent is still never confirmed."""
+    platform, candidates, settings = split_run("timeout")
+    run_dock(platform, candidates, settings=settings)
+    parent = next(c for c in platform.of("create") if len(c.ligands) == 120)
+    late = platform.store(parent.name, list(parent.ligands))["executionId"]
+
+    again = run_dock(
+        platform, candidates, settings=settings, cancel_quoted_on_stop=False
+    )
+
+    assert platform.confirms_of(late) == 0
+    assert platform.of("cancel") == []
+    assert platform.statuses()[late] == "Quoted"
+    assert statuses_of(again) == ["scored"] * 120
+
+
+def test_a_parent_that_was_confirmed_is_adopted_and_its_parts_are_left_alone() -> None:
+    """If the parent itself is running, it is the shard: the parts that are still only quotes are not confirmed too."""
+    platform, candidates, settings = split_run("timeout")
+
+    def stop_before_the_first_confirm() -> None:
+        if len(platform.of("create")) >= 3:
+            raise RuntimeError("the first call ends after quoting the parts")
+
+    with pytest.raises(RuntimeError):
+        run_dock(
+            platform,
+            candidates,
+            settings=settings,
+            token_check=stop_before_the_first_confirm,
+            cancel_quoted_on_stop=False,
+        )
+    parent = next(c for c in platform.of("create") if len(c.ligands) == 120)
+    running = platform.store(
+        parent.name, list(parent.ligands), status="Running", started=True
+    )["executionId"]
+    parts = [c.execution_id for c in platform.of("create") if len(c.ligands) == 60]
+
+    again = run_dock(platform, candidates, settings=settings)
+
+    assert platform.of("confirm") == []
+    assert [platform.statuses()[part] for part in parts] == ["Quoted", "Quoted"]
+    assert platform.statuses()[running] == "Completed"
+    assert len(platform.of("create")) == 3
+    assert again.committed_cost == pytest.approx(120.0)
+    assert statuses_of(again) == ["scored"] * 120
+
+
 # -- resume --------------------------------------------------------------------------------
 
 ONE_BY_ONE = DockingSettings(shard_size=4, max_parallel_shards=1)

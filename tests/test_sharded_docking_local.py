@@ -607,3 +607,38 @@ def test_dock_stored_inputs_pair_each_ligand_with_its_own_structure_on_mock(
     ]
     assert all(wanted[ligand] == smiles for ligand, smiles in stored_pairs)
     assert {ligand for ligand, _ in stored_pairs} == set(wanted)
+
+
+def test_mock_recall_after_a_split_adopts_the_parts_and_creates_nothing(
+    client, registered_protein, unregistered_pocket, run, mock_faults: MockFaults
+) -> None:
+    """Calling a finished run again finds the two parts of its split shard, even if the whole shard would now be accepted."""
+    mock_faults.docking_create_413_above = 4
+    candidates = candidates_of(8)
+    settings = DockingSettings(shard_size=8)
+    first = dock_with(
+        client,
+        registered_protein,
+        unregistered_pocket,
+        run,
+        candidates,
+        settings=settings,
+        max_cost=8 * _QUOTE_PER_LIGAND,
+    )
+    executions = [dto["executionId"] for dto in docking_executions(client, run)]
+    assert len(executions) == 2
+    mock_faults.docking_create_413_above = None
+
+    again = dock_with(
+        client,
+        registered_protein,
+        unregistered_pocket,
+        run,
+        candidates,
+        settings=settings,
+        max_cost=8 * _QUOTE_PER_LIGAND,
+    )
+
+    assert [dto["executionId"] for dto in docking_executions(client, run)] == executions
+    assert again.committed_cost == pytest.approx(first.committed_cost)
+    pd.testing.assert_frame_equal(first.table, again.table)
