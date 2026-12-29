@@ -91,22 +91,14 @@ __all__ = [
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_PROPERTY_FILTERS: tuple[PropertyFilter, ...] = (
-    PropertyFilter("molecular_weight", maximum=500),
-    PropertyFilter("logp", maximum=5),
-    PropertyFilter("hbond_donor_count", maximum=5),
-    PropertyFilter("hbond_acceptor_count", maximum=10),
-    PropertyFilter("rotatable_bond_count", maximum=10),
-    PropertyFilter("tpsa", maximum=140),
-)
-"""Property windows applied to candidates unless the caller chooses others.
-
-Molecular weight up to 500, logP up to 5, at most 5 hydrogen-bond donors and 10
-acceptors, at most 10 rotatable bonds and a polar surface area up to 140. These
-are common rules of thumb, not a statement about any target: pass your own
-windows, or an empty tuple, to change them."""
-
 # Column names used more than once in this module.
+_MOLECULAR_WEIGHT = "molecular_weight"
+_LOGP = "logp"
+_TPSA = "tpsa"
+_DONORS = "hbond_donor_count"
+_ACCEPTORS = "hbond_acceptor_count"
+_ROTATABLE = "rotatable_bond_count"
+_FLOAT64 = "float64"
 _SMILES = "smiles"
 _SOURCE = "source"
 _ORIGIN = "origin"
@@ -128,8 +120,23 @@ _RANK_SORT = "_selected_by_rank"
 _FILTER_REASON = "filter_reason"
 _MOL = "_mol"
 
+DEFAULT_PROPERTY_FILTERS: tuple[PropertyFilter, ...] = (
+    PropertyFilter(_MOLECULAR_WEIGHT, maximum=500),
+    PropertyFilter(_LOGP, maximum=5),
+    PropertyFilter(_DONORS, maximum=5),
+    PropertyFilter(_ACCEPTORS, maximum=10),
+    PropertyFilter(_ROTATABLE, maximum=10),
+    PropertyFilter(_TPSA, maximum=140),
+)
+"""Property windows applied to candidates unless the caller chooses others.
+
+Molecular weight up to 500, logP up to 5, at most 5 hydrogen-bond donors and 10
+acceptors, at most 10 rotatable bonds and a polar surface area up to 140. These
+are common rules of thumb, not a statement about any target: pass your own
+windows, or an empty tuple, to change them."""
+
 # Dropped-row columns and values.
-_DROPPED_COLUMNS = ("smiles", "source", "stage", "reason", "detail")
+_DROPPED_COLUMNS = (_SMILES, _SOURCE, "stage", "reason", "detail")
 _STAGE_ASSEMBLE = "assemble"
 _NOTATION_DETAIL = "SMILES extension block"
 _HIT_DETAIL = "the hit"
@@ -177,12 +184,12 @@ _ADAPTER_COLUMNS = tuple(c for c in CANDIDATE_TABLE_DTYPES if c not in _DERIVED_
 # Search result column -> candidate column. Columns of the search results that
 # are not named here (the InChIKey, vendor and price columns, ...) are not carried.
 _SEARCH_COLUMNS = {
-    "vendor_molecular_weight": "molecular_weight",
-    "vendor_logp": "logp",
-    "vendor_tpsa": "tpsa",
-    "hbd": "hbond_donor_count",
-    "hba": "hbond_acceptor_count",
-    "rotatable_bonds": "rotatable_bond_count",
+    "vendor_molecular_weight": _MOLECULAR_WEIGHT,
+    "vendor_logp": _LOGP,
+    "vendor_tpsa": _TPSA,
+    "hbd": _DONORS,
+    "hba": _ACCEPTORS,
+    "rotatable_bonds": _ROTATABLE,
     _HEAVY_ATOMS: _HEAVY_ATOMS,
     _LIBRARY: _LIBRARY,
     _LOWER_BOUND: _LOWER_BOUND,
@@ -196,22 +203,25 @@ _ENUMERATION_COLUMNS = {
     _PARENT_SMILES: _PARENT_SMILES,
     _PARENT_LIGAND_ID: _PARENT_LIGAND_ID,
     _REPLACE_IX: _REPLACE_IX,
-    "molecular_weight": "molecular_weight",
-    "hbond_donor_count": "hbond_donor_count",
-    "hbond_acceptor_count": "hbond_acceptor_count",
-    "logp": "logp",
-    "tpsa": "tpsa",
-    "rotatable_bond_count": "rotatable_bond_count",
+    _MOLECULAR_WEIGHT: _MOLECULAR_WEIGHT,
+    _DONORS: _DONORS,
+    _ACCEPTORS: _ACCEPTORS,
+    _LOGP: _LOGP,
+    _TPSA: _TPSA,
+    _ROTATABLE: _ROTATABLE,
     "row_id": _SOURCE_ROW_ID,
 }
 
 _TRUE_TEXT = frozenset({"true", "1", "1.0"})
 _FALSE_TEXT = frozenset({"false", "0", "0.0"})
 
-# Table columns a property window may be put on.
-_NUMERIC_DTYPES = frozenset({"float64", "Int64", "int64"})
+# Table columns a property window may be put on: the numeric ones that exist
+# when the windows are applied (the docking order is only set at the end).
+_NUMERIC_DTYPES = frozenset({_FLOAT64, "Int64", "int64"})
 _FILTERABLE_COLUMNS = tuple(
-    c for c, dtype in CANDIDATE_TABLE_DTYPES.items() if dtype in _NUMERIC_DTYPES
+    column
+    for column, dtype in CANDIDATE_TABLE_DTYPES.items()
+    if dtype in _NUMERIC_DTYPES and column != _DOCK_ORDER
 )
 
 
@@ -222,12 +232,12 @@ def _heavy_atom_count(mol: Chem.Mol) -> int:
 
 # Descriptors completed with RDKit where a source did not supply them.
 _DESCRIPTORS: dict[str, Callable[[Chem.Mol], float | int]] = {
-    "molecular_weight": Descriptors.MolWt,
-    "logp": Crippen.MolLogP,
-    "tpsa": rdMolDescriptors.CalcTPSA,
-    "hbond_donor_count": Lipinski.NumHDonors,
-    "hbond_acceptor_count": Lipinski.NumHAcceptors,
-    "rotatable_bond_count": Lipinski.NumRotatableBonds,
+    _MOLECULAR_WEIGHT: Descriptors.MolWt,
+    _LOGP: Crippen.MolLogP,
+    _TPSA: rdMolDescriptors.CalcTPSA,
+    _DONORS: Lipinski.NumHDonors,
+    _ACCEPTORS: Lipinski.NumHAcceptors,
+    _ROTATABLE: Lipinski.NumRotatableBonds,
     _HEAVY_ATOMS: _heavy_atom_count,
 }
 
@@ -349,8 +359,8 @@ def _missing_column(size: int, dtype: str) -> pd.Series:
     """Return a column of ``size`` missing values of a table dtype."""
     if dtype == "object":
         return pd.Series([None] * size, dtype=object)
-    if dtype == "float64":
-        return pd.Series(np.full(size, np.nan), dtype="float64")
+    if dtype == _FLOAT64:
+        return pd.Series(np.full(size, np.nan), dtype=_FLOAT64)
     return pd.Series([pd.NA] * size, dtype=dtype)
 
 
@@ -855,8 +865,8 @@ class _Ledger:
         self.listed.append(
             pd.DataFrame(
                 {
-                    "smiles": gone[_SMILES].to_numpy(dtype=object),
-                    "source": gone[_SOURCE].to_numpy(dtype=object),
+                    _SMILES: gone[_SMILES].to_numpy(dtype=object),
+                    _SOURCE: gone[_SOURCE].to_numpy(dtype=object),
                     "stage": [_STAGE_ASSEMBLE] * removed,
                     "reason": reasons,
                     "detail": details,
@@ -1265,14 +1275,14 @@ def _fixed_order(frame: pd.DataFrame) -> pd.DataFrame:
     """Sort by source, structure text and source row id, missing ids last."""
     keys = pd.DataFrame(
         {
-            "source": frame[_SOURCE].astype(str),
-            "smiles": frame[_SMILES].map(lambda v: v if isinstance(v, str) else ""),
+            _SOURCE: frame[_SOURCE].astype(str),
+            _SMILES: frame[_SMILES].map(lambda v: v if isinstance(v, str) else ""),
             "row": frame[_SOURCE_ROW_ID],
             "position": np.arange(len(frame)),
         }
     )
     order = keys.sort_values(
-        ["source", "smiles", "row", "position"], na_position="last"
+        [_SOURCE, _SMILES, "row", "position"], na_position="last"
     ).index
     return frame.loc[order].reset_index(drop=True)
 
@@ -1347,7 +1357,7 @@ def _hit_similarity(hit_key: str, mols: Sequence[Chem.Mol]) -> np.ndarray:
     scores = DataStructs.BulkTanimotoSimilarity(
         generator.GetFingerprint(hit), fingerprints
     )
-    return np.asarray(scores, dtype="float64")
+    return np.asarray(scores, dtype=_FLOAT64)
 
 
 def _add_similarity(

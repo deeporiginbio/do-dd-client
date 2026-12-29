@@ -660,6 +660,21 @@ def test_similarity_of_hit_to_itself_is_one() -> None:
     assert result.candidates["similarity"].dtype == np.float64
 
 
+def test_similarity_is_computed_on_the_normalized_structure() -> None:
+    """A salt form scores like its free base, because the counter-ion is not counted."""
+    base = _para("Cl")
+    expected = DataStructs.TanimotoSimilarity(_fingerprint(HIT), _fingerprint(base))
+
+    result = _run({ENUM_S1: _enum([f"{base}.Cl"])})
+
+    assert result.candidates["structure_key"].tolist() == [normalize_structure(base)]
+    assert result.candidates["similarity"].iloc[0] == pytest.approx(expected)
+    salt_fingerprint = _fingerprint(f"{base}.Cl")
+    assert DataStructs.TanimotoSimilarity(
+        _fingerprint(HIT), salt_fingerprint
+    ) != pytest.approx(expected)
+
+
 def test_zero_native_score_still_wins_a_tie_against_a_missing_score() -> None:
     """A search row with score 0.0 is kept over an enumerated copy that has no score."""
     sources = {
@@ -971,6 +986,19 @@ def test_candidate_ids_are_deterministic_and_unique() -> None:
     )
     other_run = _run(sources, budget=12, run_id="zzzzzzzz-1")
     assert other_run.candidates["candidate_id"].str.startswith("zzzzzzzz-").all()
+
+
+def test_candidate_ids_follow_structure_key_order_not_source_order() -> None:
+    """The ordinal is the rank of the structure key, whichever source a row came from."""
+    sources = {
+        ENUM_S1: _enum([_ortho("Cl")], site="s1"),  # sorts after the para structure
+        ENUM_S2: _enum([_para("Cl")], site="s2"),
+    }
+
+    table = _run(sources).candidates.set_index("smiles")
+
+    assert table.loc[_para("Cl"), "candidate_id"] == f"{RUN_PREFIX}-000001"
+    assert table.loc[_ortho("Cl"), "candidate_id"] == f"{RUN_PREFIX}-000002"
 
 
 def test_dock_order_puts_score_picks_first() -> None:
@@ -1345,6 +1373,10 @@ def _valid_sources() -> dict:
         ({"property_filters": ["logp"]}, "PropertyFilter"),
         (
             {"property_filters": [PropertyFilter("price", maximum=1)]},
+            "cannot be applied",
+        ),
+        (
+            {"property_filters": [PropertyFilter("dock_order", maximum=3)]},
             "cannot be applied",
         ),
     ],
