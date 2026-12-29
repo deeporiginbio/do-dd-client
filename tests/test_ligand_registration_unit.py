@@ -1036,6 +1036,44 @@ def test_timeout_that_keeps_happening_stops_at_depth_three() -> None:
     assert_stage_invariant(outcome)
 
 
+def test_single_row_that_landed_without_an_echo_is_looked_up() -> None:
+    """In the fallback, a row whose answer holds no record gets the look-up too."""
+    fake = FakeEntities()
+    candidates = make_candidates(3)
+    fake.fault = lambda rows: Fault(http_error(409)) if len(rows) > 1 else None
+    fake.unechoed = {candidates.loc[1, "candidate_id"]}
+
+    outcome = register(fake, candidates)
+
+    assert [len(call) for call in fake.creates] == [3, 1, 1, 1]
+    assert set(outcome.table["registration"]) == {CREATED}
+    assert outcome.table["ligand_id"].is_unique
+
+
+def test_timeout_with_one_row_left_sends_that_row_alone() -> None:
+    """When only one row did not land, the halves are that row and nothing."""
+    fake = FakeEntities()
+    candidates = make_candidates(3)
+    landed = set(candidates["candidate_id"][:2])
+    state = {"first": True}
+
+    def fault(rows: list[dict[str, Any]]) -> Fault | None:
+        if state["first"]:
+            state["first"] = False
+            return Fault(http_error(504), lands=lambda row: row["name"] in landed)
+        return None
+
+    fake.fault = fault
+
+    outcome = register(fake, candidates)
+
+    assert sent_names(fake) == [
+        list(candidates["candidate_id"]),
+        [candidates.loc[2, "candidate_id"]],
+    ]
+    assert set(outcome.table["registration"]) == {CREATED}
+
+
 def test_single_row_timeout_in_the_fallback_is_looked_up_not_resent() -> None:
     """A timed-out single row may have landed: it is looked up, not sent a second time."""
     fake = FakeEntities()
@@ -1318,15 +1356,17 @@ def test_find_ligands_tolerates_odd_records() -> None:
                     {"id": None, "smiles": PROPANOL},
                     "not a record",
                     {"id": "A3", "smiles": "elsewhere"},
+                    {"id": "A4", "smiles": "CCCCO", "version": True},
                 ]
             }
 
     client = SimpleNamespace(entities=OddEntities(), _session=RUN_ID)
 
-    frame = find_ligands(client, [ETHANOL, PROPANOL], project_id=PROJECT)
+    frame = find_ligands(client, [ETHANOL, PROPANOL, "CCCCO"], project_id=PROJECT)
 
-    assert frame["structure_key"].tolist() == [ETHANOL]
+    assert frame["structure_key"].tolist() == [ETHANOL, "CCCCO"]
     assert frame.loc[0, "version"] == 2
+    assert pd.isna(frame.loc[1, "version"])  # a boolean is not a version
     assert pd.isna(frame.loc[0, "session"]) and not frame.loc[0, "annotated"]
 
 

@@ -84,6 +84,8 @@ _SOURCE = "source"
 _LIGAND_ID = "ligand_id"
 _REGISTRATION = "registration"
 _DETAIL = "detail"
+_MATCHED_ON = "matched_on"
+_ANNOTATED = "annotated"
 
 _REQUIRED_COLUMNS = (_CANDIDATE_ID, CANDIDATE_STRUCTURE_KEY_COLUMN, _SOURCE)
 _LOOKUP_SELECT = [
@@ -97,13 +99,13 @@ _LOOKUP_SELECT = [
 ]
 _FOUND_COLUMNS = (
     CANDIDATE_STRUCTURE_KEY_COLUMN,
-    "matched_on",
+    _MATCHED_ON,
     _LIGAND_ID,
     _CANONICAL_SMILES,
     _NAME,
     _VERSION,
     _SESSION,
-    "annotated",
+    _ANNOTATED,
 )
 _DROPPED_COLUMNS = (_SMILES, _SOURCE, "stage", "reason", _DETAIL)
 _RESTRICTION = "restriction"
@@ -177,13 +179,13 @@ def _found_row(key: str, column: str, record: dict[str, Any]) -> dict[str, Any]:
     session, annotated = _tag_facts(record)
     return {
         CANDIDATE_STRUCTURE_KEY_COLUMN: key,
-        "matched_on": column,
+        _MATCHED_ON: column,
         _LIGAND_ID: record.get(_ID),
         _CANONICAL_SMILES: record.get(_CANONICAL_SMILES),
         _NAME: record.get(_NAME),
         _VERSION: _as_int(record.get(_VERSION)),
         _SESSION: session,
-        "annotated": annotated,
+        _ANNOTATED: annotated,
     }
 
 
@@ -207,6 +209,20 @@ def _lookup_arguments(column: str, batch: list[str], project_id: str) -> dict[st
     return arguments
 
 
+def _keep_smallest_id(
+    found: dict[str, dict[str, Any]], record: Any, column: str, wanted: set[str]
+) -> None:
+    """Keep ``record`` in ``found`` when it matches a wanted key and has the smallest id."""
+    if not isinstance(record, dict):
+        return
+    key, ligand_id = record.get(column), record.get(_ID)
+    if not isinstance(key, str) or key not in wanted or not ligand_id:
+        return
+    current = found.get(key)
+    if current is None or str(ligand_id) < str(current[_ID]):
+        found[key] = record
+
+
 def _lookup(
     client: DeepOriginClient, keys: list[str], project_id: str, column: str
 ) -> list[dict[str, Any]]:
@@ -223,14 +239,7 @@ def _lookup(
         )
         wanted = set(batch)
         for record in response.get("data") or []:
-            if not isinstance(record, dict):
-                continue
-            key, ligand_id = record.get(column), record.get(_ID)
-            if not isinstance(key, str) or key not in wanted or not ligand_id:
-                continue
-            current = found.get(key)
-            if current is None or str(ligand_id) < str(current[_ID]):
-                found[key] = record
+            _keep_smallest_id(found, record, column, wanted)
     return [_found_row(key, column, record) for key, record in found.items()]
 
 
@@ -242,13 +251,13 @@ def _found_frame(rows: list[dict[str, Any]], order: list[str]) -> pd.DataFrame:
     return frame.astype(
         {
             CANDIDATE_STRUCTURE_KEY_COLUMN: object,
-            "matched_on": object,
+            _MATCHED_ON: object,
             _LIGAND_ID: object,
             _CANONICAL_SMILES: object,
             _NAME: object,
             _VERSION: "Int64",
             _SESSION: object,
-            "annotated": bool,
+            _ANNOTATED: bool,
         }
     )
 
@@ -410,7 +419,7 @@ class _Registrar:
         version = found[_VERSION]
         same_run = found[_SESSION] == self.run_id
         owned = same_run and (
-            (not pd.isna(version) and version == 1) or bool(found["annotated"])
+            (not pd.isna(version) and version == 1) or bool(found[_ANNOTATED])
         )
         if owned:
             registration = CANDIDATE_REGISTRATION_CREATED
@@ -548,27 +557,41 @@ class _Registrar:
         )
         with ThreadPoolExecutor(max_workers=min(self.max_workers, len(rows))) as pool:
             outcomes = list(pool.map(self._post_single, rows))
-        landed: list[dict[str, Any]] = []
-        existing: list[dict[str, Any]] = []
-        fatal: BaseException | None = None
-        for row, (response, error) in zip(rows, outcomes, strict=True):
-            if error is None:
-                if not self._bind_single(row, response):
-                    landed.append(row)
-                continue
-            kind = _error_kind(error)
-            if kind == _CONFLICT:
-                existing.append(row)
-            elif kind == _TIMEOUT:
-                landed.append(row)
-            else:
-                fatal = fatal or error
+        landed, existing, fatal = self._sort_singles(rows, outcomes)
         if fatal is not None:
             if _error_kind(fatal) == _RESTRICTION:
                 self._log_restriction()
             raise fatal
         self._bind_lookup(landed, sent=True)
         self._bind_lookup(existing, sent=False)
+
+    def _sort_singles(
+        self,
+        rows: list[dict[str, Any]],
+        outcomes: list[tuple[Any, BaseException | None]],
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], BaseException | None]:
+        """Bind the rows that were echoed and sort out the rest.
+
+        Returns:
+            The rows that may have landed (echoed without a usable record, or
+            timed out), the rows whose structure now exists (conflict), and the
+            first error that cannot be recovered from, if there was one.
+        """
+        landed: list[dict[str, Any]] = []
+        existing: list[dict[str, Any]] = []
+        fatal: BaseException | None = None
+        for row, (response, error) in zip(rows, outcomes, strict=True):
+            kind = None if error is None else _error_kind(error)
+            if error is None:
+                if not self._bind_single(row, response):
+                    landed.append(row)
+            elif kind == _CONFLICT:
+                existing.append(row)
+            elif kind == _TIMEOUT:
+                landed.append(row)
+            else:
+                fatal = fatal or error
+        return landed, existing, fatal
 
     def _bind_single(self, row: dict[str, Any], response: Any) -> bool:
         """Bind a row to the record that the one-row request echoed, if it did."""
