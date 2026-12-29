@@ -676,6 +676,11 @@ def test_cap_error_carries_the_partial_outcome_with_every_row_accounted_for() ->
     assert set(outcome.table["dock_reason"]) == {"cost_cap"}
     assert outcome.has_gaps
     assert "9 not docked for the cap" in error.user_message
+    counts = "At the point of the stop: 0 of 9 scored, 9 not docked for the cap"
+    assert counts in str(error), "the counts are in the text a traceback shows"
+    assert error.args == (error.body,) and counts in error.args[0], (
+        "and in the arguments, which repr() shows, as in the body"
+    )
     assert_stage_adds_up(outcome)
 
 
@@ -1744,7 +1749,7 @@ def test_a_candidate_with_an_id_but_no_structure_is_refused() -> None:
 
 
 def test_duplicate_ligand_ids_are_docked_once_and_scored_on_every_row() -> None:
-    """Two rows with the same ligand id share one docking and one score."""
+    """Two rows with the same ligand id share one docking, with the structure of the first row, and one score."""
     platform = FakePlatform()
     frame = candidates_of(3)
     frame["ligand_id"] = ["L000", "L001", "L000"]
@@ -1755,6 +1760,12 @@ def test_duplicate_ligand_ids_are_docked_once_and_scored_on_every_row() -> None:
         "L000",
         "L001",
     ]
+    sent = dict(pair for c in platform.of("create") for pair in c.pairs)
+    assert sent == {
+        "L000": frame.loc[0, "structure_key"],
+        "L001": frame.loc[1, "structure_key"],
+    }
+    assert frame.loc[0, "structure_key"] != frame.loc[2, "structure_key"]
     assert statuses_of(outcome) == ["scored"] * 3
     assert outcome.table["pose_score"].iloc[0] == outcome.table["pose_score"].iloc[2]
     assert outcome.stages[0].n_in == 3
