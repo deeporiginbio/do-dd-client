@@ -1,0 +1,1370 @@
+"""Unit tests for ligand_registration, with a small in-memory fake of the entities API."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass
+import logging
+import threading
+from types import SimpleNamespace
+from typing import Any
+
+import httpx
+import pandas as pd
+import pytest
+
+from deeporigin.drug_discovery import ligand_registration
+from deeporigin.drug_discovery.ligand_registration import (
+    RegistrationOutcome,
+    find_ligands,
+    register_ligands,
+)
+from deeporigin.exceptions import (
+    DeepOriginException,
+    PlatformRestrictionError,
+    RegistrationError,
+    WorkflowError,
+)
+from deeporigin.utils.constants import (
+    CANDIDATE_REASON_REGISTRATION_UNRESOLVED,
+    CANDIDATE_REGISTRATION_CREATED,
+    CANDIDATE_REGISTRATION_EXISTING,
+    CANDIDATE_REGISTRATION_UNRESOLVED,
+    LIGAND_LOOKUP_BATCH_SIZE,
+    LIGAND_TAG_PARENT,
+    LIGAND_TAG_RANK,
+    LIGAND_TAG_RUN_NAME,
+)
+
+RUN_ID = "abcdefgh-1234"
+OTHER_SESSION = "zzzzzzzz-9999"
+PROJECT = "project-1"
+LOGGER_NAME = "deeporigin.drug_discovery.ligand_registration"
+CREATED = CANDIDATE_REGISTRATION_CREATED
+EXISTING = CANDIDATE_REGISTRATION_EXISTING
+UNRESOLVED = CANDIDATE_REGISTRATION_UNRESOLVED
+ETHANOL = "CCO"
+ETHANOL_OTHER_SPELLING = "OCC"
+PROPANOL = "CCCO"
+
+
+# -- fakes -------------------------------------------------------------------
+
+
+@dataclass
+class Fault:
+    """An error a create call raises, and which of its rows landed before that."""
+
+    error: BaseException
+    lands: Callable[[dict[str, Any]], bool] = lambda row: False
+
+
+def http_error(status: int) -> DeepOriginException:
+    """Return the exception the client raises for an HTTP error status."""
+    return DeepOriginException("Request failed", f"HTTP {status}", http_status=status)
+
+
+class FakeEntities:
+    """In-memory stand-in for the ligand part of the entities API.
+
+    A create call inserts a row that is new to the project, merges one that is
+    not (new version, name and tags overwritten), skips the structures listed in
+    ``skip``, and answers with the inserted records first, then the merged ones,
+    each group in reverse order, so the answer matches the rows neither in
+    length nor in order. Every call is recorded.
+    """
+
+    def __init__(self, session: str = RUN_ID) -> None:
+        self.session = session
+        self.records: list[dict[str, Any]] = []
+        self.creates: list[list[dict[str, Any]]] = []
+        self.create_kwargs: list[dict[str, Any]] = []
+        self.searches: list[dict[str, Any]] = []
+        self.skip: set[str] = set()
+        self.unechoed: set[str] = set()
+        self.identity_of: dict[str, str] = {}
+        self.canonical_of: dict[str, str] = {}
+        self.fault: Callable[[list[dict[str, Any]]], Fault | None] = lambda rows: None
+        self.blind_searches = 0
+        self.echo_names = True
+        self.echo_versions = True
+        self._lock = threading.Lock()
+        self._counter = 0
+
+    # state helpers used by the tests
+
+    def add(
+        self,
+        smiles: str,
+        *,
+        session: str | None = OTHER_SESSION,
+        version: int = 1,
+        canonical: str | None = None,
+        tags: dict[str, Any] | None = None,
+        name: str = "user ligand",
+        project_id: str = PROJECT,
+    ) -> dict[str, Any]:
+        """Add a ligand to the project and return its record."""
+        all_tags = dict(tags or {})
+        if session is not None:
+            all_tags["session"] = session
+        record = {
+            "id": self._next_id(),
+            "version": version,
+            "smiles": smiles,
+            "canonical_smiles": canonical or self.canonical_of.get(smiles, smiles),
+            "name": name,
+            "tags": all_tags,
+            "project_id": project_id,
+            "_identity": self.identity_of.get(smiles, smiles),
+        }
+        self.records.append(record)
+        return record
+
+    def _next_id(self) -> str:
+        self._counter += 1
+        return f"L{self._counter:04d}"
+
+    @staticmethod
+    def _public(record: dict[str, Any]) -> dict[str, Any]:
+        return {k: v for k, v in record.items() if not k.startswith("_")}
+
+    # the API the module calls
+
+    def batch_create_ligands(
+        self, *, rows: list[dict[str, Any]], retry: bool = True
+    ) -> dict[str, Any]:
+        """Insert or merge rows, record the call, and raise a scripted fault."""
+        with self._lock:
+            self.creates.append([dict(row) for row in rows])
+            self.create_kwargs.append({"retry": retry})
+            fault = self.fault(rows)
+            stored = [r for r in rows if fault is None or fault.lands(r)]
+            inserted, merged = self._apply(stored)
+        if fault is not None:
+            raise fault.error
+        echoed = [*reversed(inserted), *reversed(merged)]
+        echoed = [self._public(r) for r in echoed if r["name"] not in self.unechoed]
+        for record in echoed:
+            if not self.echo_names:
+                record["name"] = None
+            if not self.echo_versions:
+                record["version"] = None
+        return {"data": echoed, "meta": {"inserted": len(inserted)}}
+
+    def _apply(
+        self, rows: list[dict[str, Any]]
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        inserted: list[dict[str, Any]] = []
+        merged: list[dict[str, Any]] = []
+        for row in rows:
+            key = row["smiles"]
+            if key in self.skip:
+                continue
+            identity = self.identity_of.get(key, key)
+            existing = next(
+                (
+                    r
+                    for r in self.records
+                    if r["_identity"] == identity
+                    and r["project_id"] == row["project_id"]
+                ),
+                None,
+            )
+            tags = {"app": "test", "session": self.session}
+            if existing is None:
+                record = self.add(
+                    key, session=None, name=row["name"], project_id=row["project_id"]
+                )
+                record["tags"] = tags
+                inserted.append(record)
+            else:
+                existing["version"] += 1
+                existing["name"] = row["name"]
+                existing["tags"] = tags
+                merged.append(existing)
+        return inserted, merged
+
+    def search_ligands(
+        self,
+        *,
+        filter_dict: dict[str, Any] | None = None,
+        smiles_list: list[str] | None = None,
+        select: list[str] | None = None,
+        limit: int | None = 100,
+    ) -> dict[str, Any]:
+        """Answer a project-scoped look-up by stored or canonical smiles."""
+        filter_dict = filter_dict or {}
+        with self._lock:
+            self.searches.append(
+                {
+                    "filter_dict": {
+                        k: list(v) if k == "props" else v
+                        for k, v in filter_dict.items()
+                    },
+                    "smiles_list": None if smiles_list is None else list(smiles_list),
+                    "select": select,
+                    "limit": limit,
+                }
+            )
+            if self.blind_searches > 0:
+                self.blind_searches -= 1
+                return {"data": [], "count": 0}
+            matches = [
+                r
+                for r in self.records
+                if r["project_id"] == filter_dict.get("project_id")
+            ]
+            for prop in filter_dict.get("props", []):
+                matches = [r for r in matches if r[prop["column"]] in prop["value"]]
+            if smiles_list is not None:
+                matches = [r for r in matches if r["canonical_smiles"] in smiles_list]
+            data = [self._public(r) for r in matches]
+        return {"data": data, "count": len(data)}
+
+
+def make_client(entities: FakeEntities | None = None, session: str = RUN_ID) -> Any:
+    """Return a fake client exposing ``.entities`` and the session it stamps."""
+    return SimpleNamespace(
+        entities=entities if entities is not None else FakeEntities(session),
+        _session=session,
+    )
+
+
+def make_candidates(n: int, *, shuffle: bool = False) -> pd.DataFrame:
+    """Return ``n`` candidates with distinct ids and distinct structure keys."""
+    frame = pd.DataFrame(
+        {
+            "candidate_id": [f"abcdefgh-{i:06d}" for i in range(n)],
+            "structure_key": ["C" * (i + 2) + "O" for i in range(n)],
+            "source": ["search:ecfp4"] * n,
+        }
+    )
+    return frame.iloc[::-1].reset_index(drop=True) if shuffle else frame
+
+
+def register(
+    fake: FakeEntities, candidates: pd.DataFrame, **kwargs: Any
+) -> RegistrationOutcome:
+    """Run ``register_ligands`` against ``fake`` with the usual run arguments."""
+    return register_ligands(
+        make_client(fake, fake.session),
+        candidates,
+        project_id=PROJECT,
+        run_id=RUN_ID,
+        **kwargs,
+    )
+
+
+def row_of(outcome: RegistrationOutcome, candidate_id: str) -> pd.Series:
+    """Return the table row of one candidate."""
+    table = outcome.table
+    return table[table["candidate_id"] == candidate_id].iloc[0]
+
+
+def sent_names(fake: FakeEntities) -> list[list[str]]:
+    """Return the candidate ids of every create call."""
+    return [[row["name"] for row in call] for call in fake.creates]
+
+
+def assert_stage_invariant(outcome: RegistrationOutcome) -> None:
+    """Check the stage counts add up and every candidate is in the table."""
+    (stage,) = outcome.stages
+    assert stage.stage == "register"
+    removed = stage.n_dropped + stage.n_failed + stage.n_skipped
+    assert stage.n_in == stage.n_out + removed
+    assert sum(stage.reasons.values()) == removed
+    assert stage.n_in == len(outcome.table)
+    unresolved = (outcome.table["registration"] == UNRESOLVED).sum()
+    assert stage.n_failed == unresolved == len(outcome.dropped)
+    assert stage.reasons == {CANDIDATE_REASON_REGISTRATION_UNRESOLVED: unresolved}
+
+
+# -- registering and binding ------------------------------------------------------
+
+
+def test_registers_new_candidates_and_binds_ids_by_name_not_order() -> None:
+    """Ids follow the echoed name, although the answer is reversed and shuffled."""
+    fake = FakeEntities()
+    candidates = make_candidates(6)
+
+    outcome = register(fake, candidates)
+
+    assert len(fake.creates) == 1
+    by_structure = {r["smiles"]: r["id"] for r in fake.records}
+    for _, row in outcome.table.iterrows():
+        assert row["ligand_id"] == by_structure[row["structure_key"]]
+        assert row["registration"] == CREATED
+    # the fake answers in reverse order, so an order-based binding would differ
+    assert outcome.table["ligand_id"].is_unique
+    assert_stage_invariant(outcome)
+
+
+def test_created_ligand_is_owned_on_echo_version_one() -> None:
+    """A record echoed with version 1 is a ligand the run made, and is owned."""
+    fake = FakeEntities()
+
+    outcome = register(fake, make_candidates(3))
+
+    assert set(outcome.table["registration"]) == {CREATED}
+    assert outcome.n_overwritten == 0
+
+
+def test_existing_structures_are_adopted_and_not_sent() -> None:
+    """A structure the project has is looked up, bound and never sent."""
+    fake = FakeEntities()
+    candidates = make_candidates(4)
+    known = fake.add(candidates.loc[1, "structure_key"], session=OTHER_SESSION)
+
+    outcome = register(fake, candidates)
+
+    sent = {name for call in sent_names(fake) for name in call}
+    assert candidates.loc[1, "candidate_id"] not in sent
+    assert len(sent) == 3
+    row = row_of(outcome, candidates.loc[1, "candidate_id"])
+    assert row["ligand_id"] == known["id"]
+    assert row["registration"] == EXISTING
+    assert_stage_invariant(outcome)
+
+
+def test_rerun_is_idempotent_and_sends_nothing() -> None:
+    """A second call with the same inputs makes no create call and keeps the ids."""
+    fake = FakeEntities()
+    candidates = make_candidates(5)
+    first = register(fake, candidates)
+    creates_after_first = len(fake.creates)
+
+    second = register(fake, candidates)
+
+    assert len(fake.creates) == creates_after_first
+    pd.testing.assert_series_equal(first.table["ligand_id"], second.table["ligand_id"])
+    assert set(second.table["registration"]) == {CREATED}
+
+
+def test_rerun_with_canonicaliser_mismatch_sends_nothing() -> None:
+    """A rerun finds its ligands by the stored text even if the canonical form differs."""
+    fake = FakeEntities()
+    fake.canonical_of = {ETHANOL: ETHANOL_OTHER_SPELLING}
+    candidates = pd.DataFrame(
+        {
+            "candidate_id": ["abcdefgh-000000", "abcdefgh-000001"],
+            "structure_key": [ETHANOL, PROPANOL],
+            "source": ["search:ecfp4"] * 2,
+        }
+    )
+    first = register(fake, candidates)
+    creates_after_first = len(fake.creates)
+
+    second = register(fake, candidates)
+
+    assert len(fake.creates) == creates_after_first
+    pd.testing.assert_series_equal(first.table["ligand_id"], second.table["ligand_id"])
+    assert set(second.table["registration"]) == {CREATED}
+    # the stored canonical spelling really differs from the key that was sent
+    stored = next(r for r in fake.records if r["smiles"] == ETHANOL)
+    assert stored["canonical_smiles"] == ETHANOL_OTHER_SPELLING
+
+
+def test_lookup_order_is_stored_smiles_then_canonical() -> None:
+    """The stored text is searched first; only the keys it missed go to the second search."""
+    fake = FakeEntities()
+    fake.add(ETHANOL)
+    fake.add(ETHANOL_OTHER_SPELLING + "C", canonical=PROPANOL)
+
+    found = find_ligands(
+        make_client(fake), [ETHANOL, PROPANOL, "CCCCO"], project_id=PROJECT
+    )
+
+    first, second = fake.searches
+    assert first["filter_dict"]["props"] == [
+        {"column": "smiles", "op": "in", "value": [ETHANOL, PROPANOL, "CCCCO"]}
+    ]
+    assert first["smiles_list"] is None
+    assert second["smiles_list"] == [PROPANOL, "CCCCO"]
+    assert "props" not in second["filter_dict"]
+    for call in fake.searches:
+        assert call["filter_dict"]["project_id"] == PROJECT
+        assert call["limit"] is None
+        assert set(call["select"]) == {
+            "id",
+            "version",
+            "canonical_smiles",
+            "smiles",
+            "name",
+            "tags",
+            "project_id",
+        }
+    assert found["structure_key"].tolist() == [ETHANOL, PROPANOL]
+    assert found["matched_on"].tolist() == ["smiles", "canonical_smiles"]
+
+
+def test_rows_sent_carry_name_project_and_smiles_only() -> None:
+    """The client stamps the tags, so a row holds the structure, the name and the project."""
+    fake = FakeEntities()
+    candidates = make_candidates(2)
+
+    register(fake, candidates)
+
+    (call,) = fake.creates
+    assert {frozenset(row) for row in call} == {
+        frozenset({"smiles", "name", "project_id"})
+    }
+    assert {row["project_id"] for row in call} == {PROJECT}
+    assert [row["smiles"] for row in call] == candidates["structure_key"].tolist()
+    assert fake.create_kwargs == [{"retry": False}]
+
+
+def test_chunking_sizes_and_order() -> None:
+    """Chunks are sent in order of candidate id, whatever order the table is in."""
+    fake = FakeEntities()
+    candidates = make_candidates(10, shuffle=True)
+
+    outcome = register(fake, candidates, chunk_size=3)
+
+    names = sent_names(fake)
+    assert [len(call) for call in names] == [3, 3, 3, 1]
+    flat = [name for call in names for name in call]
+    assert flat == sorted(candidates["candidate_id"])
+    assert outcome.table["candidate_id"].tolist() == candidates["candidate_id"].tolist()
+    assert "chunks:4" in outcome.stages[0].notes
+
+
+def test_input_table_is_not_modified_and_keeps_its_order_and_index() -> None:
+    """The outcome table is a copy that keeps the input's order and index."""
+    fake = FakeEntities()
+    candidates = make_candidates(4, shuffle=True)
+    candidates.index = [10, 11, 12, 13]
+    before = candidates.copy()
+
+    outcome = register(fake, candidates)
+
+    pd.testing.assert_frame_equal(candidates, before)
+    assert outcome.table.index.tolist() == [10, 11, 12, 13]
+    assert list(outcome.table.columns) == [*before.columns, "ligand_id", "registration"]
+    assert outcome.table["ligand_id"].dtype == object
+    assert outcome.table["registration"].dtype == object
+
+
+# -- unresolved rows -----------------------------------------------------------------
+
+
+def test_short_registration_return_counts_unresolved_and_blocks_docking_over_the_limit() -> (
+    None
+):
+    """A row the platform dropped is counted, listed, and stops a run over the limit."""
+    fake = FakeEntities()
+    candidates = make_candidates(10)
+    lost = candidates.loc[3]
+    fake.skip = {lost["structure_key"]}
+
+    with pytest.raises(RegistrationError) as info:
+        register(fake, candidates)
+
+    error = info.value
+    assert isinstance(error, WorkflowError)
+    assert (error.registered, error.unresolved, error.remaining) == (9, 1, 0)
+    assert isinstance(error.outcome, RegistrationOutcome)
+    assert lost["candidate_id"] in str(error)
+    assert "10.0%" in str(error)
+    outcome = error.outcome
+    assert row_of(outcome, lost["candidate_id"])["registration"] == UNRESOLVED
+    assert pd.isna(row_of(outcome, lost["candidate_id"])["ligand_id"])
+    assert_stage_invariant(outcome)
+
+
+def test_database_skipped_row_is_reported_not_retried() -> None:
+    """A structure the database skips is listed once and is not sent again."""
+    fake = FakeEntities()
+    candidates = make_candidates(5)
+    lost = candidates.loc[2]
+    fake.skip = {lost["structure_key"]}
+
+    outcome = register(fake, candidates, max_unresolved_fraction=0.5)
+
+    sent = [name for call in sent_names(fake) for name in call]
+    assert sent.count(lost["candidate_id"]) == 1
+    assert len(fake.creates) == 1
+    (dropped,) = outcome.dropped.to_dict("records")
+    assert dropped["smiles"] == lost["structure_key"]
+    assert dropped["source"] == "search:ecfp4"
+    assert dropped["stage"] == "register"
+    assert dropped["reason"] == CANDIDATE_REASON_REGISTRATION_UNRESOLVED
+    assert lost["candidate_id"] in dropped["detail"]
+    assert list(outcome.dropped.columns) == [
+        "smiles",
+        "source",
+        "stage",
+        "reason",
+        "detail",
+    ]
+    assert outcome.dropped.dtypes.map(str).eq("object").all()
+    assert_stage_invariant(outcome)
+
+
+def test_unechoed_rows_are_recovered_by_second_lookup() -> None:
+    """A row that landed but was not echoed is found by the look-up that follows."""
+    fake = FakeEntities()
+    candidates = make_candidates(5)
+    fake.unechoed = {
+        candidates.loc[1, "candidate_id"],
+        candidates.loc[4, "candidate_id"],
+    }
+
+    outcome = register(fake, candidates)
+
+    assert len(fake.creates) == 1
+    assert set(outcome.table["registration"]) == {CREATED}
+    assert outcome.table["ligand_id"].notna().all()
+    assert len(fake.searches) > 2  # the adoption look-ups, then the second chance
+    assert_stage_invariant(outcome)
+
+
+def test_echo_without_name_is_matched_by_canonical_smiles() -> None:
+    """When no name comes back, the canonical structure is the second key."""
+    fake = FakeEntities()
+    fake.echo_names = False
+    candidates = make_candidates(4)
+
+    outcome = register(fake, candidates)
+
+    assert set(outcome.table["registration"]) == {CREATED}
+    # matched from the answer itself: only the two adoption look-ups were made
+    assert len(fake.searches) == 2
+    assert outcome.table["ligand_id"].is_unique
+
+
+def test_echo_without_version_is_not_trusted_and_gets_the_second_lookup() -> None:
+    """A record with no version cannot be classified, so its row is looked up again."""
+    fake = FakeEntities()
+    fake.echo_versions = False
+    candidates = make_candidates(3)
+
+    outcome = register(fake, candidates)
+
+    assert set(outcome.table["registration"]) == {CREATED}
+    assert len(fake.searches) > 2
+
+
+def test_unresolved_fraction_at_the_limit_is_accepted() -> None:
+    """A share exactly at the limit passes; one row more does not."""
+    candidates = make_candidates(10)
+    fake = FakeEntities()
+    fake.skip = {candidates.loc[0, "structure_key"]}
+
+    outcome = register(fake, candidates, max_unresolved_fraction=0.1)
+
+    assert outcome.stages[0].n_failed == 1
+    fake = FakeEntities()
+    fake.skip = {candidates.loc[0, "structure_key"], candidates.loc[1, "structure_key"]}
+    with pytest.raises(RegistrationError):
+        register(fake, candidates, max_unresolved_fraction=0.1)
+
+
+def test_registration_error_names_the_first_ten_unresolved_candidates() -> None:
+    """The message lists ten candidate ids and says how many more there are."""
+    candidates = make_candidates(30)
+    fake = FakeEntities()
+    fake.skip = set(candidates.loc[:14, "structure_key"])
+
+    with pytest.raises(RegistrationError) as info:
+        register(fake, candidates)
+
+    message = str(info.value)
+    listed = candidates["candidate_id"][:10]
+    assert all(candidate_id in message for candidate_id in listed)
+    assert candidates.loc[10, "candidate_id"] not in message
+    assert "and 5 more" in message
+    assert info.value.unresolved == 15
+    assert info.value.registered == 15
+
+
+# -- headroom, empty input and validation -----------------------------------------------
+
+
+def test_headroom_exceeded_registers_nothing() -> None:
+    """More new ligands than the headroom stop the call before the first write."""
+    fake = FakeEntities()
+    candidates = make_candidates(6)
+    fake.add(candidates.loc[0, "structure_key"])
+
+    with pytest.raises(RegistrationError) as info:
+        register(fake, candidates, ligand_headroom=4)
+
+    assert fake.creates == []
+    assert (info.value.registered, info.value.unresolved, info.value.remaining) == (
+        0,
+        0,
+        5,
+    )
+    assert info.value.outcome is None
+    outcome = register(fake, candidates, ligand_headroom=5)
+    assert outcome.stages[0].n_out == 6
+
+
+def test_empty_candidates_make_no_calls() -> None:
+    """An empty table gives an empty outcome without touching the platform."""
+    fake = FakeEntities()
+    empty = make_candidates(0)
+
+    outcome = register(fake, empty)
+
+    assert fake.creates == [] and fake.searches == []
+    assert outcome.table.empty and outcome.dropped.empty
+    assert list(outcome.table.columns) == [*empty.columns, "ligand_id", "registration"]
+    assert outcome.n_overwritten == 0
+    assert_stage_invariant(outcome)
+
+
+def test_duplicate_structure_keys_are_rejected() -> None:
+    """Duplicates are the caller's to remove: both kinds raise before any call."""
+    fake = FakeEntities()
+    same_key = make_candidates(3)
+    same_key.loc[2, "structure_key"] = same_key.loc[0, "structure_key"]
+    same_id = make_candidates(3)
+    same_id.loc[2, "candidate_id"] = same_id.loc[0, "candidate_id"]
+
+    with pytest.raises(ValueError, match="structure_key must be unique"):
+        register(fake, same_key)
+    with pytest.raises(ValueError, match="candidate_id must be unique"):
+        register(fake, same_id)
+
+    assert fake.creates == [] and fake.searches == []
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "message"),
+    [
+        ({"chunk_size": 0}, "chunk_size"),
+        ({"chunk_size": 1001}, "chunk_size"),
+        ({"chunk_size": 2.5}, "chunk_size"),
+        ({"chunk_size": True}, "chunk_size"),
+        ({"ligand_headroom": -1}, "ligand_headroom"),
+        ({"ligand_headroom": 1.5}, "ligand_headroom"),
+        ({"max_unresolved_fraction": -0.1}, "max_unresolved_fraction"),
+        ({"max_unresolved_fraction": 1.1}, "max_unresolved_fraction"),
+        ({"max_unresolved_fraction": "0.1"}, "max_unresolved_fraction"),
+        ({"max_workers": 0}, "max_workers"),
+    ],
+)
+def test_invalid_settings_are_rejected_before_any_call(
+    kwargs: dict[str, Any], message: str
+) -> None:
+    """Out-of-range settings raise ValueError and nothing is sent."""
+    fake = FakeEntities()
+
+    with pytest.raises(ValueError, match=message):
+        register(fake, make_candidates(2), **kwargs)
+
+    assert fake.creates == [] and fake.searches == []
+
+
+def test_settings_at_their_bounds_are_accepted() -> None:
+    """The documented bounds are inclusive."""
+    for kwargs in (
+        {"chunk_size": 1},
+        {"chunk_size": 1000},
+        {"ligand_headroom": 0, "max_unresolved_fraction": 0},
+        {"max_unresolved_fraction": 1, "max_workers": 1},
+    ):
+        fake = FakeEntities()
+        fake.add(make_candidates(1).loc[0, "structure_key"])
+        outcome = register(fake, make_candidates(1), **kwargs)
+        assert outcome.stages[0].n_out == 1
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        pd.DataFrame({"candidate_id": ["a"], "structure_key": ["CC"]}),
+        pd.DataFrame({"structure_key": ["CC"], "source": ["s"]}),
+        pd.DataFrame({"candidate_id": ["a"], "source": ["s"]}),
+    ],
+)
+def test_missing_columns_are_rejected(bad: pd.DataFrame) -> None:
+    """The three required columns must be there."""
+    with pytest.raises(ValueError, match="lacks the column"):
+        register(FakeEntities(), bad)
+
+
+def test_non_text_keys_and_non_frames_are_rejected() -> None:
+    """Keys must be non-empty text; the table must be a DataFrame."""
+    bad_key = make_candidates(2)
+    bad_key.loc[1, "structure_key"] = None
+    bad_id = make_candidates(2)
+    bad_id.loc[0, "candidate_id"] = ""
+
+    with pytest.raises(ValueError, match="structure_key must hold non-empty text"):
+        register(FakeEntities(), bad_key)
+    with pytest.raises(ValueError, match="candidate_id must hold non-empty text"):
+        register(FakeEntities(), bad_id)
+    with pytest.raises(TypeError, match="DataFrame"):
+        register(FakeEntities(), [{"candidate_id": "a"}])  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("project_id", "run_id"), [("", RUN_ID), (PROJECT, ""), (None, RUN_ID)]
+)
+def test_project_and_run_ids_must_be_text(project_id: Any, run_id: Any) -> None:
+    """An empty or missing id raises before any call."""
+    fake = FakeEntities()
+
+    with pytest.raises(ValueError, match="non-empty string"):
+        register_ligands(
+            make_client(fake), make_candidates(1), project_id=project_id, run_id=run_id
+        )
+
+    assert fake.creates == [] and fake.searches == []
+
+
+def test_client_session_must_be_the_run_id() -> None:
+    """A client that stamps another session would make the run lose its ligands."""
+    fake = FakeEntities(session=OTHER_SESSION)
+
+    with pytest.raises(ValueError, match="session"):
+        register_ligands(
+            make_client(fake, OTHER_SESSION),
+            make_candidates(1),
+            project_id=PROJECT,
+            run_id=RUN_ID,
+        )
+
+    assert fake.creates == [] and fake.searches == []
+
+
+# -- the ownership rule -------------------------------------------------------------------
+
+
+def test_found_ligand_with_this_session_and_version_one_is_owned() -> None:
+    """On a resume, a ligand this run created (session, version 1) is owned."""
+    fake = FakeEntities()
+    candidates = make_candidates(1)
+    record = fake.add(candidates.loc[0, "structure_key"], session=RUN_ID, version=1)
+
+    outcome = register(fake, candidates)
+
+    assert fake.creates == []
+    row = outcome.table.iloc[0]
+    assert (row["ligand_id"], row["registration"]) == (record["id"], CREATED)
+
+
+def test_found_ligand_with_this_session_version_above_one_and_no_marker_is_existing() -> (
+    None
+):
+    """The resume of a merge: this session, version above 1, no marker: not owned."""
+    fake = FakeEntities()
+    candidates = make_candidates(1)
+    record = fake.add(candidates.loc[0, "structure_key"], session=RUN_ID, version=2)
+
+    outcome = register(fake, candidates)
+
+    row = outcome.table.iloc[0]
+    assert (row["ligand_id"], row["registration"]) == (record["id"], EXISTING)
+    assert outcome.n_overwritten == 0  # counted by the call that did the merge
+
+
+def test_annotated_ligand_stays_owned_after_version_bump() -> None:
+    """The run name tag marks a ligand the run annotated: it stays owned at any version."""
+    fake = FakeEntities()
+    candidates = make_candidates(1)
+    fake.add(
+        candidates.loc[0, "structure_key"],
+        session=RUN_ID,
+        version=5,
+        tags={LIGAND_TAG_RUN_NAME: "run-0001"},
+    )
+
+    outcome = register(fake, candidates)
+
+    assert outcome.table.loc[0, "registration"] == CREATED
+
+
+def test_marker_without_this_session_does_not_make_a_ligand_owned() -> None:
+    """The marker counts only together with the run's own session."""
+    fake = FakeEntities()
+    candidates = make_candidates(1)
+    fake.add(
+        candidates.loc[0, "structure_key"],
+        session=OTHER_SESSION,
+        version=1,
+        tags={LIGAND_TAG_RUN_NAME: "another-run"},
+    )
+
+    assert register(fake, candidates).table.loc[0, "registration"] == EXISTING
+
+
+@pytest.mark.parametrize("session", [OTHER_SESSION, None])
+def test_foreign_session_ligand_is_existing(session: str | None) -> None:
+    """A ligand another session made, or one with no session tag, is existing."""
+    fake = FakeEntities()
+    candidates = make_candidates(1)
+    fake.add(candidates.loc[0, "structure_key"], session=session, version=1)
+
+    outcome = register(fake, candidates)
+
+    assert outcome.table.loc[0, "registration"] == EXISTING
+    assert fake.creates == []
+
+
+def test_overwritten_existing_ligand_is_reported(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A create call that merges into an existing ligand is counted and warned about."""
+    fake = FakeEntities()
+    fake.identity_of = {ETHANOL: "ethanol", ETHANOL_OTHER_SPELLING: "ethanol"}
+    pre_existing = fake.add(ETHANOL_OTHER_SPELLING, session=OTHER_SESSION)
+    candidates = pd.DataFrame(
+        {
+            "candidate_id": ["abcdefgh-000000", "abcdefgh-000001"],
+            "structure_key": [ETHANOL, PROPANOL],
+            "source": ["search:ecfp4"] * 2,
+        }
+    )
+
+    with caplog.at_level(logging.WARNING, logger=LOGGER_NAME):
+        outcome = register(fake, candidates)
+
+    assert outcome.n_overwritten == 1
+    assert "overwritten:1" in outcome.stages[0].notes
+    merged = row_of(outcome, "abcdefgh-000000")
+    assert merged["ligand_id"] == pre_existing["id"]
+    assert merged["registration"] == EXISTING
+    assert row_of(outcome, "abcdefgh-000001")["registration"] == CREATED
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert any("1 existing ligands" in r.getMessage() for r in warnings)
+
+
+def test_merged_existing_ligand_is_existing_and_counted_overwritten() -> None:
+    """A merged ligand carries this run's session now, but is still not owned."""
+    fake = FakeEntities()
+    fake.identity_of = {ETHANOL: "ethanol", ETHANOL_OTHER_SPELLING: "ethanol"}
+    fake.add(ETHANOL_OTHER_SPELLING, session=OTHER_SESSION)
+    candidates = pd.DataFrame(
+        {
+            "candidate_id": ["abcdefgh-000000"],
+            "structure_key": [ETHANOL],
+            "source": ["search:ecfp4"],
+        }
+    )
+
+    first = register(fake, candidates)
+    assert first.table.loc[0, "registration"] == EXISTING
+    assert first.n_overwritten == 1
+    merged = fake.records[0]
+    assert merged["version"] == 2 and merged["tags"]["session"] == RUN_ID
+
+    # once the platform's canonical form of the ligand matches the key, a resume
+    # finds it: this session, version 2 and no run name tag, so it stays existing
+    merged["canonical_smiles"] = ETHANOL
+    creates_before = len(fake.creates)
+    second = register(fake, candidates)
+    assert len(fake.creates) == creates_before
+    assert second.table.loc[0, "registration"] == EXISTING
+    assert second.n_overwritten == 0
+
+
+def test_merge_seen_only_by_the_lookup_after_a_lost_answer_is_counted() -> None:
+    """When the merge was not echoed, the look-up that follows still counts it."""
+    fake = FakeEntities()
+    fake.add(ETHANOL, session=OTHER_SESSION)
+    fake.blind_searches = 2  # the adoption look-ups miss it (a spelling mismatch)
+    candidates = pd.DataFrame(
+        {
+            "candidate_id": ["abcdefgh-000000"],
+            "structure_key": [ETHANOL],
+            "source": ["search:ecfp4"],
+        }
+    )
+    fake.unechoed = {"abcdefgh-000000"}
+
+    outcome = register(fake, candidates)
+
+    assert outcome.table.loc[0, "registration"] == EXISTING
+    assert outcome.n_overwritten == 1
+
+
+# -- error policy ---------------------------------------------------------------------------
+
+
+def test_batch_conflict_falls_back_to_single_rows() -> None:
+    """A rolled-back batch is sent row by row, and every row ends up bound."""
+    fake = FakeEntities()
+    fake.fault = lambda rows: Fault(http_error(409)) if len(rows) > 1 else None
+    candidates = make_candidates(6)
+
+    outcome = register(fake, candidates, max_workers=3)
+
+    sizes = sorted(len(call) for call in fake.creates)
+    assert sizes == [1] * 6 + [6]
+    assert len(fake.creates[0]) == 6
+    assert set(outcome.table["registration"]) == {CREATED}
+    assert outcome.table["ligand_id"].is_unique
+    assert "fallbacks:1" in outcome.stages[0].notes
+    assert_stage_invariant(outcome)
+
+
+def test_batch_conflict_fallback_warns(caplog: pytest.LogCaptureFixture) -> None:
+    """The fallback is never silent."""
+    fake = FakeEntities()
+    fake.fault = lambda rows: Fault(http_error(409)) if len(rows) > 1 else None
+
+    with caplog.at_level(logging.WARNING, logger=LOGGER_NAME):
+        register(fake, make_candidates(3))
+
+    assert any("one at a time" in r.getMessage() for r in caplog.records)
+
+
+def test_single_row_conflict_binds_the_structure_that_now_exists() -> None:
+    """A conflict on one row means the structure exists: it is looked up and bound."""
+    fake = FakeEntities()
+    fake.blind_searches = 2  # the adoption look-ups do not see the sibling's ligand
+    candidates = make_candidates(3)
+    clash = candidates.loc[1, "structure_key"]
+    # a sibling spelling landed first and made this run's ligand for the structure
+    sibling = fake.add(clash, session=RUN_ID, version=1)
+
+    def fault(rows: list[dict[str, Any]]) -> Fault | None:
+        if len(rows) > 1 or rows[0]["smiles"] == clash:
+            return Fault(http_error(409))
+        return None
+
+    fake.fault = fault
+
+    outcome = register(fake, candidates)
+
+    sent = [row["smiles"] for call in fake.creates for row in call]
+    assert sent.count(clash) == 2  # once in the batch, once alone: never again
+    row = outcome.table.loc[1]
+    assert (row["ligand_id"], row["registration"]) == (sibling["id"], CREATED)
+    assert set(outcome.table["registration"]) == {CREATED}
+    assert outcome.n_overwritten == 0
+
+
+def test_single_row_conflict_after_the_batch_is_looked_up_and_not_counted_overwritten() -> (
+    None
+):
+    """In the fallback a conflict wrote nothing, so a hit there is no overwrite."""
+    fake = FakeEntities()
+    fake.blind_searches = 2
+    candidates = make_candidates(2)
+    clash = candidates.loc[0, "structure_key"]
+    existing = fake.add(clash, session=RUN_ID, version=3)
+
+    def fault(rows: list[dict[str, Any]]) -> Fault | None:
+        if len(rows) > 1 or rows[0]["smiles"] == clash:
+            return Fault(http_error(409))
+        return None
+
+    fake.fault = fault
+
+    outcome = register(fake, candidates)
+
+    row = row_of(outcome, candidates.loc[0, "candidate_id"])
+    assert (row["ligand_id"], row["registration"]) == (existing["id"], EXISTING)
+    assert outcome.n_overwritten == 0
+    assert row_of(outcome, candidates.loc[1, "candidate_id"])["registration"] == CREATED
+
+
+def test_registration_timeout_resends_only_missing_rows_in_halves() -> None:
+    """After a timeout the rows that landed are looked up and only the rest is re-sent."""
+    fake = FakeEntities()
+    candidates = make_candidates(8)
+    landed = set(candidates["candidate_id"][:3])
+    state = {"first": True}
+
+    def fault(rows: list[dict[str, Any]]) -> Fault | None:
+        if state["first"]:
+            state["first"] = False
+            return Fault(
+                httpx.ReadTimeout("timed out"), lands=lambda r: r["name"] in landed
+            )
+        return None
+
+    fake.fault = fault
+
+    outcome = register(fake, candidates)
+
+    names = sent_names(fake)
+    assert [len(call) for call in names] == [8, 3, 2]
+    remaining = sorted(set(candidates["candidate_id"]) - landed)
+    assert names[1] + names[2] == remaining
+    assert set(outcome.table["registration"]) == {CREATED}
+    assert outcome.table["ligand_id"].is_unique
+    assert "timeouts:1" in outcome.stages[0].notes
+    assert_stage_invariant(outcome)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        httpx.ReadTimeout("timed out"),
+        httpx.ConnectTimeout("timed out"),
+        TimeoutError("timed out"),
+        http_error(504),
+        http_error(408),
+    ],
+)
+def test_every_kind_of_timeout_is_looked_up_then_resent(error: BaseException) -> None:
+    """Client timeouts, builtin timeouts and HTTP 408 or 504 all take the same path."""
+    fake = FakeEntities()
+    state = {"first": True}
+
+    def fault(rows: list[dict[str, Any]]) -> Fault | None:
+        if state["first"]:
+            state["first"] = False
+            return Fault(error)
+        return None
+
+    fake.fault = fault
+    outcome = register(fake, make_candidates(4))
+
+    assert [len(call) for call in fake.creates] == [4, 2, 2]
+    assert set(outcome.table["registration"]) == {CREATED}
+
+
+def test_timeout_that_keeps_happening_stops_at_depth_three() -> None:
+    """Splitting stops after three levels; what is left is unresolved, never retried blindly."""
+    fake = FakeEntities()
+    fake.fault = lambda rows: Fault(httpx.ReadTimeout("timed out"))
+    candidates = make_candidates(8)
+
+    outcome = register(fake, candidates, max_unresolved_fraction=1.0)
+
+    assert [len(call) for call in fake.creates].count(8) == 1
+    assert len(fake.creates) == 1 + 2 + 4 + 8
+    assert max(len(call) for call in fake.creates[1:]) <= 4
+    assert set(outcome.table["registration"]) == {UNRESOLVED}
+    assert_stage_invariant(outcome)
+
+
+def test_single_row_timeout_in_the_fallback_is_looked_up_not_resent() -> None:
+    """A timed-out single row may have landed: it is looked up, not sent a second time."""
+    fake = FakeEntities()
+    candidates = make_candidates(4)
+    slow = candidates.loc[2, "structure_key"]
+
+    def fault(rows: list[dict[str, Any]]) -> Fault | None:
+        if len(rows) > 1:
+            return Fault(http_error(409))
+        if rows[0]["smiles"] == slow:
+            return Fault(httpx.ReadTimeout("timed out"), lands=lambda row: True)
+        return None
+
+    fake.fault = fault
+
+    outcome = register(fake, candidates)
+
+    singles = [call[0]["smiles"] for call in fake.creates[1:]]
+    assert singles.count(slow) == 1
+    assert set(outcome.table["registration"]) == {CREATED}
+
+
+def test_platform_restriction_stops_and_is_reraised(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A restriction is logged with the counts so far and raised unchanged."""
+    fake = FakeEntities()
+    restriction = PlatformRestrictionError("limit reached", action="upgrade")
+    fake.fault = lambda rows: Fault(restriction) if len(fake.creates) == 2 else None
+    candidates = make_candidates(6)
+
+    with caplog.at_level(logging.WARNING, logger=LOGGER_NAME):
+        with pytest.raises(PlatformRestrictionError) as info:
+            register(fake, candidates, chunk_size=2)
+
+    assert info.value is restriction
+    assert info.value.__context__ is None
+    assert len(fake.creates) == 2
+    message = next(
+        r.getMessage() for r in caplog.records if "refused" in r.getMessage()
+    )
+    assert "2 of 6" in message
+
+
+def test_platform_restriction_with_a_conflict_status_is_still_a_restriction() -> None:
+    """The restriction check comes first, whatever status the error carries."""
+    fake = FakeEntities()
+    restriction = PlatformRestrictionError("limit reached", http_status=409)
+    fake.fault = lambda rows: Fault(restriction)
+
+    with pytest.raises(PlatformRestrictionError) as info:
+        register(fake, make_candidates(3))
+
+    assert info.value is restriction
+    assert len(fake.creates) == 1  # no fallback to single rows
+
+
+def test_restriction_in_the_single_row_fallback_is_reraised() -> None:
+    """A restriction met while sending rows one by one stops the call, unwrapped."""
+    fake = FakeEntities()
+    restriction = PlatformRestrictionError("limit reached")
+    fake.fault = lambda rows: (
+        Fault(http_error(409)) if len(rows) > 1 else Fault(restriction)
+    )
+
+    with pytest.raises(PlatformRestrictionError) as info:
+        register(fake, make_candidates(3), max_workers=2)
+
+    assert info.value is restriction
+
+
+@pytest.mark.parametrize("status", [400, 401, 422, 500, 502, 503])
+def test_any_other_error_propagates_and_nothing_is_retried(status: int) -> None:
+    """An error that is not a conflict or a timeout is raised as it is."""
+    fake = FakeEntities()
+    error = http_error(status)
+    fake.fault = lambda rows: Fault(error)
+
+    with pytest.raises(DeepOriginException) as info:
+        register(fake, make_candidates(3))
+
+    assert info.value is error
+    assert len(fake.creates) == 1
+
+
+def test_non_http_errors_propagate() -> None:
+    """A programming or transport error that is no timeout is not swallowed."""
+    fake = FakeEntities()
+    fake.fault = lambda rows: Fault(httpx.ConnectError("refused"))
+
+    with pytest.raises(httpx.ConnectError):
+        register(fake, make_candidates(2))
+
+    assert len(fake.creates) == 1
+
+
+def test_error_in_the_single_row_fallback_propagates_after_every_row_was_tried() -> (
+    None
+):
+    """The first non-recoverable error of the fallback is raised, after the others finished."""
+    fake = FakeEntities()
+    error = http_error(500)
+    candidates = make_candidates(4)
+    bad = candidates.loc[1, "structure_key"]
+
+    def fault(rows: list[dict[str, Any]]) -> Fault | None:
+        if len(rows) > 1:
+            return Fault(http_error(409))
+        return Fault(error) if rows[0]["smiles"] == bad else None
+
+    fake.fault = fault
+
+    with pytest.raises(DeepOriginException) as info:
+        register(fake, candidates, max_workers=2)
+
+    assert info.value is error
+    assert len(fake.creates) == 1 + 4
+
+
+def test_nothing_sleeps(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Recovery never waits: time.sleep is not called on any of the paths."""
+
+    def no_sleep(_seconds: float) -> None:
+        raise AssertionError("registration must not sleep")
+
+    monkeypatch.setattr(ligand_registration.time, "sleep", no_sleep)
+    fake = FakeEntities()
+    state = {"calls": 0}
+
+    def fault(rows: list[dict[str, Any]]) -> Fault | None:
+        state["calls"] += 1
+        if state["calls"] == 1:
+            return Fault(httpx.ReadTimeout("timed out"))
+        if state["calls"] == 2:
+            return Fault(http_error(409))
+        return None
+
+    fake.fault = fault
+
+    outcome = register(fake, make_candidates(5))
+
+    assert outcome.table["ligand_id"].notna().all()
+    assert "timeouts:1" in outcome.stages[0].notes
+    assert "fallbacks:1" in outcome.stages[0].notes
+
+
+# -- logging --------------------------------------------------------------------------------
+
+
+def test_one_info_line_per_chunk(caplog: pytest.LogCaptureFixture) -> None:
+    """Each chunk logs its size, how many rows matched and how many were created."""
+    fake = FakeEntities()
+
+    with caplog.at_level(logging.INFO, logger=LOGGER_NAME):
+        register(fake, make_candidates(5), chunk_size=2)
+
+    chunk_lines = [
+        r.getMessage() for r in caplog.records if "registration chunk" in r.getMessage()
+    ]
+    assert len(chunk_lines) == 3
+    assert "2 rows sent, 2 matched, 2 created" in chunk_lines[0]
+    assert "1 rows sent, 1 matched, 1 created" in chunk_lines[2]
+
+
+# -- find_ligands --------------------------------------------------------------------------
+
+
+def test_found_ligands_frame_has_the_documented_columns_and_dtypes() -> None:
+    """The frame holds one row per key found, with the session and annotation facts."""
+    fake = FakeEntities()
+    plain = fake.add(ETHANOL, session=RUN_ID, version=2)
+    marked = fake.add(
+        PROPANOL, session=RUN_ID, version=4, tags={LIGAND_TAG_RUN_NAME: "n"}
+    )
+    fake.add("CCCCO", session=None)
+
+    frame = find_ligands(
+        make_client(fake), [PROPANOL, ETHANOL, "CCCCO", "CCCCCO"], project_id=PROJECT
+    )
+
+    assert list(frame.columns) == [
+        "structure_key",
+        "matched_on",
+        "ligand_id",
+        "canonical_smiles",
+        "name",
+        "version",
+        "session",
+        "annotated",
+    ]
+    assert frame["structure_key"].tolist() == [PROPANOL, ETHANOL, "CCCCO"]
+    assert frame["ligand_id"].tolist() == [
+        marked["id"],
+        plain["id"],
+        frame.loc[2, "ligand_id"],
+    ]
+    assert str(frame["version"].dtype) == "Int64"
+    assert frame["version"].tolist()[:2] == [4, 2]
+    assert frame["annotated"].dtype == bool
+    assert frame["annotated"].tolist() == [True, False, False]
+    assert frame.loc[0, "session"] == RUN_ID
+    assert pd.isna(frame.loc[2, "session"])
+
+
+def test_find_ligands_takes_the_smallest_id_when_several_match() -> None:
+    """The answer does not depend on the order the platform returns records in."""
+    fake = FakeEntities()
+    late = fake.add(ETHANOL)
+    early = fake.add(ETHANOL)
+    early["id"], late["id"] = "A0001", "B0002"
+    fake.records.reverse()
+
+    frame = find_ligands(make_client(fake), [ETHANOL], project_id=PROJECT)
+
+    assert frame["ligand_id"].tolist() == ["A0001"]
+
+
+def test_find_ligands_scopes_by_project_and_ignores_unrelated_records() -> None:
+    """Only the project's own ligands are returned, and only for the keys asked for."""
+    fake = FakeEntities()
+    fake.add(ETHANOL, project_id="project-2")
+    fake.add(PROPANOL)
+
+    frame = find_ligands(make_client(fake), [ETHANOL], project_id=PROJECT)
+
+    assert frame.empty
+    assert str(frame["version"].dtype) == "Int64"
+
+
+def test_find_ligands_batches_keys_and_looks_up_duplicates_once() -> None:
+    """Keys go out in batches of the lookup size, without repeats."""
+    fake = FakeEntities()
+    keys = [f"{'C' * (i + 2)}O" for i in range(LIGAND_LOOKUP_BATCH_SIZE + 5)]
+
+    find_ligands(make_client(fake), [*keys, keys[0]], project_id=PROJECT)
+
+    stored_calls = [c for c in fake.searches if c["smiles_list"] is None]
+    assert [len(c["filter_dict"]["props"][0]["value"]) for c in stored_calls] == [
+        LIGAND_LOOKUP_BATCH_SIZE,
+        5,
+    ]
+    canonical_calls = [c for c in fake.searches if c["smiles_list"] is not None]
+    assert [len(c["smiles_list"]) for c in canonical_calls] == [
+        LIGAND_LOOKUP_BATCH_SIZE,
+        5,
+    ]
+
+
+def test_find_ligands_with_no_keys_makes_no_call() -> None:
+    """An empty list is answered without a request."""
+    fake = FakeEntities()
+
+    frame = find_ligands(make_client(fake), [], project_id=PROJECT)
+
+    assert frame.empty and fake.searches == []
+
+
+@pytest.mark.parametrize(
+    ("keys", "project_id"),
+    [(["CC", ""], PROJECT), (["CC", None], PROJECT), (["CC"], ""), (["CC"], None)],
+)
+def test_find_ligands_rejects_bad_arguments(keys: list[Any], project_id: Any) -> None:
+    """Keys and the project id must be non-empty text."""
+    fake = FakeEntities()
+
+    with pytest.raises(ValueError, match="non-empty"):
+        find_ligands(make_client(fake), keys, project_id=project_id)
+
+    assert fake.searches == []
+
+
+def test_find_ligands_tolerates_odd_records() -> None:
+    """A record with no tags, no id or a float version does not break the look-up."""
+
+    class OddEntities:
+        def search_ligands(self, **kwargs: Any) -> dict[str, Any]:
+            return {
+                "data": [
+                    {"id": "A1", "smiles": ETHANOL, "version": 2.0, "tags": None},
+                    {"id": None, "smiles": PROPANOL},
+                    "not a record",
+                    {"id": "A3", "smiles": "elsewhere"},
+                ]
+            }
+
+    client = SimpleNamespace(entities=OddEntities(), _session=RUN_ID)
+
+    frame = find_ligands(client, [ETHANOL, PROPANOL], project_id=PROJECT)
+
+    assert frame["structure_key"].tolist() == [ETHANOL]
+    assert frame.loc[0, "version"] == 2
+    assert pd.isna(frame.loc[0, "session"]) and not frame.loc[0, "annotated"]
+
+
+# -- the exception and the outcome -----------------------------------------------------------
+
+
+def test_outcome_is_frozen() -> None:
+    """The outcome cannot be reassigned field by field."""
+    outcome = register(FakeEntities(), make_candidates(1))
+
+    with pytest.raises(AttributeError):
+        outcome.n_overwritten = 3  # type: ignore[misc]
+
+
+def test_stage_invariant_holds() -> None:
+    """In every mix of created, adopted and unresolved rows the counts add up."""
+    candidates = make_candidates(12)
+    fake = FakeEntities()
+    fake.add(candidates.loc[0, "structure_key"], session=RUN_ID, version=1)
+    fake.add(candidates.loc[1, "structure_key"], session=OTHER_SESSION)
+    fake.skip = {candidates.loc[5, "structure_key"], candidates.loc[6, "structure_key"]}
+
+    outcome = register(fake, candidates, max_unresolved_fraction=0.5)
+
+    assert_stage_invariant(outcome)
+    counts = outcome.table["registration"].value_counts().to_dict()
+    assert counts == {CREATED: 9, EXISTING: 1, UNRESOLVED: 2}
+    notes = outcome.stages[0].notes
+    assert {"created:9", "existing:1", "adopted:2", "overwritten:0"} <= set(notes)
+    assert set(outcome.dropped["smiles"]) == set(
+        candidates.loc[[5, 6], "structure_key"]
+    )
+
+
+def test_ligand_tag_keys_are_distinct_text_constants() -> None:
+    """The three keys the final annotation writes exist and do not collide."""
+    keys = [LIGAND_TAG_RUN_NAME, LIGAND_TAG_PARENT, LIGAND_TAG_RANK]
+
+    assert all(isinstance(key, str) and key for key in keys)
+    assert len(set(keys)) == 3
+    assert keys == ["cw_run_name", "cw_parent", "cw_rank"]

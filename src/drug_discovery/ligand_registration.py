@@ -1,0 +1,890 @@
+"""Register candidate structures as project ligands and reconcile what came back.
+
+A docking run needs a platform id for every ligand: a ligand that only has a
+structure is skipped by the docking tool, and the run still ends as succeeded
+with no result for it. This module gives every candidate such an id, and does
+it safely, because the platform's batch create is a thin primitive:
+
+- Its answer is not one record per row and not in the order of the rows, so
+  records are matched back to rows by the name the row carried, never by
+  position or by count.
+- It skips a structure its chemistry cartridge cannot read, without an error.
+- It has no idempotency key, and a structure the project already has is not
+  rejected: the existing ligand is merged into a new version whose name and tags
+  are overwritten by the new row.
+- A request that times out may or may not have landed.
+
+So the steps are: look up what the project already has (and never send it), send
+the rest in sequential chunks, match each answer to its rows, give the rows that
+did not come back one more look-up, and report every row that still has no
+ligand instead of docking it. All state is on the platform: calling again with
+the same inputs finds what an earlier call created and sends nothing for it.
+
+**Who owns a ligand.** A ligand is owned by the run, and its candidate is marked
+``created``, when the run made it: a create call of this run answered with
+``version == 1``, or a look-up found it carrying the run's session and either
+``version == 1`` or the run's name tag
+(:data:`~deeporigin.utils.constants.LIGAND_TAG_RUN_NAME`, written when a ligand
+is annotated, which adds a version). Everything else is ``existing``. In
+particular a ligand the project already had under another spelling, which a
+create call merged into (so its name and tags now carry this run's session), is
+``existing``: it was not made by the run and must not be renamed or re-tagged
+by it.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterator, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+import logging
+import time
+from typing import TYPE_CHECKING, Any
+
+import httpx
+import numpy as np
+import pandas as pd
+
+from deeporigin.drug_discovery.candidate_pool import StageCount
+from deeporigin.exceptions import PlatformRestrictionError, RegistrationError
+from deeporigin.utils.constants import (
+    CANDIDATE_REASON_REGISTRATION_UNRESOLVED,
+    CANDIDATE_REGISTRATION_CREATED,
+    CANDIDATE_REGISTRATION_EXISTING,
+    CANDIDATE_REGISTRATION_UNRESOLVED,
+    CANDIDATE_STRUCTURE_KEY_COLUMN,
+    LIGAND_LOOKUP_BATCH_SIZE,
+    LIGAND_REGISTRATION_MAX_CHUNK_SIZE,
+    LIGAND_REGISTRATION_MAX_SPLIT_DEPTH,
+    LIGAND_TAG_RUN_NAME,
+)
+
+if TYPE_CHECKING:
+    from deeporigin.platform.client import DeepOriginClient
+
+__all__ = [
+    "RegistrationOutcome",
+    "find_ligands",
+    "register_ligands",
+]
+
+logger = logging.getLogger(__name__)
+
+_STAGE = "register"
+_ID = "id"
+_VERSION = "version"
+_NAME = "name"
+_TAGS = "tags"
+_SESSION = "session"
+_SMILES = "smiles"
+_CANONICAL_SMILES = "canonical_smiles"
+_PROJECT_ID = "project_id"
+_CANDIDATE_ID = "candidate_id"
+_SOURCE = "source"
+_LIGAND_ID = "ligand_id"
+_REGISTRATION = "registration"
+_DETAIL = "detail"
+
+_REQUIRED_COLUMNS = (_CANDIDATE_ID, CANDIDATE_STRUCTURE_KEY_COLUMN, _SOURCE)
+_LOOKUP_SELECT = [
+    _ID,
+    _VERSION,
+    _CANONICAL_SMILES,
+    _SMILES,
+    _NAME,
+    _TAGS,
+    _PROJECT_ID,
+]
+_FOUND_COLUMNS = (
+    CANDIDATE_STRUCTURE_KEY_COLUMN,
+    "matched_on",
+    _LIGAND_ID,
+    _CANONICAL_SMILES,
+    _NAME,
+    _VERSION,
+    _SESSION,
+    "annotated",
+)
+_DROPPED_COLUMNS = (_SMILES, _SOURCE, "stage", "reason", _DETAIL)
+_RESTRICTION = "restriction"
+_CONFLICT = "conflict"
+_TIMEOUT = "timeout"
+_OTHER = "other"
+_HTTP_CONFLICT = 409
+_HTTP_TIMEOUT_STATUSES = frozenset((408, 504))
+_UNRESOLVED_LISTED = 10
+
+
+@dataclass(frozen=True)
+class RegistrationOutcome:
+    """What registering a set of candidates produced.
+
+    Attributes:
+        table: The candidates that were passed in, in the same order, with two
+            more columns: ``ligand_id`` (object; the platform id, or ``None``
+            for an unresolved row) and ``registration`` (object; ``created``
+            when the run owns the ligand, ``existing`` when the project had it
+            or an existing ligand was merged into, ``unresolved`` when no ligand
+            could be matched).
+        dropped: The unresolved rows, with the columns ``smiles``, ``source``,
+            ``stage``, ``reason`` and ``detail`` (all of ``object`` dtype).
+            These rows must not be docked.
+        stages: One :class:`~deeporigin.drug_discovery.candidate_pool.StageCount`
+            for the registration stage. Unresolved rows count as failed.
+        n_overwritten: Existing ligands that a create call merged into, whose
+            name and tags it overwrote. They are ``existing`` in ``table``.
+    """
+
+    table: pd.DataFrame
+    dropped: pd.DataFrame
+    stages: tuple[StageCount, ...]
+    n_overwritten: int
+
+
+# -- looking ligands up ---------------------------------------------------------
+
+
+def _batches(items: Sequence[Any], size: int) -> Iterator[list[Any]]:
+    """Yield consecutive lists of at most ``size`` items."""
+    for start in range(0, len(items), size):
+        yield list(items[start : start + size])
+
+
+def _as_int(value: Any) -> int | None:
+    """Return ``value`` as an ``int`` when it is a whole number, else ``None``."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int | np.integer):
+        return int(value)
+    if isinstance(value, float | np.floating) and float(value).is_integer():
+        return int(value)
+    return None
+
+
+def _tag_facts(record: dict[str, Any]) -> tuple[Any, bool]:
+    """Return the session tag (``NaN`` when absent) and the annotation marker."""
+    tags = record.get(_TAGS)
+    if not isinstance(tags, dict):
+        return np.nan, False
+    session = tags.get(_SESSION)
+    return (np.nan if session is None else session), (
+        tags.get(LIGAND_TAG_RUN_NAME) is not None
+    )
+
+
+def _found_row(key: str, column: str, record: dict[str, Any]) -> dict[str, Any]:
+    """Describe one ligand record that matched a structure key."""
+    session, annotated = _tag_facts(record)
+    return {
+        CANDIDATE_STRUCTURE_KEY_COLUMN: key,
+        "matched_on": column,
+        _LIGAND_ID: record.get(_ID),
+        _CANONICAL_SMILES: record.get(_CANONICAL_SMILES),
+        _NAME: record.get(_NAME),
+        _VERSION: _as_int(record.get(_VERSION)),
+        _SESSION: session,
+        "annotated": annotated,
+    }
+
+
+def _lookup_arguments(column: str, batch: list[str], project_id: str) -> dict[str, Any]:
+    """Return the ``search_ligands`` arguments that look a batch up on one column.
+
+    Only the canonical column has a keyword of its own; any other column is
+    filtered through a ``props`` entry, which the method keeps next to its own.
+    """
+    arguments: dict[str, Any] = {
+        "filter_dict": {_PROJECT_ID: project_id},
+        "select": list(_LOOKUP_SELECT),
+        "limit": None,
+    }
+    if column == _CANONICAL_SMILES:
+        arguments["smiles_list"] = batch
+    else:
+        arguments["filter_dict"]["props"] = [
+            {"column": column, "op": "in", "value": batch}
+        ]
+    return arguments
+
+
+def _lookup(
+    client: DeepOriginClient, keys: list[str], project_id: str, column: str
+) -> list[dict[str, Any]]:
+    """Look structures up on one column and return one row per key found.
+
+    When several ligands of the project match one key, the one with the
+    smallest id is taken, so the answer does not depend on the order the
+    platform returns them in.
+    """
+    found: dict[str, dict[str, Any]] = {}
+    for batch in _batches(keys, LIGAND_LOOKUP_BATCH_SIZE):
+        response = client.entities.search_ligands(
+            **_lookup_arguments(column, batch, project_id)
+        )
+        wanted = set(batch)
+        for record in response.get("data") or []:
+            if not isinstance(record, dict):
+                continue
+            key, ligand_id = record.get(column), record.get(_ID)
+            if not isinstance(key, str) or key not in wanted or not ligand_id:
+                continue
+            current = found.get(key)
+            if current is None or str(ligand_id) < str(current[_ID]):
+                found[key] = record
+    return [_found_row(key, column, record) for key, record in found.items()]
+
+
+def _found_frame(rows: list[dict[str, Any]], order: list[str]) -> pd.DataFrame:
+    """Build the frame ``find_ligands`` returns, in the order of ``order``."""
+    position = {key: i for i, key in enumerate(order)}
+    rows = sorted(rows, key=lambda row: position[row[CANDIDATE_STRUCTURE_KEY_COLUMN]])
+    frame = pd.DataFrame(rows, columns=list(_FOUND_COLUMNS))
+    return frame.astype(
+        {
+            CANDIDATE_STRUCTURE_KEY_COLUMN: object,
+            "matched_on": object,
+            _LIGAND_ID: object,
+            _CANONICAL_SMILES: object,
+            _NAME: object,
+            _VERSION: "Int64",
+            _SESSION: object,
+            "annotated": bool,
+        }
+    )
+
+
+def find_ligands(
+    client: DeepOriginClient,
+    structure_keys: Sequence[str],
+    *,
+    project_id: str,
+) -> pd.DataFrame:
+    """Find the ligands a project already has for a list of structures.
+
+    Two look-ups run in this order, each in batches, and only the keys the first
+    did not match go to the second: the stored ``smiles`` (the exact text an
+    earlier registration sent, so a re-run finds its own ligands whatever the
+    database's canonical spelling of them is), then ``canonical_smiles`` (a
+    ligand the project already had under another spelling). Deleted ligands are
+    never returned. When the project has several ligands for one key, the one
+    with the smallest id is returned.
+
+    Args:
+        client: Client to search with.
+        structure_keys: Structures to look up, as the text a registration sends.
+            Duplicates are looked up once.
+        project_id: Project whose ligands are searched.
+
+    Returns:
+        One row per key that was found, in the order of ``structure_keys``, with
+        the columns ``structure_key`` (the key that matched), ``matched_on``
+        (``smiles`` or ``canonical_smiles``), ``ligand_id``, ``canonical_smiles``,
+        ``name``, ``version`` (``Int64``), ``session`` (the ``session`` tag, or
+        ``NaN`` when the ligand has none) and ``annotated`` (``bool``; the tags
+        carry the run name tag, so the ligand was annotated by a run).
+
+    Raises:
+        ValueError: If ``project_id`` is not a non-empty string or a structure
+            key is not a non-empty string.
+    """
+    if not isinstance(project_id, str) or not project_id:
+        raise ValueError("project_id must be a non-empty string.")
+    if any(not isinstance(key, str) or not key for key in structure_keys):
+        raise ValueError("structure_keys must all be non-empty strings.")
+    keys = list(dict.fromkeys(structure_keys))
+    rows = _lookup(client, keys, project_id, _SMILES)
+    matched = {row[CANDIDATE_STRUCTURE_KEY_COLUMN] for row in rows}
+    rest = [key for key in keys if key not in matched]
+    rows += _lookup(client, rest, project_id, _CANONICAL_SMILES)
+    return _found_frame(rows, keys)
+
+
+# -- error classes --------------------------------------------------------------
+
+
+def _http_status(error: BaseException) -> int | None:
+    """Return the HTTP status an error carries, if it carries one."""
+    status = getattr(error, "http_status", None)
+    if status is None:
+        status = getattr(getattr(error, "response", None), "status_code", None)
+    return status if isinstance(status, int) else None
+
+
+def _is_conflict(error: BaseException) -> bool:
+    """Tell whether an error is the rollback of a whole batch (HTTP 409)."""
+    return _http_status(error) == _HTTP_CONFLICT
+
+
+def _is_timeout(error: BaseException) -> bool:
+    """Tell whether a request may have landed although no answer came back."""
+    return (
+        isinstance(error, httpx.TimeoutException | TimeoutError)
+        or _http_status(error) in _HTTP_TIMEOUT_STATUSES
+    )
+
+
+def _error_kind(error: BaseException) -> str:
+    """Sort an error of a create request into the kind the policy acts on.
+
+    A platform restriction is checked first because it can carry any status.
+    """
+    if isinstance(error, PlatformRestrictionError):
+        return _RESTRICTION
+    if _is_conflict(error):
+        return _CONFLICT
+    if _is_timeout(error):
+        return _TIMEOUT
+    return _OTHER
+
+
+# -- the registration itself ------------------------------------------------------
+
+
+class _Registrar:
+    """State and platform work of one ``register_ligands`` call.
+
+    Candidates are tracked by candidate id (the name the rows carry). ``bound``
+    maps a candidate id to ``(ligand id, registration)`` once it has a ligand.
+    """
+
+    def __init__(
+        self,
+        client: DeepOriginClient,
+        *,
+        project_id: str,
+        run_id: str,
+        max_workers: int,
+        total: int,
+    ):
+        """Keep what every step needs and start the counters at zero."""
+        self.client = client
+        self.project_id = project_id
+        self.run_id = run_id
+        self.max_workers = max_workers
+        self.total = total
+        self.bound: dict[str, tuple[str, str]] = {}
+        self.n_overwritten = 0
+        self.n_chunks = 0
+        self.n_fallbacks = 0
+        self.n_timeouts = 0
+        self.n_adopted = 0
+
+    # binding
+
+    def _bind(self, candidate_id: str, ligand_id: str, registration: str) -> None:
+        """Record the ligand a candidate resolved to (the first binding wins)."""
+        self.bound.setdefault(candidate_id, (str(ligand_id), registration))
+
+    def _bind_echo(self, row: dict[str, Any], record: dict[str, Any]) -> bool:
+        """Bind a row to the record a create call answered with.
+
+        Returns:
+            ``True`` when the row is bound, ``False`` when the record carries no
+            id or version and so cannot be trusted (the row then gets the
+            second look-up).
+        """
+        version = _as_int(record.get(_VERSION))
+        if not record.get(_ID) or version is None:
+            return False
+        if version == 1:
+            registration = CANDIDATE_REGISTRATION_CREATED
+        else:
+            registration = CANDIDATE_REGISTRATION_EXISTING
+            self.n_overwritten += 1
+        self._bind(row[_NAME], record[_ID], registration)
+        return True
+
+    def _bind_found(
+        self, candidate_id: str, found: dict[str, Any], *, sent: bool
+    ) -> None:
+        """Bind a candidate to a ligand a look-up found, by the ownership rule.
+
+        Args:
+            candidate_id: The candidate to bind.
+            found: One row of :func:`find_ligands`, as a dict.
+            sent: Whether this run sent the candidate's row just before the
+                look-up. A found ligand that carries this run's session at a
+                version above 1 and no run name tag was then merged into by that
+                very request, and counts as overwritten.
+        """
+        version = found[_VERSION]
+        same_run = found[_SESSION] == self.run_id
+        owned = same_run and (
+            (not pd.isna(version) and version == 1) or bool(found["annotated"])
+        )
+        if owned:
+            registration = CANDIDATE_REGISTRATION_CREATED
+        else:
+            registration = CANDIDATE_REGISTRATION_EXISTING
+            if sent and same_run and not pd.isna(version) and version > 1:
+                self.n_overwritten += 1
+        self._bind(candidate_id, found[_LIGAND_ID], registration)
+
+    def _bind_lookup(self, rows: list[dict[str, Any]], *, sent: bool) -> None:
+        """Look the rows' structures up and bind every one that is found."""
+        if not rows:
+            return
+        found = find_ligands(
+            self.client, [row[_SMILES] for row in rows], project_id=self.project_id
+        )
+        candidate_of = {row[_SMILES]: row[_NAME] for row in rows}
+        for found_row in found.to_dict("records"):
+            key = found_row[CANDIDATE_STRUCTURE_KEY_COLUMN]
+            self._bind_found(candidate_of[key], found_row, sent=sent)
+
+    def adopt(self, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Bind the rows the project already has and return the rows it lacks."""
+        self._bind_lookup(rows, sent=False)
+        self.n_adopted = len(self.bound)
+        return [row for row in rows if row[_NAME] not in self.bound]
+
+    def unbound(self, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Return the rows that have no ligand yet."""
+        return [row for row in rows if row[_NAME] not in self.bound]
+
+    # sending
+
+    def _post(self, rows: list[dict[str, Any]]) -> dict[str, Any]:
+        """Send rows once: a mutating request is never retried by the client."""
+        return self.client.entities.batch_create_ligands(rows=rows, retry=False)
+
+    def _log_restriction(self) -> None:
+        """Say how far the registration got when the platform refused it."""
+        logger.warning(
+            "the platform refused the registration after %d of %d candidates "
+            "had a ligand; calling again finds them and continues",
+            len(self.bound),
+            self.total,
+        )
+
+    def send(self, rows: list[dict[str, Any]], depth: int = 0) -> None:
+        """Send rows and bind what comes back, by the error policy of the module.
+
+        A 409 sends the rows one at a time. A timeout looks up what landed and
+        sends only what did not, in halves, to a bounded depth. A platform
+        restriction is logged and re-raised as it is. Any other error
+        propagates.
+        """
+        try:
+            response = self._post(rows)
+        except Exception as error:
+            kind = _error_kind(error)
+            if kind == _RESTRICTION:
+                self._log_restriction()
+            if kind not in (_CONFLICT, _TIMEOUT):
+                raise
+        else:
+            self._reconcile(rows, response)
+            return
+        if kind == _CONFLICT:
+            self._send_singly(rows)
+        else:
+            self._recover(rows, depth)
+
+    def _reconcile(self, rows: list[dict[str, Any]], response: Any) -> None:
+        """Match the records of an answer to the rows, by name then by structure.
+
+        The answer is neither one record per row nor in the order of the rows, so
+        nothing here uses a position or a length. A row with no matching record
+        gets one more look-up, because its insert may have landed unechoed.
+        """
+        records = response.get("data") if isinstance(response, dict) else None
+        records = [r for r in records or [] if isinstance(r, dict)]
+        by_name: dict[Any, dict[str, Any]] = {}
+        by_canonical: dict[Any, dict[str, Any]] = {}
+        for record in records:
+            by_name.setdefault(record.get(_NAME), record)
+            by_canonical.setdefault(record.get(_CANONICAL_SMILES), record)
+        missing = []
+        for row in rows:
+            record = by_name.get(row[_NAME]) or by_canonical.get(row[_SMILES])
+            if record is None or not self._bind_echo(row, record):
+                missing.append(row)
+        self._bind_lookup(missing, sent=True)
+
+    def _recover(self, rows: list[dict[str, Any]], depth: int) -> None:
+        """Handle a request that may have landed: look up, then send the rest."""
+        self.n_timeouts += 1
+        logger.warning(
+            "a registration request of %d rows got no answer; looking up what landed",
+            len(rows),
+        )
+        self._bind_lookup(rows, sent=True)
+        remaining = self.unbound(rows)
+        if not remaining:
+            return
+        if depth >= LIGAND_REGISTRATION_MAX_SPLIT_DEPTH:
+            logger.warning(
+                "giving up on %d rows that no look-up found after %d splits",
+                len(remaining),
+                depth,
+            )
+            return
+        middle = (len(remaining) + 1) // 2
+        for half in (remaining[:middle], remaining[middle:]):
+            if half:
+                self.send(half, depth + 1)
+
+    def _post_single(self, row: dict[str, Any]) -> tuple[Any, BaseException | None]:
+        """Send one row from a worker thread and return its answer or its error."""
+        try:
+            return self._post([row]), None
+        except Exception as error:
+            return None, error
+
+    def _send_singly(self, rows: list[dict[str, Any]]) -> None:
+        """Send the rows of a rolled-back batch one by one, with a few workers.
+
+        A row that gets a conflict means its structure now exists; a row whose
+        request timed out may have landed. Both are looked up afterwards, once
+        for all of them, and bound. Any other error is raised after every row
+        has been tried.
+        """
+        self.n_fallbacks += 1
+        logger.warning(
+            "a registration request of %d rows was rolled back as a whole; "
+            "sending the rows one at a time",
+            len(rows),
+        )
+        with ThreadPoolExecutor(max_workers=min(self.max_workers, len(rows))) as pool:
+            outcomes = list(pool.map(self._post_single, rows))
+        landed: list[dict[str, Any]] = []
+        existing: list[dict[str, Any]] = []
+        fatal: BaseException | None = None
+        for row, (response, error) in zip(rows, outcomes, strict=True):
+            if error is None:
+                if not self._bind_single(row, response):
+                    landed.append(row)
+                continue
+            kind = _error_kind(error)
+            if kind == _CONFLICT:
+                existing.append(row)
+            elif kind == _TIMEOUT:
+                landed.append(row)
+            else:
+                fatal = fatal or error
+        if fatal is not None:
+            if _error_kind(fatal) == _RESTRICTION:
+                self._log_restriction()
+            raise fatal
+        self._bind_lookup(landed, sent=True)
+        self._bind_lookup(existing, sent=False)
+
+    def _bind_single(self, row: dict[str, Any], response: Any) -> bool:
+        """Bind a row to the record that the one-row request echoed, if it did."""
+        records = response.get("data") if isinstance(response, dict) else None
+        record = next((r for r in records or [] if isinstance(r, dict)), None)
+        return record is not None and self._bind_echo(row, record)
+
+    def register(self, rows: list[dict[str, Any]], chunk_size: int) -> None:
+        """Send the rows in sequential chunks, in the order given."""
+        chunks = list(_batches(rows, chunk_size))
+        for number, chunk in enumerate(chunks, start=1):
+            started = time.perf_counter()
+            overwritten = self.n_overwritten
+            self.send(chunk)
+            self.n_chunks += 1
+            matched = [row for row in chunk if row[_NAME] in self.bound]
+            created = [
+                row
+                for row in matched
+                if self.bound[row[_NAME]][1] == CANDIDATE_REGISTRATION_CREATED
+            ]
+            logger.info(
+                "registration chunk %d of %d: %d rows sent, %d matched, "
+                "%d created, %.1f s",
+                number,
+                len(chunks),
+                len(chunk),
+                len(matched),
+                len(created),
+                time.perf_counter() - started,
+            )
+            if self.n_overwritten > overwritten:
+                logger.warning(
+                    "%d existing ligands were merged into by registration "
+                    "chunk %d: their names and tags were overwritten, and they "
+                    "are reported as existing",
+                    self.n_overwritten - overwritten,
+                    number,
+                )
+
+
+# -- arguments and results ----------------------------------------------------
+
+
+def _check_candidates(candidates: pd.DataFrame) -> None:
+    """Check the candidate table has the columns and unique text keys needed."""
+    if not isinstance(candidates, pd.DataFrame):
+        raise TypeError("candidates must be a pandas DataFrame.")
+    missing = [c for c in _REQUIRED_COLUMNS if c not in candidates.columns]
+    if missing:
+        raise ValueError(f"candidates lacks the column(s) {', '.join(missing)}.")
+    for column in (_CANDIDATE_ID, CANDIDATE_STRUCTURE_KEY_COLUMN):
+        values = candidates[column]
+        if any(not isinstance(v, str) or not v for v in values):
+            raise ValueError(f"{column} must hold non-empty text in every row.")
+        if values.duplicated().any():
+            raise ValueError(
+                f"{column} must be unique: remove duplicate candidates before "
+                "registering them."
+            )
+
+
+def _is_whole(value: Any) -> bool:
+    """Tell whether ``value`` is an integer (a ``bool`` is not)."""
+    return isinstance(value, int | np.integer) and not isinstance(value, bool)
+
+
+def _check_settings(
+    chunk_size: int,
+    ligand_headroom: int | None,
+    max_unresolved_fraction: float,
+    max_workers: int,
+) -> None:
+    """Check the numeric settings are in range."""
+    if not _is_whole(chunk_size) or not (
+        1 <= chunk_size <= LIGAND_REGISTRATION_MAX_CHUNK_SIZE
+    ):
+        raise ValueError(
+            f"chunk_size must be a whole number from 1 to "
+            f"{LIGAND_REGISTRATION_MAX_CHUNK_SIZE}, got {chunk_size!r}."
+        )
+    if ligand_headroom is not None and (
+        not _is_whole(ligand_headroom) or ligand_headroom < 0
+    ):
+        raise ValueError(
+            f"ligand_headroom must be None or a whole number of at least 0, "
+            f"got {ligand_headroom!r}."
+        )
+    if (
+        isinstance(max_unresolved_fraction, bool)
+        or not isinstance(max_unresolved_fraction, int | float | np.number)
+        or not 0 <= max_unresolved_fraction <= 1
+    ):
+        raise ValueError(
+            f"max_unresolved_fraction must be a number from 0 to 1, "
+            f"got {max_unresolved_fraction!r}."
+        )
+    if not _is_whole(max_workers) or max_workers < 1:
+        raise ValueError(
+            f"max_workers must be a whole number of at least 1, got {max_workers!r}."
+        )
+
+
+def _check_run(client: DeepOriginClient, project_id: str, run_id: str) -> None:
+    """Check the project and run ids, and that the client stamps the run's session."""
+    for name, value in (("project_id", project_id), ("run_id", run_id)):
+        if not isinstance(value, str) or not value:
+            raise ValueError(f"{name} must be a non-empty string.")
+    session = getattr(client, "_session", run_id)
+    if session != run_id:
+        raise ValueError(
+            "the client's session must be the run id, because the session is "
+            "what marks a ligand as made by the run; build the client with "
+            "the run id as its session."
+        )
+
+
+def _stage_count(total: int, unresolved: int, notes: tuple[str, ...]) -> StageCount:
+    """Build the registration stage count; unresolved rows are failed rows."""
+    return StageCount(
+        _STAGE,
+        n_in=total,
+        n_out=total - unresolved,
+        n_dropped=0,
+        n_failed=unresolved,
+        n_skipped=0,
+        reasons={CANDIDATE_REASON_REGISTRATION_UNRESOLVED: unresolved},
+        notes=notes,
+    )
+
+
+def _outcome(candidates: pd.DataFrame, registrar: _Registrar) -> RegistrationOutcome:
+    """Turn the bindings of a finished registration into the outcome."""
+    table = candidates.copy()
+    ids = table[_CANDIDATE_ID]
+    table[_LIGAND_ID] = pd.Series(
+        [registrar.bound[c][0] if c in registrar.bound else None for c in ids],
+        index=table.index,
+        dtype=object,
+    )
+    table[_REGISTRATION] = pd.Series(
+        [
+            registrar.bound[c][1]
+            if c in registrar.bound
+            else CANDIDATE_REGISTRATION_UNRESOLVED
+            for c in ids
+        ],
+        index=table.index,
+        dtype=object,
+    )
+    unresolved = table[table[_LIGAND_ID].isna()]
+    dropped = pd.DataFrame(
+        {
+            _SMILES: unresolved[CANDIDATE_STRUCTURE_KEY_COLUMN].tolist(),
+            _SOURCE: unresolved[_SOURCE].tolist(),
+            "stage": _STAGE,
+            "reason": CANDIDATE_REASON_REGISTRATION_UNRESOLVED,
+            _DETAIL: [
+                f"candidate {candidate_id}: no platform ligand matched"
+                for candidate_id in unresolved[_CANDIDATE_ID]
+            ],
+        },
+        columns=list(_DROPPED_COLUMNS),
+    ).astype(object)
+    counts = table[_REGISTRATION].value_counts()
+    notes = (
+        f"created:{counts.get(CANDIDATE_REGISTRATION_CREATED, 0)}",
+        f"existing:{counts.get(CANDIDATE_REGISTRATION_EXISTING, 0)}",
+        f"adopted:{registrar.n_adopted}",
+        f"overwritten:{registrar.n_overwritten}",
+        f"chunks:{registrar.n_chunks}",
+        f"fallbacks:{registrar.n_fallbacks}",
+        f"timeouts:{registrar.n_timeouts}",
+    )
+    return RegistrationOutcome(
+        table=table,
+        dropped=dropped.reset_index(drop=True),
+        stages=(_stage_count(len(table), len(unresolved), notes),),
+        n_overwritten=registrar.n_overwritten,
+    )
+
+
+def _unresolved_error(outcome: RegistrationOutcome, limit: float) -> RegistrationError:
+    """Build the error that stops a run whose unresolved fraction is too high."""
+    stage = outcome.stages[0]
+    table = outcome.table
+    ids = table.loc[
+        table[_REGISTRATION] == CANDIDATE_REGISTRATION_UNRESOLVED, _CANDIDATE_ID
+    ].tolist()
+    listed = ", ".join(ids[:_UNRESOLVED_LISTED])
+    more = (
+        f" and {len(ids) - _UNRESOLVED_LISTED} more"
+        if len(ids) > _UNRESOLVED_LISTED
+        else ""
+    )
+    return RegistrationError(
+        f"{stage.n_failed} of {stage.n_in} candidates "
+        f"({stage.n_failed / stage.n_in:.1%}) have no platform ligand, above the "
+        f"limit of {limit:.1%}; {stage.n_out} have one. First unresolved "
+        f"candidate ids: {listed}{more}.",
+        registered=stage.n_out,
+        unresolved=stage.n_failed,
+        remaining=0,
+        outcome=outcome,
+        fix=(
+            "Nothing is lost: call again with the same inputs to find the "
+            "ligands that were created and retry the rest, or raise "
+            "max_unresolved_fraction to continue without the unresolved "
+            "candidates."
+        ),
+    )
+
+
+def register_ligands(
+    client: DeepOriginClient,
+    candidates: pd.DataFrame,
+    *,
+    project_id: str,
+    run_id: str,
+    chunk_size: int = 500,
+    ligand_headroom: int | None = None,
+    max_unresolved_fraction: float = 0.02,
+    max_workers: int = 4,
+) -> RegistrationOutcome:
+    """Give every candidate a platform ligand id, safely and resumably.
+
+    The project's existing ligands are looked up first (see
+    :func:`find_ligands`) and are never sent again. The rest are created in
+    sequential chunks, in ``candidate_id`` order, as rows holding the structure
+    (``structure_key``), the candidate id as the name and the project; the
+    client stamps its app and session into the tags of every row, so the run's
+    client must be the one passed in. Each answer is matched back to its rows by
+    the echoed name, then by canonical structure, never by order or count. A row
+    without a record gets one more look-up, and a row still without one is
+    unresolved: it is listed in ``dropped`` and must not be docked.
+
+    Errors of a chunk are handled as follows. A conflict (HTTP 409, the whole
+    batch was rolled back) sends the rows one at a time with ``max_workers``
+    threads. A timeout (HTTP 408 or 504, or a client timeout) looks up what
+    landed and sends only the rest, in two halves, down to a depth of 3; rows
+    left after that are unresolved. A platform restriction is logged and raised
+    as it is. Any other error propagates. Nothing is sent twice blindly, because
+    the client's own retries are switched off for these requests, and nothing
+    sleeps. Calling again with the same inputs finds what was created and sends
+    nothing for it.
+
+    Args:
+        client: The run's client. Its session must be ``run_id``.
+        candidates: Candidates with the columns ``candidate_id``,
+            ``structure_key`` and ``source``. Both ids and keys must be unique
+            text: deduplicating is the caller's job.
+        project_id: Project to register the ligands in.
+        run_id: The run's id, which is the session of the run's client.
+        chunk_size: Rows per create request, 1 to 1000.
+        ligand_headroom: How many new ligands the project may take, or ``None``
+            for no limit. More new ligands than that stop the call before the
+            first write.
+        max_unresolved_fraction: Largest share of the candidates that may stay
+            unresolved, 0 to 1. A larger share raises.
+        max_workers: Threads for the one-row fallback after a conflict.
+
+    Returns:
+        The outcome: the candidates with ``ligand_id`` and ``registration``, the
+        unresolved rows, the stage count and the number of overwritten ligands.
+
+    Raises:
+        ValueError: If an argument is invalid, or the client's session is not
+            ``run_id``. Nothing was sent.
+        RegistrationError: If the new ligands exceed ``ligand_headroom`` (before
+            any write), or if the unresolved share is above
+            ``max_unresolved_fraction`` (after all writes; the exception carries
+            the partial outcome).
+        PlatformRestrictionError: If the platform refuses the registration under
+            its licensing or billing rules. Progress is kept, and calling again
+            resumes.
+    """
+    _check_candidates(candidates)
+    _check_settings(chunk_size, ligand_headroom, max_unresolved_fraction, max_workers)
+    _check_run(client, project_id, run_id)
+    registrar = _Registrar(
+        client,
+        project_id=project_id,
+        run_id=run_id,
+        max_workers=max_workers,
+        total=len(candidates),
+    )
+    if candidates.empty:
+        return _outcome(candidates, registrar)
+
+    ordered = candidates.sort_values(_CANDIDATE_ID, kind="stable")
+    rows = [
+        {_SMILES: key, _NAME: candidate_id, _PROJECT_ID: project_id}
+        for key, candidate_id in zip(
+            ordered[CANDIDATE_STRUCTURE_KEY_COLUMN], ordered[_CANDIDATE_ID], strict=True
+        )
+    ]
+    to_create = registrar.adopt(rows)
+    if ligand_headroom is not None and len(to_create) > ligand_headroom:
+        raise RegistrationError(
+            f"{len(to_create)} new ligands would be created in project "
+            f"{project_id}, above the headroom of {ligand_headroom}; nothing was "
+            "written.",
+            registered=0,
+            unresolved=0,
+            remaining=len(to_create),
+            fix="Register fewer candidates, or make room in the project first.",
+        )
+    logger.info(
+        "registering %d new ligands in project %s (%d already exist)",
+        len(to_create),
+        project_id,
+        len(rows) - len(to_create),
+    )
+    registrar.register(to_create, chunk_size)
+    outcome = _outcome(candidates, registrar)
+    unresolved = outcome.stages[0].n_failed
+    if unresolved / len(candidates) > max_unresolved_fraction:
+        raise _unresolved_error(outcome, max_unresolved_fraction)
+    return outcome
