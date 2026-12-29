@@ -1979,6 +1979,19 @@ def create_tools_router(
             if requested_uniprots is None or accession in requested_uniprots
         ]
 
+        # As on the platform, a cell with a stored result is not scored again
+        # unless the caller sets ``recompute``. Rows without a ligand id are
+        # never stored, so they are always scored.
+        stored = (
+            set()
+            if inputs.get("recompute")
+            else {
+                (rec["data"].get("ligand_id"), rec["data"].get("uniprot_id"))
+                for rec in results
+                if rec.get("result_type") == "ligandmlprediction"
+                and rec.get("tool_key") == tool_key
+            }
+        )
         rows: list[dict[str, Any]] = []
         for lig in ligands_in:
             if not isinstance(lig, dict):
@@ -1986,6 +1999,8 @@ def create_tools_router(
             smiles = str(lig.get("smiles") or "")
             lid = lig.get("id")
             for accession, gene, _pdb_id in panel:
+                if lid is not None and (lid, accession) in stored:
+                    continue
                 rows.append(
                     _synthesize_secondary_pharma_ligand_ml_row(
                         smiles=smiles,

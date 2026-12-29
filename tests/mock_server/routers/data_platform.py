@@ -940,9 +940,15 @@ def create_data_platform_router(
             "__no_result_rows__",
         ) or _ingestion_pending(compute_job_eq):
             filtered = []
-        elif not filtered and compute_job_eq is not None:
+        elif (
+            not filtered
+            and compute_job_eq is not None
+            and compute_job_eq not in (executions or {})
+        ):
             # Fixture IDs won't match dynamic execution IDs; keep legacy behaviour
-            # when no injected row matches.
+            # when no injected row matches. An execution the mock created is
+            # different: no rows then means it wrote none (a run that reused every
+            # cell), as on the platform.
             safe_filter = {
                 k: v for k, v in filter_dict.items() if k != "compute_job_id"
             }

@@ -1661,8 +1661,12 @@ def test_secondary_pharma_get_results_ligand_ml_prefers_job_outputs(
         }
     )
 
-    assert len(df) == 1, "reading the index first would have returned the full panel"
-    assert df["uniprot_id"].tolist() == [_PANEL_ACCESSIONS[0]]
+    # The payload's row leads and its cell is not read a second time from the
+    # index; the other members come back as stored cells the run reused.
+    assert df["uniprot_id"].iloc[0] == _PANEL_ACCESSIONS[0]
+    assert df["p_active"].iloc[0] == only_row["p_active"]
+    assert not df.duplicated(["ligand_id", "uniprot_id"]).any()
+    assert set(df["uniprot_id"]) == set(_PANEL_ACCESSIONS)
 
 
 def test_secondary_pharma_get_results_ligand_ml_falls_back_to_explorer(
@@ -1699,7 +1703,10 @@ def test_secondary_pharma_fetch_results_latest_wins(
     _assert_tool_available(client)
     ligand = Ligand.from_smiles("CCCCCCO")
     for _ in range(2):
-        SecondaryPharmacology(ligands=[ligand], method="ligand-ml", client=client).run()
+        # force: a plain rerun would reuse every stored cell and write no new row.
+        SecondaryPharmacology(ligands=[ligand], method="ligand-ml", client=client).run(
+            force=True
+        )
 
     keys = ["method", "ligand_id", "uniprot_id"]
     history = SecondaryPharmacology.fetch_results(ligand, latest=False, client=client)
@@ -1740,3 +1747,106 @@ def test_secondary_pharma_fetch_results_latest_wins_on_docking(
     assert sorted(latest["measured_at"]) == sorted(
         history.groupby(keys)["measured_at"].max()
     )
+
+
+# --- reuse of stored results ------------------------------------------------------
+
+
+def _ligand_ml_job(
+    ligand: Ligand, client: DeepOriginClient, **kwargs: Any
+) -> SecondaryPharmacology:
+    return SecondaryPharmacology(
+        ligands=[ligand], method="ligand-ml", client=client, **kwargs
+    )
+
+
+def _computed_rows(client: DeepOriginClient, job: SecondaryPharmacology) -> list[dict]:
+    """The rows one execution scored itself, straight from its ``jobOutputs``."""
+    return client.executions.get(job.id)["jobOutputs"]["ligand_ml_predictions"]
+
+
+def test_secondary_pharma_run_reuses_stored_cells(client: DeepOriginClient) -> None:
+    """A rerun scores nothing yet returns the whole table, from the stored cells."""
+    _assert_tool_available(client)
+    ligand = Ligand.from_smiles("CCCCCCCO")
+    first = _ligand_ml_job(ligand, client)
+    first.run()
+    assert len(_computed_rows(client, first)) == len(_PANEL_ACCESSIONS)
+
+    second = _ligand_ml_job(ligand, client)
+    df = second.run()
+
+    assert _computed_rows(client, second) == []
+    assert set(df["uniprot_id"]) == set(_PANEL_ACCESSIONS)
+    assert len(df) == len(_PANEL_ACCESSIONS)
+    assert set(df["method"]) == {"ligand-ml"}
+    assert "recompute" not in client.executions.get(second.id)["userInputs"]
+
+
+def test_secondary_pharma_run_scores_only_missing_members(
+    client: DeepOriginClient,
+) -> None:
+    """Widening ``uniprots`` scores the new members and reuses the stored one."""
+    _assert_tool_available(client)
+    ligand = Ligand.from_smiles("CCCCCCCCO")
+    _ligand_ml_job(ligand, client, uniprots=[_PANEL_ACCESSIONS[0]]).run()
+
+    job = _ligand_ml_job(ligand, client)
+    df = job.run()
+
+    assert {r["uniprot_id"] for r in _computed_rows(client, job)} == set(
+        _PANEL_ACCESSIONS[1:]
+    )
+    assert set(df["uniprot_id"]) == set(_PANEL_ACCESSIONS)
+    assert not df.duplicated(["ligand_id", "uniprot_id"]).any()
+
+
+def test_secondary_pharma_force_scores_every_cell(client: DeepOriginClient) -> None:
+    """``force=True`` is sent as ``recompute`` and scores stored cells again."""
+    _assert_tool_available(client)
+    ligand = Ligand.from_smiles("CCCCCCCCCO")
+    _ligand_ml_job(ligand, client).run()
+
+    job = _ligand_ml_job(ligand, client)
+    df = job.run(force=True)
+
+    assert len(_computed_rows(client, job)) == len(_PANEL_ACCESSIONS)
+    assert len(df) == len(_PANEL_ACCESSIONS)
+    assert client.executions.get(job.id)["userInputs"]["recompute"] is True
+    assert SecondaryPharmacology.from_id(job.id, client=client)._force is True
+
+
+def test_secondary_pharma_reuse_respects_uniprots(client: DeepOriginClient) -> None:
+    """Reused cells are limited to the run's own ``uniprots``."""
+    _assert_tool_available(client)
+    ligand = Ligand.from_smiles("CCCCCCCCCCO")
+    _ligand_ml_job(ligand, client).run()
+
+    df = _ligand_ml_job(ligand, client, uniprots=[_PANEL_ACCESSIONS[0]]).run()
+
+    assert df["uniprot_id"].tolist() == [_PANEL_ACCESSIONS[0]]
+
+
+def test_secondary_pharma_empty_load_stands_only_for_a_succeeded_run(
+    client: DeepOriginClient,
+) -> None:
+    """No computed rows is a reuse when the run succeeded and a failure otherwise."""
+    from deeporigin.drug_discovery import secondary_pharma
+
+    job = _ligand_ml_job(Ligand.from_smiles("CCCCCCCCCCCO"), client)
+    reused = [{"ligand_id": "L", "uniprot_id": "P00533"}]
+
+    def _nothing() -> list[dict]:
+        raise secondary_pharma._NoRowsError(title="missing", message="none")
+
+    with patch.object(SecondaryPharmacology, "_reused_rows", return_value=reused):
+        assert job._own_and_reused_rows(_nothing, dto={"status": "Succeeded"}) == (
+            [],
+            reused,
+        )
+        with pytest.raises(secondary_pharma._NoRowsError):
+            job._own_and_reused_rows(_nothing, dto={"status": "Failed"})
+
+    with patch.object(SecondaryPharmacology, "_reused_rows", return_value=[]):
+        with pytest.raises(secondary_pharma._NoRowsError):
+            job._own_and_reused_rows(_nothing, dto={"status": "Succeeded"})

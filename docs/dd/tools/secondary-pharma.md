@@ -42,6 +42,36 @@ On the docking path, allow a moment after `wait()`/`watch()` completes —
 results land in the platform's data index rather than the immediate
 response, the same as [`Docking.get_results()`](../ref/docking.md).
 
+## Stored results are reused
+
+!!! warning "A stored result is reused whatever produced it"
+    A run computes only the ligand × panel-member cells that have no stored
+    result in the project. A stored result counts whichever panel version,
+    model version or docking `effort` produced it, so docking at `effort=5` a
+    ligand already docked at `effort=1` computes nothing for that cell. Pass
+    `force=True` to compute every cell again.
+
+```{.python notest}
+job = SecondaryPharmacology(ligands=[ligand], method="ligand-ml")
+df = job.run()               # computes the cells with no stored result
+df = job.run(force=True)     # computes every cell again
+
+dock = SecondaryPharmacology(ligands=[ligand], method="docking", effort=5)
+dock.start(force=True)       # docks every cell again, at effort 5
+```
+
+`get_results()` and the table `run()` returns hold every cell the run covers:
+those it computed and the stored ones it reused. A run that finds every cell
+stored computes nothing, and a docking run in that state finishes at once.
+Rows carry `panel_version`, `model_version` and `effort` where the method records
+them, so a reused row says what produced it. The run's own log says how many
+cells were reused. `get_poses()` and `show_panel_pose()` cover the poses a run
+docked itself; read a reused cell's pose with `fetch_results(ligands,
+method="docking")`.
+
+Ligands are registered with the platform before the run, since only a ligand
+with a platform id has results to find or reuse.
+
 ## Ligand-ML scoring
 
 ```{.python notest}
@@ -181,7 +211,8 @@ history = SecondaryPharmacology.fetch_results(ligands, latest=False)
 Every row says which run wrote it -- `measured_at`, `compute_job_id` and
 `tool_version` -- so a history can be ranked or grouped another way. Docking
 rows also carry `panel_version`, which tells runs from different panels apart;
-ligand-ml rows do not record a panel version.
+from tool 3.0.10 ligand-ml rows carry `panel_version` and `model_version` too.
+[Reuse](#stored-results-are-reused) ignores both.
 
 ## Working with existing runs
 
