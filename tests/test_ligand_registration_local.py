@@ -234,6 +234,21 @@ def test_batch_conflict_fallback_on_mock(mock_faults: MockFaults) -> None:
     assert len(project_ligands(rc)) == 5
 
 
+def test_one_row_conflict_on_mock_is_looked_up_and_not_sent_again(
+    mock_faults: MockFaults,
+) -> None:
+    """A refused one-row request has nothing to split: it is looked up, not repeated."""
+    run_id, project = new_run_id(), new_project_id()
+    rc = run_client(run_id, project)
+    mock_faults.registration_conflict_on_n_rows = 1
+
+    outcome = register(rc, alcohols(1), run_id, max_unresolved_fraction=1.0)
+
+    assert outcome.table["registration"].tolist() == [UNRESOLVED]
+    assert "fallbacks:0" in outcome.stages[0].notes
+    assert project_ligands(rc) == []
+
+
 def test_two_spellings_of_a_new_molecule_roll_back_the_batch_and_merge_one_row() -> (
     None
 ):
@@ -257,6 +272,7 @@ def test_two_spellings_of_a_new_molecule_roll_back_the_batch_and_merge_one_row()
     assert second["registration"] == EXISTING
     assert second["ligand_id"] == first["ligand_id"]
     assert outcome.n_overwritten == 1
+    assert "shared:1" in outcome.stages[0].notes
     assert len(project_ligands(rc)) == 2
 
 
