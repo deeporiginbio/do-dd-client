@@ -120,6 +120,7 @@ _HASH_COLUMN = "hash"
 _STATUS_REASON = "status_reason"
 _TOOL_KEY = "tool_key"
 _SESSION = "session"
+_COMMITTED_COST_COLUMN = "committed_cost"
 _RUN8_COLUMN = "run8"
 _PROJECT_ID = "project_id"
 _RUN_ID_COLUMN = "run_id"
@@ -152,7 +153,7 @@ _RUN_DTYPES: dict[str, str] = {
     "n_executions": "int64",
     "first_created": _TEXT,
     "states": _TEXT,
-    "committed_cost": "float64",
+    _COMMITTED_COST_COLUMN: "float64",
     "n_docking": "int64",
 }
 """Columns of the runs found in a project, with their pandas dtypes."""
@@ -611,7 +612,7 @@ def _run_summary(session: str, rows: pd.DataFrame) -> dict[str, Any]:
         "n_executions": len(rows),
         "first_created": rows[_CREATED_AT].iloc[0],
         "states": dict(sorted(states.items())),
-        "committed_cost": committed_cost(rows),
+        _COMMITTED_COST_COLUMN: committed_cost(rows),
         "n_docking": int((rows[_STEP] == EXECUTION_STEP_DOCK).sum()),
     }
 
