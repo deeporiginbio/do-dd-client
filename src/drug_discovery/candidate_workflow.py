@@ -23,9 +23,10 @@ inputs finds those executions and carries on from them, so a restarted kernel
 repeats nothing and pays for nothing twice. There is no state file: the platform
 is the only memory.
 
-Only constrained docking has a price. The library searches, the enumerations and
-the local checks are free, and this module never confirms an execution of a tool
-that turns out to have one.
+At the time of writing only constrained docking has a price: the library
+searches, the enumerations and the local checks are free. The workflow does not
+rely on that. It never confirms a search or an enumeration, and one that the
+platform has parked as a quote is cancelled and refused.
 """
 
 from __future__ import annotations
@@ -1563,8 +1564,9 @@ class CandidateWorkflow:
     repeating it. A new run id starts a new run. :meth:`find_runs` lists the runs
     of a project if the id was lost.
 
-    Only docking has a price. Searches, enumerations and the local checks are
-    free.
+    At the time of writing only docking has a price; searches, enumerations and
+    the local checks are free. A search or an enumeration that the platform parks
+    as a quote anyway is cancelled and refused, never confirmed.
     """
 
     def __init__(
