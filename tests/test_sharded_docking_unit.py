@@ -565,7 +565,7 @@ def run_dock(
         protein=kwargs.pop("protein", entity(PROTEIN_ID)),
         pocket=kwargs.pop("pocket", POCKET),
         reference_ligand=kwargs.pop("reference_ligand", entity(REFERENCE_ID)),
-        reference_pose=entity(REFERENCE_ID),
+        reference_pose=kwargs.pop("reference_pose", entity(REFERENCE_ID)),
         candidates=candidates,
         run_id=platform.run_id,
         project_id=platform.project_id,
@@ -2637,32 +2637,64 @@ def test_names_record_the_inputs_and_a_default_setting_is_the_tool_default() -> 
     ), "every input a shard is made from is part of its name"
 
 
-def test_the_settings_that_are_set_reach_the_docking_object() -> None:
-    """Only the settings that were given are passed on; the tool class keeps its own default for the rest."""
-    platform = FakePlatform()
+def first_docking_kwargs(platform: FakePlatform, **kwargs: Any) -> dict[str, Any]:
+    """Run a call of four candidates and return what the first docking object was built with."""
     seen: list[dict[str, Any]] = []
 
-    def factory(**kwargs: Any) -> FakeDocking:
-        seen.append(kwargs)
-        return FakeDocking(platform, **kwargs)
+    def factory(**built_with: Any) -> FakeDocking:
+        seen.append(built_with)
+        return FakeDocking(platform, **built_with)
 
-    run_dock(
-        platform,
-        candidates_of(4),
-        docking_factory=factory,
+    run_dock(platform, candidates_of(4), docking_factory=factory, **kwargs)
+    return seen[0]
+
+
+def test_the_settings_that_are_set_reach_the_docking_object() -> None:
+    """Only the settings that were given are passed on, each as given; the tool class keeps its own default for the rest."""
+    full = first_docking_kwargs(
+        FakePlatform(),
         settings=DockingSettings(
-            shard_size=4, effort=3, batch_size=2, tool_version="3.1", mcs_smiles="CC"
+            shard_size=4,
+            effort=3,
+            constraint_energy=7.5,
+            batch_size=2,
+            tool_version="3.1",
+            mcs_smiles="CC",
         ),
     )
+    assert (
+        full["effort"],
+        full["constraint_energy"],
+        full["batch_size"],
+        full["tool_version"],
+    ) == (3, 7.5, 2, "3.1")
+    assert full["mcs_smiles"] == "CC"
+    assert "mcs_smarts" not in full
 
-    kwargs = seen[0]
-    assert (kwargs["effort"], kwargs["batch_size"], kwargs["tool_version"]) == (
-        3,
-        2,
-        "3.1",
+    scaffold = first_docking_kwargs(
+        FakePlatform(), settings=DockingSettings(shard_size=4, mcs_smarts="[#6]")
     )
-    assert kwargs["mcs_smiles"] == "CC"
-    assert "constraint_energy" not in kwargs and "mcs_smarts" not in kwargs
+    assert scaffold["mcs_smarts"] == "[#6]"
+    unset = {"effort", "constraint_energy", "batch_size", "tool_version", "mcs_smiles"}
+    assert not unset & scaffold.keys(), "a setting that was not given is not passed"
+
+
+def test_each_input_of_a_shard_reaches_the_docking_object_as_the_one_it_is() -> None:
+    """The protein, the reference ligand and the reference pose each reach the tool as themselves, and are not mixed up."""
+    platform = FakePlatform()
+    protein, reference, pose = (
+        entity("protein-7"),
+        entity("reference-7"),
+        entity("pose-7"),
+    )
+
+    kwargs = first_docking_kwargs(
+        platform, protein=protein, reference_ligand=reference, reference_pose=pose
+    )
+
+    assert kwargs["protein"] is protein
+    assert kwargs["reference_ligand"] is reference
+    assert kwargs["reference_pose"] is pose
     assert kwargs["client"] is platform.client
     assert [ligand.id for ligand in kwargs["ligands"].ligands] == [
         "L000",

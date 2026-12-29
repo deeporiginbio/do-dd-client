@@ -578,7 +578,7 @@ def test_mock_refuses_to_confirm_an_execution_that_is_not_quoted(
 def test_dock_stored_inputs_pair_each_ligand_with_its_own_structure_on_mock(
     client, registered_protein, unregistered_pocket, run, mock_faults: MockFaults
 ) -> None:
-    """The platform stores every ligand id next to its own structure: in split parts and in a gap round too."""
+    """The platform stores every ligand id next to its own structure, and the reference ligand and pose each as themselves: in split parts and in a gap round too."""
     candidates = candidates_of(8)
     wanted = dict(
         zip(candidates["ligand_id"], candidates["structure_key"], strict=True)
@@ -607,6 +607,12 @@ def test_dock_stored_inputs_pair_each_ligand_with_its_own_structure_on_mock(
     ]
     assert all(wanted[ligand] == smiles for ligand, smiles in stored_pairs)
     assert {ligand for ligand, _ in stored_pairs} == set(wanted)
+    for dto in rows:
+        reference = dto["userInputs"]["reference"]
+        assert reference["ligand"]["id"] == _REFERENCE_LIGAND_ID
+        assert reference["ligand"]["file_path"] == "testing/brd-2.sdf"
+        assert reference["pose"]["id"] == "pose-from-docking"
+        assert reference["pose"]["file_path"] == "testing/docked-pose.sdf"
 
 
 def test_mock_recall_after_a_split_adopts_the_parts_and_creates_nothing(
