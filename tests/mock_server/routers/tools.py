@@ -1375,7 +1375,7 @@ def create_tools_router(
             "resourcesRequested": None,
             "progressReport": None,
             "statusReason": None,
-            "name": None,
+            "name": body.get("name"),
             "orgKey": org_key,
             "tool": {"key": tool_key, "version": tool_version},
             "type": "ToolExecution",
@@ -4067,12 +4067,13 @@ def create_tools_router(
                 ]
 
         if filter_dict and "session" in filter_dict:
+            # Exact, as on the platform: an execution created without a session
+            # is not returned for a session filter.
             session_filter_value = filter_dict["session"]
             filtered_executions = [
                 exec
                 for exec in filtered_executions
-                if exec.get("session") is None
-                or exec.get("session") == session_filter_value
+                if exec.get("session") == session_filter_value
             ]
 
         if filter_dict and "correlationId" in filter_dict:

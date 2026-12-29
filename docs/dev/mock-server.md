@@ -163,14 +163,14 @@ This is the most complex part of the mock server. When client code runs a tool (
 
 ### 1. Building the execution DTO
 
-`run_tool` inspects the request body and the URL's `tool_key` and produces a tool execution DTO with `executionId`, `status`, `userInputs`, `jobOutputs`, `quotationResult`, `tool: {key, version}`, and `type: "ToolExecution"`. Like tools-service, it stores the request's `x-correlation-id` header as `correlationId` and the body's `session` on the execution, and the executions list honours a `correlationId` filter, so `executions.list(correlation_id=...)` finds a run by the id its create sent. Several tool keys are special-cased:
+`run_tool` inspects the request body and the URL's `tool_key` and produces a tool execution DTO with `executionId`, `status`, `userInputs`, `jobOutputs`, `quotationResult`, `tool: {key, version}`, and `type: "ToolExecution"`. Like tools-service, it stores the request's `x-correlation-id` header as `correlationId` and the body's `session` on the execution, and the executions list honours a `correlationId` filter, so `executions.list(correlation_id=...)` finds a run by the id its create sent. The list also honours a `session` filter exactly, as the platform does: only executions whose stored session equals the filter are returned, and an execution created without a session is not returned for any session filter. The generic quote path (`_create_execution_dto`, below) stores the request's `name`, as `_create_blocking_run_dto` does, so a run that names its executions can find them again by name. Several tool keys are special-cased:
 
 - `deeporigin.docking` (single ligand, `sync=True`), `deeporigin.pocket-finder`, `deeporigin.system-prep`, `deeporigin.protein-prep` complete in one POST via `_create_blocking_run_dto` and inject their fixture-backed `jobOutputs` into the result-explorer pool. Protein Prep v2 branches on `inputs.action`: `recommend` loads `tool-runs/deeporigin.protein-prep/recommend.json`; `prepare` (or omitted action) loads `run.json`.
 - `deeporigin.mol-props-protonation` returns deterministic `protonation_states` from the request inputs (`_build_protonation_execution`).
 - `deeporigin.mol-props-*` (logd, logp, ames, …) hash the normalized request body and look up the recorded outputs at `tests/fixtures/tool-runs/{tool_key}/{body_hash}.json` (`_build_molprops_execution`). The fixture's per-ligand `jobOutputs` rows are re-keyed by the request's ligand IDs.
 - `deeporigin.mol-props-combined` (`Molprops`) synthesizes per-ligand rows and a matching `quotationResult` (`_build_combined_molprops_execution`). When the request body includes `approveAmount: -1` (quote-only; `<= 0` also accepted), the mock clears `jobOutputs` and sets `status` to `Quoted`.
 - `deeporigin.bulk-docking` (`approveAmount<=0`) loads `tests/fixtures/tool-runs/deeporigin.bulk-docking/quote.json` and scales the quotation by ligand count.
-- All other tool keys fall back to a generic `Quoted` execution DTO via `_create_execution_dto`.
+- All other tool keys fall back to a generic `Quoted` execution DTO via `_create_execution_dto`, which keeps the request's `name`.
 
 ### 2. Request hashing for molprops fixtures
 
