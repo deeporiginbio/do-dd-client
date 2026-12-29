@@ -20,6 +20,13 @@ did not come back one more look-up, and report every row that still has no
 ligand instead of docking it. All state is on the platform: calling again with
 the same inputs finds what an earlier call created and sends nothing for it.
 
+The look-up is what keeps a registration from overwriting a ligand somebody else
+made, so it is not trusted blindly. An answer that is not a list of ligands stops
+the registration. Before the first write, a ligand the project already has is
+looked up in the same way, and a look-up that cannot find it stops the
+registration too. A create that merged into a ligand this call had not met stops
+the call after its chunk, unless merges were allowed.
+
 One exception: two candidates whose structures the platform treats as one
 molecule, although they are written differently, end up with one ligand: the
 one the project already had, or, when both are new, the second is merged into
@@ -125,6 +132,11 @@ _OTHER = "other"
 _HTTP_CONFLICT = 409
 _HTTP_TIMEOUT_STATUSES = frozenset((408, 504))
 _UNRESOLVED_LISTED = 10
+_LOOKUP_FIX = (
+    "Nothing was overwritten by this check. Look at the platform's ligand "
+    "search for this project before calling again: ligands that were created "
+    "stay, and calling again finds them."
+)
 
 
 @dataclass(frozen=True)
@@ -221,6 +233,36 @@ def _lookup_arguments(column: str, batch: list[str], project_id: str) -> dict[st
     return arguments
 
 
+def _answer_records(response: Any, project_id: str) -> list[Any]:
+    """Return the records of a look-up answer, or stop when it is not a listing.
+
+    An empty list is a listing: the project has none of what was asked for. Any
+    other shape (no mapping, no ``data``, ``data`` that is not a list) says
+    nothing about what the project has, and acting on it as if it said "nothing"
+    would send structures that already exist.
+
+    Args:
+        response: What ``search_ligands`` answered.
+        project_id: The project that was searched.
+
+    Returns:
+        The records of the answer.
+
+    Raises:
+        RegistrationError: If the answer is not a list of ligands.
+    """
+    data = response.get(_DATA) if isinstance(response, dict) else None
+    if not isinstance(data, list):
+        raise RegistrationError(
+            f"The platform's answer to a look-up of the ligands of project "
+            f"{project_id} is not a list of ligands, so the registration cannot "
+            "tell which structures the project already has. It stopped instead "
+            "of sending them.",
+            fix=_LOOKUP_FIX,
+        )
+    return data
+
+
 def _keep_smallest_id(
     found: dict[str, dict[str, Any]], record: Any, column: str, wanted: set[str]
 ) -> None:
@@ -250,7 +292,7 @@ def _lookup(
             **_lookup_arguments(column, batch, project_id)
         )
         wanted = set(batch)
-        for record in response.get(_DATA) or []:
+        for record in _answer_records(response, project_id):
             _keep_smallest_id(found, record, column, wanted)
     return [_found_row(key, column, record) for key, record in found.items()]
 
@@ -307,6 +349,8 @@ def find_ligands(
     Raises:
         ValueError: If ``project_id`` is not a non-empty string or a structure
             key is not a non-empty string.
+        RegistrationError: If the platform's answer to a look-up is not a list
+            of ligands.
     """
     if not isinstance(project_id, str) or not project_id:
         raise ValueError("project_id must be a non-empty string.")
@@ -387,6 +431,9 @@ class _Registrar:
         self.total = total
         self.bound: dict[str, tuple[str, str]] = {}
         self.n_overwritten = 0
+        self.n_foreign_merges = 0
+        self.merge_stopped_after = 0
+        self._ligand_ids: set[str] = set()
         self.n_chunks = 0
         self.n_fallbacks = 0
         self.n_timeouts = 0
@@ -397,6 +444,22 @@ class _Registrar:
     def _bind(self, candidate_id: str, ligand_id: str, registration: str) -> None:
         """Record the ligand a candidate resolved to (the first binding wins)."""
         self.bound.setdefault(candidate_id, (str(ligand_id), registration))
+        self._ligand_ids.add(str(ligand_id))
+
+    def _note_merge(self, ligand_id: Any) -> None:
+        """Count a create that merged into an existing ligand.
+
+        A merge into a ligand that an earlier candidate of this call is already
+        bound to is a candidate that shares its molecule with that one; it is
+        counted as overwritten, as every merge is, but it is not a ligand the
+        call had not met.
+
+        Args:
+            ligand_id: The ligand that was merged into.
+        """
+        self.n_overwritten += 1
+        if str(ligand_id) not in self._ligand_ids:
+            self.n_foreign_merges += 1
 
     def _bind_echo(self, row: dict[str, Any], record: dict[str, Any]) -> bool:
         """Bind a row to the record a create call answered with.
@@ -413,7 +476,7 @@ class _Registrar:
             registration = CANDIDATE_REGISTRATION_CREATED
         else:
             registration = CANDIDATE_REGISTRATION_EXISTING
-            self.n_overwritten += 1
+            self._note_merge(record[_ID])
         self._bind(row[_NAME], record[_ID], registration)
         return True
 
@@ -440,7 +503,7 @@ class _Registrar:
         else:
             registration = CANDIDATE_REGISTRATION_EXISTING
             if sent and same_run and not pd.isna(version) and version > 1:
-                self.n_overwritten += 1
+                self._note_merge(found[_LIGAND_ID])
         self._bind(candidate_id, found[_LIGAND_ID], registration)
 
     def _bind_lookup(self, rows: list[dict[str, Any]], *, sent: bool) -> None:
@@ -464,6 +527,50 @@ class _Registrar:
     def unbound(self, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Return the rows that have no ligand yet."""
         return [row for row in rows if row[_NAME] not in self.bound]
+
+    def check_lookup(self) -> None:
+        """Check, before the first write, that the look-up finds a ligand the project has.
+
+        A look-up that returns nothing for everything looks the same as a
+        project that has none of the structures, and a create into a structure
+        the project already has overwrites that ligand's name and tags. So one
+        ligand the project is known to have is asked for the way the
+        registration asks. Nothing is checked when the adoption look-ups already
+        found a ligand (they proved the look-up works), or when the project has
+        no ligand at all (there is nothing to overwrite).
+
+        Raises:
+            RegistrationError: If the project has a ligand that the look-up
+                does not find, or the platform's answers are not listings.
+        """
+        if self.n_adopted:
+            return
+        answer = self.client.entities.search_ligands(
+            filter_dict={_PROJECT_ID: self.project_id},
+            select=[_ID, _SMILES],
+            limit=1,
+        )
+        known = next(
+            (
+                record
+                for record in _answer_records(answer, self.project_id)
+                if isinstance(record, dict)
+                and isinstance(record.get(_SMILES), str)
+                and record[_SMILES]
+            ),
+            None,
+        )
+        if known is None:
+            return
+        found = find_ligands(self.client, [known[_SMILES]], project_id=self.project_id)
+        if found.empty:
+            raise RegistrationError(
+                f"The look-up of project {self.project_id} did not find ligand "
+                f"{known.get(_ID)}, which the project has. A registration that "
+                "cannot see the ligands the project has could overwrite their "
+                "names and tags, so nothing was written.",
+                fix=_LOOKUP_FIX,
+            )
 
     # sending
 
@@ -630,12 +737,27 @@ class _Registrar:
         record = next((r for r in records or [] if isinstance(r, dict)), None)
         return record is not None and self._bind_echo(row, record)
 
-    def register(self, rows: list[dict[str, Any]], chunk_size: int) -> None:
-        """Send the rows in sequential chunks, in the order given."""
+    def register(
+        self,
+        rows: list[dict[str, Any]],
+        chunk_size: int,
+        *,
+        stop_on_merge: bool = False,
+    ) -> None:
+        """Send the rows in sequential chunks, in the order given.
+
+        Args:
+            rows: The rows to create.
+            chunk_size: Rows per request.
+            stop_on_merge: Whether to send no further chunk once a chunk has
+                merged into a ligand this call had not met. The chunk number is
+                then kept in ``merge_stopped_after``.
+        """
         chunks = list(_batches(rows, chunk_size))
         for number, chunk in enumerate(chunks, start=1):
             started = time.perf_counter()
             overwritten = self.n_overwritten
+            foreign = self.n_foreign_merges
             self.send(chunk)
             self.n_chunks += 1
             matched = [row for row in chunk if row[_NAME] in self.bound]
@@ -662,6 +784,9 @@ class _Registrar:
                     self.n_overwritten - overwritten,
                     number,
                 )
+            if stop_on_merge and self.n_foreign_merges > foreign:
+                self.merge_stopped_after = number
+                return
 
 
 # -- arguments and results ----------------------------------------------------
@@ -851,6 +976,42 @@ def _unresolved_error(outcome: RegistrationOutcome, limit: float) -> Registratio
     )
 
 
+def _merge_error(
+    outcome: RegistrationOutcome, registrar: _Registrar
+) -> RegistrationError:
+    """Build the error that stops a registration after a create merged into a ligand.
+
+    Args:
+        outcome: What the registration had produced when it stopped.
+        registrar: The registrar, for the counts.
+
+    Returns:
+        The error, carrying the partial outcome.
+    """
+    stage = outcome.stages[0]
+    left = (
+        f"{stage.n_failed} of {stage.n_in} candidates have no ligand yet and no "
+        "request was sent for them"
+        if stage.n_failed
+        else "every candidate has a ligand"
+    )
+    return RegistrationError(
+        f"{registrar.n_foreign_merges} existing ligand(s) of the project were "
+        "merged into by a create request, so their names and tags were "
+        f"overwritten. Registration stopped after chunk "
+        f"{registrar.merge_stopped_after}; {left}.",
+        registered=stage.n_out,
+        unresolved=stage.n_failed,
+        remaining=stage.n_failed,
+        outcome=outcome,
+        fix=(
+            "Find out why the look-up did not find these structures before "
+            "calling again: the merged ligands are found now and are used as "
+            "they are. Pass allow_merges=True to accept merges."
+        ),
+    )
+
+
 def register_ligands(
     client: DeepOriginClient,
     candidates: pd.DataFrame,
@@ -861,6 +1022,7 @@ def register_ligands(
     ligand_headroom: int | None = None,
     max_unresolved_fraction: float = 0.02,
     max_workers: int = 4,
+    allow_merges: bool = False,
 ) -> RegistrationOutcome:
     """Give every candidate a platform ligand id, safely and resumably.
 
@@ -885,6 +1047,14 @@ def register_ligands(
     nothing for it, except for a candidate that shares its ligand with another
     candidate (see the module description).
 
+    The look-up is checked before anything is written. An answer that is not a
+    list of ligands stops the call, and so does a look-up that cannot find a
+    ligand the project is known to have, which is asked for once before the
+    first write unless an adoption look-up has already found one. A chunk whose
+    create merged into a ligand that this call had not met, whose name and tags
+    were therefore overwritten, is the last chunk sent unless ``allow_merges``
+    is true: the call then raises, carrying the partial outcome.
+
     Args:
         client: The run's client. Its session must be ``run_id``.
         candidates: Candidates with the columns ``candidate_id``,
@@ -899,6 +1069,9 @@ def register_ligands(
         max_unresolved_fraction: Largest share of the candidates that may stay
             unresolved, 0 to 1. A larger share raises.
         max_workers: Threads for the one-row fallback after a conflict.
+        allow_merges: Whether a create that merges into an existing ligand lets
+            the call go on with its next chunk. Merges are counted and reported
+            either way.
 
     Returns:
         The outcome: the candidates with ``ligand_id`` and ``registration``, the
@@ -908,7 +1081,11 @@ def register_ligands(
         ValueError: If an argument is invalid, or the client's session is not
             ``run_id``. Nothing was sent.
         RegistrationError: If the new ligands exceed ``ligand_headroom`` (before
-            any write), or if the unresolved share is above
+            any write); if a look-up answer is not a list of ligands, or the
+            look-up cannot find a ligand the project has (before the first write
+            when the project has a ligand to ask for); if a chunk merged into an
+            existing ligand and ``allow_merges`` is false (the exception carries
+            the partial outcome); or if the unresolved share is above
             ``max_unresolved_fraction`` (after all writes; the exception carries
             the partial outcome).
         PlatformRestrictionError: If the platform refuses the registration under
@@ -952,8 +1129,12 @@ def register_ligands(
         project_id,
         len(rows) - len(to_create),
     )
-    registrar.register(to_create, chunk_size)
+    if to_create:
+        registrar.check_lookup()
+    registrar.register(to_create, chunk_size, stop_on_merge=not allow_merges)
     outcome = _outcome(candidates, registrar)
+    if registrar.merge_stopped_after:
+        raise _merge_error(outcome, registrar)
     unresolved = outcome.stages[0].n_failed
     if unresolved / len(candidates) > max_unresolved_fraction:
         raise _unresolved_error(outcome, max_unresolved_fraction)

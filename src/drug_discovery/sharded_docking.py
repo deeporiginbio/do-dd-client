@@ -429,7 +429,10 @@ class CostLedger:
     confirmed and cannot spend its cap twice. ``reserved`` is the quotes of
     shards that are about to be confirmed: :meth:`reserve` sets one aside
     before the confirm call, and :meth:`release` gives it back when the call
-    did not take effect. All methods are safe to call from several threads.
+    did not take effect. A quote that the ledger's owner has confirmed itself is
+    recorded with :meth:`confirm`, and :meth:`rederive` never sets the committed
+    total below the sum of those: a listing that does not show them cannot free
+    their room under the cap. All methods are safe to call from several threads.
     """
 
     def __init__(self, cap: float | None = None) -> None:
@@ -446,6 +449,7 @@ class CostLedger:
         self._lock = threading.Lock()
         self._committed = 0.0
         self._reserved = 0.0
+        self._confirmed = 0.0
 
     @property
     def cap(self) -> float | None:
@@ -516,6 +520,29 @@ class CostLedger:
             remainder = self._reserved - amount
             self._reserved = remainder if remainder > _TOLERANCE else 0.0
 
+    def confirm(self, amount: float) -> None:
+        """Record a quote that the ledger's owner confirmed, after it was set aside.
+
+        The amount moves from the reserved total to the committed total, so what
+        is left under the cap does not change. It also joins the floor that
+        :meth:`rederive` keeps: the committed total is never set below the sum of
+        the amounts confirmed here, however little the platform's listing shows.
+        The floor may count a quote that the platform does not bill in the end
+        (one cancelled before it started); it errs towards stopping early.
+
+        Args:
+            amount: The quote of the shard that was confirmed.
+
+        Raises:
+            ValueError: If ``amount`` is a ``bool``, not finite, or negative.
+        """
+        amount = _require_amount("amount", amount)
+        with self._lock:
+            remainder = self._reserved - amount
+            self._reserved = remainder if remainder > _TOLERANCE else 0.0
+            self._committed += amount
+            self._confirmed += amount
+
     def rederive(self, rows: pd.DataFrame) -> float:
         """Replace the committed total with what the platform's executions show.
 
@@ -527,7 +554,9 @@ class CostLedger:
         A quote that a stop on the cap cancelled before it started therefore
         does not count, and a run resumed with a higher cap quotes that shard
         again without paying for it twice. Every reservation is cleared: call
-        this between waves, or after releasing the reservations of a wave.
+        this between waves, or after releasing the reservations of a wave. The
+        total is never below the sum of the amounts recorded with
+        :meth:`confirm`, so a listing that is blind to them does not lower it.
 
         Args:
             rows: The run's executions, as
@@ -541,8 +570,9 @@ class CostLedger:
             ValueError: If ``rows`` has rows but lacks one of the columns the
                 total is derived from.
         """
-        committed = _committed_from(rows)
+        derived = _committed_from(rows)
         with self._lock:
+            committed = max(derived, self._confirmed)
             self._committed = committed
             self._reserved = 0.0
         return committed

@@ -608,8 +608,9 @@ def test_echo_without_name_is_matched_by_canonical_smiles() -> None:
     outcome = register(fake, candidates)
 
     assert set(outcome.table["registration"]) == {CREATED}
-    # matched from the answer itself: only the two adoption look-ups were made
-    assert len(fake.searches) == 2
+    # matched from the answer itself: the two adoption look-ups and the one
+    # probe that asks the empty project for a ligand it has were made, no more
+    assert len(fake.searches) == 3
     assert outcome.table["ligand_id"].is_unique
 
 
@@ -901,7 +902,7 @@ def test_overwritten_existing_ligand_is_reported(
     )
 
     with caplog.at_level(logging.WARNING, logger=LOGGER_NAME):
-        outcome = register(fake, candidates)
+        outcome = register(fake, candidates, allow_merges=True)
 
     assert outcome.n_overwritten == 1
     assert "overwritten:1" in outcome.stages[0].notes
@@ -926,7 +927,7 @@ def test_merged_existing_ligand_is_existing_and_counted_overwritten() -> None:
         }
     )
 
-    first = register(fake, candidates)
+    first = register(fake, candidates, allow_merges=True)
     assert first.table.loc[0, "registration"] == EXISTING
     assert first.n_overwritten == 1
     merged = fake.records[0]
@@ -956,7 +957,7 @@ def test_merge_seen_only_by_the_lookup_after_a_lost_answer_is_counted() -> None:
     )
     fake.unechoed = {"abcdefgh-000000"}
 
-    outcome = register(fake, candidates)
+    outcome = register(fake, candidates, allow_merges=True)
 
     assert outcome.table.loc[0, "registration"] == EXISTING
     assert outcome.n_overwritten == 1
@@ -974,7 +975,7 @@ def test_merge_that_landed_before_a_timeout_is_counted_and_warned(
     )
 
     with caplog.at_level(logging.WARNING, logger=LOGGER_NAME):
-        outcome = register(fake, one_candidate())
+        outcome = register(fake, one_candidate(), allow_merges=True)
 
     assert len(fake.creates) == 1  # the merged row is looked up, never sent again
     assert outcome.table.loc[0, "registration"] == EXISTING
@@ -1427,7 +1428,7 @@ def test_merge_that_landed_before_a_single_row_timeout_is_counted(
     fake.fault = fault
 
     with caplog.at_level(logging.WARNING, logger=LOGGER_NAME):
-        outcome = register(fake, candidates)
+        outcome = register(fake, candidates, allow_merges=True)
 
     assert [len(call) for call in fake.creates] == [2, 1, 1]
     row = row_of(outcome, candidates.loc[0, "candidate_id"])
@@ -1797,6 +1798,265 @@ def test_find_ligands_tolerates_odd_records() -> None:
     assert frame.loc[0, "version"] == 2
     assert pd.isna(frame.loc[1, "version"])  # a boolean is not a version
     assert pd.isna(frame.loc[0, "session"]) and not frame.loc[0, "annotated"]
+
+
+# -- a look-up that cannot be trusted ---------------------------------------------------------
+
+UNUSABLE_ANSWERS = [
+    pytest.param({}, id="empty-object"),
+    pytest.param({"data": None}, id="data-none"),
+    pytest.param({"data": "no"}, id="data-not-a-list"),
+    pytest.param([], id="not-a-mapping"),
+    pytest.param(None, id="nothing"),
+]
+
+
+def seeded_user_ligand(fake: FakeEntities, structure: str) -> dict[str, Any]:
+    """Add a ligand somebody else made, with a name and a tag a merge would overwrite."""
+    return fake.add(structure, name="a scientist's ligand", tags={"note": "keep me"})
+
+
+def keeps_its_name_and_tags(record: dict[str, Any]) -> bool:
+    """Tell whether a seeded ligand is exactly as it was made."""
+    return (
+        record["name"] == "a scientist's ligand"
+        and record["tags"]["note"] == "keep me"
+        and record["version"] == 1
+    )
+
+
+@pytest.mark.parametrize("answer", UNUSABLE_ANSWERS)
+def test_an_unusable_lookup_answer_stops_before_any_write(answer: Any) -> None:
+    """An answer that is not a list of ligands is not read as "the project has none"."""
+    fake = FakeEntities()
+    theirs = seeded_user_ligand(fake, ETHANOL)
+    fake.search_ligands = lambda **kwargs: answer  # type: ignore[method-assign]
+
+    with pytest.raises(RegistrationError, match="not a list of ligands") as caught:
+        register(fake, one_candidate(ETHANOL))
+
+    assert fake.creates == []
+    assert keeps_its_name_and_tags(theirs)
+    assert caught.value.outcome is None
+    assert "project-1" in str(caught.value)
+
+
+@pytest.mark.parametrize("answer", UNUSABLE_ANSWERS)
+def test_find_ligands_refuses_an_unusable_answer(answer: Any) -> None:
+    """The public look-up raises instead of returning an empty frame for such an answer."""
+    fake = FakeEntities()
+    fake.search_ligands = lambda **kwargs: answer  # type: ignore[method-assign]
+
+    with pytest.raises(RegistrationError, match="not a list of ligands"):
+        find_ligands(make_client(fake), [ETHANOL], project_id=PROJECT)
+
+
+def test_an_empty_listing_is_a_listing() -> None:
+    """``data`` as an empty list means the project has none of the structures."""
+    fake = FakeEntities()
+
+    frame = find_ligands(make_client(fake), [ETHANOL], project_id=PROJECT)
+
+    assert frame.empty
+
+
+def blind_to_structure_filters(fake: FakeEntities) -> None:
+    """Make the look-up by structure answer nothing while a plain listing still works."""
+    plain = fake.search_ligands
+
+    def search(**kwargs: Any) -> dict[str, Any]:
+        filters = kwargs.get("filter_dict") or {}
+        if kwargs.get("smiles_list") is not None or "props" in filters:
+            plain(**kwargs)  # recorded, then answered with nothing
+            return {"data": [], "count": 0}
+        return plain(**kwargs)
+
+    fake.search_ligands = search  # type: ignore[method-assign]
+
+
+def test_a_lookup_that_cannot_find_a_ligand_the_project_has_stops_before_any_write() -> (
+    None
+):
+    """Empty answers for a structure the project has are caught by asking for a known ligand."""
+    fake = FakeEntities()
+    theirs = seeded_user_ligand(fake, ETHANOL)
+    blind_to_structure_filters(fake)
+
+    with pytest.raises(RegistrationError, match="did not find ligand") as caught:
+        register(fake, one_candidate(ETHANOL))
+
+    assert fake.creates == []
+    assert keeps_its_name_and_tags(theirs)
+    assert theirs["id"] in str(caught.value)
+    assert "nothing was written" in str(caught.value)
+
+
+def test_the_canary_runs_before_the_first_create_and_lets_a_sound_lookup_through() -> (
+    None
+):
+    """A look-up that finds the project's own ligand lets the registration go on."""
+    fake = FakeEntities()
+    theirs = seeded_user_ligand(fake, PROPANOL)
+    searches_at_first_create: list[int] = []
+    create = fake.batch_create_ligands
+
+    def watched(*, rows: list[dict[str, Any]], retry: bool = True) -> dict[str, Any]:
+        searches_at_first_create.append(len(fake.searches))
+        return create(rows=rows, retry=retry)
+
+    fake.batch_create_ligands = watched  # type: ignore[method-assign]
+
+    outcome = register(fake, one_candidate(ETHANOL))
+
+    assert outcome.table.loc[0, "registration"] == CREATED
+    probe = [s for s in fake.searches if s["limit"] == 1]
+    assert len(probe) == 1 and probe[0]["filter_dict"] == {"project_id": PROJECT}
+    # two adoption look-ups, the probe, and the look-up of the probed ligand
+    assert searches_at_first_create == [4]
+    assert keeps_its_name_and_tags(theirs)
+
+
+def test_the_canary_is_skipped_when_an_adoption_look_up_already_found_a_ligand() -> (
+    None
+):
+    """A found ligand proves the look-up works, so no extra request is made."""
+    fake = FakeEntities()
+    candidates = make_candidates(2)
+    fake.add(candidates.loc[0, "structure_key"], session=RUN_ID)
+
+    outcome = register(fake, candidates)
+
+    assert outcome.table["registration"].tolist() == [CREATED, CREATED]
+    assert [s for s in fake.searches if s["limit"] == 1] == []
+
+
+def test_the_canary_is_not_needed_when_there_is_nothing_to_create() -> None:
+    """A run that finds everything it needs writes nothing and asks for nothing more."""
+    fake = FakeEntities()
+    candidates = make_candidates(2)
+    for key in candidates["structure_key"]:
+        fake.add(key, session=RUN_ID)
+
+    register(fake, candidates)
+
+    assert fake.creates == []
+    assert [s for s in fake.searches if s["limit"] == 1] == []
+
+
+def test_the_canary_answer_must_be_a_listing_too() -> None:
+    """The probe for a known ligand is read with the same rule as any look-up."""
+    fake = FakeEntities()
+    plain = fake.search_ligands
+
+    def search(**kwargs: Any) -> Any:
+        return {"data": "?"} if kwargs.get("limit") == 1 else plain(**kwargs)
+
+    fake.search_ligands = search  # type: ignore[method-assign]
+
+    with pytest.raises(RegistrationError, match="not a list of ligands"):
+        register(fake, one_candidate(ETHANOL))
+
+    assert fake.creates == []
+
+
+def spelling_clash_fake() -> tuple[FakeEntities, pd.DataFrame, dict[str, Any]]:
+    """Return a fake whose look-ups miss a user's ligand that a create then merges into."""
+    fake = FakeEntities()
+    fake.identity_of = {ETHANOL: "ethanol", ETHANOL_OTHER_SPELLING: "ethanol"}
+    theirs = seeded_user_ligand(fake, ETHANOL_OTHER_SPELLING)
+    candidates = pd.DataFrame(
+        {
+            "candidate_id": [f"abcdefgh-{i:06d}" for i in range(4)],
+            "structure_key": [ETHANOL, PROPANOL, "CCCCO", "CCCCCO"],
+            "source": ["search:ecfp4"] * 4,
+        }
+    )
+    return fake, candidates, theirs
+
+
+def test_a_merge_into_a_ligand_the_call_had_not_met_stops_after_its_chunk() -> None:
+    """The first chunk that merged is the last one sent; the error carries what was done."""
+    fake, candidates, theirs = spelling_clash_fake()
+
+    with pytest.raises(RegistrationError, match="merged into by a create") as caught:
+        register(fake, candidates, chunk_size=1)
+
+    error = caught.value
+    assert len(fake.creates) == 1
+    assert (error.registered, error.unresolved, error.remaining) == (1, 3, 3)
+    assert isinstance(error.outcome, RegistrationOutcome)
+    assert error.outcome.n_overwritten == 1
+    assert error.outcome.table["registration"].tolist() == [
+        EXISTING,
+        UNRESOLVED,
+        UNRESOLVED,
+        UNRESOLVED,
+    ]
+    assert "stopped after chunk 1" in str(error)
+    assert "allow_merges=True" in (error.footer or "")
+    assert theirs["version"] == 2  # the chunk that merged did write
+
+
+def test_a_merge_that_is_the_last_chunk_still_raises_with_every_candidate_matched() -> (
+    None
+):
+    """When nothing is left to send the error says so instead of counting zero candidates."""
+    fake, candidates, _ = spelling_clash_fake()
+
+    with pytest.raises(RegistrationError, match="every candidate has a ligand"):
+        register(fake, candidates.iloc[:1])
+
+
+def test_allowing_merges_sends_the_remaining_chunks() -> None:
+    """With ``allow_merges`` the same registration finishes and reports the merge."""
+    fake, candidates, theirs = spelling_clash_fake()
+
+    outcome = register(fake, candidates, chunk_size=1, allow_merges=True)
+
+    assert len(fake.creates) == 4
+    assert outcome.n_overwritten == 1
+    assert "overwritten:1" in outcome.stages[0].notes
+    assert set(outcome.table["registration"]) == {CREATED, EXISTING}
+    assert theirs["version"] == 2
+
+
+def test_calling_again_after_a_merge_stop_adopts_the_merged_ligand_and_goes_on() -> (
+    None
+):
+    """The stop is once: the merged ligand is found as it is now, and the rest is created."""
+    fake, candidates, theirs = spelling_clash_fake()
+    with pytest.raises(RegistrationError):
+        register(fake, candidates, chunk_size=1)
+    fake.canonical_of[ETHANOL_OTHER_SPELLING] = ETHANOL
+    theirs["canonical_smiles"] = ETHANOL
+
+    outcome = register(fake, candidates, chunk_size=1)
+
+    assert outcome.n_overwritten == 0
+    assert outcome.table.loc[0, "ligand_id"] == theirs["id"]
+    assert (outcome.table["registration"] != UNRESOLVED).all()
+    assert theirs["version"] == 2
+
+
+def test_a_merge_into_a_ligand_an_earlier_candidate_of_the_call_made_does_not_stop() -> (
+    None
+):
+    """Two spellings of one new molecule merge into the run's own ligand: counted, not a stop."""
+    fake = FakeEntities()
+    fake.identity_of = {ETHANOL: "ethanol", ETHANOL_OTHER_SPELLING: "ethanol"}
+    candidates = pd.DataFrame(
+        {
+            "candidate_id": ["abcdefgh-000000", "abcdefgh-000001", "abcdefgh-000002"],
+            "structure_key": [ETHANOL, ETHANOL_OTHER_SPELLING, PROPANOL],
+            "source": ["search:ecfp4"] * 3,
+        }
+    )
+
+    outcome = register(fake, candidates, chunk_size=1)
+
+    assert len(fake.creates) == 3
+    assert outcome.n_overwritten == 1
+    assert "shared:1" in outcome.stages[0].notes
 
 
 # -- the exception and the outcome -----------------------------------------------------------

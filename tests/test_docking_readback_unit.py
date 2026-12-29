@@ -1149,6 +1149,88 @@ def test_ledger_rederive_clears_reservations() -> None:
     assert ledger.remaining == 96.0
 
 
+def no_executions() -> pd.DataFrame:
+    """Return a listing that shows nothing, with the columns of a real one."""
+    return executions([{"status": "Completed"}]).iloc[0:0]
+
+
+def test_ledger_confirm_moves_a_reserved_quote_to_committed_without_changing_the_room() -> (
+    None
+):
+    """A confirmed quote counts as committed at once, and what is left under the cap stays."""
+    ledger = CostLedger(100.0)
+    assert ledger.reserve(30.0) is True
+    assert ledger.reserve(20.0) is True
+
+    ledger.confirm(30.0)
+
+    assert (ledger.committed, ledger.reserved, ledger.remaining) == (30.0, 20.0, 50.0)
+    assert ledger.reserve(51.0) is False
+    assert ledger.reserve(50.0) is True
+
+
+def test_ledger_rederive_never_goes_below_what_the_owner_confirmed() -> None:
+    """A listing that shows nothing, or too little, cannot free the room of a confirmed quote."""
+    ledger = CostLedger(100.0)
+    ledger.reserve(40.0)
+    ledger.confirm(40.0)
+
+    assert ledger.rederive(no_executions()) == 40.0
+    assert ledger.committed == 40.0
+    assert ledger.rederive(executions([{"status": "Quoted", "quote": 40.0}])) == 40.0
+    assert ledger.reserve(61.0) is False, "the cap counts the confirmed quote"
+    assert ledger.reserve(60.0) is True
+
+
+def test_ledger_rederive_takes_the_listing_when_it_shows_more_than_was_confirmed() -> (
+    None
+):
+    """The floor is a floor: earlier spending the listing shows is counted, nothing is added twice."""
+    ledger = CostLedger(100.0)
+    ledger.reserve(10.0)
+    ledger.confirm(10.0)
+    earlier = {"status": "Completed", "quote": 25.0}
+    this_one = {"status": "Running", "quote": 10.0}
+
+    assert ledger.rederive(executions([earlier, this_one])) == 35.0
+    assert ledger.rederive(executions([this_one])) == 10.0, "the floor, not the sum"
+    assert ledger.rederive(executions([earlier])) == 25.0
+
+
+def test_ledger_without_a_confirm_is_replaced_by_the_listing_as_before() -> None:
+    """The floor starts at zero, so a ledger that confirmed nothing follows the listing down."""
+    ledger = CostLedger.from_executions(
+        executions([{"status": "Completed", "quote": 80.0}]), cap=100.0
+    )
+
+    assert ledger.rederive(no_executions()) == 0.0
+
+
+def test_ledger_confirms_add_up_and_never_free_reservations_below_zero() -> None:
+    """Several confirms add to the floor; confirming more than was reserved leaves reserved at zero."""
+    ledger = CostLedger(100.0)
+    ledger.reserve(5.0)
+
+    ledger.confirm(5.0)
+    ledger.confirm(7.0)
+
+    assert (ledger.committed, ledger.reserved) == (12.0, 0.0)
+    assert ledger.rederive(no_executions()) == 12.0
+
+
+@pytest.mark.parametrize("amount", [-1.0, math.nan, math.inf, True, "5", None])
+def test_ledger_confirm_rejects_bad_amounts(amount: Any) -> None:
+    """A bad amount changes nothing."""
+    ledger = CostLedger(100.0)
+    ledger.reserve(10.0)
+
+    with pytest.raises(ValueError, match="amount"):
+        ledger.confirm(amount)
+
+    assert (ledger.committed, ledger.reserved) == (0.0, 10.0)
+    assert ledger.rederive(no_executions()) == 0.0
+
+
 def test_ledger_of_no_executions_is_zero() -> None:
     """An empty listing, with or without columns, commits nothing."""
     empty_with_columns = executions([{"status": "Completed"}]).iloc[0:0]
