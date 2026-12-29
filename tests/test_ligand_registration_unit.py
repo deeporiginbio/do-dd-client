@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import ast
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
 import logging
+from pathlib import Path
 import threading
 from types import SimpleNamespace
 from typing import Any
@@ -1666,3 +1669,25 @@ def test_ligand_tag_keys_are_distinct_text_constants() -> None:
     assert all(isinstance(key, str) and key for key in keys)
     assert len(set(keys)) == 3
     assert keys == ["cw_run_name", "cw_parent", "cw_rank"]
+
+
+def test_no_string_literal_is_repeated_three_times_in_the_module() -> None:
+    """Text used in three places is named once, as a constant."""
+    tree = ast.parse(Path(ligand_registration.__file__).read_text())
+    bare = {id(n.value) for n in ast.walk(tree) if isinstance(n, ast.Expr)}
+    pieces = {
+        id(part)
+        for n in ast.walk(tree)
+        if isinstance(n, ast.JoinedStr)
+        for part in n.values
+    }
+    counts = Counter(
+        n.value
+        for n in ast.walk(tree)
+        if isinstance(n, ast.Constant)
+        and isinstance(n.value, str)
+        and len(n.value) >= 4
+        and id(n) not in bare | pieces
+    )
+
+    assert {text: n for text, n in counts.items() if n >= 3} == {}

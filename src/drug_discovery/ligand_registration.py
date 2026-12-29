@@ -80,6 +80,7 @@ __all__ = [
 logger = logging.getLogger(__name__)
 
 _STAGE = "register"
+_DATA = "data"
 _ID = "id"
 _VERSION = "version"
 _NAME = "name"
@@ -249,7 +250,7 @@ def _lookup(
             **_lookup_arguments(column, batch, project_id)
         )
         wanted = set(batch)
-        for record in response.get("data") or []:
+        for record in response.get(_DATA) or []:
             _keep_smallest_id(found, record, column, wanted)
     return [_found_row(key, column, record) for key, record in found.items()]
 
@@ -525,7 +526,7 @@ class _Registrar:
         nothing here uses a position or a length. A row with no matching record
         gets one more look-up, because its insert may have landed unechoed.
         """
-        records = response.get("data") if isinstance(response, dict) else None
+        records = response.get(_DATA) if isinstance(response, dict) else None
         records = [r for r in records or [] if isinstance(r, dict)]
         by_name: dict[Any, dict[str, Any]] = {}
         by_canonical: dict[Any, dict[str, Any]] = {}
@@ -623,7 +624,7 @@ class _Registrar:
 
     def _bind_single(self, row: dict[str, Any], response: Any) -> bool:
         """Bind a row to the record that the one-row request echoed, if it did."""
-        records = response.get("data") if isinstance(response, dict) else None
+        records = response.get(_DATA) if isinstance(response, dict) else None
         record = next((r for r in records or [] if isinstance(r, dict)), None)
         return record is not None and self._bind_echo(row, record)
 

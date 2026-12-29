@@ -191,13 +191,16 @@ class RegistrationError(WorkflowError):
     them.
 
     Attributes:
-        registered: Candidates that have a platform ligand (created or found).
+        registered: Candidates that have a platform ligand (created or found)
+            when the stop came after the last write. It is 0 for the stop before
+            the first write, even though the look-ups for existing ligands have
+            already run by then.
         unresolved: Candidates that could not be matched to a ligand.
         remaining: Candidates that still have to be created. It is only set
             when the stop came before the first write.
-        outcome: The partial result, or ``None`` when the stop came before any
-            candidate was looked at. It is typed loosely because the result type
-            belongs to the code that raises the error.
+        outcome: The partial result of a stop after the last write, or ``None``
+            for the stop before the first write. It is typed loosely because the
+            result type belongs to the code that raises the error.
     """
 
     def __init__(
@@ -214,10 +217,12 @@ class RegistrationError(WorkflowError):
 
         Args:
             message: What went wrong.
-            registered: Candidates that have a platform ligand.
+            registered: Candidates that have a platform ligand (0 for a stop
+                before the first write).
             unresolved: Candidates that could not be matched to a ligand.
             remaining: Candidates that still have to be created.
-            outcome: The partial result, if there is one.
+            outcome: The partial result, if there is one (none for a stop
+                before the first write).
             fix: What the caller can do next.
         """
         super().__init__(message, stage="register", fix=fix)
