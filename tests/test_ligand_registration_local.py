@@ -1,0 +1,380 @@
+"""Mock-server tests for ligand registration."""
+
+from __future__ import annotations
+
+import pandas as pd
+import pytest
+
+from deeporigin.drug_discovery.ligand_registration import (
+    find_ligands,
+    register_ligands,
+)
+from deeporigin.exceptions import RegistrationError
+from deeporigin.platform import DeepOriginClient
+from deeporigin.utils.constants import (
+    CANDIDATE_REGISTRATION_CREATED,
+    CANDIDATE_REGISTRATION_EXISTING,
+    CANDIDATE_REGISTRATION_UNRESOLVED,
+    LIGAND_TAG_RUN_NAME,
+)
+from tests.ligand_registration_helpers import (
+    ETHANOL,
+    ETHANOL_OTHER_SPELLING,
+    PLATFORM_ID,
+    alcohols,
+    create_rows,
+    new_project_id,
+    new_run_id,
+    project_ligands,
+    run_client,
+)
+from tests.mock_server.faults import MockFaults
+from tests.mock_server.routers.data_platform import MOCK_DEFAULT_PROJECT_ID
+
+CREATED = CANDIDATE_REGISTRATION_CREATED
+EXISTING = CANDIDATE_REGISTRATION_EXISTING
+UNRESOLVED = CANDIDATE_REGISTRATION_UNRESOLVED
+UNPARSABLE = "this is not a structure"
+
+
+def register(client: DeepOriginClient, candidates: pd.DataFrame, run_id: str, **kwargs):
+    """Register ``candidates`` in the client's project."""
+    return register_ligands(
+        client,
+        candidates,
+        project_id=client.project_id,
+        run_id=run_id,
+        **kwargs,
+    )
+
+
+def test_register_round_trip_on_mock(client: DeepOriginClient) -> None:
+    """Registered ids resolve through the entities API and the tags carry the session."""
+    run_id, project = new_run_id(), new_project_id()
+    rc = run_client(run_id, project)
+    candidates = alcohols(7)
+
+    outcome = register(rc, candidates, run_id, chunk_size=3)
+
+    assert set(outcome.table["registration"]) == {CREATED}
+    assert outcome.table["ligand_id"].is_unique
+    for _, row in outcome.table.iterrows():
+        assert PLATFORM_ID.match(row["ligand_id"])
+        ligand = rc.entities.get_ligand(row["ligand_id"])
+        assert ligand["name"] == row["candidate_id"]
+        assert ligand["smiles"] == row["structure_key"]
+        assert ligand["project_id"] == project
+        assert ligand["tags"]["session"] == run_id
+        assert ligand["version"] == 1
+    assert outcome.stages[0].n_out == 7 and outcome.stages[0].n_failed == 0
+    assert "chunks:3" in outcome.stages[0].notes
+    assert len(project_ligands(rc)) == 7
+
+
+def test_run_client_session_is_stamped_on_created_ligands() -> None:
+    """The run's client writes its session, and the app, into every created ligand."""
+    run_id, project = new_run_id(), new_project_id()
+    rc = run_client(run_id, project)
+
+    outcome = register(rc, alcohols(3), run_id)
+
+    for ligand_id in outcome.table["ligand_id"]:
+        tags = rc.entities.get_ligand(ligand_id)["tags"]
+        assert tags == {"app": "python-client", "session": run_id}
+
+
+def test_register_resumes_after_timeout_on_mock(mock_faults: MockFaults) -> None:
+    """A request that landed but timed out is found again: no duplicates, nothing re-sent."""
+    run_id, project = new_run_id(), new_project_id()
+    rc = run_client(run_id, project)
+    candidates = alcohols(6)
+    mock_faults.registration_timeout_once = True
+
+    first = register(rc, candidates, run_id)
+
+    assert "timeouts:1" in first.stages[0].notes
+    assert set(first.table["registration"]) == {CREATED}
+    assert len(project_ligands(rc)) == 6
+    assert mock_faults.registration_timeout_once is False
+
+    # arm a failure for the next create request: a second call must not send one
+    mock_faults.registration_status_once = 500
+    second = register(rc, candidates, run_id)
+
+    assert mock_faults.registration_status_once == 500
+    pd.testing.assert_series_equal(first.table["ligand_id"], second.table["ligand_id"])
+    assert set(second.table["registration"]) == {CREATED}
+    assert len(project_ligands(rc)) == 6
+
+
+def test_register_resends_after_a_gateway_timeout_that_stored_nothing(
+    mock_faults: MockFaults,
+) -> None:
+    """A 504 that did not store anything is looked up, then the rows are sent again."""
+    run_id, project = new_run_id(), new_project_id()
+    rc = run_client(run_id, project)
+    mock_faults.registration_status_once = 504
+
+    outcome = register(rc, alcohols(4), run_id)
+
+    assert set(outcome.table["registration"]) == {CREATED}
+    assert len(project_ligands(rc)) == 4
+    assert "timeouts:1" in outcome.stages[0].notes
+
+
+def test_mock_unparsable_row_is_skipped_and_reported() -> None:
+    """The database skips a structure it cannot read; registration reports it."""
+    run_id, project = new_run_id(), new_project_id()
+    rc = run_client(run_id, project)
+    candidates = alcohols(5)
+    candidates.loc[2, "structure_key"] = UNPARSABLE
+
+    with pytest.raises(RegistrationError) as info:
+        register(rc, candidates, run_id)
+    assert info.value.unresolved == 1 and info.value.registered == 4
+
+    outcome = register(rc, candidates, run_id, max_unresolved_fraction=0.5)
+
+    assert outcome.table["registration"].tolist() == [
+        CREATED,
+        CREATED,
+        UNRESOLVED,
+        CREATED,
+        CREATED,
+    ]
+    (dropped,) = outcome.dropped.to_dict("records")
+    assert dropped["smiles"] == UNPARSABLE
+    assert candidates.loc[2, "candidate_id"] in dropped["detail"]
+    assert len(project_ligands(rc)) == 4
+
+
+def test_mock_existing_ligand_is_not_overwritten_when_found() -> None:
+    """A ligand the project already has is adopted as it is: name, tags and version stay."""
+    run_id, project = new_run_id(), new_project_id()
+    rc = run_client(run_id, project)
+    owner = run_client(new_run_id(), project)
+    candidates = alcohols(3)
+    seeded = create_rows(
+        owner,
+        [candidates.loc[1, "structure_key"]],
+        name="a scientist's ligand",
+        tags={"note": "keep me"},
+    )["data"][0]
+
+    outcome = register(rc, candidates, run_id)
+
+    row = outcome.table.loc[1]
+    assert (row["ligand_id"], row["registration"]) == (seeded["id"], EXISTING)
+    after = rc.entities.get_ligand(seeded["id"])
+    assert after["name"] == "a scientist's ligand"
+    assert after["tags"]["note"] == "keep me"
+    assert after["tags"]["session"] == owner._session
+    assert after["version"] == 1
+    assert outcome.table["registration"].tolist() == [CREATED, EXISTING, CREATED]
+    assert outcome.n_overwritten == 0
+
+
+def test_mock_existing_ligand_under_another_spelling_is_adopted_by_canonical_lookup() -> (
+    None
+):
+    """A ligand stored under another spelling is found by its canonical form, not merged."""
+    run_id, project = new_run_id(), new_project_id()
+    rc = run_client(run_id, project)
+    seeded = create_rows(run_client(new_run_id(), project), [ETHANOL_OTHER_SPELLING])[
+        "data"
+    ][0]
+    candidates = pd.DataFrame(
+        {
+            "candidate_id": ["abcdefgh-000000"],
+            "structure_key": [ETHANOL],
+            "source": ["s"],
+        }
+    )
+
+    outcome = register(rc, candidates, run_id)
+
+    assert outcome.table.loc[0, "ligand_id"] == seeded["id"]
+    assert outcome.table.loc[0, "registration"] == EXISTING
+    assert outcome.n_overwritten == 0
+    assert rc.entities.get_ligand(seeded["id"])["version"] == 1
+    found = find_ligands(rc, [ETHANOL], project_id=project)
+    assert found["matched_on"].tolist() == ["canonical_smiles"]
+
+
+def test_find_ligands_scopes_to_the_project() -> None:
+    """Another project's ligands, and the mock's pre-loaded ones, are not found."""
+    project_a, project_b = new_project_id(), new_project_id()
+    client_a = run_client(new_run_id(), project_a)
+    client_b = run_client(new_run_id(), project_b)
+    create_rows(client_a, [ETHANOL])
+
+    assert find_ligands(client_a, [ETHANOL], project_id=project_a).shape[0] == 1
+    assert find_ligands(client_a, [ETHANOL], project_id=project_b).empty
+
+    fixture = client_b.entities.search_ligands(
+        filter_dict={"project_id": MOCK_DEFAULT_PROJECT_ID}, limit=3
+    )["data"]
+    assert fixture, "the mock should hold pre-loaded ligands"
+    structures = sorted({record["canonical_smiles"] for record in fixture})
+    assert find_ligands(client_b, structures, project_id=project_b).empty
+    in_default = find_ligands(client_b, structures, project_id=MOCK_DEFAULT_PROJECT_ID)
+    assert len(in_default) == len(structures)
+
+
+def test_batch_conflict_fallback_on_mock(mock_faults: MockFaults) -> None:
+    """A batch the platform rolls back as a whole is registered row by row."""
+    run_id, project = new_run_id(), new_project_id()
+    rc = run_client(run_id, project)
+    mock_faults.registration_conflict_on_n_rows = 2
+
+    outcome = register(rc, alcohols(5), run_id)
+
+    assert set(outcome.table["registration"]) == {CREATED}
+    assert "fallbacks:1" in outcome.stages[0].notes
+    assert len(project_ligands(rc)) == 5
+
+
+def test_two_spellings_of_a_new_molecule_roll_back_the_batch_and_merge_one_row() -> (
+    None
+):
+    """The platform's own conflict: both spellings in one batch fail it, then one row merges."""
+    run_id, project = new_run_id(), new_project_id()
+    rc = run_client(run_id, project)
+    candidates = pd.DataFrame(
+        {
+            "candidate_id": ["abcdefgh-000000", "abcdefgh-000001", "abcdefgh-000002"],
+            "structure_key": [ETHANOL, ETHANOL_OTHER_SPELLING, "CCCO"],
+            "source": ["search:ecfp4"] * 3,
+        }
+    )
+
+    outcome = register(rc, candidates, run_id, max_workers=1)
+
+    assert "fallbacks:1" in outcome.stages[0].notes
+    first, second, third = outcome.table.to_dict("records")
+    assert first["registration"] == CREATED and third["registration"] == CREATED
+    # the second spelling met the ligand the first one had just made: a merge
+    assert second["registration"] == EXISTING
+    assert second["ligand_id"] == first["ligand_id"]
+    assert outcome.n_overwritten == 1
+    assert len(project_ligands(rc)) == 2
+
+
+def test_rerun_with_canonicaliser_mismatch_sends_nothing_on_mock(
+    mock_faults: MockFaults,
+) -> None:
+    """When the database spells a ligand differently, a rerun still finds it and sends nothing."""
+    run_id, project = new_run_id(), new_project_id()
+    rc = run_client(run_id, project)
+    candidates = pd.DataFrame(
+        {
+            "candidate_id": ["abcdefgh-000000", "abcdefgh-000001"],
+            "structure_key": [ETHANOL, "CCCO"],
+            "source": ["search:ecfp4"] * 2,
+        }
+    )
+    mock_faults.canonicalizer_mismatch = {ETHANOL}
+
+    first = register(rc, candidates, run_id)
+
+    stored = rc.entities.get_ligand(first.table.loc[0, "ligand_id"])
+    assert stored["smiles"] == ETHANOL and stored["canonical_smiles"] != ETHANOL
+    # any create request now fails: the rerun must not send one
+    mock_faults.registration_status_once = 500
+    second = register(rc, candidates, run_id)
+
+    assert mock_faults.registration_status_once == 500
+    pd.testing.assert_series_equal(first.table["ligand_id"], second.table["ligand_id"])
+    assert set(second.table["registration"]) == {CREATED}
+    assert find_ligands(rc, [ETHANOL], project_id=project)["matched_on"].tolist() == [
+        "smiles"
+    ]
+
+
+def test_mock_merge_into_existing_ligand_is_not_owned(mock_faults: MockFaults) -> None:
+    """A merge into a ligand the lookups missed is existing, counted, and stays existing."""
+    run_id, project = new_run_id(), new_project_id()
+    rc = run_client(run_id, project)
+    # the other spelling is stored with a canonical form that the client does not expect
+    mock_faults.canonicalizer_mismatch = {ETHANOL_OTHER_SPELLING}
+    seeded = create_rows(
+        run_client(new_run_id(), project), [ETHANOL_OTHER_SPELLING], name="theirs"
+    )["data"][0]
+    assert seeded["canonical_smiles"] != ETHANOL
+    candidates = pd.DataFrame(
+        {
+            "candidate_id": ["abcdefgh-000000"],
+            "structure_key": [ETHANOL],
+            "source": ["s"],
+        }
+    )
+
+    first = register(rc, candidates, run_id)
+
+    assert first.table.loc[0, "ligand_id"] == seeded["id"]
+    assert first.table.loc[0, "registration"] == EXISTING
+    assert first.n_overwritten == 1
+    merged = rc.entities.get_ligand(seeded["id"])
+    assert merged["version"] == 2
+    assert merged["name"] == "abcdefgh-000000"
+    assert merged["tags"]["session"] == run_id
+    assert LIGAND_TAG_RUN_NAME not in merged["tags"]
+
+    # the merge left this run's session on the ligand, which must not make it owned
+    second = register(rc, candidates, run_id)
+    assert second.table.loc[0, "registration"] == EXISTING
+    assert second.table.loc[0, "ligand_id"] == seeded["id"]
+
+
+def test_annotated_ligand_stays_owned_on_mock() -> None:
+    """After the run's name tag is written (a new version), a rerun still owns the ligand."""
+    run_id, project = new_run_id(), new_project_id()
+    rc = run_client(run_id, project)
+    candidates = alcohols(2)
+    first = register(rc, candidates, run_id)
+    ligand_id = first.table.loc[0, "ligand_id"]
+
+    rc.entities.update_ligand(
+        ligand_id, name="run-0001", tags={LIGAND_TAG_RUN_NAME: "run"}
+    )
+    assert rc.entities.get_ligand(ligand_id)["version"] == 2
+    second = register(rc, candidates, run_id)
+
+    assert set(second.table["registration"]) == {CREATED}
+    assert second.table.loc[0, "ligand_id"] == ligand_id
+
+
+def test_headroom_is_checked_before_the_first_write_on_mock() -> None:
+    """A headroom that is too small leaves the project empty."""
+    run_id, project = new_run_id(), new_project_id()
+    rc = run_client(run_id, project)
+
+    with pytest.raises(RegistrationError) as info:
+        register(rc, alcohols(4), run_id, ligand_headroom=3)
+
+    assert info.value.remaining == 4
+    assert project_ligands(rc) == []
+
+
+def test_more_than_a_thousand_candidates_register_and_read_back() -> None:
+    """A registration larger than one search page and one chunk resolves every row."""
+    run_id, project = new_run_id(), new_project_id()
+    rc = run_client(run_id, project)
+    n = 1105
+    candidates = pd.DataFrame(
+        {
+            "candidate_id": [f"abcdefgh-{i:06d}" for i in range(n)],
+            "structure_key": [
+                f"{'C' * (1 + i // 20)}{'N' * (1 + i % 20)}O" for i in range(n)
+            ],
+            "source": ["search:ecfp4"] * n,
+        }
+    )
+
+    outcome = register(rc, candidates, run_id, chunk_size=1000)
+
+    assert outcome.stages[0].n_out == n
+    assert outcome.table["ligand_id"].is_unique
+    assert len(project_ligands(rc)) == n
+    rerun = register(rc, candidates, run_id)
+    pd.testing.assert_series_equal(outcome.table["ligand_id"], rerun.table["ligand_id"])
