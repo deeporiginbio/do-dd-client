@@ -43,8 +43,11 @@ Usage::
         select_batch,
     )
 
+    # Every source must name a column the same way: a row from a source that
+    # lacks "molecular_weight" has no value for it, and on_missing="drop" below
+    # removes it. Rename a source's columns to match before merging.
     pool = merge_candidates({"search": search_hits, "enumeration": analogues})
-    pool = deduplicate(pool, score_column="similarity")
+    pool = deduplicate(pool, score_column="score")
     pool = filter_by_properties(
         pool,
         [PropertyFilter("molecular_weight", maximum=500),
@@ -54,7 +57,7 @@ Usage::
     batch = select_batch(
         pool,
         budget=2000,
-        score_column="similarity",
+        score_column="score",
         smiles_column="structure_key",
         seed=0,
     )
@@ -131,6 +134,10 @@ class PropertyFilter:
         column: Name of the DataFrame column to test.
         minimum: Lowest acceptable value, or ``None`` for no lower bound.
         maximum: Highest acceptable value, or ``None`` for no upper bound.
+
+    A bound is an ``int``, a ``float`` or a numpy number. Other number types
+    (``decimal.Decimal``, ``fractions.Fraction``), a ``bool`` or numpy bool and
+    an array of any size, including a zero-dimensional one, are refused.
     """
 
     column: str
@@ -141,15 +148,25 @@ class PropertyFilter:
         """Reject a filter that would accept everything, nothing, or is undefined.
 
         Raises:
-            ValueError: If both bounds are ``None``, a bound is NaN, or the
-                window is inverted.
+            TypeError: If ``column`` is not a string, or a bound is neither
+                ``None`` nor an ``int``, ``float`` or numpy number (a string, a
+                ``bool``, a ``Decimal``, a ``Fraction``, an array and a
+                missing-value marker such as ``pd.NA`` are all refused).
+            ValueError: If both bounds are ``None``, a bound is NaN or a whole
+                number too large to compare as a float, or the window is
+                inverted.
         """
+        if not isinstance(self.column, str):
+            raise TypeError(
+                "PropertyFilter.column must be a column name (a string), got "
+                f"{type(self.column).__name__}: {self.column!r}."
+            )
         if self.minimum is None and self.maximum is None:
             raise ValueError(
                 f"PropertyFilter on {self.column!r} needs a minimum, a maximum, or both."
             )
         for name, bound in (("minimum", self.minimum), ("maximum", self.maximum)):
-            if bound is not None and math.isnan(float(bound)):
+            if bound is not None and math.isnan(self._as_float(name, bound)):
                 raise ValueError(
                     f"PropertyFilter on {self.column!r} has a NaN {name}; "
                     "every comparison with NaN is false, so it would keep everything."
@@ -163,6 +180,27 @@ class PropertyFilter:
                 f"PropertyFilter on {self.column!r} has minimum {self.minimum} "
                 f"above maximum {self.maximum}."
             )
+
+    def _as_float(self, name: str, bound: Any) -> float:
+        """Return ``bound`` as a float, or raise if it is not a usable number.
+
+        Raises:
+            TypeError: If ``bound`` is not a number. A ``bool`` is not accepted:
+                it would act as 0 or 1 without anyone having asked for that.
+            ValueError: If ``bound`` is a whole number too large for a float.
+        """
+        if isinstance(bound, bool) or not isinstance(bound, _Real):
+            raise TypeError(
+                f"PropertyFilter.{name} on {self.column!r} must be a number or "
+                f"None, got {type(bound).__name__}: {bound!r}."
+            )
+        try:
+            return float(bound)
+        except OverflowError as error:
+            raise ValueError(
+                f"PropertyFilter.{name} on {self.column!r} is too large to compare "
+                "with a property value."
+            ) from error
 
     def describe(self) -> str:
         """Return a short human-readable form of this window."""
@@ -225,11 +263,10 @@ def normalize_structure(
     it never merges with a pure enantiomer; a plain absolute annotation
     (``|a:1|``) is the same compound as no annotation.
 
-    Atom-map numbers (``[CH3:1]``), which reaction-based enumeration writes, are
-    ignored, so one compound mapped two ways has one key. Dummy atoms
-    (``*``, ``[*:1]``) are not checked: they parse as ordinary atoms and keep
-    their attachment-point numbers, so filter them out beforehand if a pool must
-    hold only complete compounds.
+    Atom-map numbers (``[CH3:1]``) are ignored, so one compound mapped two ways
+    has one key. Dummy atoms (``*``, ``[*:1]``) are not checked: they parse as
+    ordinary atoms and keep their attachment-point numbers, so filter them out
+    beforehand if a pool must hold only complete compounds.
 
     This differs from :func:`deeporigin.drug_discovery.chemistry.canonicalize_smiles`,
     which only round-trips one structure and raises on invalid input; this
@@ -241,12 +278,15 @@ def normalize_structure(
             standard salt list, so a hydrochloride and its free base agree.
             Fragments not on that list are kept: a drug with an unusual
             counter-ion stays distinct from its free base rather than being
-            guessed at, and a genuine two-component mixture is never reduced to
-            one of its components. A hemi-salt (two identical parent fragments
-            to one counter-ion) reduces to one copy of the parent, also when the
-            copies differ only in protonation state (with ``neutralize``);
-            fragments that differ in any way, enantiomers included, are never
-            collapsed.
+            guessed at, and a mixture of compounds none of which is on the list
+            is never reduced to one of them. A component that is on the list is
+            removed even when it is a real second compound: ``CCO.CC(=O)O``
+            (ethanol and acetic acid) gives ``CCO``. Pass ``False`` if a pool
+            can hold a listed species as a compound in its own right. A
+            hemi-salt (two identical parent fragments to one counter-ion)
+            reduces to one copy of the parent, also when the copies differ only
+            in protonation state (with ``neutralize``); fragments that differ in
+            any way, enantiomers included, are never collapsed.
         neutralize: Remove formal charges where the structure allows it, so a
             carboxylate and its acid agree. Quaternary ammoniums cannot be
             neutralized and stay distinct.
@@ -334,7 +374,10 @@ def _parse_eligible(value: Any) -> Chem.Mol | None:
     SMILES text is not longer than
     :data:`~deeporigin.utils.constants.CANDIDATE_MAX_SMILES_CHARS`. An empty
     string parses to an empty molecule rather than failing, so it is checked
-    for explicitly. The caller suppresses RDKit's logs around this.
+    for explicitly. Text that RDKit refuses to read at all, such as a lone
+    surrogate left by decoding bytes with ``errors="surrogateescape"``, raises
+    instead of returning no molecule, and counts as unusable too. The caller
+    suppresses RDKit's logs around this.
 
     :func:`normalize_structure`, and so :func:`deduplicate`, go further: they
     also exclude a structure that parses but fails normalization (RDKit's
@@ -351,7 +394,10 @@ def _parse_eligible(value: Any) -> Chem.Mol | None:
     words = value.split(None, 1)
     if words and len(words[0]) > CANDIDATE_MAX_SMILES_CHARS:
         return None
-    mol = Chem.MolFromSmiles(value)
+    try:
+        mol = Chem.MolFromSmiles(value)
+    except ValueError:
+        return None
     if mol is None or not 0 < mol.GetNumAtoms() <= CANDIDATE_MAX_ATOMS:
         return None
     return mol
@@ -438,7 +484,7 @@ def _write_smiles(mol: Chem.Mol) -> str:
 
 @beartype
 def merge_candidates(
-    frames: Mapping[str, pd.DataFrame] | Iterable[pd.DataFrame],
+    frames: Mapping[str, Any] | Iterable[Any],
     *,
     source_column: str = "source",
     smiles_column: str | None = None,
@@ -486,6 +532,10 @@ def merge_candidates(
     Raises:
         ValueError: If no frames are given, or if a column label is repeated in
             a source and the sources do not all have the same labels.
+        TypeError: If any source is not a ``DataFrame``, such as a ``LigandSet``
+            passed where its ``to_dataframe()`` was meant. Every source is
+            checked, wherever it sits in ``frames``. Also if ``frames`` is one
+            frame rather than a mapping or a list of them: wrap it in a list.
         KeyError: If ``smiles_column`` is given and a source with rows lacks it.
             The message names the source and the columns it does have.
     """
@@ -507,13 +557,40 @@ def merge_candidates(
 
 
 def _name_sources(
-    frames: Mapping[str, pd.DataFrame] | Iterable[pd.DataFrame],
+    frames: Mapping[str, Any] | Iterable[Any],
 ) -> tuple[list[str], list[pd.DataFrame]]:
-    """Return a display name and a frame for each source, in order."""
+    """Return a display name and a frame for each source, in order.
+
+    Raises:
+        TypeError: If ``frames`` is itself one frame (or a series or a string),
+            which would otherwise be read as a list of its column names or
+            characters. Or naming the first source that is not a ``DataFrame``.
+            The members are typed ``Any`` in the signature on purpose: the
+            runtime type check only samples a container, so whether it caught a
+            bad member depended on where the member sat.
+    """
+    if isinstance(frames, (pd.DataFrame, pd.Series, str, bytes)):
+        raise TypeError(
+            "frames must be a mapping of source name to DataFrame, or a list of "
+            f"DataFrames, not a {type(frames).__name__}. To merge a single "
+            "frame, wrap it in a list."
+        )
     if isinstance(frames, Mapping):
-        return [str(name) for name in frames], list(frames.values())
-    sources = list(frames)
-    return [f"frame {position}" for position in range(len(sources))], sources
+        names, sources = [str(name) for name in frames], list(frames.values())
+    else:
+        sources = list(frames)
+        names = [f"frame {position}" for position in range(len(sources))]
+    for name, source in zip(names, sources, strict=True):
+        if not isinstance(source, pd.DataFrame):
+            hint = (
+                " Call its to_dataframe() first."
+                if hasattr(source, "to_dataframe")
+                else ""
+            )
+            raise TypeError(
+                f"Source {name!r} is a {type(source).__name__}, not a DataFrame.{hint}"
+            )
+    return names, sources
 
 
 def _require_smiles_column(
@@ -674,18 +751,13 @@ def deduplicate(
     _check_score_column(df, score_column, "deduplicate")
 
     work = df.reset_index(drop=True).copy()
-    keys = [
-        normalize_structure(
-            value,
-            strip_salts=strip_salts,
-            neutralize=neutralize,
-            canonical_tautomer=canonical_tautomer,
-            require_carbon=require_carbon,
-        )
-        if isinstance(value, str)
-        else None
-        for value in work[smiles_column]
-    ]
+    keys = _structure_keys(
+        work[smiles_column],
+        strip_salts=strip_salts,
+        neutralize=neutralize,
+        canonical_tautomer=canonical_tautomer,
+        require_carbon=require_carbon,
+    )
     work[CANDIDATE_STRUCTURE_KEY_COLUMN] = pd.Series(
         keys, index=work.index, dtype="object"
     )
@@ -742,6 +814,25 @@ def deduplicate(
     return out.reset_index(drop=True)
 
 
+def _structure_keys(values: Iterable[Any], **options: bool) -> list[str | None]:
+    """Return the normalized structure of each value, or ``None`` if it has none.
+
+    Overlapping hit lists repeat the same string many times, and normalizing is
+    the expensive step, so each distinct string is normalized once. A value that
+    is not a string has no structure.
+    """
+    seen: dict[str, str | None] = {}
+    keys: list[str | None] = []
+    for value in values:
+        if not isinstance(value, str):
+            keys.append(None)
+            continue
+        if value not in seen:
+            seen[value] = normalize_structure(value, **options)
+        keys.append(seen[value])
+    return keys
+
+
 def _warn_excluded(
     excluded: int, total: int, column: str, caller: str, what: str
 ) -> None:
@@ -794,7 +885,8 @@ def _row_sources(work: pd.DataFrame, source_column: str) -> list[set[str]]:
 
     Raises:
         TypeError: If the source column holds anything but names or nulls, or an
-            existing sources column holds anything but lists of names or nulls.
+            existing sources column holds anything but lists of names (a list
+            with a member that is neither a name nor a null counts).
     """
     own = (
         work[source_column].to_numpy(dtype=object)
@@ -810,7 +902,8 @@ def _row_sources(work: pd.DataFrame, source_column: str) -> list[set[str]]:
     for mine, earlier in zip(own, carried, strict=True):
         names = _own_source(mine, source_column)
         if isinstance(earlier, list | tuple | set | np.ndarray):
-            names.update(v for v in earlier if isinstance(v, str))
+            for member in earlier:
+                names.update(_own_source(member, CANDIDATE_SOURCES_COLUMN))
         elif earlier is not None and not (
             isinstance(earlier, float) and math.isnan(earlier)
         ):
@@ -1012,20 +1105,29 @@ def allocate_budget(total: _Int, shares: Mapping[str, _Real]) -> dict[str, int]:
     Args:
         total: Number of slots to divide. Must not be negative.
         shares: Share per name. Need not sum to 1; they are normalized. Shares
-            must not be negative and at least one must be positive.
+            must not be negative and at least one must be positive. When the
+            fractional remainders tie, the extra slot goes to the name that
+            sorts last, so equal shares of ``score``, ``diversity`` and
+            ``coverage`` give any extra slots to ``score`` first, then
+            ``diversity``.
 
     Returns:
         A whole number of slots per name, summing to ``total``.
 
     Raises:
         ValueError: If ``total`` is negative, ``shares`` is empty, any share is
-            negative, not a finite number, their sum overflows, or all shares
-            are zero.
+            negative, not a finite number (a whole number too large for a float
+            included), their sum overflows, or all shares are zero.
     """
     total = int(total)
     if total < 0:
         raise ValueError(f"total must not be negative, got {total}.")
     values = _require_valid_shares(shares)
+    # Scale every share by one power of two. That leaves the ratios between them
+    # exactly as they were (barring a share too small next to the largest to
+    # register at all) but keeps ``total * value`` finite for a huge share.
+    exponent = math.frexp(max(values.values()))[1]
+    values = {name: math.ldexp(value, -exponent) for name, value in values.items()}
     denominator = sum(values.values())
 
     exact = {name: total * value / denominator for name, value in values.items()}
@@ -1050,12 +1152,21 @@ def _require_valid_shares(shares: Mapping[str, _Real]) -> dict[str, float]:
     than the pool.
 
     Raises:
-        ValueError: If ``shares`` is empty, any share is negative, NaN or
-            infinite, their sum overflows, or no share is positive.
+        ValueError: If ``shares`` is empty, any share is negative, NaN, infinite
+            or a whole number too large for a float, their sum overflows, or no
+            share is positive.
     """
     if not shares:
         raise ValueError("shares must name at least one strategy.")
-    values = {name: float(value) for name, value in shares.items()}
+    values: dict[str, float] = {}
+    for name, value in shares.items():
+        try:
+            values[name] = float(value)
+        except OverflowError as error:
+            raise ValueError(
+                f"shares must be finite numbers, but share {name!r} is a whole "
+                "number too large to be one."
+            ) from error
     not_finite = {
         name: value for name, value in values.items() if not math.isfinite(value)
     }
@@ -1578,15 +1689,22 @@ def _pick_for_coverage(
 
 
 def _round_robin(queues: Iterable[Sequence[int]], count: int) -> list[int]:
-    """Take one from each queue in turn until ``count`` are taken or all are empty."""
-    queues = list(queues)
+    """Take one from each queue in turn until ``count`` are taken or all are empty.
+
+    A queue that has run out leaves the rotation, so the work is the number of
+    rows taken, not the longest queue times the number of queues: a pool with
+    thousands of one-member groups and one huge group stays linear.
+    """
     chosen: list[int] = []
-    for depth in range(max((len(queue) for queue in queues), default=0)):
-        for queue in queues:
-            if depth < len(queue):
-                chosen.append(queue[depth])
-                if len(chosen) == count:
-                    return chosen
+    active = [queue for queue in queues if queue]
+    depth = 0
+    while active and len(chosen) < count:
+        for queue in active:
+            chosen.append(queue[depth])
+            if len(chosen) == count:
+                return chosen
+        depth += 1
+        active = [queue for queue in active if len(queue) > depth]
     return chosen
 
 
@@ -1717,10 +1835,7 @@ def _require_unique_labels(df: pd.DataFrame, columns: Iterable[str]) -> None:
     Raises:
         ValueError: Naming every repeated label at once.
     """
-    repeated = sorted(
-        {str(column) for column in df.columns[df.columns.duplicated()]}
-        & {str(column) for column in columns}
-    )
+    repeated = sorted(set(df.columns[df.columns.duplicated()]) & set(columns), key=str)
     if repeated:
         raise ValueError(
             f"Column label(s) {repeated} appear more than once in the DataFrame, so "
