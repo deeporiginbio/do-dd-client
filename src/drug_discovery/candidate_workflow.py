@@ -77,9 +77,9 @@ from deeporigin.drug_discovery.run_identity import (
 from deeporigin.drug_discovery.sharded_docking import (
     CostLedger,
     DockingSettings,
-    _sync_inputs,
     plan_shards,
     read_scores,
+    sync_inputs,
 )
 from deeporigin.drug_discovery.structures.ligand import Ligand, LigandSet
 from deeporigin.drug_discovery.structures.pocket import Pocket
@@ -2255,9 +2255,7 @@ class CandidateWorkflow:
             StageError: If the probe did not park as a quote.
         """
         client = self._client
-        _sync_inputs(
-            client, self._protein, self._reference_ligand, self._reference_pose
-        )
+        sync_inputs(client, self._protein, self._reference_ligand, self._reference_pose)
         settings = self._docking
         chosen = {
             name: getattr(settings, name)

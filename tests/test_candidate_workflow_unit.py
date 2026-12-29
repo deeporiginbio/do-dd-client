@@ -2361,7 +2361,7 @@ def test_plan_probe_refuses_inputs_that_are_not_on_the_platform_before_any_reque
     calls = scripted_steps(monkeypatch, [], [])
     monkeypatch.setattr(
         candidate_workflow,
-        "_sync_inputs",
+        "sync_inputs",
         lambda *args: pytest.fail("nothing may be uploaded or registered by a plan"),
     )
     on_platform = {
@@ -2529,7 +2529,7 @@ def probe(monkeypatch: pytest.MonkeyPatch) -> type[FakeDocking]:
     FakeDocking.estimate_error = None
     FakeDocking.cancel_error = None
     monkeypatch.setattr(candidate_workflow, "ConstrainedDocking", FakeDocking)
-    monkeypatch.setattr(candidate_workflow, "_sync_inputs", lambda *args: None)
+    monkeypatch.setattr(candidate_workflow, "sync_inputs", lambda *args: None)
     return FakeDocking
 
 
@@ -2605,7 +2605,7 @@ def test_plan_creates_no_ligand_and_no_paid_execution(
         )
         monkeypatch.setattr(
             candidate_workflow,
-            "_sync_inputs",
+            "sync_inputs",
             lambda *args: pytest.fail("a plan uploaded or registered something"),
         )
 
