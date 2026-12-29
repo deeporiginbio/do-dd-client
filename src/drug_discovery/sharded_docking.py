@@ -1726,10 +1726,12 @@ class _Driver:
             StageError: If the list does not show an execution that this call
                 created or has seen listed before.
         """
+        with self._seen_lock:
+            expected = self._seen | self._own_ids
         rows = list_run_executions(
             self._client, run_id=self._ctx.run_id, project_id=self._ctx.project_id
         )
-        self._require_visible(rows)
+        self._require_visible(rows, expected)
         return rows
 
     def listing(self) -> pd.DataFrame:
@@ -1753,7 +1755,7 @@ class _Driver:
         with self._seen_lock:
             self._seen.update(_listed_ids(rows))
 
-    def _require_visible(self, rows: pd.DataFrame) -> None:
+    def _require_visible(self, rows: pd.DataFrame, expected: set[str]) -> None:
         """Check that a listing shows every execution this call created or saw listed.
 
         Executions are not removed while a run goes on, so one that is missing
@@ -1761,16 +1763,22 @@ class _Driver:
         reason, the cost ledger would count too little and a round would be
         docked again, so the call stops here, before any confirm.
 
+        The expected set is taken before the listing is read: a worker thread of
+        this call may create an execution while the read is in flight, and a
+        listing that was read before that create cannot show it.
+
         Args:
             rows: A fresh listing of the run's executions.
+            expected: The ids this call had created or seen listed before the
+                listing was read.
 
         Raises:
             StageError: If an execution that was created or seen before is not in
                 ``rows``; the message names the run id and the missing ids.
         """
         shown = _listed_ids(rows)
+        missing = sorted(expected - shown)
         with self._seen_lock:
-            missing = sorted((self._seen | self._own_ids) - shown)
             self._seen |= shown
         if not missing:
             return

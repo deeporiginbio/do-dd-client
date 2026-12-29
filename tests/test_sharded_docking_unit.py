@@ -344,9 +344,12 @@ class FakeExecutions:
         with self.p.lock:
             self.p.calls.append(Call("list"))
             rows = copy.deepcopy(list(self.p.dtos.values()))
-            if self.p.list_answer is not None:
-                return self.p.list_answer(rows, len(self.p.of("list")))
-            return {"data": rows}
+            number = len(self.p.of("list"))
+        # The snapshot is taken; a scripted answer runs without the lock, so that
+        # another worker of the call can still act while the read is in flight.
+        if self.p.list_answer is not None:
+            return self.p.list_answer(rows, number)
+        return {"data": rows}
 
     def confirm(
         self, execution_id: str, *, retry: bool = True, timeout: float | None = None
@@ -2270,6 +2273,44 @@ def test_create_that_lost_its_response_is_adopted_too() -> None:
 
     assert len(platform.of("create")) == 3
     assert statuses_of(outcome) == ["scored"] * 9
+
+
+def test_a_create_that_finishes_while_another_worker_reads_the_listing_is_not_a_missing_one() -> (
+    None
+):
+    """A worker recovers a lost create while the other worker's create completes during its read.
+
+    The listing was read before the other create finished, so it cannot show
+    it; the check compares it with what the call had created before the read.
+    """
+    platform = FakePlatform()
+    platform.create_script[:] = ["landed_504"]
+    snapshot_taken = threading.Event()
+
+    def second_create_waits_for_the_read() -> None:
+        assert snapshot_taken.wait(10.0), "the recovery listing was never read"
+
+    def create_finishes_during_the_read(
+        rows: list[dict[str, Any]], number: int
+    ) -> dict[str, Any]:
+        if platform.of("create") and not snapshot_taken.is_set():
+            snapshot_taken.set()
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline and not platform.of("get"):
+                time.sleep(0.001)
+            assert platform.of("get"), "the other create never finished"
+        return {"data": rows, "count": len(rows)}
+
+    # The first create to reach its hook goes on at once and its answer is lost;
+    # the second one is held back until the listing of that recovery is read.
+    platform.create_hooks[:] = [None, second_create_waits_for_the_read]
+    platform.list_answer = create_finishes_during_the_read
+
+    outcome = run_dock(platform, candidates_of(8))
+
+    assert len(platform.of("create")) == 2, "no shard was created twice"
+    assert statuses_of(outcome) == ["scored"] * 8
+    assert outcome.committed_cost == pytest.approx(8.0)
 
 
 def test_create_timeout_of_a_large_shard_that_did_not_land_is_split() -> None:
