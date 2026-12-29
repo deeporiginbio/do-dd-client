@@ -763,6 +763,32 @@ def test_a_shard_that_no_longer_fits_skips_every_later_shard_even_a_smaller_one(
     assert_stage_adds_up(outcome)
 
 
+def test_a_shard_skipped_for_the_cap_keeps_its_quote_when_quotes_are_to_be_kept() -> (
+    None
+):
+    """With cancel_quoted_on_stop off, the shards that the cap leaves undocked mid-run stay quoted: nothing is cancelled."""
+    platform = FakePlatform()
+    # three shards with quotes of 3: the total, 9, passes the gate, then 4 is spent elsewhere
+    spend = platform.on_list(
+        spend_elsewhere(platform, 4.0), when=platform.quoted(3), nth=2
+    )
+
+    outcome = run_dock(
+        platform, candidates_of(9), max_cost=9.0, cancel_quoted_on_stop=False
+    )
+
+    assert spend.fired
+    assert len(platform.of("confirm")) == 1, "only the first shard fit under the cap"
+    assert statuses_of(outcome) == ["scored"] * 3 + ["skipped"] * 6
+    assert set(outcome.table["dock_reason"].dropna()) == {"cost_cap"}
+    assert platform.of("cancel") == []
+    assert [platform.statuses()[platform.exec_id(f"r0-s{n}")] for n in (1, 2)] == [
+        "Quoted",
+        "Quoted",
+    ]
+    assert_stage_adds_up(outcome)
+
+
 def test_confirm_is_called_with_retry_false() -> None:
     """The confirm is a single attempt with the long timeout: the SDK's own retries are off."""
     platform = FakePlatform()
