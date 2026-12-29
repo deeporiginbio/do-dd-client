@@ -346,6 +346,7 @@ class ToolExecution(Execution, AsyncExecutableMixin, NotebookWatchMixin):
         if approve_amount is not None:
             payload["approveAmount"] = approve_amount
         execution_dto = self._create_execution(data=payload)
+        # update_from_dto needs a class-level tool_key; this class sets it per instance.
         self._dto = execution_dto
         self._id = execution_dto.get("executionId")
         self.status = execution_dto.get("status")

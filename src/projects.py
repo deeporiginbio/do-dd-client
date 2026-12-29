@@ -8,7 +8,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from pathlib import Path
 import tempfile
-from typing import Any, List
+from typing import Any
 
 from beartype import beartype
 
@@ -207,21 +207,13 @@ def load(identifier: str, *, client: DeepOriginClient | None = None) -> None:
     if client is None:
         client = DeepOriginClient()
 
-    raw = client.projects.list()
-    rows: List[dict[str, Any]] = raw.get("data") or []
     ident = identifier.strip()
-    for row in rows:
-        rid = str(row.get("id", ""))
-        if rid == ident:
-            client._switch_project(rid)
+    # One exact query per column: a plain listing stops at 100 projects.
+    for column in ("id", "name", "slug"):
+        rows = client.projects.search(filter_dict={column: ident}, limit=1).get("data")
+        if rows:
+            client._switch_project(str(rows[0]["id"]))
             return
-        if str(row.get("name", "")) == ident:
-            client._switch_project(str(row["id"]))
-            return
-        if str(row.get("slug", "")) == ident:
-            client._switch_project(str(row["id"]))
-            return
-
     raise DeepOriginException(
         title="Project not found",
         message=f"No project matches {identifier!r}.",

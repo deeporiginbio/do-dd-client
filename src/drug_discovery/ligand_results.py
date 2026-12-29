@@ -36,17 +36,26 @@ def normalize_ligands(ligands: Ligand | list[Ligand] | LigandSet) -> list[Ligand
     return list(ligands)
 
 
-def resolve_client(client: DeepOriginClient | None) -> DeepOriginClient:
-    """Return *client* or construct the default :class:`DeepOriginClient`.
+def resolve_client(
+    client: DeepOriginClient | None, ligands: list[Ligand] | None = None
+) -> DeepOriginClient:
+    """Return *client*, else the ligands' own client, else the default one.
 
     Args:
         client: Optional API client.
+        ligands: Ligands being looked up. Their client is used only when they
+            all share it.
 
     Returns:
         A usable :class:`DeepOriginClient`.
     """
 
-    return client if client is not None else DeepOriginClient()
+    if client is not None:
+        return client
+    own = {ligand._client for ligand in ligands or []}
+    if len(own) == 1 and (shared := own.pop()) is not None:
+        return shared
+    return DeepOriginClient()
 
 
 def platform_ligand_ids(ligands: list[Ligand]) -> list[str]:

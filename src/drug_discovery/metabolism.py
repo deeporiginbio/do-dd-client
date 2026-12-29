@@ -457,8 +457,8 @@ def _fetch_dataframe_for_ligands(
         DataFrame of matching rows (possibly empty / partial).
     """
 
-    resolved = resolve_client(client)
     ligand_list = _normalize_ligands(ligands)
+    resolved = resolve_client(client, ligand_list)
     rows = _rows_for_ligand_ids(
         resolved,
         ligand_ids=platform_ligand_ids(ligand_list),

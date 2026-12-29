@@ -1744,7 +1744,8 @@ class PoseSet:
         → ingestion → ID resolution). Pass ``show_progress=False`` to disable.
 
         Raises:
-            DeepOriginException: If a pose has no ``protein_id``, the import
+            DeepOriginException: If the set belongs to another project than the
+                client's, a pose has no ``protein_id``, the import
                 run did not succeed (the message carries the run's reason), or
                 the platform stored fewer poses than were sent (the message
                 names the missing records).

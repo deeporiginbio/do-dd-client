@@ -1593,9 +1593,7 @@ class SecondaryPharmacology(
         self._ensure_platform_inputs()
         payload = self._make_payload(approve_amount=approve_amount, sync=False)
         execution_dto = self._create_execution(data=payload)
-        self._dto = execution_dto
-        self._id = execution_dto.get("executionId")
-        self.status = execution_dto.get("status")
+        self.update_from_dto(execution_dto)
 
     def wait(
         self,
@@ -1714,8 +1712,8 @@ class SecondaryPharmacology(
         keep_id: bool = False,
     ) -> pd.DataFrame:
         """:meth:`fetch_results`, optionally keeping each row's result-explorer ``id``."""
-        resolved = resolve_client(client)
         ligand_list = normalize_ligands(ligands)
+        resolved = resolve_client(client, ligand_list)
         ligand_ids = platform_ligand_ids(ligand_list)
         methods = [method] if method is not None else list(_RESULT_TYPE_BY_METHOD)
 

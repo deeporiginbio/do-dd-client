@@ -45,8 +45,9 @@ another project's data. Cancelling a run is always allowed.
 _Avoid_: org-wide listing as the default for tool executions
 
 **Selected project** / **bound client**:
-A client built without a project holds the *selected* one, which only
-`projects.load` / `projects.create` change. A client built with a project
+A client built without a project holds the *selected* one. With none selected, a
+restore, an assignment or `DO_PROJECT_ID` makes the first selection; after that
+only `projects.load` / `projects.create` change it. A client built with a project
 (`project_id=`, `from_headers`, `for_project`) is *bound* to it for good.
 _Avoid_: assigning `client.project_id` to move between projects
 

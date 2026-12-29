@@ -367,7 +367,8 @@ class Protein(Entity):
         path with :meth:`from_file` when :attr:`structure` is still ``None``.
 
         Args:
-            client: DeepOriginClient instance. If None, uses the default client.
+            client: DeepOriginClient instance. If None, uses the client the object was loaded through if
+                it is bound to a project, else ``DeepOriginClient()``.
 
         Returns:
             Local file path returned by the files client, or an existing on-disk
@@ -1423,7 +1424,8 @@ class Protein(Entity):
         bytes.
 
         Args:
-            client: Optional API client. Defaults to ``DeepOriginClient()``.
+            client: Optional API client. If None, uses the client the object was loaded through if
+                it is bound to a project, else ``DeepOriginClient()``.
 
         Returns:
             Self, for chaining.
@@ -1994,6 +1996,10 @@ class Protein(Entity):
                 :attr:`remote_path` before uploading. If still unset, stages
                 under ``imports/staging/`` (canonical content-hash placement is
                 owned by import-dataset ``register_protein``).
+
+        Raises:
+            DeepOriginException: If the protein belongs to another project than the
+                client's.
         """
         if client is None:
             client = DeepOriginClient()
@@ -2171,6 +2177,8 @@ class Protein(Entity):
             None. Refreshes ``self.remote_path`` from the platform response.
 
         Raises:
+            DeepOriginException: If the protein belongs to another project than the
+                client's.
             ValueError: If ``self.id`` is unset or no file path can be resolved.
         """
         if self.id is None:

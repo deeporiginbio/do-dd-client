@@ -928,7 +928,7 @@ class Admet(
         ligand_list = normalize_ligands(ligands)
         if not ligand_list:
             raise ValueError("Admet.fetch_results requires at least one ligand.")
-        resolved = resolve_client(client)
+        resolved = resolve_client(client, ligand_list)
         if properties is not None:
             definition = resolved.tools.get(  # ty:ignore[unresolved-attribute]
                 tool_key=cls.tool_key,

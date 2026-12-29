@@ -58,7 +58,8 @@ client = DeepOriginClient.from_env_variables()
 
 Reads `DO_AUTH_TOKEN`, `DO_ORG_KEY`, and optionally `DO_PROJECT_ID`. `DO_BASE_URL`
 is optional when `DO_AUTH_TOKEN` is set (the URL is inferred from the token).
-Raises `ValueError` immediately if `DO_AUTH_TOKEN` or `DO_ORG_KEY` is missing.
+`DO_PROJECT_ID` only pre-selects a project on a client that has none; it never
+replaces a selection. Raises `ValueError` immediately if `DO_AUTH_TOKEN` or `DO_ORG_KEY` is missing.
 
 ```bash
 export DO_AUTH_TOKEN="my-secret-token"

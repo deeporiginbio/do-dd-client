@@ -108,6 +108,19 @@ def _optional_float(value: Any) -> float | None:
     return float(value)
 
 
+def _reading_client(
+    client: DeepOriginClient, project_id: str | None
+) -> DeepOriginClient:
+    """Return the client that reads what belongs to *project_id*.
+
+    A client filters results by its selected project, which would hide those of
+    a run from another project, or of a run with none.
+    """
+    if client.project_id is None or client.project_id == project_id:
+        return client
+    return client._view(project_id)
+
+
 def _stamps_run_project(getter: Any) -> Any:
     """Wrap a result getter: what a run returns belongs to the run's project.
 
@@ -118,7 +131,20 @@ def _stamps_run_project(getter: Any) -> Any:
     def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
         # `self` may be a plain argument: some getters are also called on the class.
         inputs = list(getattr(self, "__dict__", {}).values())
-        result = getter(self, *args, **kwargs)
+        target = self
+        dto = getattr(self, "_dto", None)
+        if dto is not None:
+            reader = _reading_client(self.client, dto.get("projectId") or None)
+            if reader is not self.client:
+                target = copy.copy(self)
+                target.client = reader
+        result = getter(target, *args, **kwargs)
+        if target is not self:
+            vars(self).update(
+                (name, value)
+                for name, value in vars(target).items()
+                if name != "client"
+            )
         project_id = self._run_project()
         if project_id:
             assign_project(result, project_id, keep=inputs)
@@ -132,7 +158,8 @@ def _restores_project(from_dto: Any) -> Any:
     """Wrap ``from_dto``: select the run's project only if the restore succeeds.
 
     A client with no project restores through a throwaway client bound to the
-    run's project. On success, the objects the run holds take its project.
+    run's project, and a run with no project restores through one that does not
+    filter by project. On success, the objects the run holds take its project.
     """
     func = from_dto.__func__
 
@@ -144,17 +171,35 @@ def _restores_project(from_dto: Any) -> Any:
             from deeporigin.platform.client import DeepOriginClient
 
             client = DeepOriginClient()
-        project_id = str(dto.get("projectId") or "").strip()
+        project_id = str(dto.get("projectId") or "").strip() or None
+        reader = client
         if client.project_id is None and project_id:
-            instance = func(cls, dto, client=client.for_project(project_id))
-            client.project_id = project_id
+            reader = client.for_project(project_id)
+        elif client.project_id is not None and project_id is None:
+            reader = client._view(None)
+        instance = func(cls, dto, client=reader)
+        if reader is not client:
+            if client.project_id is None:
+                client.project_id = project_id
             instance.client = client
-        else:
-            instance = func(cls, dto, client=client)
-        adopt_scope(list(vars(instance).values()), client)
+        # Inputs of a run with no project must not take the selected one.
+        # What the run loaded keeps reading through the run's own project.
+        adopt_scope(list(vars(instance).values()), client if project_id else reader)
         return instance
 
     return wrapper
+
+
+def _guard_class(cls: type) -> None:
+    """Apply the project rules to *cls*: its ``from_dto`` and result getters."""
+    if "from_dto" in cls.__dict__:
+        cls.from_dto = classmethod(_restores_project(cls.__dict__["from_dto"]))
+    # Includes getters inherited from mixins, which are not Execution subclasses.
+    for name in dir(cls):
+        method = inspect.getattr_static(cls, name)
+        if name.startswith("get_") and inspect.isfunction(method):
+            if not getattr(method, "_stamps_project", False):
+                setattr(cls, name, _stamps_run_project(method))
 
 
 class Execution:
@@ -203,14 +248,7 @@ class Execution:
     def __init_subclass__(cls, **kwargs: Any) -> None:
         """Give every ``from_dto`` override the same project handling."""
         super().__init_subclass__(**kwargs)
-        if "from_dto" in cls.__dict__:
-            cls.from_dto = classmethod(_restores_project(cls.__dict__["from_dto"]))
-        # Includes getters inherited from mixins, which are not Execution subclasses.
-        for name in dir(cls):
-            method = inspect.getattr_static(cls, name)
-            if name.startswith("get_") and inspect.isfunction(method):
-                if not getattr(method, "_stamps_project", False):
-                    setattr(cls, name, _stamps_run_project(method))
+        _guard_class(cls)
 
     USER_LOG_COLUMNS: ClassVar[list[str]] = [
         "log_level",
@@ -279,6 +317,8 @@ class Execution:
         dto = error.response_data
         if not isinstance(dto, dict) or not dto.get("executionId"):
             return
+        # The rejection may carry no project of its own.
+        self._source_project = self._run_project()
         tool = dto.get("tool")
         if (
             isinstance(tool, dict)
@@ -791,6 +831,8 @@ class Execution:
             A partially-hydrated instance with common fields populated.
 
         Raises:
+            DeepOriginException: If the run belongs to another project than the
+                client's.
             NotImplementedError: If ``cls`` has no ``tool_key`` (bare
                 :class:`Execution`).
             ValueError: If the DTO ``tool.key`` does not match ``cls.tool_key``.
@@ -830,6 +872,8 @@ class Execution:
             A partially-hydrated instance with common fields populated.
 
         Raises:
+            DeepOriginException: If the run belongs to another project than the
+                client's.
             NotImplementedError: If ``cls`` has no ``tool_key`` (bare
                 :class:`Execution`).
         """
@@ -933,9 +977,7 @@ class Execution:
 
         instances = []
         for dto in all_dtos:
-            # With no project selected the list spans projects. Restore each
-            # through a bound client so listing selects nothing, then hand the
-            # run back to the caller's client, which may only read it.
+            # Restored through a bound client so that listing selects nothing.
             project_id = dto.get("projectId")
             if project_id and client.project_id is None:
                 instance = cls.from_dto(dto, client=client.for_project(project_id))
@@ -1065,8 +1107,4 @@ class Execution:
         return f"<{' '.join(parts)}>"
 
 
-Execution.from_dto = classmethod(_restores_project(Execution.__dict__["from_dto"]))
-for _name in [n for n in vars(Execution) if n.startswith("get_")]:
-    if inspect.isfunction(vars(Execution)[_name]):
-        setattr(Execution, _name, _stamps_run_project(vars(Execution)[_name]))
-del _name
+_guard_class(Execution)

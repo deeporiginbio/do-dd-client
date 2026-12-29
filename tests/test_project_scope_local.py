@@ -10,6 +10,8 @@ import pytest
 from deeporigin import projects
 from deeporigin.drug_discovery import Admet, Molprops, SecondaryPharmacology
 from deeporigin.drug_discovery.docking_common import _pose_record_to_row
+from deeporigin.drug_discovery.execution import Execution
+from deeporigin.drug_discovery.ligand_results import resolve_client
 from deeporigin.drug_discovery.structures.ligand import Ligand, LigandSet
 from deeporigin.drug_discovery.structures.pose import Pose, PoseSet
 from deeporigin.drug_discovery.structures.prepared_system import PreparedSystem
@@ -212,11 +214,11 @@ def test_a_duplicate_runs_in_its_own_project(home) -> None:
 
 
 def test_a_duplicate_keeps_its_source_project(home) -> None:
-    job = _quoted(home)
+    copied = _quoted(home).duplicate()
     home._switch_project(f"next-{uuid.uuid4().hex}")
 
     with pytest.raises(DeepOriginException, match=_REFUSED):
-        job.duplicate().run(quote=True)
+        copied.run(quote=True)
 
 
 def test_a_prepared_system_stays_in_its_project(home) -> None:
@@ -247,3 +249,67 @@ def test_a_pose_keeps_the_project_of_its_row() -> None:
     row = _pose_record_to_row(record, smiles_by_job={}, execution_id=None)
 
     assert row["project_id"] == "A"
+
+
+def test_loading_by_id_is_not_limited_to_the_first_100_projects(home) -> None:
+    for _ in range(101):
+        projects.create(f"load-{uuid.uuid4().hex}", load=False, client=home)
+    listed = {row["id"] for row in home.projects.list()["data"]}
+    name = f"load-{uuid.uuid4().hex}"
+    pid = projects.create(name, load=False, client=home)
+    assert pid not in listed
+    home._switch_project(f"next-{uuid.uuid4().hex}")
+
+    projects.load(pid, client=home)
+
+    assert home.project_id == pid
+
+
+@pytest.mark.parametrize("project_id", ["elsewhere", None], ids=["other", "none"])
+def test_a_runs_results_are_read_with_its_own_project(home, project_id) -> None:
+    selected = home.project_id
+
+    class _Reader(Execution):
+        tool_key = "deeporigin.test"
+
+        def get_results(self) -> str | None:
+            self.seen = self.client.project_id
+            return self.seen
+
+    run = _Reader(client=home)
+    run._dto = {"projectId": project_id}
+
+    assert run.get_results() == project_id == run.seen
+    assert run.client is home and home.project_id == selected
+
+
+def test_a_run_with_no_project_loads_without_a_project_filter(home) -> None:
+    class _Loaded(Execution):
+        tool_key = "deeporigin.test"
+
+        @classmethod
+        def from_dto(cls, dto, *, client=None):
+            instance = super().from_dto(dto, client=client)
+            instance.restored_with = client.project_id
+            instance.ligand = Ligand.from_smiles("CCO")
+            return instance
+
+    dto = {
+        "executionId": "e",
+        "status": "Succeeded",
+        "tool": {"key": "deeporigin.test", "version": "1"},
+    }
+    selected = home.project_id
+
+    run = _Loaded.from_dto(dto, client=home)
+
+    assert run.restored_with is None and run.ligand.project_id is None
+    assert run.client is home and home.project_id == selected
+
+
+def test_a_lookup_uses_the_ligands_own_client(home, other) -> None:
+    ligand = _synced(other)
+
+    assert resolve_client(None, [ligand]) is other
+    assert resolve_client(home, [ligand]) is home
+    assert resolve_client(None, [ligand, _new_ligand()]).project_id != other.project_id

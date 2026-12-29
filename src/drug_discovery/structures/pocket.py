@@ -266,6 +266,10 @@ class Pocket(Entity):
             lazy: If True, skip when the pocket already has a platform ``id``.
             client: DeepOrigin client. If None, uses ``DeepOriginClient()``.
             remote_path: Optional explicit destination path on the file server.
+
+        Raises:
+            DeepOriginException: If the pocket belongs to another project than the
+                client's.
         """
         if lazy and self.id is not None:
             return

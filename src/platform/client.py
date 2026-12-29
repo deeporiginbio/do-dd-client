@@ -326,16 +326,18 @@ class DeepOriginClient(metaclass=_DeepOriginMeta):
 
     - A client built with ``project_id`` (constructor, :meth:`from_headers` or
       :meth:`for_project`) is bound to it and never changes project.
-    - A client built without one holds the currently selected project. It takes
-      a first project from anything that needs one, and logs it. After that only
-      :func:`deeporigin.projects.load` or :func:`deeporigin.projects.create`
-      switch it; any other attempt raises.
+    - A client built without one holds the currently selected project. With none
+      selected, a restored run, an assignment or ``DO_PROJECT_ID`` selects one,
+      and it is logged. After that only :func:`deeporigin.projects.load` or
+      :func:`deeporigin.projects.create` switch it; any other attempt raises.
 
     The singleton cache keys on
     ``(base_url, token, org_key, _app, _session, _visibility, project_id)``,
     where ``project_id`` is ``None`` for unbound clients.
     Calling the constructor multiple times with the same resolved values returns
-    the same cached instance and reuses the underlying connection pool.
+    the same cached instance and reuses the underlying connection pool. The
+    exception is ``project_id`` with no credentials, which returns a new
+    :meth:`for_project` client each time.
     Changing ``org_key`` or the selected project does not change the cache key.
 
     Examples:
@@ -626,6 +628,14 @@ class DeepOriginClient(metaclass=_DeepOriginMeta):
         project_id = (project_id or "").strip()
         if not project_id:
             raise ValueError("for_project requires a project_id.")
+        return self._view(project_id)
+
+    def _view(self, project_id: str | None) -> "DeepOriginClient":
+        """Return an uncached client fixed to *project_id*.
+
+        With ``None`` its reads are not filtered by project and it cannot submit
+        anything. Used to read a run that has no project.
+        """
         scoped = object.__new__(type(self))
         scoped.__dict__.update(
             (k, v)

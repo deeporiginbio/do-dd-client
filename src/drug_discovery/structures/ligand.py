@@ -620,7 +620,8 @@ class Ligand(Entity):
 
         Args:
             lazy: Passed through to ``files.download``.
-            client: DeepOrigin client; if ``None``, uses ``DeepOriginClient()``.
+            client: DeepOrigin client. If None, uses the client the object was loaded through if
+                it is bound to a project, else ``DeepOriginClient()``.
             sanitize: Passed to :meth:`from_sdf` when rehydrating from SDF.
             remove_hydrogens: Passed to :meth:`from_sdf` when rehydrating from SDF.
 
@@ -1344,6 +1345,10 @@ class Ligand(Entity):
         Note:
             If the ligand was created from a SMILES string without an SDF file,
             only the SMILES will be used (no file upload will occur).
+
+        Raises:
+            DeepOriginException: If the ligand belongs to another project than the
+                client's.
         """
         if client is None:
             client = DeepOriginClient()
@@ -1464,6 +1469,8 @@ class Ligand(Entity):
             None. Refreshes ``self.remote_path`` from the platform response.
 
         Raises:
+            DeepOriginException: If the ligand belongs to another project than the
+                client's.
             ValueError: If ``self.id`` is unset or no file path can be resolved.
         """
         if self.id is None:
@@ -2733,7 +2740,8 @@ class LigandSet:
         have ``local_path`` set are left unchanged.
 
         Args:
-            client: DeepOrigin client. If ``None``, uses ``DeepOriginClient()``.
+            client: DeepOrigin client. If None, uses the client the object was loaded through if
+                it is bound to a project, else ``DeepOriginClient()``.
             lazy: Passed to ``download_many``; when ``True``, existing cache files are
                 reused.
             max_workers: Maximum concurrent downloads for ``download_many``.
@@ -2828,6 +2836,10 @@ class LigandSet:
         Args:
             client: DeepOrigin client. If None, uses ``DeepOriginClient()``.
             max_workers: Maximum concurrent uploads (passed to ``upload_many``).
+
+        Raises:
+            DeepOriginException: If the set belongs to another project than the
+                client's.
         """
 
         to_upload = [lig for lig in self.ligands if lig.local_path is not None]

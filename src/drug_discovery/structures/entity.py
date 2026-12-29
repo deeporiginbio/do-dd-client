@@ -48,7 +48,7 @@ def keeps_client(load):
 class KeepsClient:
     """Holds the bound client an object was loaded with, for later reads."""
 
-    # Set only for project-bound clients.
+    # Used for later reads; writes never default to it.
     _client: ClassVar[Any] = None
 
     def __getstate__(self) -> dict[str, Any]:
@@ -257,7 +257,8 @@ class Entity(KeepsClient, ABC):
         No-ops if ``local_path`` is already set.
 
         Args:
-            client: DeepOriginClient instance. If None, uses DeepOriginClient().
+            client: DeepOriginClient instance. If None, uses the client the object was loaded through if
+                it is bound to a project, else ``DeepOriginClient()``.
 
         Returns:
             The local file path.
@@ -296,6 +297,10 @@ class Entity(KeepsClient, ABC):
             remote_path: Custom remote path to upload to. When provided, sets
                 :attr:`remote_path` before uploading. If :attr:`remote_path` is
                 still unset, it is set to the default hash-based path.
+
+        Raises:
+            DeepOriginException: If the object belongs to another project than the
+                client's.
         """
 
         stashed_remote_path = self.remote_path
