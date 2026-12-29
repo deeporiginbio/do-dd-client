@@ -27,6 +27,11 @@ import pandas as pd
 import pytest
 
 from deeporigin.drug_discovery import Ligand, candidate_workflow
+from deeporigin.drug_discovery.candidate_pool import (
+    assemble_candidates,
+    enumeration_to_candidates,
+    search_hits_to_candidates,
+)
 from deeporigin.drug_discovery.candidate_workflow import (
     CandidateWorkflow,
     EnumerationSettings,
@@ -1698,6 +1703,222 @@ def test_plan_warns_that_a_third_party_library_receives_the_hit(
 
     assert any("third party" in warning for warning in plan.warnings)
     assert not make_workflow()._free_step_warnings([])
+
+
+# -- the selection arguments reach the assembly ---------------------------------
+
+_PARA_GROUPS = (
+    "F Cl Br C CC CCC C(C)C OC OCC N NC C#N C(F)(F)F S SC C(=O)C C(=O)O C(=O)N CO "
+    "CN C=C C#C OC(F)(F)F N(C)C S(C)(=O)=O c1ccccc1 C1CC1 OCC(F)F"
+).split()
+LIBRARY_HITS = [f"CC(=O)Nc1ccc({group})cc1" for group in _PARA_GROUPS]
+"""Library hits: the hit with another group in place of the hydroxyl."""
+KEPT_PRODUCTS = [
+    f"{acyl}Nc1ccc(O)cc1"
+    for acyl in (
+        "CCC(=O)",
+        "CC(C)C(=O)",
+        "CCCC(=O)",
+        "FC(F)C(=O)",
+        "C1CC1C(=O)",
+        "OCC(=O)",
+        "NCC(=O)",
+        "c1ccccc1C(=O)",
+        "C=CC(=O)",
+        "CC(C)CC(=O)",
+    )
+]
+"""Enumerated products that keep the hydroxyl of the hit."""
+LOST_PRODUCTS = [
+    "CCC(=O)Nc1ccc(F)cc1",
+    "CC(C)C(=O)Nc1ccc(Cl)cc1",
+    "CCCC(=O)Nc1ccc(N)cc1",
+]
+"""Enumerated products that replace it."""
+HYDROXYL_CORE = "c1ccc(O)cc1"
+
+
+def script_selection_pool(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make the free steps return the library hits and the enumerated products above."""
+    scripted_steps(
+        monkeypatch,
+        [outcome_of(search_step("ECFP4"), LIBRARY_HITS)],
+        [outcome_of(step_of(EXECUTION_STEP_ENUM, "s1"), KEPT_PRODUCTS + LOST_PRODUCTS)],
+    )
+
+
+def direct_assembly(**kwargs: Any) -> Any:
+    """Assemble the scripted pool by calling the assembly directly, as the plan should."""
+    sources = {
+        "search:ecfp4": search_hits_to_candidates(
+            pd.DataFrame({"smiles": LIBRARY_HITS}), mode="ECFP4", parent_smiles=HIT
+        ),
+        "enum:s1": enumeration_to_candidates(
+            pd.DataFrame({"smiles": KEPT_PRODUCTS + LOST_PRODUCTS}),
+            site="s1",
+            parent_smiles=HIT,
+        ),
+    }
+    arguments = {
+        "hit_smiles": HIT,
+        "budget": 10,
+        "run_id": RUN_ID,
+        "property_filters": (),
+        **kwargs,
+    }
+    return assemble_candidates(sources, **arguments)
+
+
+def recorded_assemblies(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
+    """Record the arguments of every call the workflow makes to the assembly, and let it run."""
+    calls: list[dict[str, Any]] = []
+    real = candidate_workflow.assemble_candidates
+
+    def record(sources: Any, **kwargs: Any) -> Any:
+        calls.append({"labels": sorted(sources), **kwargs})
+        return real(sources, **kwargs)
+
+    monkeypatch.setattr(candidate_workflow, "assemble_candidates", record)
+    return calls
+
+
+@pytest.mark.parametrize("core_format", ["smiles", "smarts"])
+def test_plan_hands_every_selection_argument_to_the_assembly(
+    monkeypatch: pytest.MonkeyPatch, core_format: str
+) -> None:
+    """The arguments given at construction are the ones the assembly gets. The seed has no effect on the cut itself, so only the call can show it."""
+    shares = {"score": 0.6, "diversity": 0.4, "coverage": 0.0}
+    excluded = [LIBRARY_HITS[0], KEPT_PRODUCTS[0]]
+    workflow = make_workflow(
+        budget=12,
+        final_size=5,
+        seed=7,
+        shares=shares,
+        exclude=iter(excluded),
+        core_format=core_format,
+        fixed_core=HYDROXYL_CORE,
+        fixed_core_scope="all",
+        property_filters=(),
+    )
+    script_selection_pool(monkeypatch)
+    calls = recorded_assemblies(monkeypatch)
+
+    workflow.plan()
+
+    assert len(calls) == 1
+    call = calls[0]
+    assert call["labels"] == ["enum:s1", "search:ecfp4"]
+    assert call["hit_smiles"] == HIT
+    assert (call["budget"], call["run_id"], call["seed"]) == (12, RUN_ID, 7)
+    assert call["shares"] == shares
+    assert list(call["exclude"]) == excluded
+    assert call["property_filters"] == ()
+    assert call["fixed_core"] == HYDROXYL_CORE
+    assert call["fixed_core_format"] == core_format
+    assert call["fixed_core_scope"] == "all"
+
+
+def test_plan_gives_the_assembly_the_defaults_when_nothing_was_chosen(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Without a fixed core the core itself is the one enumerated products must keep, for enumerated products only."""
+    workflow = make_workflow()
+    script_selection_pool(monkeypatch)
+    calls = recorded_assemblies(monkeypatch)
+
+    workflow.plan()
+
+    call = calls[0]
+    assert (call["seed"], call["shares"]) == (0, None)
+    assert list(call["exclude"]) == []
+    assert call["fixed_core"] == CORE
+    assert call["fixed_core_format"] == "smiles"
+    assert call["fixed_core_scope"] == "enumeration"
+
+
+def test_plan_never_proposes_an_excluded_structure_and_counts_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A structure the caller excluded is absent from the plan, however it was found, and is listed with its reason."""
+    excluded = [LIBRARY_HITS[0], KEPT_PRODUCTS[0]]
+    script_selection_pool(monkeypatch)
+    open_pool = make_workflow(budget=100).plan()
+    workflow = make_workflow(budget=100, exclude=excluded)
+
+    plan = workflow.plan()
+
+    assert set(excluded) <= set(open_pool.candidates["smiles"])
+    assert set(excluded).isdisjoint(plan.candidates["smiles"])
+    assert stage_named(plan, "assemble").reasons["excluded_known"] == 2
+    listed = workflow.dropped[workflow.dropped["reason"] == "excluded_known"]
+    assert set(listed["smiles"]) == set(excluded)
+    assert len(plan.candidates) == len(open_pool.candidates) - 2
+
+
+def test_plan_cuts_the_pool_with_the_shares_it_was_given(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Shares that favour one strategy select what a direct assembly with those shares selects, and not what the default does."""
+    by_score = {"score": 1.0, "diversity": 0.0, "coverage": 0.0}
+    script_selection_pool(monkeypatch)
+
+    default = set(make_workflow(budget=10).plan().candidates["smiles"])
+    shared = set(make_workflow(budget=10, shares=by_score).plan().candidates["smiles"])
+
+    assert default == set(direct_assembly().candidates["smiles"])
+    assert shared == set(direct_assembly(shares=by_score).candidates["smiles"])
+    assert shared != default
+
+
+def test_plan_drops_the_enumerated_products_that_lose_the_fixed_core(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A fixed core other than the core removes enumerated products that lack it, and leaves library hits alone by default."""
+    script_selection_pool(monkeypatch)
+    everything = make_workflow(budget=100).plan()
+    workflow = make_workflow(budget=100, fixed_core=HYDROXYL_CORE)
+
+    plan = workflow.plan()
+
+    lost = workflow.dropped[workflow.dropped["reason"] == "fixed_core_lost"]
+    assert set(lost["smiles"]) == set(LOST_PRODUCTS)
+    assert set(LOST_PRODUCTS).isdisjoint(plan.candidates["smiles"])
+    assert set(LIBRARY_HITS[1:]) <= set(plan.candidates["smiles"])
+    assert stage_named(plan, "assemble").reasons["fixed_core_lost"] == len(
+        LOST_PRODUCTS
+    )
+    assert set(LOST_PRODUCTS) <= set(everything.candidates["smiles"])
+    expected = direct_assembly(
+        budget=100, fixed_core=HYDROXYL_CORE, fixed_core_format="smiles"
+    )
+    assert set(plan.candidates["smiles"]) == set(expected.candidates["smiles"])
+
+
+def test_plan_applies_the_fixed_core_to_library_hits_when_the_scope_is_all(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With scope all a library hit that lacks the fixed core is removed too."""
+    script_selection_pool(monkeypatch)
+    workflow = make_workflow(
+        budget=100, fixed_core=HYDROXYL_CORE, fixed_core_scope="all"
+    )
+
+    plan = workflow.plan()
+
+    lost = set(
+        workflow.dropped.loc[workflow.dropped["reason"] == "fixed_core_lost", "smiles"]
+    )
+    assert set(LOST_PRODUCTS) < lost
+    assert "CC(=O)Nc1ccc(Cl)cc1" in lost
+    assert lost.isdisjoint(plan.candidates["smiles"])
+    assert "CC(=O)Nc1ccc(OC)cc1" in set(plan.candidates["smiles"])
+    expected = direct_assembly(
+        budget=100,
+        fixed_core=HYDROXYL_CORE,
+        fixed_core_format="smiles",
+        fixed_core_scope="all",
+    )
+    assert set(plan.candidates["smiles"]) == set(expected.candidates["smiles"])
 
 
 def test_second_plan_repeats_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
