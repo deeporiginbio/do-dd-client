@@ -150,6 +150,7 @@ logger = logging.getLogger(__name__)
     _STAGE_ANNOTATE,
 ) = CANDIDATE_STAGES
 
+_GOT = ", got "
 _STATE_NOT_STARTED = "not_started"
 _STATE_AWAITING_APPROVAL = "awaiting_approval"
 _STATE_RUNNING = "running"
@@ -262,7 +263,7 @@ def _plain_int(
             )
             if text is not None
         )
-        raise ValueError(f"{name} must be {bounds}, got {number}")
+        raise ValueError(f"{name} must be {bounds}{_GOT}{number}")
     return number
 
 
@@ -442,8 +443,8 @@ class EnumerationSettings:
             )
         if self.job_type not in ENUMERATOR_MMP_JOB_TYPES:
             raise ValueError(
-                f"enumeration.job_type must be one of {sorted(ENUMERATOR_MMP_JOB_TYPES)}, "
-                f"got {self.job_type!r}"
+                f"enumeration.job_type must be one of "
+                f"{sorted(ENUMERATOR_MMP_JOB_TYPES)}{_GOT}{self.job_type!r}"
             )
         for name in (_TARGET_COUNT, _SEED):
             object.__setattr__(
@@ -1012,8 +1013,8 @@ class _StepRunner:
             The outcome: the results, or the reasons it failed for good.
         """
         failures: list[str] = []
-        while slot.dto is not None:
-            dto = self._settle(slot)
+        while (found := slot.dto) is not None:
+            dto = self._settle(slot, found)
             if is_success_status(normalize_platform_status(dto.get(_COL_STATUS))):
                 return _StepOutcome(
                     slot.step,
@@ -1059,11 +1060,12 @@ class _StepRunner:
             f"({_reason_text(dto.get('statusReason'))})"
         )
 
-    def _settle(self, slot: _Slot) -> dict[str, Any]:
+    def _settle(self, slot: _Slot, dto: dict[str, Any]) -> dict[str, Any]:
         """Refuse a parked quote and wait for an execution to finish.
 
         Args:
             slot: The slot holding the execution.
+            dto: The execution the slot holds.
 
         Returns:
             The DTO of the execution in a terminal state.
@@ -1071,8 +1073,6 @@ class _StepRunner:
         Raises:
             ApprovalError: If the execution is parked as a quote.
         """
-        assert slot.dto is not None
-        dto = slot.dto
         self._refuse_quote(slot.step, dto)
         if dto.get(_COL_STATUS) not in TERMINAL_STATES:
             dto = self._wait(slot.step, str(dto[_EXECUTION_ID]))
@@ -2554,7 +2554,7 @@ def _checked_settings(name: str, value: Any, cls: type) -> Any:
     if value is None:
         return cls()
     if not isinstance(value, cls):
-        raise ValueError(f"{name} must be a {cls.__name__}, got {type(value).__name__}")
+        raise ValueError(f"{name} must be a {cls.__name__}{_GOT}{type(value).__name__}")
     return value
 
 
@@ -2593,7 +2593,7 @@ def _checked_choice(name: str, value: Any, allowed: Sequence[str]) -> str:
         ValueError: If it is not one of them.
     """
     if value not in allowed:
-        raise ValueError(f"{name} must be one of {list(allowed)}, got {value!r}")
+        raise ValueError(f"{name} must be one of {list(allowed)}{_GOT}{value!r}")
     return value
 
 
@@ -2651,17 +2651,18 @@ def _steps_stage(
         notes for empty results, cut-short results and executions that were found
         instead of created.
     """
-    done = [outcome for outcome in outcomes if outcome.result is not None]
+    done = [
+        (outcome, outcome.result) for outcome in outcomes if outcome.result is not None
+    ]
     failed = len(outcomes) - len(done)
     notes = []
     adopted = sum(1 for outcome in outcomes if outcome.adopted)
     if adopted:
         notes.append(f"adopted:{adopted}")
-    for outcome in done:
-        assert outcome.result is not None
-        if outcome.result.frame.empty:
+    for outcome, result in done:
+        if result.frame.empty:
             notes.append(f"empty_result:{outcome.step.label}")
-        if outcome.result.cap_hit:
+        if result.cap_hit:
             notes.append(f"{cap_note}:{outcome.step.label}")
     return StageCount(
         stage,
@@ -2752,10 +2753,10 @@ def _rows_of(outcome: _StepOutcome) -> pd.DataFrame:
         outcome: The outcome of a step that completed.
 
     Returns:
-        Its results.
+        Its results; empty for a step that has none.
     """
-    assert outcome.result is not None
-    return outcome.result.frame
+    result = outcome.result
+    return result.frame if result is not None else pd.DataFrame()
 
 
 def _filtered_warning(stage: StageCount) -> str | None:

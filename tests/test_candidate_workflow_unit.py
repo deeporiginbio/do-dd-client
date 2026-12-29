@@ -3412,3 +3412,12 @@ def test_find_runs_defaults_to_the_clients_project_and_needs_one(
     CandidateWorkflow.find_runs(client=client)
 
     assert seen == [OTHER_PROJECT]
+
+
+def test_a_step_that_has_no_result_has_no_rows() -> None:
+    """A step that did not complete yields an empty table, not a failed assertion."""
+    outcome = _StepOutcome(step_of(EXECUTION_STEP_SEARCH, "mcs"), None, False)
+
+    rows = candidate_workflow._rows_of(outcome)
+
+    assert rows.empty
