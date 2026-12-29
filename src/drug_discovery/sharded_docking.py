@@ -994,6 +994,7 @@ _HASH = "hash"
 _LAYOUT_NAMES_LISTED = 5
 
 _QUOTED = "Quoted"
+_COMPLETED = "Completed"
 _FAILED = "Failed"
 _CANCELLED = "Cancelled"
 _FAILED_QUOTATION = "FailedQuotation"
@@ -2510,7 +2511,8 @@ class _Driver:
             cap,
         )
         if parked and committed + total > cap + _TOLERANCE:
-            self.refused = {ligand for shard in leaves for ligand in shard.ligand_ids}
+            self.refused = {ligand for shard in parked for ligand in shard.ligand_ids}
+            self._read_paid(leaves)
             raise ApprovalError(
                 f"The quotes for docking come to {total:.2f}, the run has already "
                 f"committed {committed:.2f} and the cap is {cap:.2f}. Nothing was "
@@ -2524,6 +2526,44 @@ class _Driver:
                     "same run id: the quotes are made again at no cost."
                 ),
             )
+
+    def _read_paid(self, leaves: list[_Shard]) -> None:
+        """Read the scores of the shards of a refused round that are already paid for.
+
+        A round that the cap refuses can hold shards that finished in an earlier
+        call and were adopted. Their ligands have scores on the platform, so they
+        are read here and are not reported as left undocked. Nothing is created
+        or confirmed, and a failure to read is not allowed to hide the refusal:
+        the ligands of a shard that cannot be read stay pending.
+
+        Args:
+            leaves: The shards of the round; those that are only parked quotes are
+                left out.
+        """
+        paid = [shard for shard in leaves if _is_paid_and_finished(shard)]
+        if not paid:
+            return
+        ligand_ids = [ligand for shard in paid for ligand in shard.ligand_ids]
+        try:
+            for shard in paid:
+                self._ingest(shard)
+            frame = read_scores(
+                self._client,
+                ligand_ids=ligand_ids,
+                execution_ids=[shard.execution_id for shard in paid],
+                protein_id=self._ctx.protein_id,
+            )
+        except Exception as error:
+            logger.warning(
+                "dock: could not read the results of %d shard(s) that are already "
+                "paid for; their ligands stay pending: %s",
+                len(paid),
+                error,
+            )
+            self.unread.update(ligand_ids)
+            return
+        for record in frame.to_dict("records"):
+            self.scores[record[_LIGAND_ID]] = record
 
     # cancelling
 
@@ -2965,6 +3005,23 @@ class _Driver:
                 stage=_DOCK_STAGE,
                 fix="Look at the executions' status reason before docking again.",
             )
+
+
+def _is_paid_and_finished(shard: _Shard) -> bool:
+    """Tell whether a shard's execution was paid for and has ended.
+
+    Args:
+        shard: A shard with an execution of its own.
+
+    Returns:
+        ``True`` for a completed or failed execution, and for a cancelled one that
+        had started; a quote that was never confirmed is not.
+    """
+    if shard.execution_id is None:
+        return False
+    return shard.status in (_COMPLETED, _FAILED) or (
+        shard.status == _CANCELLED and shard.started
+    )
 
 
 def _too_large(error: Exception, count: int) -> bool:

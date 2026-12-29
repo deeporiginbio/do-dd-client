@@ -694,6 +694,52 @@ def test_cap_error_carries_the_partial_outcome_with_every_row_accounted_for() ->
     assert_stage_adds_up(outcome)
 
 
+def test_a_refused_round_reports_the_ligands_that_are_already_paid_with_their_scores() -> (
+    None
+):
+    """A shard that an earlier call paid for and finished keeps its scores when the cap refuses the rest.
+
+    The first call docks four ligands for 4.0. The second adds eight more, whose
+    quotes (8.0) do not fit under a cap of 10.0 with the 4.0 already committed,
+    so it stops. The four finished ligands are scored in the partial table; the
+    eight that were not docked are skipped for the cap.
+    """
+    platform = FakePlatform()
+    run_dock(platform, candidates_of(4), max_cost=10.0)
+    assert len(platform.of("confirm")) == 1
+
+    error = raises_approval(platform, candidates_of(12), max_cost=10.0)
+
+    outcome = error.outcome
+    assert isinstance(outcome, DockOutcome)
+    assert statuses_of(outcome) == ["scored"] * 4 + ["skipped"] * 8
+    paid = outcome.table.iloc[:4]
+    assert list(paid["pose_score"]) == [score_of(f"L{i:03d}") for i in range(4)]
+    assert set(outcome.table["dock_reason"].iloc[4:]) == {"cost_cap"}
+    assert outcome.table["pose_score"].iloc[4:].isna().all()
+    assert "4 of 12 scored, 8 not docked for the cap" in str(error)
+    assert len(platform.of("confirm")) == 1, "nothing more was confirmed"
+    assert_stage_adds_up(outcome)
+
+
+def test_a_refused_round_whose_paid_shard_cannot_be_read_keeps_its_ligands_pending() -> (
+    None
+):
+    """A failure to read the paid shard does not hide the refusal: its ligands are pending, not skipped."""
+    platform = FakePlatform()
+    run_dock(platform, candidates_of(4), max_cost=10.0)
+
+    def cannot_read(*args: Any, **kwargs: Any) -> Any:
+        raise DeepOriginException(message="the results cannot be read", http_status=500)
+
+    platform.results.get = cannot_read  # type: ignore[method-assign]
+
+    error = raises_approval(platform, candidates_of(12), max_cost=10.0)
+
+    assert statuses_of(error.outcome)[:4] == ["pending"] * 4
+    assert statuses_of(error.outcome)[4:] == ["skipped"] * 8
+
+
 def test_a_shard_quoted_at_exactly_zero_is_confirmed_like_any_other() -> None:
     """A quote of zero is a quote: it is neither a missing quote nor a reason to stop."""
     platform = FakePlatform(price=0.0)

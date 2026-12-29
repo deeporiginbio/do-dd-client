@@ -19,7 +19,12 @@ from deeporigin.drug_discovery.sharded_docking import (
     DockOutcome,
     dock_in_shards,
 )
-from deeporigin.exceptions import DeepOriginException, RunMismatchError, StageError
+from deeporigin.exceptions import (
+    ApprovalError,
+    DeepOriginException,
+    RunMismatchError,
+    StageError,
+)
 from deeporigin.platform import DeepOriginClient
 from deeporigin.platform.executions import Executions
 from tests.ligand_registration_helpers import (
@@ -716,6 +721,45 @@ def test_mock_resume_with_a_shard_size_that_matches_no_part_is_refused_before_an
         )
 
     assert [dto["executionId"] for dto in docking_executions(client, run)] == executions
+
+
+def test_mock_a_refused_round_keeps_the_scores_of_the_shard_that_is_already_paid(
+    client, registered_protein, unregistered_pocket, run
+) -> None:
+    """Four ligands are docked and paid; adding eight more under a cap that cannot hold them stops the call.
+
+    The partial table of the stop shows the four with the scores the platform
+    holds, and only the eight that were not docked as skipped.
+    """
+    ids = new_ligand_ids(12)
+    first = dock_with(
+        client,
+        registered_protein,
+        unregistered_pocket,
+        run,
+        candidates_of(4, ids[:4]),
+        max_cost=10.0,
+    )
+    paid = first.committed_cost
+    assert paid == pytest.approx(4 * _QUOTE_PER_LIGAND)
+
+    with pytest.raises(ApprovalError) as caught:
+        dock_with(
+            client,
+            registered_protein,
+            unregistered_pocket,
+            run,
+            candidates_of(12, ids),
+            max_cost=paid + 4 * _QUOTE_PER_LIGAND,
+        )
+
+    table = caught.value.outcome.table
+    assert list(table["dock_status"]) == ["scored"] * 4 + ["skipped"] * 8
+    assert list(table["pose_score"].iloc[:4]) == list(first.table["pose_score"])
+    assert table["pose_score"].iloc[4:].isna().all()
+    assert len(docking_executions(client, run)) == 1 + 2, (
+        "one paid, two cancelled quotes"
+    )
 
 
 def hide_docking_rows(monkeypatch: pytest.MonkeyPatch) -> None:
