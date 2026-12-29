@@ -12,6 +12,7 @@ import _thread
 import ast
 from collections import Counter
 from collections.abc import Callable, Iterator
+import contextlib
 import copy
 from dataclasses import dataclass, field
 import itertools
@@ -128,6 +129,7 @@ class FakePlatform:
         block: A name of a call (``"create"`` or ``"wait"``) that blocks until released.
         triggers: Events that run at a listing, see :class:`Trigger`.
         create_hooks: Actions for the next creates, one per create, consumed in order.
+        wait_hooks: Actions for the next waits, one per wait, consumed in order.
         list_answer: Turns the rows of a listing, the number of the listing (from
             1) included, into the answer the platform gives; a test that needs a
             listing that is blind, short, stale or malformed sets it.
@@ -148,6 +150,7 @@ class FakePlatform:
     block: str | None = None
     triggers: list[Trigger] = field(default_factory=list)
     create_hooks: list[Callable[[], None] | None] = field(default_factory=list)
+    wait_hooks: list[Callable[[], None] | None] = field(default_factory=list)
     list_answer: Callable[[list[dict[str, Any]], int], Any] | None = None
 
     def __post_init__(self) -> None:
@@ -320,7 +323,7 @@ class FakePlatform:
         """Block the calling thread until released, when the script says to."""
         if self.block == kind:
             self.entered.set()
-            self.released.wait(10.0)
+            self.released.wait(_WAIT)
 
 
 def score_of(ligand: str) -> float:
@@ -415,6 +418,9 @@ class FakeExecutions:
         with self.p.lock:
             self.p.calls.append(Call("wait", execution_id, timeout=timeout))
             action = self.p.wait_script.pop(0) if self.p.wait_script else "ok"
+            hook = self.p.wait_hooks.pop(0) if self.p.wait_hooks else None
+        if hook is not None:
+            hook()
         self.p.maybe_block("wait")
         if action == "timeout":
             time.sleep(0.005)
@@ -469,7 +475,8 @@ class FakeDocking:
         pairs = tuple((ligand.id, ligand.smiles) for ligand in sent)
         name = self.kwargs["name"]
         self.p.maybe_block("create")
-        hook = self.p.create_hooks.pop(0) if self.p.create_hooks else None
+        with self.p.lock:
+            hook = self.p.create_hooks.pop(0) if self.p.create_hooks else None
         if hook is not None:
             hook()
         with self.p.lock:
@@ -2288,44 +2295,73 @@ def interruptible() -> Iterator[None]:
     signal.signal(signal.SIGINT, previous)
 
 
-def interrupt_when(
-    entered: threading.Event, *, delay: float = 0.05
-) -> threading.Thread:
-    """Start a thread that interrupts the main thread once a call has been entered."""
+@contextlib.contextmanager
+def interrupt_when(entered: threading.Event) -> Iterator[None]:
+    """Interrupt the main thread once a call has been entered, and clean the helper thread up.
+
+    The helper never interrupts after the block has ended, so a late signal cannot
+    reach the test that follows.
+
+    Args:
+        entered: Set by the fake platform when a blocked call has been entered.
+
+    Yields:
+        Nothing; the block is the call that is to be interrupted.
+    """
+    cancelled = threading.Event()
 
     def work() -> None:
-        entered.wait(10.0)
-        time.sleep(delay)
-        _thread.interrupt_main()
+        while not entered.wait(0.01):
+            if cancelled.is_set():
+                return
+        if not cancelled.is_set():
+            _thread.interrupt_main()
 
     thread = threading.Thread(target=work, daemon=True)
     thread.start()
-    return thread
+    try:
+        yield
+    finally:
+        cancelled.set()
+        thread.join(_WAIT)
+        assert not thread.is_alive(), "the interrupting thread did not end"
 
 
-def test_keyboard_interrupt_returns_promptly_and_names_the_run_id(
+def await_workers() -> None:
+    """Wait until no worker thread of a docking call is alive, as a bounded wait."""
+    deadline = time.monotonic() + _WAIT
+    while time.monotonic() < deadline:
+        if not any(
+            thread.name.startswith("dock-shard") and thread.is_alive()
+            for thread in threading.enumerate()
+        ):
+            return
+        time.sleep(0.005)
+    pytest.fail("worker threads of the call are still alive")
+
+
+def test_keyboard_interrupt_returns_without_waiting_and_names_the_run_id(
     interruptible: None,
 ) -> None:
-    """Ctrl-C during creation returns control within a second, naming the run id; queued shards never start."""
+    """Ctrl-C during creation returns while the create is still in flight, naming the run id; queued shards never start."""
     platform = FakePlatform(block="create")
-    interrupt_when(platform.entered)
-    started = time.monotonic()
     try:
-        with pytest.raises(StageError) as info:
-            run_dock(
-                platform,
-                candidates_of(9),
-                settings=DockingSettings(shard_size=4, max_parallel_shards=1),
-            )
-        elapsed = time.monotonic() - started
+        with interrupt_when(platform.entered):
+            with pytest.raises(StageError) as info:
+                run_dock(
+                    platform,
+                    candidates_of(9),
+                    settings=DockingSettings(shard_size=4, max_parallel_shards=1),
+                )
+        in_flight = platform.active["create"]
     finally:
         platform.release()
 
     message = info.value.user_message
-    assert elapsed < 1.0, f"control came back after {elapsed:.2f} s"
+    assert in_flight == 1, "control came back while the create was still blocked"
     assert RUN_ID in message
     assert "same run id" in info.value.footer
-    time.sleep(0.2)
+    await_workers()
     assert len(platform.of("create")) == 1, "queued shards were cancelled, not started"
     assert platform.of("confirm") == []
 
@@ -2333,21 +2369,20 @@ def test_keyboard_interrupt_returns_promptly_and_names_the_run_id(
 def test_keyboard_interrupt_while_waiting_stops_the_workers_quietly(
     interruptible: None,
 ) -> None:
-    """Ctrl-C while shards run returns promptly; workers stop at their next slice and do not ingest."""
+    """Ctrl-C while shards run returns at once; workers stop at their next slice and do not ingest."""
     platform = FakePlatform(block="wait")
-    interrupt_when(platform.entered)
-    started = time.monotonic()
     try:
-        with pytest.raises(StageError) as info:
-            run_dock(platform, candidates_of(8))
-        elapsed = time.monotonic() - started
+        with interrupt_when(platform.entered):
+            with pytest.raises(StageError) as info:
+                run_dock(platform, candidates_of(8))
+        in_flight = platform.active["wait"]
     finally:
         platform.release()
 
-    assert elapsed < 1.0
+    assert in_flight >= 1, "control came back while a wait was still blocked"
     assert RUN_ID in info.value.user_message
     assert "keep running" in info.value.user_message
-    time.sleep(0.3)
+    await_workers()
     assert platform.of("ingestion") == [], "workers that saw the stop flag left quietly"
     assert len(platform.of("confirm")) == 2
 
@@ -2468,14 +2503,14 @@ def test_a_create_that_finishes_while_another_worker_reads_the_listing_is_not_a_
     snapshot_taken = threading.Event()
 
     def second_create_waits_for_the_read() -> None:
-        assert snapshot_taken.wait(10.0), "the recovery listing was never read"
+        assert snapshot_taken.wait(_WAIT), "the recovery listing was never read"
 
     def create_finishes_during_the_read(
         rows: list[dict[str, Any]], number: int
     ) -> dict[str, Any]:
         if platform.of("create") and not snapshot_taken.is_set():
             snapshot_taken.set()
-            deadline = time.monotonic() + 10.0
+            deadline = time.monotonic() + _WAIT
             while time.monotonic() < deadline and not platform.of("get"):
                 time.sleep(0.001)
             assert platform.of("get"), "the other create never finished"
@@ -3448,6 +3483,10 @@ def test_protein_and_reference_are_synced_once_before_any_shard_is_made() -> Non
 def test_no_more_shards_run_at_once_than_the_setting_allows() -> None:
     """At most max_parallel_shards creates, and waits, are in flight at the same time."""
     platform = FakePlatform()
+    creates = threading.Barrier(3, timeout=_WAIT)
+    waits = threading.Barrier(3, timeout=_WAIT)
+    platform.create_hooks[:] = [creates.wait] * 3
+    platform.wait_hooks[:] = [waits.wait] * 3
 
     run_dock(
         platform,
@@ -3455,8 +3494,8 @@ def test_no_more_shards_run_at_once_than_the_setting_allows() -> None:
         settings=DockingSettings(shard_size=4, max_parallel_shards=3),
     )
 
-    assert 1 < platform.peak["create"] <= 3
-    assert 1 < platform.peak["wait"] <= 3
+    assert platform.peak["create"] == 3, "three creates were in flight together"
+    assert platform.peak["wait"] == 3, "three waits were in flight together"
 
 
 def test_shards_are_confirmed_in_waves_and_each_wave_is_waited_for() -> None:
