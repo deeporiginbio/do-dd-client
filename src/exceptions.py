@@ -11,6 +11,7 @@ __all__ = [
     "WorkflowError",
     "StageError",
     "RegistrationError",
+    "RunMismatchError",
     "MethodDeprecatedError",
     "install_silent_error_handler",
 ]
@@ -230,6 +231,52 @@ class RegistrationError(WorkflowError):
         self.unresolved = unresolved
         self.remaining = remaining
         self.outcome = outcome
+
+
+class RunMismatchError(WorkflowError):
+    """The inputs of a step changed since the run id was first used.
+
+    Every platform step of a run is recognised by its name, and the name carries
+    a short hash of the step's inputs. Finding an execution of the same step and
+    position under another hash means the run was started with other inputs, so
+    it must not adopt that execution. A run id used for another project raises
+    it too, with no step.
+
+    Attributes:
+        step: The step whose inputs changed (``""`` when no step is involved).
+        index: The position of the step (``""`` when no step is involved).
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        step: str = "",
+        index: str = "",
+        fix: str | None = None,
+    ):
+        """Store the message, the step and its position.
+
+        Args:
+            message: What went wrong.
+            step: The step whose inputs changed.
+            index: The position of the step.
+            fix: What the caller can do next. Defaults to advice to use a new
+                run id.
+        """
+        super().__init__(
+            message,
+            fix=(
+                fix
+                if fix is not None
+                else (
+                    "Use a new run id to start a new run, or restore the "
+                    "earlier inputs to continue this one."
+                )
+            ),
+        )
+        self.step = step
+        self.index = index
 
 
 def _silent_error_handler(shell, etype, evalue, tb, tb_offset=None):

@@ -7,6 +7,7 @@ import pytest
 from deeporigin.exceptions import (
     DeepOriginException,
     RegistrationError,
+    RunMismatchError,
     StageError,
     WorkflowError,
 )
@@ -82,3 +83,26 @@ def test_registration_error_keeps_its_counts_outcome_and_fix() -> None:
     assert error.footer == "call again"
     with pytest.raises(WorkflowError, match="too many unresolved"):
         raise error
+
+
+def test_run_mismatch_error_names_the_step_and_suggests_a_new_run_id() -> None:
+    """A run mismatch is a workflow error that keeps its step and position."""
+    error = RunMismatchError("inputs changed", step="dock", index="r0-s1")
+
+    assert isinstance(error, WorkflowError)
+    assert isinstance(error, DeepOriginException)
+    assert (error.step, error.index) == ("dock", "r0-s1")
+    assert error.stage is None
+    assert error.level == "warning"
+    assert error.user_message == "inputs changed"
+    assert "new run id" in error.footer
+    with pytest.raises(WorkflowError, match="inputs changed"):
+        raise error
+
+
+def test_run_mismatch_error_without_a_step_and_with_its_own_fix() -> None:
+    """The step and position may be left out, and the fix may be replaced."""
+    error = RunMismatchError("another project", fix="use the first project")
+
+    assert (error.step, error.index) == ("", "")
+    assert error.footer == "use the first project"
