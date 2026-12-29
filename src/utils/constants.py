@@ -807,6 +807,102 @@ CANDIDATE_STAGES: tuple[str, ...] = (
 )
 """Stages of a candidate run, in the order they happen, for stage counts."""
 
+DOCKING_SUPPORTED_ELEMENTS: frozenset[str] = frozenset(
+    {
+        "H",
+        "C",
+        "N",
+        "O",
+        "S",
+        "P",
+        "F",
+        "I",
+        "Cl",
+        "Br",
+        "Si",
+        "At",
+        "Se",
+        "Li",
+        "Yb",
+        "Mg",
+        "Ca",
+        "Zn",
+        "Mo",
+        "Mn",
+        "Cu",
+        "As",
+        "Fe",
+        "Na",
+        "K",
+        "Hg",
+        "Co",
+        "U",
+        "Cd",
+        "Ni",
+    }
+)
+"""Elements the constrained docking tool accepts in a ligand (30 symbols).
+
+This is a copy of the tool's own list, kept here so that a candidate can be
+screened before it is registered and docked. The platform's check is the
+authority: the tool's list can change without a release of this package, so a
+candidate this copy rejects may be accepted by the tool (the candidate is lost
+for nothing) and one it accepts may still be rejected (the docking step then
+isolates it). Boron, tin and platinum are not on the list."""
+
+DOCKING_METAL_ELEMENTS: frozenset[str] = frozenset(
+    {
+        "Li",
+        "Yb",
+        "Mg",
+        "Ca",
+        "Zn",
+        "Mo",
+        "Mn",
+        "Cu",
+        "As",
+        "Fe",
+        "Na",
+        "K",
+        "Hg",
+        "Co",
+        "U",
+        "Cd",
+        "Ni",
+    }
+)
+"""The metals of :data:`DOCKING_SUPPORTED_ELEMENTS` (17 symbols).
+
+A ligand whose every heavy atom is one of these is an ion, not a small molecule,
+and the docking tool rejects it. Like the list it belongs to, this is a copy of
+what the tool uses, and the platform's check is the authority."""
+
+DOCKING_ENTITY_RESOLUTION_CHECK = "input_entity_resolution"
+"""Name of the docking tool's check that an input (a ligand, but also the pocket
+or the reference pose) can be looked up on the platform.
+
+It counts as specific to one ligand only when its message names a ligand."""
+
+DOCKING_PER_LIGAND_CHECKS: frozenset[str] = frozenset(
+    {
+        "ligand_smiles_parseable",
+        "ligand_pdbqt_unsupported_elements",
+        "ligand_pdbqt_metal_only",
+        "ligand_smiles_kekulize",
+        "ligand_smiles_embed",
+        "ligand_input_required",
+        "constrained_ligand_structure_3d",
+        DOCKING_ENTITY_RESOLUTION_CHECK,
+    }
+)
+"""Names of the docking tool's input checks that can fail for one ligand.
+
+A docking request that fails any of these when it is created is rejected as a
+whole, before it is quoted, so nothing is spent. A rejection whose checks are
+all in this set can be isolated by splitting the request. A check that is not in
+it, or :data:`DOCKING_ENTITY_RESOLUTION_CHECK` for something other than a
+ligand, says that the request itself is wrong, and splitting it would not help."""
+
 _TEXT_DTYPE = "object"
 _FLOAT_DTYPE = "float64"
 _NULLABLE_INT_DTYPE = "Int64"

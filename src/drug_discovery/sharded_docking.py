@@ -186,6 +186,7 @@ _INTEGER_SETTINGS: tuple[tuple[str, int, int | None, bool], ...] = (
     ("shard_size", MIN_SHARD_SIZE, None, False),
     ("max_parallel_shards", 1, None, False),
     ("max_gap_rounds", 0, None, False),
+    ("max_isolation_creates", 0, None, False),
 )
 """Integer settings: name, smallest value, largest value, and whether ``None`` is allowed."""
 _TEXT_SETTINGS = (_TOOL_VERSION, _MCS_SMARTS, _MCS_SMILES)
@@ -255,6 +256,26 @@ def _require_text(name: str, value: Any) -> None:
         raise ValueError(f"{name} must be a string, got {value!r}")
 
 
+def _check_isolation_settings(max_rejected_fraction: Any, prescreen: Any) -> None:
+    """Check the settings that govern the tool's input checks.
+
+    Args:
+        max_rejected_fraction: The share of a round's ligands that may be rejected.
+        prescreen: Whether to screen the candidates locally.
+
+    Raises:
+        ValueError: If the fraction is not a finite number from 0 to 1, or
+            ``prescreen`` is not a ``bool``.
+    """
+    _require_number("max_rejected_fraction", max_rejected_fraction)
+    if not 0 <= max_rejected_fraction <= 1:
+        raise ValueError(
+            f"max_rejected_fraction must be from 0 to 1, got {max_rejected_fraction}"
+        )
+    if not isinstance(prescreen, bool):
+        raise ValueError(f"prescreen must be True or False, got {prescreen!r}")
+
+
 @dataclass(frozen=True, kw_only=True)
 class DockingSettings:
     """How the candidates are docked.
@@ -283,6 +304,19 @@ class DockingSettings:
             again. 0 means never.
         shard_timeout_seconds: How long to wait for one execution to finish,
             greater than zero.
+        max_isolation_creates: The most executions that may be created in one
+            round to find out which ligands of a shard the tool rejected. Each
+            one is rejected or quoted without cost, but a fault that hits every
+            shard must not turn into one create per ligand. 0 allows no
+            isolation at all.
+        max_rejected_fraction: The largest share of a round's ligands that may
+            end rejected by the tool's input checks, from 0 to 1. A round with
+            more is stopped before anything is confirmed, because that many
+            rejections point at a fault and not at a few molecules.
+        prescreen: Whether the candidates are screened locally for the tool's
+            input checks (:func:`~deeporigin.drug_discovery.docking_prescreen.screen_for_docking`)
+            before they are registered. It is read by the code that prepares
+            the candidates, not by :func:`dock_in_shards`.
     """
 
     effort: int | None = None
@@ -295,6 +329,9 @@ class DockingSettings:
     max_parallel_shards: int = 2
     max_gap_rounds: int = 2
     shard_timeout_seconds: float = 21_600.0
+    max_isolation_creates: int = 400
+    max_rejected_fraction: float = 0.05
+    prescreen: bool = True
 
     def __post_init__(self) -> None:
         """Check every field and name the first one that is not valid.
@@ -303,8 +340,10 @@ class DockingSettings:
 
         Raises:
             ValueError: If an integer field holds a ``bool`` or another type, a
-                field is out of range, a text field is not a string, or both
-                ``mcs_smarts`` and ``mcs_smiles`` are set.
+                field is out of range, a text field is not a string,
+                ``max_rejected_fraction`` is not a number from 0 to 1,
+                ``prescreen`` is not a ``bool``, or both ``mcs_smarts`` and
+                ``mcs_smiles`` are set.
         """
         for name, minimum, maximum, optional in _INTEGER_SETTINGS:
             value = getattr(self, name)
@@ -323,6 +362,7 @@ class DockingSettings:
                 _require_text(name, value)
         if self.mcs_smarts is not None and self.mcs_smiles is not None:
             raise ValueError("mcs_smarts and mcs_smiles are mutually exclusive")
+        _check_isolation_settings(self.max_rejected_fraction, self.prescreen)
 
 
 def _unique_ids(values: Sequence[str], name: str) -> list[str]:
