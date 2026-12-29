@@ -30,6 +30,7 @@ TWO_RINGS = "c1ccccc1.c1ccncc1"
 SODIUM_CHLORIDE = "[Na+].[Cl-]"
 ZINC_ION = "[Zn+2]"
 NOT_A_STRUCTURE = "this is not a structure"
+OVER_VALENT = "CC(C)(C)(C)(C)C"
 NO_KEKULE_FORM = "c1cccc1"
 STRAINED_ALKYNE = "C1#CCCCC1"
 DRUG_LIKE = [
@@ -81,6 +82,7 @@ def test_prescreen_rejects_unsupported_elements_fragments_metal_only_and_embeddi
         (SODIUM_CHLORIDE, "multiple_fragments"),
         (ZINC_ION, "metal_only"),
         (NOT_A_STRUCTURE, "ascii_parse"),
+        (OVER_VALENT, "ascii_parse"),
         (NO_KEKULE_FORM, "kekulize"),
         (STRAINED_ALKYNE, "embed"),
         ("", "ascii_parse"),

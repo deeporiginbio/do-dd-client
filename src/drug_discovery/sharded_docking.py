@@ -1661,9 +1661,8 @@ def _problems(status_reason: Any) -> list[tuple[str, Mapping[str, Any]]]:
         a mapping. Empty when there is no such list.
     """
     detail = status_reason.get(_DETAIL) if isinstance(status_reason, Mapping) else None
-    if not isinstance(detail, list):
-        return []
-    found = [problem for problem in detail if isinstance(problem, Mapping)]
+    listed = detail if isinstance(detail, list) else []
+    found = [problem for problem in listed if isinstance(problem, Mapping)]
     return list(zip(rejection_check_names(status_reason), found, strict=True))
 
 
