@@ -29,6 +29,7 @@ from deeporigin.utils.constants import (
 )
 
 from ..constants import MOCK_BULK_DOCKING_EXECUTION_ID
+from ..faults import MOCK_FAULTS
 from .data_platform import (
     MOCK_CANONICAL_PROTEIN_FILE_PATH,
     MOCK_CANONICAL_PROTEIN_ID,
@@ -764,6 +765,102 @@ def _stable_log_value(seed: str, suffix: str, *, low: float, high: float) -> flo
     return round(low + _stable_unit_float(seed, suffix) * (high - low), 6)
 
 
+_CONSTRAINED_DOCKING_TOOL_KEY = "deeporigin.constrained-docking"
+_DOCKING_SCORE_LOW = 5.0
+_DOCKING_SCORE_HIGH = 15.0
+_DOCKING_OTHER_POSE_PENALTY = 1.5
+
+
+def _scale_docking_quotation(quotation: dict[str, Any], n_ligands: int) -> None:
+    """Scale a one-ligand docking quote to ``n_ligands`` ligands, in place.
+
+    The price of one ligand is the fixture's, or
+    ``MOCK_FAULTS.docking_price_per_ligand`` when that is set. Quantities and
+    totals (also the ones of the pricing records) follow the ligand count.
+    """
+    n_ligands = max(n_ligands, 1)
+    override = MOCK_FAULTS.docking_price_per_ligand
+    for row in quotation.get("successfulQuotations", []):
+        price_each = override if override is not None else row.get("priceEach", 0)
+        row["priceEach"] = price_each
+        row["qty"] = n_ligands
+        row["priceTotal"] = round(price_each * n_ligands, 6)
+        for record in row.get("pricingRecords", []):
+            record["priceEach"] = price_each
+            record["qty"] = n_ligands
+            record["totalPrice"] = round(price_each * n_ligands, 6)
+
+
+def _docking_ligand_score(ligand_id: str) -> float:
+    """Deterministic score of the best pose of a ligand, in 5..15 (higher is better)."""
+    return round(
+        _DOCKING_SCORE_LOW
+        + _stable_unit_float(ligand_id, "pose_score")
+        * (_DOCKING_SCORE_HIGH - _DOCKING_SCORE_LOW),
+        6,
+    )
+
+
+def _constrained_docking_pose_rows(
+    *,
+    ligand_rows: list[dict[str, Any]],
+    template: dict[str, Any],
+    protein_id: str | None,
+    effort: Any,
+) -> tuple[list[dict[str, Any]], bool]:
+    """Build the pose rows a constrained docking run publishes, one set per ligand.
+
+    Each ligand that publishes gets its best pose and one other pose. The score
+    comes from the ligand id (higher is better), the energy is the negative of
+    the score (lower is better), and the flag ``constrained`` is false for the
+    ligands in ``MOCK_FAULTS.docking_free_dock_ligands``.
+
+    Args:
+        ligand_rows: The ``ligands`` rows of the execution's inputs.
+        template: A pose row whose other fields every published row copies.
+        protein_id: The protein the run docked against.
+        effort: The effort input of the run.
+
+    Returns:
+        The pose rows, and whether the run ends ``Failed`` (the fault
+        ``docking_fail_execution_after``).
+    """
+    ids = [
+        row["id"]
+        for row in ligand_rows
+        if isinstance(row, dict)
+        and isinstance(row.get("id"), str)
+        and row["id"] not in MOCK_FAULTS.docking_fail_ligands
+    ]
+    smiles = {
+        row["id"]: row.get("smiles")
+        for row in ligand_rows
+        if isinstance(row, dict) and isinstance(row.get("id"), str)
+    }
+    stop_after = MOCK_FAULTS.docking_fail_execution_after
+    if stop_after is not None:
+        ids = ids[:stop_after]
+    rows: list[dict[str, Any]] = []
+    for ligand_id in ids:
+        best_score = _docking_ligand_score(ligand_id)
+        for is_best in (True, False):
+            score = best_score - (0.0 if is_best else _DOCKING_OTHER_POSE_PENALTY)
+            row = {
+                **template,
+                "ligand_id": ligand_id,
+                "protein_id": protein_id,
+                "pose_score": round(score, 6),
+                "binding_energy": round(-score, 6),
+                "best_pose": is_best,
+                "constrained": ligand_id not in MOCK_FAULTS.docking_free_dock_ligands,
+                "effort": effort,
+            }
+            if smiles.get(ligand_id):
+                row["ligand_smiles"] = smiles[ligand_id]
+            rows.append(row)
+    return rows, stop_after is not None
+
+
 def _konnektor_edges(
     names: list[str],
     *,
@@ -1394,6 +1491,15 @@ def create_tools_router(
                     )
                 except FileNotFoundError:
                     pass
+                else:
+                    if tool_key == _CONSTRAINED_DOCKING_TOOL_KEY:
+                        execution["quotationResult"] = copy.deepcopy(
+                            execution["quotationResult"]
+                        )
+                        _scale_docking_quotation(
+                            execution["quotationResult"],
+                            len((body.get("inputs") or {}).get("ligands") or []),
+                        )
 
             if approve_amount > 0:
                 billing_transaction_path = tool_fixture_dir / "billing-transaction.json"
@@ -3354,7 +3460,27 @@ def create_tools_router(
         )
         if tkey == "deeporigin.constrained-docking":
             poses = outputs.get("poses")
-            if isinstance(poses, list):
+            ligand_rows = (
+                [row for row in ligands_list if isinstance(row, dict) and row.get("id")]
+                if isinstance(ligands_list, list)
+                else []
+            )
+            if isinstance(poses, list) and poses and ligand_rows:
+                # Publish rows for the real ligands of the run, not the first
+                # ligand's id on every row.
+                outputs["poses"], failed = _constrained_docking_pose_rows(
+                    ligand_rows=ligand_rows,
+                    template=poses[0],
+                    protein_id=protein_id,
+                    effort=user_inputs.get("effort", 1),
+                )
+                if failed:
+                    execution["status"] = "Failed"
+                    execution["statusReason"] = {
+                        "code": "ExecutionFailed",
+                        "message": "injected fault: the run stopped part of the way",
+                    }
+            elif isinstance(poses, list):
                 for pose in poses:
                     if isinstance(pose, dict):
                         pose.setdefault("constrained", True)

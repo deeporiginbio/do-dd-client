@@ -83,6 +83,7 @@ class MockServer:
             "deeporigin.secondary-pharma": 0.1,  # short poll for local docking start
             "deeporigin.import-dataset": 0.05,
             "deeporigin.ligand-search": 0.1,  # short poll for local LigandSearch.start
+            "deeporigin.constrained-docking": 0.2,  # async shards finish within a test
         }
         self.docking_speed = docking_speed
         self._load_execution_fixtures()

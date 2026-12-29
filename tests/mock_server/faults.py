@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 
 @dataclass
 class MockFaults:
-    """Faults the mock ligand registration endpoints can be told to simulate.
+    """Faults the mock server can be told to simulate.
 
     Attributes:
         registration_drop_canonical: Input structures (as sent, or in their
@@ -38,6 +38,20 @@ class MockFaults:
             its canonical form (for example written from another root atom).
             The stored input string is kept, and a search by canonical form
             matches only the stored spelling.
+        docking_fail_ligands: Ligand ids a constrained docking run publishes no
+            pose rows for, although the run itself still completes. This
+            simulates ligands the tool could not dock.
+        docking_fail_execution_after: When set, a constrained docking run
+            publishes pose rows for this many ligands (in input order, not
+            counting the ones in ``docking_fail_ligands``) and then ends
+            ``Failed``, with no rows for the remaining ligands. This simulates a
+            run that stops part of the way through.
+        docking_free_dock_ligands: Ligand ids whose published poses carry
+            ``constrained: false``. This simulates ligands the tool docked
+            without the constraint.
+        docking_price_per_ligand: When set, the price of one ligand in the quote
+            of a constrained docking run, in place of the default of the quote
+            fixture. The quote total is this price times the number of ligands.
     """
 
     registration_drop_canonical: set[str] = field(default_factory=set)
@@ -46,6 +60,10 @@ class MockFaults:
     registration_status_once: int | None = None
     registration_conflict_on_n_rows: int | None = None
     canonicalizer_mismatch: set[str] = field(default_factory=set)
+    docking_fail_ligands: set[str] = field(default_factory=set)
+    docking_fail_execution_after: int | None = None
+    docking_free_dock_ligands: set[str] = field(default_factory=set)
+    docking_price_per_ligand: float | None = None
 
     def reset(self) -> None:
         """Put every field back to its default."""
@@ -55,6 +73,10 @@ class MockFaults:
         self.registration_status_once = None
         self.registration_conflict_on_n_rows = None
         self.canonicalizer_mismatch = set()
+        self.docking_fail_ligands = set()
+        self.docking_fail_execution_after = None
+        self.docking_free_dock_ligands = set()
+        self.docking_price_per_ligand = None
 
 
 MOCK_FAULTS = MockFaults()

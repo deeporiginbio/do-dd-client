@@ -5,7 +5,9 @@ from __future__ import annotations
 import copy
 import dataclasses
 import math
+import sys
 import threading
+import time
 from types import SimpleNamespace
 from typing import Any
 
@@ -626,10 +628,15 @@ def test_read_scores_ignores_other_executions() -> None:
         pose_row("b", 99.0, execution=FOREIGN, row_id="foreign-only"),
     ]
 
-    frame = read(client_with(rows), ["a", "b"])
+    client = client_with(rows)
+
+    frame = read(client, ["a", "b"])
 
     assert scores_by_ligand(frame) == {"a": 5.0}
     assert list(frame["compute_job_id"]) == [RUN]
+    assert [call["filter"]["compute_job_id"] for call in client.results.calls] == [
+        {"in": [RUN]}
+    ] * len(client.results.calls), "every request names the run's own executions"
 
 
 def test_read_scores_drops_rows_the_server_did_not_filter_out() -> None:
@@ -1215,10 +1222,9 @@ def test_ledger_with_a_zero_cap_reserves_nothing_but_zero() -> None:
     assert ledger.reserve(0.5) is False
 
 
-def test_ledger_is_thread_safe() -> None:
-    """Many threads reserving and releasing leave consistent totals, and the cap holds."""
-    ledger = CostLedger(10.0)
-    start = threading.Barrier(64)
+def _reserve_from_many_threads(ledger: CostLedger, n_threads: int) -> list[bool]:
+    """Have ``n_threads`` threads each reserve 1.0 at the same moment; return the answers."""
+    start = threading.Barrier(n_threads)
     outcomes: list[bool] = []
     guard = threading.Lock()
 
@@ -1228,30 +1234,62 @@ def test_ledger_is_thread_safe() -> None:
         with guard:
             outcomes.append(result)
 
-    threads = [threading.Thread(target=reserve_once) for _ in range(64)]
+    threads = [threading.Thread(target=reserve_once) for _ in range(n_threads)]
     for thread in threads:
         thread.start()
     for thread in threads:
         thread.join()
+    return outcomes
 
-    assert sum(outcomes) == 10, "exactly the amounts that fit were reserved"
-    assert ledger.reserved == 10.0
-    assert ledger.remaining == 0.0
 
-    churn = CostLedger(None)
+def test_ledger_is_thread_safe() -> None:
+    """Many threads reserving and releasing leave consistent totals, and the cap holds."""
+    previous = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)  # make the threads interleave as often as possible
+    try:
+        for _ in range(30):
+            ledger = CostLedger(10.0)
+            outcomes = _reserve_from_many_threads(ledger, 64)
 
-    def reserve_and_release() -> None:
-        for _ in range(500):
-            churn.reserve(2.0)
-            churn.release(2.0)
+            assert sum(outcomes) == 10, "exactly the amounts that fit were reserved"
+            assert ledger.reserved == 10.0
+            assert ledger.remaining == 0.0
 
-    workers = [threading.Thread(target=reserve_and_release) for _ in range(16)]
-    for worker in workers:
-        worker.start()
-    for worker in workers:
-        worker.join()
+        churn = CostLedger(None)
+
+        def reserve_and_release() -> None:
+            for _ in range(500):
+                churn.reserve(2.0)
+                churn.release(2.0)
+
+        workers = [threading.Thread(target=reserve_and_release) for _ in range(16)]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join()
+    finally:
+        sys.setswitchinterval(previous)
 
     assert churn.reserved == 0.0
+
+
+class _SlowCap(float):
+    """A cap whose arithmetic is slow, which widens the window between a check and its update."""
+
+    def __add__(self, other: Any) -> float:
+        time.sleep(0.002)
+        return float.__add__(self, other)
+
+
+def test_ledger_reserve_checks_and_updates_as_one_step() -> None:
+    """Even when the check is slow, two threads never both fit into the last of the cap."""
+    ledger = CostLedger(10.0)
+    ledger._cap = _SlowCap(10.0)  # make the check slow; the lock must still cover it
+
+    outcomes = _reserve_from_many_threads(ledger, 32)
+
+    assert sum(outcomes) == 10
+    assert ledger.reserved == 10.0
 
 
 def test_ledger_rederive_is_safe_beside_reservations() -> None:
