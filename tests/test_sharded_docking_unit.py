@@ -1987,6 +1987,49 @@ def test_each_ligand_is_sent_with_its_own_structure_in_every_shard_and_round() -
     ], "the gap round sends the same pairs again"
 
 
+_TAUTOMERS = ["O=C1CCCCC1", "OC1=CCCCC1", "CC(C)=O", "C=C(C)O"]
+"""Structures that differ from the alcohols of ``candidates_of`` and survive the ligand's own parsing."""
+
+
+def test_the_structure_key_is_what_is_sent_when_it_differs_from_the_smiles_column() -> (
+    None
+):
+    """The normalised structure is docked: what the smiles column holds for a candidate is not what goes out."""
+    platform = FakePlatform()
+    frame = candidates_of(4)
+    frame["smiles"] = _TAUTOMERS
+    assert (frame["smiles"] != frame["structure_key"]).all()
+
+    run_dock(platform, frame)
+
+    sent = dict(pair for call in platform.of("create") for pair in call.pairs)
+    assert sent == dict(zip(frame["ligand_id"], frame["structure_key"], strict=True))
+
+
+def test_the_smiles_column_is_what_is_sent_when_there_is_no_structure_key() -> None:
+    """A table without a structure key is docked as written in its smiles column."""
+    platform = FakePlatform()
+    frame = candidates_of(4)
+    frame["smiles"] = _TAUTOMERS
+    frame = frame.drop(columns=["structure_key"])
+
+    run_dock(platform, frame)
+
+    sent = dict(pair for call in platform.of("create") for pair in call.pairs)
+    assert sent == dict(zip(frame["ligand_id"], _TAUTOMERS, strict=True))
+
+
+def test_total_quote_a_hair_above_the_cap_by_float_rounding_is_confirmed() -> None:
+    """Six shards of 0.4 add up to just above 2.4 in floats; a cap of 2.4 still holds them."""
+    platform = FakePlatform(price=0.1)
+    assert sum([0.4] * 6) > 2.4, "the sum rounds above the cap"
+
+    outcome = run_dock(platform, candidates_of(24), max_cost=2.4)
+
+    assert len(platform.of("confirm")) == 6
+    assert statuses_of(outcome) == ["scored"] * 24
+
+
 def test_ligands_without_id_are_never_submitted() -> None:
     """Rows with no ligand id are not docked, keep their status, and are not counted in the stage."""
     platform = FakePlatform()
