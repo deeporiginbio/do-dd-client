@@ -324,7 +324,7 @@ def test_run_id_is_required() -> None:
 
 
 @pytest.mark.parametrize("run_id", ["short", "", "has space in it", None, 12345678])
-def test_run_id_format_is_checked(run_id: Any) -> None:
+def test_run_id_format_is_validated(run_id: Any) -> None:
     """A run id of the wrong format is refused with the pattern in the message."""
     with pytest.raises(ValueError, match="run_id"):
         make_workflow(run_id=run_id)
@@ -353,7 +353,7 @@ def test_run_id_format_is_checked(run_id: Any) -> None:
         ({"property_filters": "logp"}, "filter"),
     ],
 )
-def test_bad_arguments_are_refused_at_construction(
+def test_constructor_validates_arguments(
     overrides: dict[str, Any], message: str
 ) -> None:
     """Every argument is checked when the workflow is built, and the message names it."""
@@ -368,7 +368,7 @@ def test_hit_without_smiles_is_refused(ligand: Any) -> None:
         make_workflow(reference_ligand=ligand)
 
 
-def test_project_is_required_from_the_argument_or_the_client() -> None:
+def test_constructor_requires_a_project() -> None:
     """With neither a project argument nor a client project there is nowhere to work."""
     with pytest.raises(ValueError, match="project id is required"):
         make_workflow(project_id=None)
@@ -406,9 +406,7 @@ def test_nothing_is_staged_before_a_stage_has_run() -> None:
     assert "extra" not in workflow.candidates.columns
 
 
-def test_run_client_carries_the_run_id_and_the_project_and_leaves_the_callers_alone() -> (
-    None
-):
+def test_run_client_carries_session_and_project_not_the_base_clients() -> None:
     """Every step runs on a client of its own whose session is the run id."""
     base = base_client()
 
@@ -421,7 +419,7 @@ def test_run_client_carries_the_run_id_and_the_project_and_leaves_the_callers_al
     assert base.project_id is None
 
 
-def test_run_client_copies_the_timeout_and_retry_settings() -> None:
+def test_run_client_copies_timeout_and_retry_settings() -> None:
     """The client of the run behaves like the caller's: timeout, retries and tags."""
     base = base_client()
     base._client.timeout = httpx.Timeout(37.0)
@@ -468,7 +466,7 @@ def test_run_id_bound_to_another_project_is_refused() -> None:
         make_workflow(client=base, project_id=OTHER_PROJECT)
 
 
-def test_core_must_match_the_hit_and_leave_a_site() -> None:
+def test_bad_core_or_hit_without_substituents_fails_at_construction() -> None:
     """A core the hit does not contain, or one that leaves nothing to vary, stops construction."""
     with pytest.raises(ValueError):
         make_workflow(core="C1CCCCC1N")
@@ -519,7 +517,7 @@ def test_a_hit_that_is_not_a_ligand_is_refused_with_a_message_that_names_it() ->
         make_workflow(reference_ligand=SimpleNamespace(smiles=HIT))
 
 
-def test_package_exports_the_workflow_lazily() -> None:
+def test_package_lazy_export_resolves_candidate_workflow() -> None:
     """The class is reachable from the package without importing the module first."""
     from deeporigin import drug_discovery
 
@@ -667,7 +665,7 @@ def test_token_guard_stops_an_expired_token() -> None:
 @pytest.mark.parametrize(
     "token", ["not-a-token", "a.b.c", unsigned_token(None), "", unsigned_token("soon")]
 )
-def test_token_guard_tolerates_a_token_without_a_readable_expiry(
+def test_token_of_unknown_shape_is_tolerated_with_one_warning(
     token: str, caplog: pytest.LogCaptureFixture
 ) -> None:
     """A token of another shape is not an error: the check is off and that is said once."""
@@ -695,7 +693,7 @@ def test_token_guard_reads_the_current_token_each_time() -> None:
         guard.check(required=5_000.0)
 
 
-def test_plan_stops_before_any_step_when_the_token_is_close_to_expiry(
+def test_token_close_to_expiry_stops_before_any_create(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A run needs hours of token at its start: with less, nothing is created."""
@@ -789,7 +787,7 @@ def test_runner_starts_every_step_before_it_waits_for_any() -> None:
     assert kinds == ["create", "create", "wait", "wait"]
 
 
-def test_runner_refuses_and_cancels_a_step_found_parked_as_a_quote() -> None:
+def test_free_step_in_quoted_state_is_refused() -> None:
     """A free tool never parks: one that does has become a priced tool, so it is cancelled and refused."""
     step = step_of(EXECUTION_STEP_SEARCH, "ecfp4")
     platform = FakePlatform([dto_of(step, status=QUOTED, quote=3.0)])
@@ -844,7 +842,7 @@ def create_that_adds(
     return create
 
 
-def test_runner_recreates_a_failed_step_once_and_then_stops() -> None:
+def test_failed_free_step_is_recreated_then_stops() -> None:
     """Two attempts are allowed: a step that fails twice ends with both reasons and no third create."""
     platform = FakePlatform()
     step = step_of(EXECUTION_STEP_SEARCH, "ecfp4")
@@ -1461,7 +1459,7 @@ def test_plan_stage_counts_of_the_free_steps(monkeypatch: pytest.MonkeyPatch) ->
     assert enumerate_.notes == ()
 
 
-def test_plan_notes_an_empty_search_and_carries_on_with_the_rest(
+def test_empty_search_result_is_noted_and_enumeration_continues(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A search that finds nothing is a note, not a failure: the other results are used."""
@@ -1482,7 +1480,7 @@ def test_plan_notes_an_empty_search_and_carries_on_with_the_rest(
     assert len(plan.candidates) == 7
 
 
-def test_plan_stops_with_counts_when_nothing_was_found(
+def test_empty_pool_stops_the_run(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """With no rows from any step there is nothing to plan: the error says so, and the stages are kept."""
@@ -1559,7 +1557,7 @@ def test_plan_logs_every_stage_with_its_counts_and_elapsed_time(
         )
 
 
-def test_plan_notes_a_truncated_search_and_a_capped_enumeration(
+def test_enumerator_cap_hit_is_noted(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A result the tool cut short is noted in its stage, and a capped enumeration is warned about."""
@@ -1654,7 +1652,7 @@ def test_plan_with_enumeration_off_records_a_disabled_stage(
     assert len(plan.candidates) == 4
 
 
-def test_plan_screens_for_the_docking_tool_and_lists_what_it_removes(
+def test_plan_returns_the_prescreened_cut_set_and_counts_the_prescreen(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """Candidates the docking tool would reject are removed, listed with a reason and warned about."""
@@ -2007,7 +2005,7 @@ def test_plan_refuses_a_unit_price_that_cannot_be_a_price(price: Any) -> None:
         workflow.plan(unit_price=price)
 
 
-def test_plan_refuses_two_price_sources(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_plan_rejects_both_price_sources(monkeypatch: pytest.MonkeyPatch) -> None:
     """The price comes from the caller or from a probe, not both, and nothing runs before the check."""
     calls = scripted_steps(monkeypatch, [], [])
 
@@ -2017,7 +2015,7 @@ def test_plan_refuses_two_price_sources(monkeypatch: pytest.MonkeyPatch) -> None
     assert calls == []
 
 
-def test_probe_needs_a_registered_hit_and_stops_before_any_request(
+def test_plan_probe_requires_a_registered_hit(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The probe docks the hit, so the hit needs an id; the check comes before the free steps."""
@@ -2029,7 +2027,7 @@ def test_probe_needs_a_registered_hit_and_stops_before_any_request(
     assert calls == []
 
 
-def test_unit_price_estimate_is_labelled_with_its_source(
+def test_plan_estimate_uses_caller_unit_price_and_labels_it(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A caller's price is multiplied by the candidates and labelled as the caller's."""
@@ -2170,7 +2168,7 @@ def probed_workflow(
     return workflow
 
 
-def test_probe_quotes_the_hit_alone_cancels_and_never_confirms(
+def test_plan_probe_quotes_cancels_and_never_confirms(
     monkeypatch: pytest.MonkeyPatch, probe: type[FakeDocking]
 ) -> None:
     """The probe asks for a quote of the hit, multiplies it, cancels the quote and confirms nothing."""
@@ -2389,7 +2387,7 @@ def test_a_worker_error_stops_the_other_worker_and_is_raised(
     assert released.wait(5.0)
 
 
-def test_interrupt_names_the_run_id_and_returns_promptly(
+def test_keyboard_interrupt_during_free_steps_names_the_run_id(
     monkeypatch: pytest.MonkeyPatch, interruptible: None
 ) -> None:
     """Ctrl-C during the free steps returns control within a second, naming the run id."""
@@ -2468,7 +2466,7 @@ def dock_dto(
         ([("search", QUOTED)], "finished"),
     ],
 )
-def test_state_is_derived_from_the_executions(
+def test_status_state_vocabulary(
     statuses: list[tuple[str, str]], expected: str
 ) -> None:
     """The state vocabulary is fixed, and a parked quote is awaiting approval only for docking."""
@@ -2491,7 +2489,7 @@ def test_state_is_derived_from_the_executions(
     assert status_of(rows).state == expected
 
 
-def test_status_reads_costs_from_the_listing_and_creates_nothing() -> None:
+def test_status_derives_cost_ledger_from_executions() -> None:
     """Confirmed quotes are committed, parked quotes are quoted, and a cancelled never-started quote is neither."""
     rows = [
         dock_dto(
@@ -2646,7 +2644,7 @@ def test_deep_status_leaves_the_answers_unknown_and_says_why(
 # -- cancel ----------------------------------------------------------------------
 
 
-def test_cancel_cancels_what_can_be_cancelled_and_notes_the_rest() -> None:
+def test_cancel_cancels_cancellable_and_reports_direct_executions() -> None:
     """A parked quote and a running docking are cancelled, an enumeration is noted, finished ones are left alone."""
     quote = dock_dto(QUOTED, quote=2.0, index="r0-s0")
     running = dock_dto(RUNNING, index="r0-s1")
@@ -2675,7 +2673,7 @@ def test_cancel_cancels_what_can_be_cancelled_and_notes_the_rest() -> None:
     assert status.quoted_cost == 0.0
 
 
-def test_cancel_reads_again_on_a_conflict_and_retries_once() -> None:
+def test_cancel_rereads_on_conflict() -> None:
     """A conflict means the state changed: it is read again, and a cancel that is still possible is retried."""
     quote = dock_dto(QUOTED, quote=2.0)
     workflow = make_workflow()
@@ -2746,7 +2744,7 @@ def test_cancel_gives_up_after_two_conflicts() -> None:
 # -- finding runs ----------------------------------------------------------------
 
 
-def test_find_runs_lists_the_runs_of_a_project_without_changing_anything(
+def test_find_runs_is_read_only(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The listing is passed the project and the time filter, and nothing but a list is asked of the platform."""
@@ -2774,7 +2772,7 @@ def test_find_runs_lists_the_runs_of_a_project_without_changing_anything(
     }
 
 
-def test_find_runs_groups_executions_by_session_and_only_lists() -> None:
+def test_find_runs_groups_executions_by_session() -> None:
     """Executions of two runs are two rows, and nothing but a listing is asked of the platform."""
     other = "wxyz9876-5432-4abc-8def-000000000002"
     rows = [

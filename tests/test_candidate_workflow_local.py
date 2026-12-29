@@ -135,7 +135,7 @@ def assert_nothing_is_lost(workflow: CandidateWorkflow, plan: Any) -> None:
     assert listed.isdisjoint(plan.candidates["smiles"]), "a candidate is in both tables"
 
 
-def test_plan_runs_only_the_free_steps_and_reports_every_stage(
+def test_plan_on_mock_reports_counts_and_cost_basis(
     run: tuple[str, str], base: DeepOriginClient
 ) -> None:
     """A plan creates the searches and enumerations, nothing that costs, and no ligand."""
@@ -191,7 +191,7 @@ def test_every_stage_keeps_its_counts_and_every_dropped_candidate_is_accounted_f
     assert plan.candidates["smiles"].is_unique
 
 
-def test_every_execution_carries_the_run_id_as_its_session_and_a_parsable_name(
+def test_session_is_stamped_on_every_execution_on_mock(
     run: tuple[str, str], base: DeepOriginClient
 ) -> None:
     """The run id is stamped on every execution, so the run can be found again from it."""
@@ -262,7 +262,7 @@ def test_the_stored_executions_carry_the_inputs_the_settings_ask_for(
         assert sent["ligand"]["smiles"] == hit
 
 
-def test_a_second_plan_and_a_new_instance_create_no_execution(
+def test_plan_then_plan_again_creates_no_new_execution(
     run: tuple[str, str], base: DeepOriginClient
 ) -> None:
     """The same run id and inputs resume: the steps are found by name and read, never created again."""
@@ -286,7 +286,7 @@ def test_a_second_plan_and_a_new_instance_create_no_execution(
     assert {dto["executionId"] for dto in stored(run)} == created
 
 
-def test_an_empty_search_mode_is_noted_and_the_run_carries_on(
+def test_empty_search_mode_on_mock(
     run: tuple[str, str], base: DeepOriginClient, mock_faults: MockFaults
 ) -> None:
     """A search that completes with no hit is a note in its stage, not a failure."""
@@ -304,7 +304,7 @@ def test_an_empty_search_mode_is_noted_and_the_run_carries_on(
     assert len(plan.candidates) > 0
 
 
-def test_resuming_with_other_inputs_is_refused_and_creates_nothing(
+def test_resume_with_changed_parameters_is_refused_on_mock(
     run: tuple[str, str], base: DeepOriginClient
 ) -> None:
     """A run id that already holds a step with other inputs is not silently mixed."""
@@ -375,7 +375,7 @@ def test_enumeration_can_be_switched_off(
     assert {dto["name"].split(":")[2] for dto in stored(run)} == {EXECUTION_STEP_SEARCH}
 
 
-def test_status_after_a_plan_reads_the_platform(
+def test_status_on_mock_after_plan(
     run: tuple[str, str], base: DeepOriginClient
 ) -> None:
     """After the free steps the run is finished, nothing is committed, and the status says only the free steps ran."""
@@ -424,7 +424,7 @@ def test_status_sees_a_run_through_a_new_instance(
     assert len(status.executions) == 4
 
 
-def test_find_runs_groups_the_executions_by_run_and_changes_nothing(
+def test_find_runs_on_mock(
     base: DeepOriginClient,
 ) -> None:
     """Two runs in one project are two rows, with their execution counts, and finding them is read-only."""
@@ -454,7 +454,7 @@ def test_find_runs_in_a_project_without_runs_is_empty(base: DeepOriginClient) ->
     assert "run_id" in runs.columns
 
 
-def test_cancel_cancels_the_parked_quotes_of_the_run(
+def test_cancel_parked_quotes_on_mock(
     run: tuple[str, str],
     base: DeepOriginClient,
     registered_protein: Protein,
