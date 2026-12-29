@@ -740,6 +740,43 @@ def test_a_refused_round_whose_paid_shard_cannot_be_read_keeps_its_ligands_pendi
     assert statuses_of(error.outcome)[4:] == ["skipped"] * 8
 
 
+def test_a_refused_round_waits_for_a_paid_shard_that_is_still_running() -> None:
+    """A shard confirmed by a call that died is waited for and read, not reported as left undocked."""
+    platform = FakePlatform()
+    run_dock(platform, candidates_of(4), max_cost=10.0)
+    (execution,) = platform.statuses()
+    platform.dtos[execution]["status"] = "Running"
+    platform.rows.clear()
+    waits_before = len(platform.of("wait"))
+
+    error = raises_approval(platform, candidates_of(12), max_cost=10.0)
+
+    assert len(platform.of("wait")) == waits_before + 1, (
+        "the running shard is waited for"
+    )
+    assert statuses_of(error.outcome) == ["scored"] * 4 + ["skipped"] * 8
+    assert len(platform.of("confirm")) == 1, "nothing more was confirmed"
+    assert_stage_adds_up(error.outcome)
+
+
+def test_a_refused_round_leaves_a_paid_shard_that_does_not_finish_pending() -> None:
+    """A paid shard that is still running when the wait ends keeps its ligands pending, and the refusal stands."""
+    platform = FakePlatform()
+    run_dock(platform, candidates_of(4), max_cost=10.0)
+    (execution,) = platform.statuses()
+    platform.dtos[execution]["status"] = "Running"
+    platform.wait_script = ["timeout"] * 5
+
+    error = raises_approval(
+        platform,
+        candidates_of(12),
+        max_cost=10.0,
+        settings=DockingSettings(shard_size=4, shard_timeout_seconds=0.05),
+    )
+
+    assert statuses_of(error.outcome) == ["pending"] * 4 + ["skipped"] * 8
+
+
 def test_a_shard_quoted_at_exactly_zero_is_confirmed_like_any_other() -> None:
     """A quote of zero is a quote: it is neither a missing quote nor a reason to stop."""
     platform = FakePlatform(price=0.0)

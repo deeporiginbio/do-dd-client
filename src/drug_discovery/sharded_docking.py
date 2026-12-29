@@ -2511,8 +2511,14 @@ class _Driver:
             cap,
         )
         if parked and committed + total > cap + _TOLERANCE:
-            self.refused = {ligand for shard in parked for ligand in shard.ligand_ids}
-            self._read_paid(leaves)
+            paid = [shard for shard in leaves if _is_paid(shard)]
+            self.refused = {
+                ligand
+                for shard in leaves
+                if shard not in paid
+                for ligand in shard.ligand_ids
+            }
+            self._read_paid(paid)
             raise ApprovalError(
                 f"The quotes for docking come to {total:.2f}, the run has already "
                 f"committed {committed:.2f} and the cap is {cap:.2f}. Nothing was "
@@ -2527,43 +2533,65 @@ class _Driver:
                 ),
             )
 
-    def _read_paid(self, leaves: list[_Shard]) -> None:
+    def _read_paid(self, paid: list[_Shard]) -> None:
         """Read the scores of the shards of a refused round that are already paid for.
 
-        A round that the cap refuses can hold shards that finished in an earlier
-        call and were adopted. Their ligands have scores on the platform, so they
-        are read here and are not reported as left undocked. Nothing is created
-        or confirmed, and a failure to read is not allowed to hide the refusal:
-        the ligands of a shard that cannot be read stay pending.
+        A round that the cap refuses can hold shards that an earlier call
+        confirmed and this call adopted. Their ligands have scores on the
+        platform, so a shard that is still running is waited for, as it would be
+        under a higher cap, and all of them are read here; they are not reported
+        as left undocked. Nothing is created or confirmed. A shard that does not
+        finish in time, or whose results cannot be read, does not hide the
+        refusal: its ligands without a score are pending.
 
         Args:
-            leaves: The shards of the round; those that are only parked quotes are
-                left out.
+            paid: The shards of the round whose execution was confirmed.
         """
-        paid = [shard for shard in leaves if _is_paid_and_finished(shard)]
         if not paid:
             return
-        ligand_ids = [ligand for shard in paid for ligand in shard.ligand_ids]
+        self._collect([self._pool.submit(self._await_paid, shard) for shard in paid])
+        readable = [shard for shard in paid if shard.status in _FINISHED_STATUSES]
+        ligand_ids = [ligand for shard in readable for ligand in shard.ligand_ids]
+        for shard in paid:
+            if shard not in readable:
+                self.unread.update(shard.ligand_ids)
+        if not readable:
+            return
         try:
-            for shard in paid:
-                self._ingest(shard)
             frame = read_scores(
                 self._client,
                 ligand_ids=ligand_ids,
-                execution_ids=[shard.execution_id for shard in paid],
+                execution_ids=[shard.execution_id for shard in readable],
                 protein_id=self._ctx.protein_id,
             )
         except Exception as error:
             logger.warning(
                 "dock: could not read the results of %d shard(s) that are already "
                 "paid for; their ligands stay pending: %s",
-                len(paid),
+                len(readable),
                 error,
             )
             self.unread.update(ligand_ids)
             return
         for record in frame.to_dict("records"):
             self.scores[record[_LIGAND_ID]] = record
+        for shard in readable:
+            if shard.unread:
+                self.unread.update(x for x in shard.ligand_ids if x not in self.scores)
+
+    def _await_paid(self, shard: _Shard) -> None:
+        """Wait for a paid shard of a refused round, and leave a late one unread.
+
+        Runs in a worker thread.
+
+        Args:
+            shard: A shard whose execution was confirmed.
+        """
+        try:
+            self._await(shard)
+        except StageError as error:
+            logger.warning("dock: %s", error.user_message)
+            shard.unread = True
 
     # cancelling
 
@@ -3007,21 +3035,22 @@ class _Driver:
             )
 
 
-def _is_paid_and_finished(shard: _Shard) -> bool:
-    """Tell whether a shard's execution was paid for and has ended.
+def _is_paid(shard: _Shard) -> bool:
+    """Tell whether a shard's execution was confirmed, so that it has been paid for.
 
     Args:
-        shard: A shard with an execution of its own.
+        shard: A shard.
 
     Returns:
-        ``True`` for a completed or failed execution, and for a cancelled one that
-        had started; a quote that was never confirmed is not.
+        ``True`` for an execution that is running or has ended after it started;
+        a quote that was never confirmed, a refused one and a cancelled one that
+        never started are not.
     """
-    if shard.execution_id is None:
+    if shard.execution_id is None or shard.status is None:
         return False
-    return shard.status in (_COMPLETED, _FAILED) or (
-        shard.status == _CANCELLED and shard.started
-    )
+    if shard.status == _CANCELLED:
+        return shard.started
+    return shard.status != _QUOTED and shard.status not in _REFUSED_STATUSES
 
 
 def _too_large(error: Exception, count: int) -> bool:
