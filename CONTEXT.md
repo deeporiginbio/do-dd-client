@@ -47,8 +47,10 @@ _Avoid_: org-wide listing as the default for tool executions
 The fixed set of off-target proteins (UniProt accessions) a Secondary
 Pharmacology run scores against. The tool definition owns it; a run may restrict
 itself to a subset but never adds members. A Panel version is immutable, and a
-docking run's results name the version they were produced against, so a run's
-history survives later changes to the Panel.
+docking run's results name the version they were produced against, so a run
+that computed cells keeps its history across later changes to the Panel. A run
+that reuses stored cells counts them whichever Panel version produced them, and
+a run that reused every cell names no version.
 _Avoid_: "kinase panel" (members are not all kinases); a target list baked into
 the client
 

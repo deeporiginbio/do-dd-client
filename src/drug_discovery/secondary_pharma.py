@@ -9,10 +9,12 @@ mutually exclusive scoring methods, chosen at construction:
 
 The tool schema has no ``inputs.sync`` field (unlike ``deeporigin.docking``), so
 ``method`` alone decides the execution mode. :meth:`get_results` returns a
-:class:`pandas.DataFrame` either way, reading whichever source holds that run's
-rows: ligand-ml prefers the run's ``jobOutputs``, docking the result explorer,
-and each falls back to the other. :meth:`fetch_results` instead reads every
-stored result for a ligand, across all the runs that produced them. For the
+:class:`pandas.DataFrame` either way: for each of the run's ligands and panel
+members, the latest stored result. The rows the run computed itself come from
+whichever source holds them (ligand-ml prefers the run's ``jobOutputs``, docking
+the result explorer, each falling back to the other) and the rest are stored
+results it reused. :meth:`fetch_results` instead reads every stored result for a
+ligand, across all the runs that produced them, older ones included. For the
 docked poses themselves, use :meth:`get_poses`; each pose carries the path of
 its verified panel receptor in ``pose.props["receptor_local_path"]`` when the
 run recorded one. :meth:`show_panel_pose` shows one in its pocket.
@@ -398,6 +400,39 @@ class _NoRowsError(DeepOriginException):
     """No source held a run's rows. Expected when the run found every cell stored."""
 
 
+# Columns of a run's table, in order. A table holds rows the run computed and
+# stored rows it reused, so the order is fixed rather than whatever source led.
+_TABLE_COLUMNS: tuple[str, ...] = tuple(
+    col for col in _FETCH_COLUMNS if col != "method" and col not in _PROVENANCE_FIELDS
+)
+
+# Fields only the other method fills; dropped from a stored frame so a reused
+# table has the columns of a computed one instead of empty ones.
+_FIELDS_OF_THE_OTHER_METHOD: dict[str, tuple[str, ...]] = {
+    "ligand-ml": (
+        "pose_score",
+        "binding_energy",
+        "best_pose",
+        "panel_version",
+        "effort",
+        "file_path",
+        "receptor_file_path",
+        "structure_sha256",
+        "pdb_id",
+        "pocket_center",
+        "box_size_x",
+        "box_size_y",
+        "box_size_z",
+    ),
+    "docking": ("p_active",),
+}
+
+
+def _recompute_input(value: Any) -> bool:
+    """Whether a stored ``recompute`` input asks to recompute, read as the tool reads it."""
+    return value is True or (isinstance(value, str) and value.strip().lower() == "true")
+
+
 def _explorer_rows(
     exec_id: str | None,
     *,
@@ -527,11 +562,7 @@ def _load_execution_rows(
     where = f"execution {exec_id!r}" if exec_id is not None else "the supplied payload"
     raise _NoRowsError(
         title="SecondaryPharmacology results missing",
-        message=(
-            f"No {outputs_key} rows could be loaded for {where}. {detail}. "
-            "A run that found every cell already stored writes none; read stored "
-            "cells with SecondaryPharmacology.fetch_results()."
-        ),
+        message=f"No {outputs_key} rows could be loaded for {where}. {detail}.",
     )
 
 
@@ -909,6 +940,7 @@ class SecondaryPharmacology(
 
         allowed = self._fetch_definition_uniprots()
         self._allowed_uniprots: frozenset[str] | None = frozenset(allowed)
+        self._definition_order: list[str] | None = list(allowed)
         self._panel_version: str | None = None
         self._uniprots: list[str] | tuple[str, ...] | None = (
             _validate_uniprots(uniprots, allowed=self._allowed_uniprots)
@@ -983,7 +1015,9 @@ class SecondaryPharmacology(
         Read from the run's own results, so it is set once they're loaded
         (:meth:`get_results`, :meth:`get_poses` or a gap check) and ``None`` before
         that, for ligand-ml runs, and for runs from before results named their panel.
-        What you asked for (:attr:`uniprots`) is left as requested.
+        A run that reused every cell wrote no rows, so it names no panel and its
+        gap checks use the live panel. Reused cells may come from other panel
+        versions. What you asked for (:attr:`uniprots`) is left as requested.
         """
         return self._panel_version
 
@@ -1110,23 +1144,29 @@ class SecondaryPharmacology(
         return self._run_rows(own, dto=dto)
 
     def _members(self) -> list[str]:
-        """Panel accessions this run covers.
+        """Panel accessions this run covers, in panel order.
 
         In order: the subset the run asked for; the panel version named by its own
         results (immutable, so a later panel change can't cause false gaps); else the
-        panel listed when this object was configured, or the live one.
+        panel listed when this object was configured, or the live one. Looked up once
+        per run object.
         """
         if self._uniprots:
             return list(self._uniprots)
-        if self._panel_version is not None:
-            return [
-                member["uniprot_id"]
-                for member in _panel_members_for_version(
-                    self.client, self._panel_version
+        cache: dict[Any, list[str]] = self.__dict__.setdefault("_members_cache", {})
+        key = self._panel_version
+        if key not in cache:
+            if key is not None:
+                cache[key] = [
+                    member["uniprot_id"]
+                    for member in _panel_members_for_version(self.client, key)
+                ]
+            else:
+                cache[key] = list(
+                    getattr(self, "_definition_order", None)
+                    or self._fetch_definition_uniprots()
                 )
-            ]
-        allowed = getattr(self, "_allowed_uniprots", None)
-        return sorted(allowed) if allowed else self._fetch_definition_uniprots()
+        return list(cache[key])
 
     def _stored_rows(self, members: list[str]) -> list[dict[str, Any]]:
         """Latest stored row per ligand and member, from any execution.
@@ -1148,45 +1188,41 @@ class SecondaryPharmacology(
         cached = getattr(self, "_stored_cache", None)
         if cached is not None and cached[0] == key:
             return [dict(row) for row in cached[1]]
-        stored = type(self).fetch_results(
-            self._ligands, method=self._method, client=self.client
+        stored = type(self)._fetch_frame(
+            self._ligands,
+            method=self._method,
+            latest=True,
+            client=self.client,
+            # A docking row's id becomes its pose's id, as for rows the run wrote.
+            keep_id=self._method == "docking",
         )
         rows: list[dict[str, Any]] = []
         if not stored.empty:
             stored = stored[stored["uniprot_id"].isin(members)]
-            stored = stored.drop(columns=["method", *_PROVENANCE_FIELDS])
-            rows = stored.dropna(axis=1, how="all").to_dict("records")
+            stored = stored.drop(
+                columns=[
+                    "method",
+                    *_PROVENANCE_FIELDS,
+                    *_FIELDS_OF_THE_OTHER_METHOD[self._method],
+                ],
+                errors="ignore",
+            )
+            rows = stored.to_dict("records")
         self._stored_cache = (key, rows)
         return [dict(row) for row in rows]
 
-    def _computed_nothing(
-        self,
-        dto: dict[str, Any] | None,
-        stored: list[dict[str, Any]],
-        members: list[str],
-    ) -> bool:
-        """Whether an empty read of the run's own rows is a run that found everything stored.
+    def _reported_nothing_due(self, dto: dict[str, Any] | None) -> bool:
+        """Whether a served ligand-ml response says it scored no cell.
 
         Ligand-ml answers synchronously, so its response carries a
-        ``ligand_ml_predictions`` list, empty when nothing was due. Docking's rows
-        reach the index later, so an empty read is trusted only when stored rows
-        cover every ligand and member; otherwise the run's rows are not indexed yet.
+        ``ligand_ml_predictions`` list, empty when every cell was stored. A response
+        without the key is a failed read, not a run that found everything stored.
         """
-        if self._method == "ligand-ml":
-            payload = (
-                dto
-                if dto is not None
-                else self.client.executions.get(self._ensure_id())
-            )  # ty:ignore[unresolved-attribute]
-            return isinstance(
-                _execution_outputs_dict(payload).get("ligand_ml_predictions"), list
-            )
-        have = {(row.get("ligand_id"), row.get("uniprot_id")) for row in stored}
-        return all(
-            (lig.id, member) in have
-            for lig in self._ligands
-            if lig.id is not None
-            for member in members
+        payload = (
+            dto if dto is not None else self.client.executions.get(self._ensure_id())  # ty:ignore[unresolved-attribute]
+        )
+        return isinstance(
+            _execution_outputs_dict(payload).get("ligand_ml_predictions"), list
         )
 
     def _run_rows(
@@ -1199,15 +1235,18 @@ class SecondaryPharmacology(
 
         ``load`` reads the rows the run wrote itself. They fill any cell the index
         does not hold yet. With ``recompute`` the run wrote every cell, so its own
-        rows are the table and nothing stored is read.
+        rows are the table and nothing stored is read. Rows come out in the order of
+        the run's ligands, then its panel members.
 
-        An empty read of the run's own rows is a run that found every cell stored
-        (see :meth:`_computed_nothing`); anything else raises, as does a run that
-        did not succeed.
+        A succeeded run that wrote no rows found every cell stored, or could not
+        compute some (those cells have no row; see :meth:`get_missing_pairs`). A
+        served ligand-ml response must say so; a docking run's rows are waited for by
+        :meth:`wait`. Anything else raises, as does a run that did not succeed or an
+        empty table.
 
         Raises:
-            DeepOriginException: If the run's rows could not be read and its cells
-                were not all stored, or the table would be empty.
+            DeepOriginException: If the run's rows could not be read, or the table
+                would be empty.
         """
         try:
             own = load()
@@ -1219,10 +1258,18 @@ class SecondaryPharmacology(
         )
         if error is not None and (self._recompute or not succeeded):
             raise error
+        if error is not None and self._method == "ligand-ml":
+            if not self._reported_nothing_due(dto):
+                raise error
         if self._recompute:
-            return own
+            return self._in_run_order(own, None)
 
-        members = self._members()
+        try:
+            members = self._members()
+        except DeepOriginException:
+            if not own:
+                raise
+            members = list(dict.fromkeys(row.get("uniprot_id") for row in own))
         covered = {(row.get("ligand_id"), row.get("uniprot_id")) for row in own}
         needed = {
             (lig.id, member)
@@ -1231,8 +1278,6 @@ class SecondaryPharmacology(
             for member in members
         }
         stored = [] if needed <= covered and not error else self._stored_rows(members)
-        if error is not None and not self._computed_nothing(dto, stored, members):
-            raise error
         have = {(row.get("ligand_id"), row.get("uniprot_id")) for row in stored}
         rows = stored + [
             row
@@ -1240,11 +1285,44 @@ class SecondaryPharmacology(
             if (row.get("ligand_id"), row.get("uniprot_id")) not in have
         ]
         if not rows:
-            raise error or _NoRowsError(
+            raise _NoRowsError(
                 title="SecondaryPharmacology results missing",
-                message="No stored or computed rows for this run's ligands.",
+                message=(
+                    "This run wrote no rows and no stored result covers its ligands "
+                    "and panel members. Rows may not be indexed yet; stored results "
+                    "are read with SecondaryPharmacology.fetch_results()."
+                ),
             )
-        return rows
+        return self._in_run_order(rows, members)
+
+    def _in_run_order(
+        self, rows: list[dict[str, Any]], members: list[str] | None
+    ) -> list[dict[str, Any]]:
+        """Order rows by the run's ligands, then its panel members (stable)."""
+        ligand_pos = {
+            lig.id: i for i, lig in enumerate(self._ligands) if lig.id is not None
+        }
+        member_pos = {m: i for i, m in enumerate(members or [])}
+        return sorted(
+            rows,
+            key=lambda row: (
+                ligand_pos.get(row.get("ligand_id"), len(ligand_pos)),
+                member_pos.get(row.get("uniprot_id"), len(member_pos)),
+            ),
+        )
+
+    def _table(self, rows: list[dict[str, Any]]) -> pd.DataFrame:
+        """A run's rows as a frame: ``method`` first, then the fixed column order.
+
+        ``id`` is the result-explorer row key; ligand-ml leaves it out, as does
+        :meth:`fetch_results`. ``p_affinity`` is unused by every current panel member.
+        """
+        drop = ["p_affinity", *(["id"] if self._method == "ligand-ml" else [])]
+        df = pd.DataFrame(rows).drop(columns=drop, errors="ignore")
+        lead = [col for col in _TABLE_COLUMNS if col in df.columns]
+        df = df[lead + [col for col in df.columns if col not in lead]]
+        df.insert(0, "method", self._method)
+        return df
 
     def _ensure_method(self, expected: str, *, alternative_call: str) -> None:
         """Raise if this instance's :attr:`method` does not match *expected*."""
@@ -1471,10 +1549,8 @@ class SecondaryPharmacology(
         *,
         approve_amount: int | None = None,
         recompute: bool = False,
-        **kwargs: Any,
     ) -> None:
         """Submit the docking path as a persisted async execution."""
-        del kwargs
         self._recompute = recompute
         self._ensure_method("docking", alternative_call="run")
         self._reject_quote(approve_amount=approve_amount, call="start")
@@ -1485,6 +1561,35 @@ class SecondaryPharmacology(
         execution_dto = self._create_execution(data=payload)
         self._id = execution_dto.get("executionId")
         self.status = execution_dto.get("status")
+
+    def wait(
+        self,
+        *,
+        poll_interval: float = 5.0,
+        timeout: float | None = None,
+    ) -> dict[str, Any] | None:
+        """Block until this execution finishes and, for docking, its results are indexed.
+
+        A docking run's poses reach the result index after the workflow ends, so
+        reading straight after it can find none. For a succeeded docking run this
+        also waits until the platform has ingested them, so :meth:`get_results`,
+        :meth:`get_poses` and a rerun that looks up stored cells all see them.
+
+        Args:
+            poll_interval: Seconds to sleep between polling cycles.
+            timeout: Maximum total seconds to wait for the execution to finish.
+
+        Returns:
+            The latest execution DTO, or ``None`` if the platform returned no DTO.
+
+        Raises:
+            ValueError: If this instance has no execution id yet.
+            TimeoutError: If ``timeout`` elapses before the execution terminates.
+        """
+        dto = super().wait(poll_interval=poll_interval, timeout=timeout)
+        if self._method == "docking" and is_success_status(self.status):
+            self._wait_for_result_ingestion()
+        return dto
 
     @beartype
     async def watch(
@@ -1550,6 +1655,19 @@ class SecondaryPharmacology(
             ``NaN`` on the other's rows. The platform's unused ``p_affinity`` is
             dropped, as in :meth:`get_results`.
         """
+        return cls._fetch_frame(ligands, method=method, latest=latest, client=client)
+
+    @classmethod
+    def _fetch_frame(
+        cls,
+        ligands: Ligand | list[Ligand] | LigandSet,
+        *,
+        method: Literal["ligand-ml", "docking"] | None,
+        latest: bool,
+        client: DeepOriginClient | None,
+        keep_id: bool = False,
+    ) -> pd.DataFrame:
+        """:meth:`fetch_results`, optionally keeping each row's result-explorer ``id``."""
         resolved = resolve_client(client)
         ligand_list = normalize_ligands(ligands)
         ligand_ids = platform_ligand_ids(ligand_list)
@@ -1576,7 +1694,9 @@ class SecondaryPharmacology(
             return pd.DataFrame(columns=list(_FETCH_COLUMNS))
 
         df = pd.concat(frames, ignore_index=True, sort=False)
-        df = df.drop(columns=["p_affinity", "id"], errors="ignore")
+        df = df.drop(
+            columns=["p_affinity", *([] if keep_id else ["id"])], errors="ignore"
+        )
         if latest and "measured_at" in df.columns:
             # A row with no timestamp loses to one that has it, rather than
             # sorting last and winning by accident.
@@ -1640,9 +1760,7 @@ class SecondaryPharmacology(
                 )
                 return self._backfill_ligand_ids(frame).to_dict("records")
 
-            df = pd.DataFrame(self._run_rows(own, dto=dto))
-            df.insert(0, "method", self._method)
-            return df
+            return self._table(self._run_rows(own, dto=dto))
 
         if self._self_test:
             raise ValueError(
@@ -1650,9 +1768,7 @@ class SecondaryPharmacology(
                 "the platform's baked test ligand has no ligand id, so no "
                 "panel poses are published for it."
             )
-        df = pd.DataFrame(self._load_rows(dto))
-        df.insert(0, "method", self._method)
-        return df
+        return self._table(self._load_rows(dto))
 
     def _backfill_ligand_ids(self, df: pd.DataFrame) -> pd.DataFrame:
         """Fill missing ``ligand_id`` values in ligand-ml results.
@@ -2044,7 +2160,7 @@ class SecondaryPharmacology(
             methods[0] if isinstance(methods, list) and methods else "ligand-ml"
         )
         instance._self_test = bool(inputs.get("self_test", False))
-        instance._recompute = inputs.get("recompute") is True
+        instance._recompute = _recompute_input(inputs.get("recompute"))
         raw_effort = inputs.get("effort")
         instance.effort = int(raw_effort) if raw_effort is not None else cls.effort
         raw_uniprots = inputs.get("uniprots")
@@ -2082,4 +2198,5 @@ class SecondaryPharmacology(
         if getattr(new, "_allowed_uniprots", None) is None:
             allowed = new._fetch_definition_uniprots()
             new._allowed_uniprots = frozenset(allowed)
+            new._definition_order = list(allowed)
         return new

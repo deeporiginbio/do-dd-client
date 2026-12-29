@@ -174,11 +174,11 @@ def test_apply_site_result_filters_top_k_per_enzyme() -> None:
 
 
 def test_metabolism_make_inputs_includes_force_when_set() -> None:
-    """force=True is forwarded to tool inputs only when requested."""
+    """recompute=True is forwarded to tool inputs only when requested."""
     job = Metabolism(ligands=Ligand.from_smiles("CCO"))
-    job._force_recompute = True
+    job._recompute = True
     assert job._make_inputs()["force"] is True
-    job._force_recompute = False
+    job._recompute = False
     assert "force" not in job._make_inputs()
 
 
@@ -350,3 +350,13 @@ def test_rows_for_ligand_ids_uses_metabolism_page_size() -> None:
     assert client.results.kwargs["limit"] is None
     assert client.results.kwargs["page_size"] == METABOLISM_RESULT_EXPLORER_PAGE_SIZE
     assert METABOLISM_RESULT_EXPLORER_PAGE_SIZE == 1000
+
+
+def test_metabolism_force_is_a_deprecated_alias_of_recompute() -> None:
+    """``force=True`` still recomputes, and says to use ``recompute=``."""
+    from deeporigin.utils.deprecation import resolve_recompute
+
+    with pytest.warns(FutureWarning, match="recompute="):
+        assert resolve_recompute(False, True) is True
+    assert resolve_recompute(False, None) is False
+    assert resolve_recompute(True, None) is True

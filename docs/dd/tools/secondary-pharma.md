@@ -38,9 +38,10 @@ flowchart TD
 
 `get_results()` always returns a `pandas.DataFrame` regardless of method,
 with a `method` column so a saved/exported result is still self-identifying.
-On the docking path, allow a moment after `wait()`/`watch()` completes —
-results land in the platform's data index rather than the immediate
-response, the same as [`Docking.get_results()`](../ref/docking.md).
+On the docking path, `wait()` returns once the results are in the platform's
+data index, so `get_results()` can read them straight away. After
+`watch()` completes, allow a moment: results land in the index rather than the
+immediate response, the same as [`Docking.get_results()`](../ref/docking.md).
 
 ## Stored results are reused
 
@@ -233,7 +234,7 @@ df = job.get_results()
 ```
 
 `from_dto`/`from_id`/`from_last_run` restore `method`, `ligands`, `uniprots`,
-`effort`, and `self_test` from the stored execution inputs. `uniprots` of a
+`effort`, `self_test`, and `recompute` from the stored execution inputs. `uniprots` of a
 loaded run cannot be changed — call `duplicate()` first to get an editable
 copy, validated against the current panel.
 

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from collections.abc import Iterator
 import hashlib
 import json
 from pathlib import Path
@@ -58,19 +59,25 @@ _PANEL_ACCESSIONS = [accession for accession, _, _ in MOCK_SECONDARY_PHARMA_PANE
 
 
 @pytest.fixture(autouse=True)
-def _empty_panel_store(test_server: Any) -> None:
+def _empty_panel_store(test_server: Any) -> Iterator[None]:
     """Start each test with no stored panel results.
 
     A run reuses stored cells, so results left by an earlier test would turn a later
     run's own rows into reused ones. Tests that exercise reuse store what they need
     themselves. Does nothing against a real environment.
     """
-    if test_server is not None:
-        test_server._results[:] = [
-            rec
-            for rec in test_server._results
-            if rec.get("tool_key") != _CFG["tool_key"]
-        ]
+
+    def _clear() -> None:
+        if test_server is not None:
+            test_server._results[:] = [
+                rec
+                for rec in test_server._results
+                if rec.get("tool_key") != _CFG["tool_key"]
+            ]
+
+    _clear()
+    yield
+    _clear()
 
 
 def _assert_tool_available(client: DeepOriginClient) -> None:
@@ -981,7 +988,7 @@ def test_secondary_pharma_show_panel_pose_requires_receptor_file_path(
 
 
 def _completed_docking_job(
-    client: DeepOriginClient, *, recompute: bool = False
+    client: DeepOriginClient, *, recompute: bool = False, **job_kwargs: Any
 ) -> SecondaryPharmacology:
     """Run a docking job to completion on the local mock, receptor and SDF staged."""
     _assert_tool_available(client)
@@ -991,7 +998,10 @@ def _completed_docking_job(
     )
     _upload_mock_panel_receptor(client)
     job = SecondaryPharmacology(
-        ligands=[Ligand.from_smiles("CCO")], method="docking", client=client
+        ligands=[Ligand.from_smiles("CCO")],
+        method="docking",
+        client=client,
+        **job_kwargs,
     )
     job.start(recompute=recompute)
     elapsed = 0.0
@@ -1978,3 +1988,142 @@ def test_secondary_pharma_reads_the_index_once_per_run_object(
         job.get_results()
 
     assert spy.call_count == 0, "the run's own read already cached the stored rows"
+
+
+def test_secondary_pharma_wait_blocks_until_docking_results_are_indexed(
+    client: DeepOriginClient,
+) -> None:
+    """A succeeded docking run's ``wait()`` returns only once its rows are ingested."""
+    job = _completed_docking_job(client)
+    with patch.object(SecondaryPharmacology, "_wait_for_result_ingestion") as ingest:
+        job.wait(poll_interval=0.05, timeout=10.0)
+    ingest.assert_called_once()
+
+
+def test_secondary_pharma_docking_rerun_with_an_uncomputable_cell_still_reads(
+    client: DeepOriginClient, test_server: Any
+) -> None:
+    """A succeeded rerun that wrote no rows returns the stored cells, gaps included.
+
+    A cell whose dock failed has no row anywhere, so it is a gap for
+    ``get_missing_pairs`` to report, not an unreadable run.
+    """
+    from deeporigin.drug_discovery import secondary_pharma
+
+    if test_server is None:
+        pytest.skip("seeds the local mock's result store")
+    _completed_docking_job(client)
+    gap = _PANEL_ACCESSIONS[-1]
+    test_server._results[:] = [
+        rec
+        for rec in test_server._results
+        if rec.get("data", {}).get("uniprot_id") != gap
+    ]
+    job = _completed_docking_job(client, recompute=False)
+    job._stored_cache = None  # the run above stored the gap again; drop it below
+    test_server._results[:] = [
+        rec
+        for rec in test_server._results
+        if rec.get("data", {}).get("uniprot_id") != gap
+    ]
+
+    def _nothing() -> list[dict]:
+        raise secondary_pharma._NoRowsError(title="missing", message="none")
+
+    rows = job._run_rows(_nothing, dto={"status": "Completed"})
+
+    assert {row["uniprot_id"] for row in rows} == set(_PANEL_ACCESSIONS[:-1])
+    assert {uniprot for _lig, uniprot in job.get_missing_pairs() or []} == {gap}
+
+
+def test_secondary_pharma_docking_run_mixes_new_and_stored_cells(
+    client: DeepOriginClient,
+) -> None:
+    """Widening ``uniprots`` docks only the new members and reuses the stored one."""
+    _completed_docking_job(client, uniprots=[_PANEL_ACCESSIONS[0]])
+    job = _completed_docking_job(client)
+
+    own = client.results.get(
+        compute_job_id=job.id, result_type="panelpose", limit=None
+    )["data"]
+    assert {r["data"]["uniprot_id"] for r in own} == set(_PANEL_ACCESSIONS[1:])
+    df = job.get_results()
+    assert set(df["uniprot_id"]) == set(_PANEL_ACCESSIONS)
+    assert not df.duplicated(["ligand_id", "uniprot_id"]).any()
+    row = job._panel_pose_row(
+        ligand_id=job.ligands[0].id, uniprot_id=_PANEL_ACCESSIONS[0]
+    )
+    assert row["file_path"], "a reused cell's pose can be located like any other"
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (True, True),
+        ("true", True),
+        (" TRUE ", True),
+        (False, False),
+        ("false", False),
+        (None, False),
+        (1, False),
+    ],
+)
+def test_secondary_pharma_recompute_input_is_read_as_the_tool_reads_it(
+    value: Any, expected: bool
+) -> None:
+    from deeporigin.drug_discovery.secondary_pharma import _recompute_input
+
+    assert _recompute_input(value) is expected
+
+
+def test_secondary_pharma_table_has_the_same_columns_computed_or_reused(
+    client: DeepOriginClient,
+) -> None:
+    """Reuse changes which rows a table holds, not its columns."""
+    ligand = Ligand.from_smiles("CCCCCCCCCCCCCCCO")
+    computed = _ligand_ml_job(ligand, client).run()
+    reused = _ligand_ml_job(ligand, client).run()
+    assert list(reused.columns) == list(computed.columns)
+
+    first = _completed_docking_job(client)
+    again = _completed_docking_job(client)
+    assert list(again.get_results().columns) == list(first.get_results().columns)
+
+
+def test_secondary_pharma_table_follows_the_runs_ligand_order(
+    client: DeepOriginClient,
+) -> None:
+    """Rows come out ligand by ligand in the order given, however they were stored."""
+    ligand_a = Ligand.from_smiles("CCCCCCCCCCCCCCCCO")
+    ligand_b = Ligand.from_smiles("CCCCCCCCCCCCCCCCCO")
+    _ligand_ml_job(ligand_b, client).run()  # b is stored first, a is computed now
+
+    job = SecondaryPharmacology(
+        ligands=[ligand_a, ligand_b], method="ligand-ml", client=client
+    )
+    df = job.run()
+
+    assert df["ligand_id"].tolist() == [ligand_a.id] * len(_PANEL_ACCESSIONS) + [
+        ligand_b.id
+    ] * len(_PANEL_ACCESSIONS)
+    assert df["uniprot_id"].tolist()[: len(_PANEL_ACCESSIONS)] == _PANEL_ACCESSIONS
+
+
+def test_secondary_pharma_panel_members_are_looked_up_once_per_run_object(
+    client: DeepOriginClient,
+) -> None:
+    """Reading a rehydrated run again does not fetch the tool definition again."""
+    ligand = Ligand.from_smiles("CCCCCCCCCCCCCCCCCCO")
+    job = _ligand_ml_job(ligand, client)
+    job.run()
+    reloaded = SecondaryPharmacology.from_id(job.id, client=client)
+
+    with patch.object(
+        SecondaryPharmacology,
+        "_fetch_definition_uniprots",
+        wraps=reloaded._fetch_definition_uniprots,
+    ) as fetch:
+        reloaded.get_results()
+        reloaded.get_results()
+
+    assert fetch.call_count <= 1

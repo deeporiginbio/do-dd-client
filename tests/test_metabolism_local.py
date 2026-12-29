@@ -383,10 +383,10 @@ def test_metabolism_fetch_without_ids_returns_empty(
     assert list(mols.columns)[:3] == ["ligand_id", "smiles", "confidence_tier"]
 
 
-def test_metabolism_run_force_recomputes_when_already_scored(
+def test_metabolism_run_recompute_recomputes_when_already_scored(
     client: DeepOriginClient,
 ) -> None:
-    """``run(force=True)`` creates a new execution when already scored."""
+    """``run(recompute=True)`` creates a new execution when already scored."""
     _assert_tool_available(client)
     ligand = Ligand.from_smiles("CCO")
     ligand.id = "lig-force-recompute"
@@ -395,7 +395,7 @@ def test_metabolism_run_force_recomputes_when_already_scored(
     first_id = first.id
 
     second = Metabolism(ligands=ligand, client=client)
-    second.run(force=True)
+    second.run(recompute=True)
     assert second.id is not None
     assert second.id != first_id
 

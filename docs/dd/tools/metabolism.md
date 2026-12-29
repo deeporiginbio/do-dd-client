@@ -33,11 +33,12 @@ return every atom-by-enzyme row the tool stored. ``top_k`` ranks within each
 rerun, use ``job.get_results()`` on that execution for the authoritative full
 site set.
 
-## Force recompute
+## Recompute
 
-``run(force=True)`` and ``start(force=True)`` bypass the client refusal and
+``run(recompute=True)`` and ``start(recompute=True)`` bypass the client refusal and
 workflow skip when ligands already have indexed ``MetabolismMolecule`` rows.
-Default behavior is unchanged.
+Default behavior is unchanged. ``force=True`` still works for now and warns; use
+``recompute=True``.
 
 ## Already scored ligands
 
@@ -51,8 +52,8 @@ rows:
   ``UserWarning`` is emitted. Instance ``get_*`` methods still return only this
   execution's new rows — use ``fetch_*`` for the full set.
 
-Pass ``force=True`` to ``run()`` or ``start()`` to recompute ligands that
-already have indexed rows (see **Force recompute** above).
+Pass ``recompute=True`` to ``run()`` or ``start()`` to recompute ligands that
+already have indexed rows (see **Recompute** above).
 
 ## Working with existing runs
 
