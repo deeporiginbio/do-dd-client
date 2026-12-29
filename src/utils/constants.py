@@ -888,6 +888,20 @@ LIGAND_TAG_RANK = "cw_rank"
 LIGAND_REGISTRATION_MAX_CHUNK_SIZE = 1000
 """Largest number of ligands one registration request may carry."""
 
+LIGAND_REGISTRATION_FIRST_CHUNK_ROWS = 1
+"""Rows in the first create request of a registration that stops on a merge.
+
+A look-up that cannot see the project's ligands cannot be told from an empty
+project, so the first create is the first chance to see a merge. It carries
+this many rows, so such a look-up puts at most this many ligands at risk.
+"""
+
+LIGAND_REGISTRATION_UNRESOLVED_TOLERATED = 2
+"""Candidates that may stay unresolved without the share limit stopping the call.
+
+A limit of ``0`` allows none.
+"""
+
 LIGAND_LOOKUP_BATCH_SIZE = 500
 """Number of structures looked up per search request when finding ligands."""
 

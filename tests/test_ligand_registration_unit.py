@@ -34,6 +34,8 @@ from deeporigin.utils.constants import (
     CANDIDATE_REGISTRATION_EXISTING,
     CANDIDATE_REGISTRATION_UNRESOLVED,
     LIGAND_LOOKUP_BATCH_SIZE,
+    LIGAND_REGISTRATION_FIRST_CHUNK_ROWS,
+    LIGAND_REGISTRATION_UNRESOLVED_TOLERATED,
     LIGAND_TAG_PARENT,
     LIGAND_TAG_RANK,
     LIGAND_TAG_RUN_NAME,
@@ -49,6 +51,17 @@ UNRESOLVED = CANDIDATE_REGISTRATION_UNRESOLVED
 ETHANOL = "CCO"
 ETHANOL_OTHER_SPELLING = "OCC"
 PROPANOL = "CCCO"
+
+
+@pytest.fixture(autouse=True)
+def whole_first_chunk(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Send the first chunk whole: most tests here script the requests by position.
+
+    The tests of the single-row first chunk put the real value back.
+    """
+    monkeypatch.setattr(
+        ligand_registration, "LIGAND_REGISTRATION_FIRST_CHUNK_ROWS", 10**6
+    )
 
 
 # -- fakes -------------------------------------------------------------------
@@ -511,17 +524,17 @@ def test_short_registration_return_counts_unresolved_and_blocks_docking_over_the
     fake = FakeEntities()
     candidates = make_candidates(10)
     lost = candidates.loc[3]
-    fake.skip = {lost["structure_key"]}
+    fake.skip = {lost["structure_key"], *candidates.loc[4:5, "structure_key"]}
 
     with pytest.raises(RegistrationError) as info:
         register(fake, candidates)
 
     error = info.value
     assert isinstance(error, WorkflowError)
-    assert (error.registered, error.unresolved, error.remaining) == (9, 1, 0)
+    assert (error.registered, error.unresolved, error.remaining) == (7, 3, 0)
     assert isinstance(error.outcome, RegistrationOutcome)
     assert lost["candidate_id"] in str(error)
-    assert "10.0%" in str(error)
+    assert "30.0%" in str(error)
     outcome = error.outcome
     assert row_of(outcome, lost["candidate_id"])["registration"] == UNRESOLVED
     assert pd.isna(row_of(outcome, lost["candidate_id"])["ligand_id"])
@@ -628,17 +641,49 @@ def test_echo_without_version_is_not_trusted_and_gets_the_second_lookup() -> Non
 
 def test_unresolved_fraction_at_the_limit_is_accepted() -> None:
     """A share exactly at the limit passes; one row more does not."""
+    candidates = make_candidates(60)
+    fake = FakeEntities()
+    fake.skip = set(candidates.loc[:2, "structure_key"])
+
+    outcome = register(fake, candidates, max_unresolved_fraction=0.05)
+
+    assert outcome.stages[0].n_failed == 3
+    fake = FakeEntities()
+    fake.skip = set(candidates.loc[:3, "structure_key"])
+    with pytest.raises(RegistrationError):
+        register(fake, candidates, max_unresolved_fraction=0.05)
+
+
+def test_up_to_two_unresolved_candidates_never_stop_a_small_run() -> None:
+    """One structure the database cannot parse does not stop a run of ten candidates."""
+    candidates = make_candidates(10)
+    fake = FakeEntities()
+    fake.skip = set(candidates.loc[:1, "structure_key"])
+
+    outcome = register(fake, candidates)
+
+    assert outcome.stages[0].n_failed == LIGAND_REGISTRATION_UNRESOLVED_TOLERATED == 2
+    assert outcome.stages[0].n_out == 8
+
+
+def test_a_third_unresolved_candidate_stops_a_small_run_above_the_limit() -> None:
+    """Above the tolerance the share applies as before: 3 of 10 is above 2 percent."""
+    candidates = make_candidates(10)
+    fake = FakeEntities()
+    fake.skip = set(candidates.loc[:2, "structure_key"])
+
+    with pytest.raises(RegistrationError, match="30.0%"):
+        register(fake, candidates)
+
+
+def test_a_limit_of_zero_allows_no_unresolved_candidate() -> None:
+    """The tolerance is for a limit above zero: a limit of 0 still stops on one."""
     candidates = make_candidates(10)
     fake = FakeEntities()
     fake.skip = {candidates.loc[0, "structure_key"]}
 
-    outcome = register(fake, candidates, max_unresolved_fraction=0.1)
-
-    assert outcome.stages[0].n_failed == 1
-    fake = FakeEntities()
-    fake.skip = {candidates.loc[0, "structure_key"], candidates.loc[1, "structure_key"]}
-    with pytest.raises(RegistrationError):
-        register(fake, candidates, max_unresolved_fraction=0.1)
+    with pytest.raises(RegistrationError, match="have no platform ligand"):
+        register(fake, candidates, max_unresolved_fraction=0.0)
 
 
 def test_registration_error_names_the_first_ten_unresolved_candidates() -> None:
@@ -1957,6 +2002,128 @@ def test_the_canary_answer_must_be_a_listing_too() -> None:
         register(fake, one_candidate(ETHANOL))
 
     assert fake.creates == []
+
+
+def blind_to_everything(fake: FakeEntities) -> None:
+    """Make every look-up answer a valid empty list, as a platform that ignores filters would."""
+    plain = fake.search_ligands
+
+    def search(**kwargs: Any) -> dict[str, Any]:
+        plain(**kwargs)  # recorded, then answered with nothing
+        return {"data": [], "count": 0}
+
+    fake.search_ligands = search  # type: ignore[method-assign]
+
+
+@pytest.fixture
+def single_row_first_chunk(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Put the real size of the first chunk back for the tests that are about it."""
+    monkeypatch.setattr(
+        ligand_registration,
+        "LIGAND_REGISTRATION_FIRST_CHUNK_ROWS",
+        LIGAND_REGISTRATION_FIRST_CHUNK_ROWS,
+    )
+
+
+def test_the_first_chunk_is_one_row() -> None:
+    """The size of the first chunk is pinned: the page names it."""
+    assert LIGAND_REGISTRATION_FIRST_CHUNK_ROWS == 1
+
+
+@pytest.mark.usefixtures("single_row_first_chunk")
+def test_a_blind_look_up_that_misses_the_first_write_stops_after_one_row() -> None:
+    """A look-up that answers an empty list to everything cannot see its own write.
+
+    The project looks empty, so the first chunk is one row; its ligand is then
+    looked up, is not found, and the 500-row chunk that would have merged into
+    the user's ligand is never sent.
+    """
+    fake = FakeEntities()
+    candidates = make_candidates(4)
+    theirs = seeded_user_ligand(fake, candidates.loc[3, "structure_key"])
+    blind_to_everything(fake)
+
+    with pytest.raises(RegistrationError, match="did not find ligand") as caught:
+        register(fake, candidates, chunk_size=500)
+
+    assert [len(call) for call in fake.creates] == [1]
+    assert keeps_its_name_and_tags(theirs)
+    error = caught.value
+    assert "created in chunk 1" in str(error)
+    assert (error.registered, error.unresolved, error.remaining) == (1, 3, 3)
+    assert isinstance(error.outcome, RegistrationOutcome)
+    assert error.outcome.table["registration"].tolist() == [
+        CREATED,
+        UNRESOLVED,
+        UNRESOLVED,
+        UNRESOLVED,
+    ]
+
+
+@pytest.mark.usefixtures("single_row_first_chunk")
+def test_a_blind_look_up_costs_one_merge_when_the_first_row_is_the_users() -> None:
+    """When the first row is the user's own structure the merge stop is what ends the call."""
+    fake = FakeEntities()
+    candidates = make_candidates(4)
+    first = seeded_user_ligand(fake, candidates.loc[0, "structure_key"])
+    last = seeded_user_ligand(fake, candidates.loc[3, "structure_key"])
+    blind_to_everything(fake)
+
+    with pytest.raises(RegistrationError, match="merged into by a create"):
+        register(fake, candidates, chunk_size=500)
+
+    assert [len(call) for call in fake.creates] == [1]
+    assert first["version"] == 2
+    assert keeps_its_name_and_tags(last)
+
+
+@pytest.mark.usefixtures("single_row_first_chunk")
+def test_a_working_look_up_goes_on_after_the_first_row_and_sends_the_rest_together() -> (
+    None
+):
+    """Looking up the first ligand finds it, so the other rows follow in one chunk."""
+    fake = FakeEntities()
+
+    outcome = register(fake, make_candidates(4), chunk_size=500)
+
+    assert [len(call) for call in fake.creates] == [1, 3]
+    assert set(outcome.table["registration"]) == {CREATED}
+    assert len(fake.records) == 4
+
+
+@pytest.mark.usefixtures("single_row_first_chunk")
+def test_the_first_chunk_is_whole_when_the_look_up_has_proved_itself() -> None:
+    """A found ligand proves the look-up works, so the first chunk is the usual one."""
+    fake = FakeEntities()
+    candidates = make_candidates(4)
+    fake.add(candidates.loc[0, "structure_key"], session=RUN_ID)
+
+    register(fake, candidates, chunk_size=500)
+
+    assert [len(call) for call in fake.creates] == [3]
+
+
+@pytest.mark.usefixtures("single_row_first_chunk")
+def test_the_first_chunk_is_whole_when_merges_are_allowed() -> None:
+    """Nothing stops on a merge, so there is nothing to be careful about."""
+    fake = FakeEntities()
+
+    register(fake, make_candidates(4), chunk_size=500, allow_merges=True)
+
+    assert [len(call) for call in fake.creates] == [4]
+
+
+@pytest.mark.usefixtures("single_row_first_chunk")
+def test_a_first_row_the_database_skips_cannot_be_looked_up_and_does_not_stop() -> None:
+    """A row without a ligand proves nothing about the look-up: the next chunk follows."""
+    fake = FakeEntities()
+    candidates = make_candidates(4)
+    fake.skip = {candidates.loc[0, "structure_key"]}
+
+    outcome = register(fake, candidates, chunk_size=500)
+
+    assert [len(call) for call in fake.creates] == [1, 3]
+    assert outcome.stages[0].n_failed == 1
 
 
 def spelling_clash_fake() -> tuple[FakeEntities, pd.DataFrame, dict[str, Any]]:
