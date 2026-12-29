@@ -243,6 +243,23 @@ def make_candidates(n: int, *, shuffle: bool = False) -> pd.DataFrame:
     return frame.iloc[::-1].reset_index(drop=True) if shuffle else frame
 
 
+def one_candidate(structure_key: str = ETHANOL) -> pd.DataFrame:
+    """Return a table of one candidate for ``structure_key``."""
+    return pd.DataFrame(
+        {
+            "candidate_id": ["abcdefgh-000000"],
+            "structure_key": [structure_key],
+            "source": ["search:ecfp4"],
+        }
+    )
+
+
+def first_fault_only(fault: Fault) -> Callable[[list[dict[str, Any]]], Fault | None]:
+    """Return a fault script that raises ``fault`` on the first create call only."""
+    scripted = iter([fault])
+    return lambda rows: next(scripted, None)
+
+
 def register(
     fake: FakeEntities, candidates: pd.DataFrame, **kwargs: Any
 ) -> RegistrationOutcome:
@@ -882,6 +899,52 @@ def test_merge_seen_only_by_the_lookup_after_a_lost_answer_is_counted() -> None:
     assert outcome.n_overwritten == 1
 
 
+def test_merge_that_landed_before_a_timeout_is_counted_and_warned(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A merge whose answer was lost is only seen by the look-up, which counts and warns."""
+    fake = FakeEntities()
+    fake.add(ETHANOL, session=OTHER_SESSION)
+    fake.blind_searches = 2  # both adoption look-ups miss it (a spelling mismatch)
+    fake.fault = first_fault_only(
+        Fault(httpx.ReadTimeout("timed out"), lands=lambda row: True)
+    )
+
+    with caplog.at_level(logging.WARNING, logger=LOGGER_NAME):
+        outcome = register(fake, one_candidate())
+
+    assert len(fake.creates) == 1  # the merged row is looked up, never sent again
+    assert outcome.table.loc[0, "registration"] == EXISTING
+    assert outcome.table.loc[0, "ligand_id"] == fake.records[0]["id"]
+    assert outcome.n_overwritten == 1
+    assert "overwritten:1" in outcome.stages[0].notes
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert any("1 existing ligands" in r.getMessage() for r in warnings)
+
+
+def test_foreign_ligand_found_after_a_request_that_never_landed_is_no_overwrite(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Only a ligand carrying this run's session was merged into by this run."""
+    fake = FakeEntities()
+    foreign = fake.add(ETHANOL, session=OTHER_SESSION, version=3)
+    fake.blind_searches = 2
+    fake.fault = first_fault_only(
+        Fault(httpx.ReadTimeout("timed out"))
+    )  # lands nothing
+
+    with caplog.at_level(logging.WARNING, logger=LOGGER_NAME):
+        outcome = register(fake, one_candidate())
+
+    assert len(fake.creates) == 1
+    assert outcome.table.loc[0, "registration"] == EXISTING
+    assert outcome.table.loc[0, "ligand_id"] == foreign["id"]
+    assert (foreign["version"], foreign["tags"]["session"]) == (3, OTHER_SESSION)
+    assert outcome.n_overwritten == 0
+    assert "overwritten:0" in outcome.stages[0].notes
+    assert not any("existing ligands" in r.getMessage() for r in caplog.records)
+
+
 # -- error policy ---------------------------------------------------------------------------
 
 
@@ -1094,6 +1157,55 @@ def test_single_row_timeout_in_the_fallback_is_looked_up_not_resent() -> None:
     singles = [call[0]["smiles"] for call in fake.creates[1:]]
     assert singles.count(slow) == 1
     assert set(outcome.table["registration"]) == {CREATED}
+
+
+def test_merge_that_landed_before_a_single_row_timeout_is_counted(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """In the one-row fallback, a timed-out row that merged is counted by its look-up."""
+    fake = FakeEntities()
+    fake.blind_searches = 2
+    candidates = make_candidates(2)
+    clash = candidates.loc[0, "structure_key"]
+    fake.add(clash, session=OTHER_SESSION)
+
+    def fault(rows: list[dict[str, Any]]) -> Fault | None:
+        if len(rows) > 1:
+            return Fault(http_error(409))
+        if rows[0]["smiles"] == clash:
+            return Fault(httpx.ReadTimeout("timed out"), lands=lambda row: True)
+        return None
+
+    fake.fault = fault
+
+    with caplog.at_level(logging.WARNING, logger=LOGGER_NAME):
+        outcome = register(fake, candidates)
+
+    assert [len(call) for call in fake.creates] == [2, 1, 1]
+    row = row_of(outcome, candidates.loc[0, "candidate_id"])
+    assert (row["ligand_id"], row["registration"]) == (fake.records[0]["id"], EXISTING)
+    assert row_of(outcome, candidates.loc[1, "candidate_id"])["registration"] == CREATED
+    assert outcome.n_overwritten == 1
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert any("1 existing ligands" in r.getMessage() for r in warnings)
+
+
+def test_every_create_call_has_client_retries_off_also_in_fallback_and_resend() -> None:
+    """No create request is retried by the client: not a one-row call, not a re-sent half."""
+    after_conflict = FakeEntities()
+    after_conflict.fault = lambda rows: (
+        Fault(http_error(409)) if len(rows) > 1 else None
+    )
+    register(after_conflict, make_candidates(4))
+
+    after_timeout = FakeEntities()
+    after_timeout.fault = first_fault_only(Fault(httpx.ReadTimeout("timed out")))
+    register(after_timeout, make_candidates(4))
+
+    assert len(after_conflict.create_kwargs) == 5  # the batch, then its four rows
+    assert len(after_timeout.create_kwargs) == 3  # the batch, then its two halves
+    for fake in (after_conflict, after_timeout):
+        assert all(kwargs == {"retry": False} for kwargs in fake.create_kwargs)
 
 
 def test_platform_restriction_stops_and_is_reraised(
@@ -1320,6 +1432,23 @@ def test_find_ligands_batches_keys_and_looks_up_duplicates_once() -> None:
         LIGAND_LOOKUP_BATCH_SIZE,
         5,
     ]
+
+
+def test_find_ligands_looks_keys_up_in_batches_of_five_hundred() -> None:
+    """A thousand and one keys go out as 500, 500 and 1 on each of the two columns."""
+    fake = FakeEntities()
+    keys = [f"{'C' * (i + 2)}O" for i in range(1001)]
+
+    find_ligands(make_client(fake), keys, project_id=PROJECT)
+
+    stored = [
+        len(c["filter_dict"]["props"][0]["value"])
+        for c in fake.searches
+        if c["smiles_list"] is None
+    ]
+    canonical = [len(c["smiles_list"]) for c in fake.searches if c["smiles_list"]]
+    assert stored == [500, 500, 1]
+    assert canonical == [500, 500, 1]
 
 
 def test_find_ligands_with_no_keys_makes_no_call() -> None:
