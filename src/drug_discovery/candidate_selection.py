@@ -134,6 +134,10 @@ class PropertyFilter:
         column: Name of the DataFrame column to test.
         minimum: Lowest acceptable value, or ``None`` for no lower bound.
         maximum: Highest acceptable value, or ``None`` for no upper bound.
+
+    A bound is an ``int``, a ``float`` or a numpy number. Other number types
+    (``decimal.Decimal``, ``fractions.Fraction``), a ``bool`` or numpy bool and
+    an array of any size, including a zero-dimensional one, are refused.
     """
 
     column: str
@@ -145,8 +149,9 @@ class PropertyFilter:
 
         Raises:
             TypeError: If ``column`` is not a string, or a bound is neither
-                ``None`` nor a number (a string, a ``bool`` and a missing-value
-                marker such as ``pd.NA`` are all refused).
+                ``None`` nor an ``int``, ``float`` or numpy number (a string, a
+                ``bool``, a ``Decimal``, a ``Fraction``, an array and a
+                missing-value marker such as ``pd.NA`` are all refused).
             ValueError: If both bounds are ``None``, a bound is NaN or a whole
                 number too large to compare as a float, or the window is
                 inverted.
@@ -529,7 +534,8 @@ def merge_candidates(
             a source and the sources do not all have the same labels.
         TypeError: If any source is not a ``DataFrame``, such as a ``LigandSet``
             passed where its ``to_dataframe()`` was meant. Every source is
-            checked, wherever it sits in ``frames``.
+            checked, wherever it sits in ``frames``. Also if ``frames`` is one
+            frame rather than a mapping or a list of them: wrap it in a list.
         KeyError: If ``smiles_column`` is given and a source with rows lacks it.
             The message names the source and the columns it does have.
     """
@@ -556,11 +562,19 @@ def _name_sources(
     """Return a display name and a frame for each source, in order.
 
     Raises:
-        TypeError: Naming the first source that is not a ``DataFrame``. The
-            members are typed ``Any`` in the signature on purpose: the runtime
-            type check only samples a container, so whether it caught a bad
-            member depended on where the member sat.
+        TypeError: If ``frames`` is itself one frame (or a series or a string),
+            which would otherwise be read as a list of its column names or
+            characters. Or naming the first source that is not a ``DataFrame``.
+            The members are typed ``Any`` in the signature on purpose: the
+            runtime type check only samples a container, so whether it caught a
+            bad member depended on where the member sat.
     """
+    if isinstance(frames, (pd.DataFrame, pd.Series, str, bytes)):
+        raise TypeError(
+            "frames must be a mapping of source name to DataFrame, or a list of "
+            f"DataFrames, not a {type(frames).__name__}. To merge a single "
+            "frame, wrap it in a list."
+        )
     if isinstance(frames, Mapping):
         names, sources = [str(name) for name in frames], list(frames.values())
     else:
@@ -1821,10 +1835,7 @@ def _require_unique_labels(df: pd.DataFrame, columns: Iterable[str]) -> None:
     Raises:
         ValueError: Naming every repeated label at once.
     """
-    repeated = sorted(
-        {str(column) for column in df.columns[df.columns.duplicated()]}
-        & {str(column) for column in columns}
-    )
+    repeated = sorted(set(df.columns[df.columns.duplicated()]) & set(columns), key=str)
     if repeated:
         raise ValueError(
             f"Column label(s) {repeated} appear more than once in the DataFrame, so "

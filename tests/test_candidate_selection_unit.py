@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import dataclasses
+from decimal import Decimal
+from fractions import Fraction
 import subprocess
 import sys
 import textwrap
@@ -2132,6 +2134,21 @@ def test_a_repeated_score_label_is_refused_by_every_function() -> None:
         select_batch(doubled, 1, score_column="s")
 
 
+def test_a_repeated_label_of_another_type_is_not_mistaken_for_a_named_column() -> None:
+    """The integer label 1 and the column named "1" are different labels."""
+    frame = pd.DataFrame(
+        [["CCO", 5, 6, 1.0], ["CCN", 7, 8, 2.0]], columns=["smiles", 1, 1, "1"]
+    )
+    assert deduplicate(frame, score_column="1")["smiles"].tolist() == ["CCO", "CCN"]
+    assert pick_diverse(frame, 1, score_column="1")["smiles"].tolist() == ["CCN"]
+    assert select_batch(frame, 1, score_column="1")["smiles"].tolist() == ["CCN"]
+
+    # A label that really is repeated is still refused, and named as written.
+    twice = pd.DataFrame([["CCO", 1.0, 2.0, 3]], columns=["smiles", "1", "1", 1])
+    with pytest.raises(ValueError, match=r"\['1'\] appear more than once"):
+        deduplicate(twice, score_column="1")
+
+
 def test_a_non_string_source_is_an_error_not_a_lost_source() -> None:
     for values in ([1, 2, 1], [b"a", b"b", b"a"]):
         df = _pool(["CCO", "OCC", "CCN"], source=values)
@@ -2534,6 +2551,29 @@ def test_merge_does_not_suggest_to_dataframe_for_an_object_without_one() -> None
         merge_candidates({"a": _pool(["CCO"]), "b": ["CCN"], "c": _pool(["CCC"])})
 
 
+@pytest.mark.parametrize(
+    "single",
+    [
+        pd.DataFrame({"smiles": ["CCO"], "score": [1.0]}),
+        pd.Series(["CCO", "CCN"]),
+        "CCO",
+        b"CCO",
+    ],
+    ids=["DataFrame", "Series", "str", "bytes"],
+)
+def test_merge_says_so_when_given_one_frame_instead_of_a_list_of_them(single) -> None:
+    """Iterating a lone frame yields its column names, which is not what was meant."""
+    with pytest.raises(
+        TypeError,
+        match=rf"frames must be a mapping .* or a list of DataFrames, not a "
+        rf"{type(single).__name__}\. .*list",
+    ):
+        merge_candidates(single)
+    # The same frame wrapped in a list is the documented way to pass it.
+    if isinstance(single, pd.DataFrame):
+        assert merge_candidates([single]).equals(single)
+
+
 # -- property windows: arguments are checked when the window is made ----------
 
 
@@ -2561,6 +2601,24 @@ def test_merge_does_not_suggest_to_dataframe_for_an_object_without_one() -> None
         (
             {"column": "mw", "maximum": np.array([1, 2])},
             r"PropertyFilter\.maximum on 'mw' must be a number or None, got ndarray",
+        ),
+        # Only int, float and numpy numbers are accepted, as annotated. Other
+        # number types were once let through by accident and are now refused.
+        (
+            {"column": "mw", "maximum": Decimal("500")},
+            r"PropertyFilter\.maximum on 'mw' must be a number or None, got Decimal",
+        ),
+        (
+            {"column": "mw", "minimum": Fraction(1, 2)},
+            r"PropertyFilter\.minimum on 'mw' must be a number or None, got Fraction",
+        ),
+        (
+            {"column": "mw", "maximum": np.array(500.0)},
+            r"PropertyFilter\.maximum on 'mw' must be a number or None, got ndarray",
+        ),
+        (
+            {"column": "mw", "maximum": np.bool_(True)},
+            r"PropertyFilter\.maximum on 'mw' must be a number or None, got bool",
         ),
     ],
 )
@@ -2798,8 +2856,11 @@ def test_pick_diverse_prefers_the_higher_score_by_default() -> None:
     ].tolist() == ["CCO"]
 
 
-_QUIET = textwrap.dedent(
+_READY = "--imports finished--"
+
+_QUIET = f"_READY = {_READY!r}\n" + textwrap.dedent(
     """
+    import sys
     import warnings
 
     import pandas as pd
@@ -2809,6 +2870,8 @@ _QUIET = textwrap.dedent(
     )
 
     warnings.simplefilter("ignore")
+    sys.stderr.write(_READY + "\\n")
+    sys.stderr.flush()
     pool = pd.DataFrame({"smiles": ["CCO", "C(C", "not a smiles", "CCN", "CCC"]})
     assert normalize_structure("C(C") is None
     assert len(deduplicate(pool)) == 3
@@ -2822,7 +2885,9 @@ def test_unparsable_structures_write_nothing_to_stderr() -> None:
     """RDKit logs each parse failure to stderr; the module keeps that out of a user's log.
 
     RDKit writes below Python's own streams, so this is checked in a child
-    process, where everything it writes lands in the captured stderr.
+    process, where everything it writes lands in the captured stderr. Whatever
+    the imports print is the environment's business, so the child marks where
+    they end and only what follows the mark must be empty.
     """
     result = subprocess.run(
         [sys.executable, "-c", _QUIET],
@@ -2832,7 +2897,9 @@ def test_unparsable_structures_write_nothing_to_stderr() -> None:
         check=False,
     )
     assert result.returncode == 0, result.stderr[-500:]
-    assert result.stderr == ""
+    _imports, mark, after = result.stderr.partition(f"{_READY}\n")
+    assert mark, f"the child never finished its imports: {result.stderr[-500:]!r}"
+    assert after == ""
 
 
 # -- leaving the query out of a pool built from a similarity search -----------
