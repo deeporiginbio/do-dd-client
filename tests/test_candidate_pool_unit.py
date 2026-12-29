@@ -36,10 +36,13 @@ from deeporigin.drug_discovery.candidate_selection import (
     normalize_structure,
 )
 from deeporigin.exceptions import StageError
+from deeporigin.utils import constants
 from deeporigin.utils.constants import (
     CANDIDATE_MAX_SEED,
     CANDIDATE_MORGAN_BITS,
     CANDIDATE_MORGAN_RADIUS,
+    CANDIDATE_NOTATION_MARKER,
+    CANDIDATE_PROPERTY_REASON_PREFIX,
     CANDIDATE_REASON_BELOW_BUDGET,
     CANDIDATE_REASON_DUPLICATE,
     CANDIDATE_REASON_EXCLUDED_KNOWN,
@@ -48,6 +51,7 @@ from deeporigin.utils.constants import (
     CANDIDATE_REASON_UNPARSABLE_STRUCTURE,
     CANDIDATE_REASON_UNSUPPORTED_NOTATION,
     CANDIDATE_REASONS,
+    CANDIDATE_SITE_SEARCH_LABEL,
     CANDIDATE_STAGES,
     CANDIDATE_TABLE_DTYPES,
 )
@@ -272,6 +276,19 @@ def test_core_found_only_in_the_normalized_form_raises() -> None:
     """The core must match the string as written, not only its normalized form."""
     with pytest.raises(ValueError, match="does not match the hit"):
         attachment_sites("[NH3+]CC([O-])=O", "[N;H2]CC(=O)O")
+
+
+def test_core_matching_only_the_written_form_raises() -> None:
+    """A core that matches the string as written but not its normalized form is refused."""
+    written = "[NH3+]C(C)C(=O)[O-]"
+    core = "[NH3+]CC(=O)[O-]"
+    assert Chem.MolFromSmiles(written).HasSubstructMatch(Chem.MolFromSmarts(core))
+    assert not Chem.MolFromSmiles(normalize_structure(written)).HasSubstructMatch(
+        Chem.MolFromSmarts(core)
+    )
+
+    with pytest.raises(ValueError, match="does not match the hit"):
+        attachment_sites(written, core)
 
 
 def test_match_is_checked_for_ambiguity_in_the_written_form() -> None:
@@ -581,9 +598,29 @@ def test_candidates_have_the_table_columns_and_dtypes() -> None:
 
 def test_reason_and_stage_vocabulary_is_complete() -> None:
     """The constants the later steps import cover the whole vocabulary."""
-    assert len(CANDIDATE_REASONS) == len(set(CANDIDATE_REASONS)) == 18
-    assert CANDIDATE_REASON_DUPLICATE in CANDIDATE_REASONS
-    assert "annotate_skipped_existing" in CANDIDATE_REASONS
+    assert CANDIDATE_REASONS == (
+        "duplicate",
+        "unparsable_structure",
+        "unsupported_notation",
+        "excluded_known",
+        "missing_property",
+        "fixed_core_lost",
+        "below_budget",
+        "dock_preflight_rejected",
+        "db_unparsable",
+        "registration_unresolved",
+        "no_pose",
+        "cost_cap",
+        "execution_failed",
+        "empty_result",
+        "shard_split",
+        "ingestion_pending",
+        "update_failed",
+        "annotate_skipped_existing",
+    )
+    assert CANDIDATE_PROPERTY_REASON_PREFIX == "property:"
+    assert CANDIDATE_SITE_SEARCH_LABEL == "search"
+    assert CANDIDATE_NOTATION_MARKER == " |"
     assert CANDIDATE_STAGES == (
         "decompose",
         "search",
@@ -595,6 +632,70 @@ def test_reason_and_stage_vocabulary_is_complete() -> None:
         "rank",
         "annotate",
     )
+
+
+def test_table_columns_and_dtypes_are_the_documented_ones_in_order() -> None:
+    """The mapping the table is built from names every column once, in table order."""
+    assert list(CANDIDATE_TABLE_DTYPES.items()) == [
+        ("candidate_id", "object"),
+        ("smiles", "object"),
+        ("structure_key", "object"),
+        ("source", "object"),
+        ("sources", "object"),
+        ("duplicate_count", "int64"),
+        ("origin", "object"),
+        ("library", "object"),
+        ("search_mode", "object"),
+        ("site", "object"),
+        ("parent_smiles", "object"),
+        ("parent_ligand_id", "object"),
+        ("source_row_id", "Int64"),
+        ("replace_ix", "object"),
+        ("similarity", "float64"),
+        ("source_score", "float64"),
+        ("score_is_lower_bound", "boolean"),
+        ("molecular_weight", "float64"),
+        ("logp", "float64"),
+        ("tpsa", "float64"),
+        ("hbond_donor_count", "float64"),
+        ("hbond_acceptor_count", "float64"),
+        ("rotatable_bond_count", "float64"),
+        ("heavy_atoms", "Int64"),
+        ("selected_by", "object"),
+        ("dock_order", "int64"),
+    ]
+
+
+def _literal_counts(statements: list) -> dict[str, int]:
+    """Count the string literals of some statements, leaving out docstrings."""
+    docstrings = {
+        id(node.value)
+        for statement in statements
+        for node in ast.walk(statement)
+        if isinstance(node, ast.Expr)
+    }
+    counts: dict[str, int] = {}
+    for statement in statements:
+        for node in ast.walk(statement):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                if id(node) not in docstrings:
+                    counts[node.value] = counts.get(node.value, 0) + 1
+    return counts
+
+
+def test_candidate_constants_repeat_no_string_literal() -> None:
+    """The candidate constants name a repeated dtype or column once and reuse it."""
+    tree = ast.parse(Path(constants.__file__).read_text())
+    start = next(
+        index
+        for index, statement in enumerate(tree.body)
+        if isinstance(statement, ast.Assign)
+        and getattr(statement.targets[0], "id", "") == "CANDIDATE_SITE_SEARCH_LABEL"
+    )
+
+    counts = _literal_counts(tree.body[start:])
+
+    assert {text: n for text, n in counts.items() if n >= 3} == {}
 
 
 # -- assemble: collapsing and counting ---------------------------------------------
@@ -740,6 +841,37 @@ def test_hit_and_exclude_set_are_removed_with_reason() -> None:
     assert any("2 entries could not be read" in note for note in stage.notes)
 
 
+@pytest.mark.parametrize(
+    "hit_as_written",
+    ["Oc1ccc(NC(C)=O)cc1", f"{HIT}.Cl", "Oc1ccc(NC(C)=O)cc1.[Na+].[Cl-]"],
+    ids=["other spelling", "salt", "other spelling with salt"],
+)
+def test_hit_is_normalized_before_it_is_excluded(hit_as_written: str) -> None:
+    """A hit written another way, or as a salt, is still the structure that is never proposed."""
+    assert normalize_structure(hit_as_written) == normalize_structure(HIT)
+    assert hit_as_written != normalize_structure(HIT)
+    sources = {ENUM_S1: _enum([HIT, _para("Cl")])}
+
+    result = _run(sources, hit_smiles=hit_as_written)
+
+    assert result.candidates["smiles"].tolist() == [_para("Cl")]
+    assert _stage(result).reasons == {CANDIDATE_REASON_EXCLUDED_KNOWN: 1}
+    assert result.dropped["smiles"].tolist() == [HIT]
+    assert result.dropped["detail"].tolist() == ["the hit"]
+
+
+def test_similarity_is_measured_against_the_normalized_hit() -> None:
+    """A hit written as a salt scores a mirror image of itself as 1.0, because the ion is dropped."""
+    mirror = "C[C@@H](O)c1ccccc1"
+    salt = "C[C@H](O)c1ccccc1.Cl"
+
+    result = _run({ENUM_S1: _enum([mirror, _para("Cl")])}, hit_smiles=salt)
+
+    by_key = result.candidates.set_index("structure_key")["similarity"].to_dict()
+    assert by_key[normalize_structure(mirror)] == pytest.approx(1.0)
+    assert by_key[normalize_structure(_para("Cl"))] < 1.0
+
+
 def test_property_completion_fills_only_missing_values() -> None:
     """RDKit supplies what a source lacks and never replaces a value that is there."""
     smiles = _para("Cl")
@@ -855,6 +987,50 @@ def test_missing_property_is_counted_not_silent() -> None:
     assert listed.loc[_para("Cl"), "detail"] == "missing source_score"
 
 
+def test_reason_codes_written_by_assembly_are_the_documented_words() -> None:
+    """Every reason assembling writes is one of the first seven words, or a property window."""
+    scored = _enum(
+        [
+            _para("Cl"),  # the first of two spellings of one structure
+            "Clc1ccc(NC(C)=O)cc1",
+            "not a structure",
+            ENHANCED_STEREO,
+            HIT,
+            "CC(=O)Oc1ccc(Cl)cc1",  # without the core
+        ]
+    )
+    scored["source_score"] = 0.9
+    unscored = _enum([_para("Br")])  # no native score
+    searched = _search(
+        [_para("F"), _para("I"), _para("C"), _para("N")], scores=[0.9, 0.1, 0.9, 0.9]
+    )
+    window = PropertyFilter("source_score", minimum=0.5)
+
+    result = _run(
+        {ENUM_S1: scored, ENUM_S2: unscored, SEARCH_ECFP4: searched},
+        budget=2,
+        property_filters=[window],
+        fixed_core=ACETAMIDE_CORE,
+    )
+    stage = _stage(result)
+
+    assert stage.reasons == {
+        "duplicate": 1,
+        "unparsable_structure": 1,
+        "unsupported_notation": 1,
+        "excluded_known": 1,
+        "missing_property": 1,
+        "property:source_score >= 0.5": 1,
+        "fixed_core_lost": 1,
+        "below_budget": 2,
+    }
+    assert stage.n_in == 11
+    assert stage.n_out == 2
+    written = {key for key in stage.reasons if not key.startswith("property:")}
+    assert written == set(CANDIDATE_REASONS[:7])
+    assert set(result.dropped["reason"]) == set(stage.reasons) - {"duplicate"}
+
+
 def test_fixed_core_filters_enumerated_rows_only_by_default() -> None:
     """Enumerated rows must keep the core; search hits are similar, not built on it."""
     sources = {
@@ -911,7 +1087,52 @@ def test_fixed_core_is_not_applied_to_a_structure_that_a_search_also_found() -> 
     assert _stage(result).reasons == {CANDIDATE_REASON_DUPLICATE: 1}
 
 
+def test_search_origin_is_kept_when_the_enumerated_copy_survives() -> None:
+    """A structure a search found counts as a search hit even if its enumerated row is the survivor."""
+    lacking_core = "CC(=O)Oc1ccc(Cl)cc1"
+    sources = {
+        ENUM_S1: _enum([lacking_core, _para("Cl")]),
+        SEARCH_ECFP4: _search([lacking_core], scores=[np.nan]),  # no native score
+    }
+
+    result = _run(sources, fixed_core=ACETAMIDE_CORE)
+
+    row = result.candidates[result.candidates["smiles"] == lacking_core]
+    assert len(row) == 1
+    assert row["source"].iloc[0] == ENUM_S1  # equal scores: the first label wins
+    assert row["origin"].iloc[0] == "search"
+    assert row["site"].iloc[0] == "s1"
+    assert CANDIDATE_REASON_FIXED_CORE_LOST not in _stage(result).reasons
+    assert _stage(result).reasons == {CANDIDATE_REASON_DUPLICATE: 1}
+    assert result.dropped.empty
+
+
+def test_a_label_with_neither_prefix_counts_as_an_enumeration_with_the_search_site() -> (
+    None
+):
+    """Only the two documented prefixes mark a search or a site; any other label is an enumeration."""
+    sources = {
+        "custom": _enum([_para("Cl"), "CC(=O)Oc1ccc(Cl)cc1"]),
+    }
+
+    result = _run(sources, fixed_core=ACETAMIDE_CORE)
+
+    assert result.candidates["smiles"].tolist() == [_para("Cl")]
+    assert result.candidates["source"].tolist() == ["custom"]
+    assert result.candidates["origin"].tolist() == ["enumeration"]
+    assert result.candidates["site"].tolist() == ["search"]
+    assert result.dropped["reason"].tolist() == [CANDIDATE_REASON_FIXED_CORE_LOST]
+
+
 # -- assemble: the cut ---------------------------------------------------------------
+
+
+def _tanimoto_to_hit(smiles: str) -> float:
+    """Similarity of a structure to the hit, computed here and not by the module."""
+    return DataStructs.TanimotoSimilarity(
+        _fingerprint(normalize_structure(HIT)),
+        _fingerprint(normalize_structure(smiles)),
+    )
 
 
 def test_cut_respects_budget_and_shares() -> None:
@@ -937,6 +1158,55 @@ def test_cut_respects_budget_and_shares() -> None:
     assert set(result.dropped["reason"]) == {CANDIDATE_REASON_BELOW_BUDGET}
     chosen = set(result.candidates["smiles"])
     assert chosen.isdisjoint(result.dropped["smiles"])
+
+
+def test_score_share_picks_the_most_similar_structures() -> None:
+    """With the whole budget on score, the candidates are the most similar ones to the hit."""
+    pool = [
+        _para("C"),
+        _para("OC"),
+        _para("C(F)(F)F"),
+        _meta("C"),
+        _meta("OC"),
+        _meta("C(F)(F)F"),
+        _ortho("C"),
+        _ortho("CC"),
+        _ortho("OC"),
+        _ortho("C(F)(F)F"),
+    ]
+    expected = sorted(pool, key=_tanimoto_to_hit, reverse=True)
+    similarities = [_tanimoto_to_hit(smiles) for smiles in expected]
+    budget = 3
+    assert len(set(similarities)) == len(pool)  # no tie at the edge of the cut
+
+    result = _run({ENUM_S1: _enum(pool)}, budget=budget, shares={"score": 1.0})
+
+    assert result.candidates["smiles"].tolist() == expected[:budget]
+    assert set(result.candidates["selected_by"]) == {"score"}
+    assert min(result.candidates["similarity"]) > max(similarities[budget:])
+    assert set(result.dropped["smiles"]) == set(expected[budget:])
+    assert result.candidates["similarity"].tolist() == pytest.approx(
+        similarities[:budget]
+    )
+
+
+def test_coverage_share_takes_one_candidate_from_each_site() -> None:
+    """Coverage spreads the picks over the sites, however the sites differ in size and similarity."""
+    near = [_para(x) for x in ("Cl", "Br", "F", "C", "CC", "OC", "N", "S")]
+    middle = ["CC(=O)Nc1cccc(CCCCCC)c1", "CC(=O)Nc1cccc(CCCCCCC)c1"]
+    far = ["CCCCCCCCCCCC(=O)Nc1ccccc1Cl", "CCCCCCCCCCCCCC(=O)Nc1ccccc1Br"]
+    sources = {
+        ENUM_S1: _enum(near, site="s1"),
+        ENUM_S2: _enum(middle, site="s2"),
+        "enum:s3": _enum(far, site="s3"),
+    }
+    assert min(map(_tanimoto_to_hit, near)) > max(map(_tanimoto_to_hit, middle))
+    assert min(map(_tanimoto_to_hit, middle)) > max(map(_tanimoto_to_hit, far))
+
+    result = _run(sources, budget=3, shares={"coverage": 1.0}, property_filters=())
+
+    assert sorted(result.candidates["site"]) == ["s1", "s2", "s3"]
+    assert set(result.candidates["selected_by"]) == {"coverage"}
 
 
 def test_cut_without_enumerated_rows_still_fills_the_budget() -> None:
@@ -1066,7 +1336,7 @@ def test_missing_row_ids_sort_last() -> None:
         assert result.candidates["source_row_id"].tolist() == [5]
 
 
-def _critic_frames() -> dict:
+def _overlapping_frames() -> dict:
     """Three frames that overlap, with a structure both searched and enumerated."""
     common = [_para("Cl"), _para("Br"), _para("F")]
     common_other_spelling = [
@@ -1086,7 +1356,7 @@ def _critic_frames() -> dict:
 
 def test_assembly_is_independent_of_frame_order() -> None:
     """Every order of the frames gives the same candidates, with shares that bind."""
-    frames = _critic_frames()
+    frames = _overlapping_frames()
     results = []
     for order in itertools.permutations(frames):
         results.append(
