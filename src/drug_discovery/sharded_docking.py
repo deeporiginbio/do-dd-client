@@ -59,12 +59,12 @@ from deeporigin.drug_discovery.constrained_docking import ConstrainedDocking
 from deeporigin.drug_discovery.docking_common import resolve_docking_box_geometry
 from deeporigin.drug_discovery.run_identity import (
     EXECUTION_STEP_DOCK,
-    _committed_cost,
-    _counts_toward_cost,
-    _ordered,
+    committed_cost,
+    counts_toward_cost,
     execution_name,
     is_create_rejection,
     list_run_executions,
+    order_executions,
     param_hash,
     rejection_check_names,
     select_execution,
@@ -587,13 +587,19 @@ class CostLedger:
             cap: The limit, or ``None`` for none.
 
         Returns:
-            The ledger, with nothing reserved.
+            The ledger, with nothing reserved. The committed total that the
+            executions show is also its floor, as if each of those quotes had
+            been recorded with :meth:`confirm`: a later listing that shows less
+            (one that is blind to executions this listing showed) cannot lower
+            it.
 
         Raises:
             ValueError: If ``cap`` is invalid or ``rows`` lacks a needed column.
         """
         ledger = cls(cap)
-        ledger.rederive(rows)
+        derived = ledger.rederive(rows)
+        with ledger._lock:
+            ledger._confirmed = derived
         return ledger
 
 
@@ -610,7 +616,7 @@ def _unquoted_confirmed(rows: pd.DataFrame) -> int:
     return sum(
         1
         for _, row in docking.iterrows()
-        if _counts_toward_cost(row) and bool(pd.isna(row[_QUOTE]))
+        if counts_toward_cost(row) and bool(pd.isna(row[_QUOTE]))
     )
 
 
@@ -643,7 +649,7 @@ def _committed_from(rows: pd.DataFrame) -> float:
             "nothing to the committed cost, so the total may be too low",
             unquoted,
         )
-    return _committed_cost(rows)
+    return committed_cost(rows)
 
 
 # -- read-back by ligand -----------------------------------------------------
@@ -1307,7 +1313,7 @@ def _live_groups(rows: pd.DataFrame) -> dict[str, list[tuple[str, str]]]:
     docking = _docking_rows(rows)
     live = docking[~docking[_STATUS].isin(_DEAD_STATUSES)]
     groups: dict[str, list[tuple[str, str]]] = {}
-    for _, row in _ordered(live).iterrows():
+    for _, row in order_executions(live).iterrows():
         groups.setdefault(row[_NAME], []).append((row[_EXECUTION_ID], row[_STATUS]))
     return groups
 

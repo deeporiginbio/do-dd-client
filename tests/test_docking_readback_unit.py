@@ -1198,12 +1198,39 @@ def test_ledger_rederive_takes_the_listing_when_it_shows_more_than_was_confirmed
 
 
 def test_ledger_without_a_confirm_is_replaced_by_the_listing_as_before() -> None:
-    """The floor starts at zero, so a ledger that confirmed nothing follows the listing down."""
+    """A ledger that was never given a listing or a confirm follows the listings down."""
+    ledger = CostLedger(100.0)
+
+    assert ledger.rederive(executions([{"status": "Completed", "quote": 80.0}])) == 80.0
+    assert ledger.rederive(no_executions()) == 0.0
+
+
+def test_ledger_derived_from_a_listing_keeps_what_that_listing_showed() -> None:
+    """The committed total of the first listing is the floor: a blind later listing cannot lower it."""
     ledger = CostLedger.from_executions(
         executions([{"status": "Completed", "quote": 80.0}]), cap=100.0
     )
 
-    assert ledger.rederive(no_executions()) == 0.0
+    assert ledger.rederive(no_executions()) == 80.0
+    assert ledger.committed == 80.0
+
+
+def test_ledger_derived_from_a_listing_still_follows_a_listing_that_shows_more() -> (
+    None
+):
+    """The floor does not stop the total from rising with what the platform shows."""
+    ledger = CostLedger.from_executions(
+        executions([{"status": "Completed", "quote": 80.0}]), cap=100.0
+    )
+
+    shown = executions(
+        [
+            {"status": "Completed", "quote": 80.0},
+            {"status": "Running", "quote": 5.0},
+        ]
+    )
+
+    assert ledger.rederive(shown) == 85.0
 
 
 def test_ledger_confirms_add_up_and_never_free_reservations_below_zero() -> None:
@@ -1366,9 +1393,23 @@ def test_ledger_with_a_zero_cap_reserves_nothing_but_zero() -> None:
     assert ledger.reserve(0.5) is False
 
 
+_THREAD_WAIT = 60.0
+"""Seconds a test waits for its threads: far above what they need, so a slow runner cannot trip it."""
+
+
+def _run_threads(threads: list[threading.Thread]) -> None:
+    """Start the threads and wait for all of them, failing instead of hanging if one never ends."""
+    for thread in threads:
+        thread.daemon = True
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=_THREAD_WAIT)
+    assert not any(thread.is_alive() for thread in threads), "a thread did not finish"
+
+
 def _reserve_from_many_threads(ledger: CostLedger, n_threads: int) -> list[bool]:
     """Have ``n_threads`` threads each reserve 1.0 at the same moment; return the answers."""
-    start = threading.Barrier(n_threads)
+    start = threading.Barrier(n_threads, timeout=_THREAD_WAIT)
     outcomes: list[bool] = []
     guard = threading.Lock()
 
@@ -1378,11 +1419,7 @@ def _reserve_from_many_threads(ledger: CostLedger, n_threads: int) -> list[bool]
         with guard:
             outcomes.append(result)
 
-    threads = [threading.Thread(target=reserve_once) for _ in range(n_threads)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join()
+    _run_threads([threading.Thread(target=reserve_once) for _ in range(n_threads)])
     return outcomes
 
 
@@ -1406,11 +1443,7 @@ def test_ledger_is_thread_safe() -> None:
                 churn.reserve(2.0)
                 churn.release(2.0)
 
-        workers = [threading.Thread(target=reserve_and_release) for _ in range(16)]
-        for worker in workers:
-            worker.start()
-        for worker in workers:
-            worker.join()
+        _run_threads([threading.Thread(target=reserve_and_release) for _ in range(16)])
     finally:
         sys.setswitchinterval(previous)
 
@@ -1457,13 +1490,10 @@ def test_ledger_rederive_is_safe_beside_reservations() -> None:
         except BaseException as error:  # noqa: BLE001
             errors.append(error)
 
-    threads = [threading.Thread(target=churn) for _ in range(4)] + [
-        threading.Thread(target=rederive)
-    ]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join()
+    _run_threads(
+        [threading.Thread(target=churn) for _ in range(4)]
+        + [threading.Thread(target=rederive)]
+    )
 
     assert errors == []
     assert ledger.committed == 3.0
