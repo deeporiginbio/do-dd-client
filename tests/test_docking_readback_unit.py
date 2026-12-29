@@ -1,0 +1,1288 @@
+"""Unit tests for the docking settings, the shard planner, the read-back and the cost ledger."""
+
+from __future__ import annotations
+
+import copy
+import dataclasses
+import math
+import threading
+from types import SimpleNamespace
+from typing import Any
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from deeporigin.drug_discovery.run_identity import (
+    EXECUTION_STEP_DOCK,
+    EXECUTION_STEP_ENUM,
+    execution_name,
+    list_run_executions,
+    list_runs,
+)
+from deeporigin.drug_discovery.sharded_docking import (
+    MIN_SHARD_SIZE,
+    CostLedger,
+    DockingSettings,
+    plan_shards,
+    read_scores,
+)
+from deeporigin.exceptions import (
+    DeepOriginException,
+    PlatformRestrictionError,
+    StageError,
+)
+
+PROTEIN = "protein-1"
+RUN = "exec-run-1"
+FOREIGN = "exec-foreign"
+OUTPUT_COLUMNS = [
+    "ligand_id",
+    "pose_score",
+    "binding_energy",
+    "pose_id",
+    "constrained",
+    "compute_job_id",
+    "tool_version",
+    "measured_at",
+]
+_ABSENT = object()
+_EARLIER = "2026-01-01T10:00:00.000Z"
+_LATER = "2026-01-01T11:00:00.000Z"
+
+
+# -- fakes -------------------------------------------------------------------
+
+
+def pose_row(
+    ligand: str,
+    score: Any = _ABSENT,
+    *,
+    execution: str = RUN,
+    energy: Any = _ABSENT,
+    best: bool | None = True,
+    constrained: Any = _ABSENT,
+    measured: Any = _EARLIER,
+    row_id: str | None = None,
+    protein: str | None = PROTEIN,
+    top_level_ligand: bool = True,
+    version: str = "3.6.0",
+) -> dict[str, Any]:
+    """Return a result-explorer row in the shape the platform answers with."""
+    data: dict[str, Any] = {"ligand_id": ligand}
+    if protein is not None:
+        data["protein_id"] = protein
+    if best is not None:
+        data["best_pose"] = best
+    if score is not _ABSENT:
+        data["pose_score"] = score
+    if energy is not _ABSENT:
+        data["binding_energy"] = energy
+    if constrained is not _ABSENT:
+        data["constrained"] = constrained
+    row: dict[str, Any] = {
+        "id": row_id or f"{ligand}-{execution}-{score}-{energy}",
+        "compute_job_id": execution,
+        "tool_version": version,
+        "measured_at": measured,
+        "data": data,
+    }
+    if top_level_ligand:
+        row["ligand_id"] = ligand
+    return row
+
+
+def _value(row: dict[str, Any], key: str) -> Any:
+    """Return a field of a row from its top level, else from its ``data``."""
+    if key in row:
+        return row[key]
+    return row["data"].get(key)
+
+
+class FakeResults:
+    """Stands in for ``client.results``: records the calls, answers from scripted rows.
+
+    It applies the ``eq`` and ``in`` conditions of the filter as the platform does,
+    unless ``apply_filters`` is false.
+    """
+
+    def __init__(
+        self,
+        rows: list[dict[str, Any]],
+        *,
+        refuse_in: BaseException | None = None,
+        apply_filters: bool = True,
+        response: Any = None,
+    ) -> None:
+        self.rows = rows
+        self.refuse_in = refuse_in
+        self.apply_filters = apply_filters
+        self.response = response
+        self.calls: list[dict[str, Any]] = []
+
+    def get(
+        self,
+        *,
+        filter_dict: dict[str, Any] | None = None,
+        result_type: str | None = None,
+        compute_job_id: str | None = None,
+        limit: int | None = 1000,
+        page_size: int | None = None,
+        select: list[str] | None = None,
+        sort: dict[str, str] | None = None,
+    ) -> Any:
+        """Record the call and return the rows that match its filter."""
+        filter_dict = copy.deepcopy(filter_dict or {})
+        self.calls.append(
+            {
+                "filter": filter_dict,
+                "result_type": result_type,
+                "compute_job_id": compute_job_id,
+                "limit": limit,
+                "page_size": page_size,
+                "select": select,
+            }
+        )
+        if self.response is not None:
+            return self.response
+        if self.refuse_in is not None and "in" in filter_dict.get("compute_job_id", {}):
+            raise self.refuse_in
+        rows = self.rows
+        if self.apply_filters:
+            rows = [row for row in rows if self._matches(row, filter_dict)]
+        return {"data": copy.deepcopy(rows), "meta": {}}
+
+    @staticmethod
+    def _matches(row: dict[str, Any], filter_dict: dict[str, Any]) -> bool:
+        """Return whether a row satisfies every ``eq``/``in`` condition."""
+        for key, condition in filter_dict.items():
+            actual = _value(row, key)
+            if "eq" in condition and actual != condition["eq"]:
+                return False
+            if "in" in condition and actual not in condition["in"]:
+                return False
+        return True
+
+
+def client_with(rows: list[dict[str, Any]], **kwargs: Any) -> SimpleNamespace:
+    """Return a client whose ``results`` is a :class:`FakeResults` over ``rows``."""
+    return SimpleNamespace(results=FakeResults(rows, **kwargs))
+
+
+def read(client: SimpleNamespace, ligands: list[str], **kwargs: Any) -> pd.DataFrame:
+    """Call :func:`read_scores` for the run's own execution and the test protein."""
+    kwargs.setdefault("execution_ids", [RUN])
+    return read_scores(client, ligand_ids=ligands, protein_id=PROTEIN, **kwargs)
+
+
+def scores_by_ligand(frame: pd.DataFrame) -> dict[str, float]:
+    """Return ``{ligand_id: pose_score}`` of a read-back frame."""
+    return dict(zip(frame["ligand_id"], frame["pose_score"], strict=True))
+
+
+# -- DockingSettings -----------------------------------------------------------
+
+
+def test_docking_settings_defaults_are_frozen_and_keyword_only() -> None:
+    """The defaults are the documented ones; the object cannot change or be built positionally."""
+    settings = DockingSettings()
+
+    assert settings.effort is None
+    assert settings.constraint_energy is None
+    assert settings.batch_size is None
+    assert settings.tool_version is None
+    assert settings.mcs_smarts is None
+    assert settings.mcs_smiles is None
+    assert settings.shard_size == 500
+    assert settings.max_parallel_shards == 2
+    assert settings.max_gap_rounds == 2
+    assert settings.shard_timeout_seconds == 21_600.0
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        settings.shard_size = 10  # type: ignore[misc]
+    with pytest.raises(TypeError):
+        DockingSettings(1)  # type: ignore[misc]
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "field"),
+    [
+        ({"shard_size": 3}, "shard_size"),
+        ({"shard_size": 0}, "shard_size"),
+        ({"shard_size": True}, "shard_size"),
+        ({"shard_size": 10.0}, "shard_size"),
+        ({"shard_size": "10"}, "shard_size"),
+        ({"max_parallel_shards": 0}, "max_parallel_shards"),
+        ({"max_parallel_shards": True}, "max_parallel_shards"),
+        ({"max_parallel_shards": 1.5}, "max_parallel_shards"),
+        ({"max_gap_rounds": -1}, "max_gap_rounds"),
+        ({"max_gap_rounds": True}, "max_gap_rounds"),
+        ({"shard_timeout_seconds": 0}, "shard_timeout_seconds"),
+        ({"shard_timeout_seconds": -5.0}, "shard_timeout_seconds"),
+        ({"shard_timeout_seconds": math.nan}, "shard_timeout_seconds"),
+        ({"shard_timeout_seconds": math.inf}, "shard_timeout_seconds"),
+        ({"shard_timeout_seconds": True}, "shard_timeout_seconds"),
+        ({"effort": True}, "effort"),
+        ({"effort": 0}, "effort"),
+        ({"effort": 6}, "effort"),
+        ({"effort": 2.0}, "effort"),
+        ({"batch_size": True}, "batch_size"),
+        ({"batch_size": 0}, "batch_size"),
+        ({"constraint_energy": True}, "constraint_energy"),
+        ({"constraint_energy": math.nan}, "constraint_energy"),
+        ({"constraint_energy": "5"}, "constraint_energy"),
+        ({"tool_version": 3}, "tool_version"),
+        ({"mcs_smarts": 1}, "mcs_smarts"),
+        ({"mcs_smiles": 1}, "mcs_smiles"),
+        ({"mcs_smarts": "[#6]", "mcs_smiles": "CC"}, "mcs_smarts"),
+    ],
+)
+def test_docking_settings_validation(kwargs: dict[str, Any], field: str) -> None:
+    """Every invalid value raises a ValueError that names its field."""
+    with pytest.raises(ValueError, match=field):
+        DockingSettings(**kwargs)
+
+
+def test_docking_settings_accepts_the_boundary_values() -> None:
+    """The smallest legal values are accepted, and a single MCS override is fine."""
+    settings = DockingSettings(
+        effort=1,
+        batch_size=1,
+        constraint_energy=0.0,
+        shard_size=MIN_SHARD_SIZE,
+        max_parallel_shards=1,
+        max_gap_rounds=0,
+        shard_timeout_seconds=0.5,
+        mcs_smarts="[#6]",
+    )
+
+    assert settings.shard_size == 4
+    assert settings.max_gap_rounds == 0
+    assert DockingSettings(effort=5, mcs_smiles="CC").mcs_smiles == "CC"
+
+
+def test_docking_settings_store_numpy_integers_as_plain_ints() -> None:
+    """A NumPy integer is accepted and kept as an ``int``, so later calls that check types accept it."""
+    settings = DockingSettings(
+        effort=np.int64(3),
+        batch_size=np.int32(8),
+        shard_size=np.int64(100),
+        max_parallel_shards=np.int64(2),
+        max_gap_rounds=np.int64(0),
+    )
+
+    for name in (
+        "effort",
+        "batch_size",
+        "shard_size",
+        "max_parallel_shards",
+        "max_gap_rounds",
+    ):
+        assert type(getattr(settings, name)) is int, name
+    assert settings.shard_size == 100
+    with pytest.raises(ValueError, match="shard_size"):
+        DockingSettings(shard_size=np.bool_(True))
+
+
+# -- plan_shards ---------------------------------------------------------------
+
+
+def test_plan_shards_sizes_and_order() -> None:
+    """Shards are balanced, contiguous and in order; none holds a single ligand."""
+    for shard_size in range(MIN_SHARD_SIZE, 61):
+        for n in range(2, 301):
+            ids = [f"l{i}" for i in range(n)]
+            shards = plan_shards(ids, shard_size)
+            sizes = [len(shard) for shard in shards]
+            context = (n, shard_size, sizes)
+            assert min(sizes) >= 2, context
+            assert max(sizes) <= shard_size, context
+            assert max(sizes) - min(sizes) <= 1, context
+            assert sizes == sorted(sizes, reverse=True), context
+            assert len(shards) == -(-n // shard_size), context
+            assert [ligand for shard in shards for ligand in shard] == ids, context
+
+
+def test_plan_shards_puts_the_larger_shards_first() -> None:
+    """With a remainder, the first shards take the extra ligands."""
+    shards = plan_shards([f"l{i}" for i in range(10)], 4)
+
+    assert [len(shard) for shard in shards] == [4, 3, 3]
+    assert shards[0] == ["l0", "l1", "l2", "l3"]
+
+
+@pytest.mark.parametrize("shard_size", [3, 2, 0, -4, True, 4.0, "4", None])
+def test_plan_shards_rejects_small_shard_size(shard_size: Any) -> None:
+    """A shard size below the minimum (or not an integer) is refused, whatever the ligands."""
+    with pytest.raises(ValueError, match="shard_size"):
+        plan_shards(["a", "b", "c", "d", "e"], shard_size)
+    with pytest.raises(ValueError, match="shard_size"):
+        plan_shards([], shard_size)
+
+
+def test_plan_shards_single_and_empty() -> None:
+    """No ligands make no shards; one ligand makes one shard of one."""
+    assert plan_shards([], 500) == []
+    assert plan_shards(["only"], 500) == [["only"]]
+    assert plan_shards(["a", "b"], 500) == [["a", "b"]]
+
+
+def test_plan_shards_plans_a_repeated_ligand_once() -> None:
+    """A ligand id that appears twice is docked, and billed, once per round."""
+    shards = plan_shards(["a", "b", "a", "c", "b", "d"], 4)
+
+    assert shards == [["a", "b", "c", "d"]]
+    assert plan_shards(["a", "a", "a"], 4) == [["a"]]
+
+
+@pytest.mark.parametrize("bad", [None, "", 5, float("nan")])
+def test_plan_shards_rejects_ids_that_are_not_text(bad: Any) -> None:
+    """An id that is not a non-empty string would be sent to a billed tool: refused."""
+    with pytest.raises(ValueError, match=r"ligand_ids\[1\]"):
+        plan_shards(["a", bad, "c"], 4)
+    with pytest.raises(ValueError, match="ligand_ids"):
+        plan_shards("abcdef", 4)  # type: ignore[arg-type]
+
+
+def test_plan_shards_accepts_a_numpy_shard_size() -> None:
+    """A NumPy integer shard size plans like the same plain integer."""
+    ids = [f"l{i}" for i in range(9)]
+
+    assert plan_shards(ids, np.int64(4)) == plan_shards(ids, 4)
+
+
+def test_plan_shards_accepts_a_series_without_changing_the_input() -> None:
+    """Any sequence of ids works, and the input is left as it was."""
+    ids = pd.Series([f"l{i}" for i in range(9)])
+
+    shards = plan_shards(ids, 4)
+
+    assert [len(shard) for shard in shards] == [3, 3, 3]
+    assert len(ids) == 9
+
+
+# -- read_scores: choosing the score ---------------------------------------------
+
+
+def test_read_scores_picks_highest_pose_score_per_ligand() -> None:
+    """Of several scored rows of one ligand, the highest pose_score wins; higher is better."""
+    rows = [
+        pose_row("a", 7.0, row_id="a1"),
+        pose_row("b", 3.0, row_id="b1"),
+        pose_row("a", 9.5, row_id="a2"),
+        pose_row("a", 8.0, row_id="a3"),
+    ]
+
+    frame = read(client_with(rows), ["a", "b"])
+
+    assert list(frame.columns) == OUTPUT_COLUMNS
+    assert scores_by_ligand(frame) == {"a": 9.5, "b": 3.0}
+    assert frame.set_index("ligand_id").loc["a", "pose_id"] == "a2"
+    assert len(frame) == 2
+
+
+def test_read_scores_returns_the_ligands_in_the_order_asked() -> None:
+    """The order of the result follows the ligand ids, not the order the server answered in."""
+    rows = [pose_row("c", 1.0), pose_row("a", 2.0), pose_row("b", 3.0)]
+
+    frame = read(client_with(rows), ["b", "c", "a", "missing"])
+
+    assert list(frame["ligand_id"]) == ["b", "c", "a"]
+
+
+def test_read_scores_has_the_documented_dtypes() -> None:
+    """Scores are floats, the constraint flag is the nullable boolean, the rest is text."""
+    frame = read(
+        client_with([pose_row("a", 5.0, energy=-4.0, constrained=True)]), ["a"]
+    )
+
+    assert str(frame["ligand_id"].dtype) == "object"
+    assert str(frame["pose_score"].dtype) == "float64"
+    assert str(frame["binding_energy"].dtype) == "float64"
+    assert str(frame["pose_id"].dtype) == "object"
+    assert str(frame["constrained"].dtype) == "boolean"
+    assert str(frame["compute_job_id"].dtype) == "object"
+    assert str(frame["tool_version"].dtype) == "object"
+    assert str(frame["measured_at"].dtype) == "object"
+    row = frame.iloc[0]
+    assert row["binding_energy"] == -4.0
+    assert row["compute_job_id"] == RUN
+    assert row["tool_version"] == "3.6.0"
+    assert row["measured_at"] == _EARLIER
+
+
+def test_read_scores_breaks_ties_by_binding_energy_then_recency() -> None:
+    """Equal scores: lowest energy, then the newest measurement, then the smallest id."""
+    rows = [
+        # a: the lower energy wins over the newer row
+        pose_row("a", 9.0, energy=-7.0, measured=_LATER, row_id="a-high-energy"),
+        pose_row("a", 9.0, energy=-9.0, measured=_EARLIER, row_id="a-low-energy"),
+        # b: a row with an energy comes before one without
+        pose_row("b", 9.0, measured=_LATER, row_id="b-no-energy"),
+        pose_row("b", 9.0, energy=-1.0, measured=_EARLIER, row_id="b-energy"),
+        # c: equal energies, the newest wins
+        pose_row("c", 9.0, energy=-5.0, measured=_EARLIER, row_id="c-old"),
+        pose_row("c", 9.0, energy=-5.0, measured=_LATER, row_id="c-new"),
+        # d: equal energies and times, the smallest id wins
+        pose_row("d", 9.0, energy=-5.0, row_id="d-2"),
+        pose_row("d", 9.0, energy=-5.0, row_id="d-1"),
+        # e: no energy anywhere, the newest wins
+        pose_row("e", 9.0, measured=_EARLIER, row_id="e-old"),
+        pose_row("e", 9.0, measured=_LATER, row_id="e-new"),
+        # f: a lower score never wins, whatever its energy
+        pose_row("f", 9.0, energy=-1.0, row_id="f-score"),
+        pose_row("f", 8.9, energy=-99.0, row_id="f-energy"),
+    ]
+
+    frame = read(client_with(rows), list("abcdef")).set_index("ligand_id")
+
+    assert frame["pose_id"].to_dict() == {
+        "a": "a-low-energy",
+        "b": "b-energy",
+        "c": "c-new",
+        "d": "d-1",
+        "e": "e-new",
+        "f": "f-score",
+    }
+
+
+def test_read_scores_compares_times_as_times() -> None:
+    """Timestamps in different notations are compared as instants, not as text."""
+    rows = [
+        pose_row("a", 9.0, measured="2026-01-01T09:30:00+00:00", row_id="a-early"),
+        pose_row("a", 9.0, measured="2026-01-01T10:00:00.000Z", row_id="a-late"),
+        pose_row("b", 9.0, measured=None, row_id="b-unknown"),
+        pose_row("b", 9.0, measured="garbage", row_id="b-garbage"),
+        pose_row("b", 9.0, measured=_EARLIER, row_id="b-known"),
+    ]
+
+    frame = read(client_with(rows), ["a", "b"]).set_index("ligand_id")
+
+    assert frame.loc["a", "pose_id"] == "a-late"
+    assert frame.loc["b", "pose_id"] == "b-known"
+
+
+def test_pose_row_without_score_is_not_scored() -> None:
+    """A row with no finite pose_score (such as a reference pose) is not a score."""
+    unscored = [
+        pose_row("a", row_id="reference"),
+        pose_row("b", None),
+        pose_row("c", math.nan),
+        pose_row("d", math.inf),
+        pose_row("e", "7.5"),
+        pose_row("f", True),
+        pose_row("g", [1.0]),
+    ]
+    rows = [*unscored, pose_row("h", 4.0)]
+    client = client_with(rows)
+
+    frame = read(client, list("abcdefgh"))
+
+    assert scores_by_ligand(frame) == {"h": 4.0}
+
+
+def test_zero_pose_score_is_a_score() -> None:
+    """A pose_score of 0.0 (and a negative one) is a score, not a missing value."""
+    client = client_with([pose_row("a", 0.0), pose_row("b", -2.5), pose_row("c", 0)])
+
+    frame = read(client, ["a", "b", "c"])
+
+    assert scores_by_ligand(frame) == {"a": 0.0, "b": -2.5, "c": 0.0}
+    assert len(client.results.calls) == 1, "a zero score is found in the first pass"
+
+
+def test_zero_beats_a_negative_score_and_loses_to_a_positive_one() -> None:
+    """Zero takes its place in the order of numbers."""
+    rows = [
+        pose_row("a", -1.0),
+        pose_row("a", 0.0),
+        pose_row("b", 0.0),
+        pose_row("b", 0.5),
+    ]
+
+    frame = read(client_with(rows), ["a", "b"])
+
+    assert scores_by_ligand(frame) == {"a": 0.0, "b": 0.5}
+
+
+def test_binding_energy_that_is_not_a_finite_number_reads_as_nan() -> None:
+    """An absent, null, text or infinite energy is NaN; a real one is kept."""
+    rows = [
+        pose_row("a", 5.0),
+        pose_row("b", 5.0, energy=None),
+        pose_row("c", 5.0, energy="low"),
+        pose_row("d", 5.0, energy=math.inf),
+        pose_row("e", 5.0, energy=0.0),
+    ]
+
+    frame = read(client_with(rows), list("abcde")).set_index("ligand_id")
+
+    assert frame["binding_energy"].isna().to_dict() == {
+        "a": True,
+        "b": True,
+        "c": True,
+        "d": True,
+        "e": False,
+    }
+    assert frame.loc["e", "binding_energy"] == 0.0
+
+
+def test_read_scores_copes_with_rows_that_have_no_id_or_time() -> None:
+    """Rows without an id or a measurement time still tie-break without an error."""
+    rows = [
+        {**pose_row("a", 9.0, measured=None), "id": None},
+        {**pose_row("a", 9.0, measured=None), "id": None},
+        {**pose_row("b", 9.0, measured=None), "id": None},
+        pose_row("b", 9.0, measured=None, row_id="b-with-id"),
+    ]
+
+    frame = read(client_with(rows), ["a", "b"]).set_index("ligand_id")
+
+    assert scores_by_ligand(frame.reset_index()) == {"a": 9.0, "b": 9.0}
+    assert frame.loc["b", "pose_id"] == "b-with-id"
+    assert pd.isna(frame.loc["a", "pose_id"])
+
+
+def test_read_scores_reads_the_ligand_id_from_the_data_when_not_a_column() -> None:
+    """Rows that carry the ligand only inside their data are read as well."""
+    rows = [pose_row("a", 5.0, top_level_ligand=False)]
+
+    frame = read(client_with(rows), ["a"])
+
+    assert scores_by_ligand(frame) == {"a": 5.0}
+
+
+# -- read_scores: the constraint flag ---------------------------------------------
+
+
+def test_read_scores_carries_the_constrained_flag() -> None:
+    """The flag is the pose's own bool; anything else reads as unknown."""
+    rows = [
+        pose_row("yes", 5.0, constrained=True),
+        pose_row("no", 5.0, constrained=False),
+        pose_row("absent", 5.0),
+        pose_row("null", 5.0, constrained=None),
+        pose_row("text", 5.0, constrained="true"),
+        pose_row("one", 5.0, constrained=1),
+        pose_row("zero", 5.0, constrained=0),
+    ]
+    ligands = ["yes", "no", "absent", "null", "text", "one", "zero"]
+
+    flags = read(client_with(rows), ligands).set_index("ligand_id")["constrained"]
+
+    assert bool(flags["yes"]) is True
+    assert bool(flags["no"]) is False
+    assert not pd.isna(flags["no"]), "a false flag is a value, not an unknown"
+    for ligand in ("absent", "null", "text", "one", "zero"):
+        assert pd.isna(flags[ligand]), ligand
+    assert int(flags.isna().sum()) == 5
+
+
+def test_constrained_flag_comes_from_the_chosen_pose() -> None:
+    """The flag is read from the pose that was chosen, not from any other pose of the ligand."""
+    rows = [
+        pose_row("a", 9.0, constrained=False, row_id="a-best"),
+        pose_row("a", 7.0, constrained=True, row_id="a-other"),
+        pose_row("b", 9.0, constrained=True, row_id="b-best"),
+        pose_row("b", 7.0, constrained=False, row_id="b-other"),
+        pose_row("c", 9.0, row_id="c-best"),
+        pose_row("c", 7.0, constrained=True, row_id="c-other"),
+    ]
+
+    frame = read(client_with(rows), ["a", "b", "c"]).set_index("ligand_id")
+
+    assert bool(frame.loc["a", "constrained"]) is False
+    assert bool(frame.loc["b", "constrained"]) is True
+    assert pd.isna(frame.loc["c", "constrained"])
+
+
+# -- read_scores: which rows are read ---------------------------------------------
+
+
+def test_read_scores_filters_by_run_executions_protein_and_best_pose() -> None:
+    """Both passes name the run's executions and the protein; only the first asks for best poses."""
+    client = client_with([pose_row("a", 5.0, best=None)])
+
+    read(client, ["a"], execution_ids=["e1", "e2"])
+
+    first, second = (call["filter"] for call in client.results.calls)
+    assert first == {
+        "ligand_id": {"in": ["a"]},
+        "compute_job_id": {"in": ["e1", "e2"]},
+        "protein_id": {"eq": PROTEIN},
+        "best_pose": {"eq": True},
+    }
+    assert second == {
+        "ligand_id": {"in": ["a"]},
+        "compute_job_id": {"in": ["e1", "e2"]},
+        "protein_id": {"eq": PROTEIN},
+    }
+
+
+def test_read_scores_ignores_other_executions() -> None:
+    """A row of the same ligand from an execution that is not the run's never counts."""
+    rows = [
+        pose_row("a", 5.0, execution=RUN, row_id="own"),
+        pose_row("a", 99.0, execution=FOREIGN, row_id="foreign"),
+        pose_row("b", 99.0, execution=FOREIGN, row_id="foreign-only"),
+    ]
+
+    frame = read(client_with(rows), ["a", "b"])
+
+    assert scores_by_ligand(frame) == {"a": 5.0}
+    assert list(frame["compute_job_id"]) == [RUN]
+
+
+def test_read_scores_drops_rows_the_server_did_not_filter_out() -> None:
+    """Even a server that ignores the filter cannot bring in another run's or protein's rows."""
+    rows = [
+        pose_row("a", 5.0, row_id="own"),
+        pose_row("a", 99.0, execution=FOREIGN, row_id="foreign"),
+        pose_row("a", 98.0, protein="protein-2", row_id="other-protein"),
+        pose_row("zz", 97.0, row_id="other-ligand"),
+        pose_row("a", 96.0, execution=None, row_id="no-execution"),  # type: ignore[arg-type]
+    ]
+
+    frame = read(client_with(rows, apply_filters=False), ["a"])
+
+    assert scores_by_ligand(frame) == {"a": 5.0}
+    assert list(frame["pose_id"]) == ["own"]
+
+
+def test_read_scores_keeps_a_row_that_does_not_name_its_protein() -> None:
+    """A row whose data has no protein id was selected by the server's protein filter: kept."""
+    frame = read(
+        client_with([pose_row("a", 5.0, protein=None)], apply_filters=False), ["a"]
+    )
+
+    assert scores_by_ligand(frame) == {"a": 5.0}
+
+
+def test_read_scores_second_pass_finds_poses_without_best_flag() -> None:
+    """Ligands with no scored best pose are asked for again without the flag, and only they."""
+    rows = [
+        pose_row("flagged", 5.0, best=True),
+        pose_row("unflagged", 6.0, best=False, row_id="u1"),
+        pose_row("unflagged", 7.0, best=None, row_id="u2"),
+        pose_row("reference-only", best=True, row_id="ref"),
+    ]
+    client = client_with(rows)
+
+    frame = read(client, ["flagged", "unflagged", "reference-only", "absent"])
+
+    assert scores_by_ligand(frame) == {"flagged": 5.0, "unflagged": 7.0}
+    first, second = client.results.calls
+    assert "best_pose" in first["filter"]
+    assert "best_pose" not in second["filter"]
+    assert second["filter"]["ligand_id"] == {
+        "in": ["unflagged", "reference-only", "absent"]
+    }
+
+
+def test_read_scores_makes_no_second_pass_when_every_ligand_has_a_best_pose() -> None:
+    """When the first answer scores every ligand, there is exactly one request."""
+    client = client_with([pose_row("a", 5.0), pose_row("b", 6.0)])
+
+    read(client, ["a", "b"])
+
+    assert len(client.results.calls) == 1
+
+
+def test_read_scores_batches_ligand_ids_by_500() -> None:
+    """Ligands are asked for 500 at a time, each batch with its own request."""
+    ligands = [f"l{i}" for i in range(1201)]
+    client = client_with(
+        [pose_row(ligand, float(i)) for i, ligand in enumerate(ligands)]
+    )
+
+    frame = read(client, ligands)
+
+    batches = [call["filter"]["ligand_id"]["in"] for call in client.results.calls]
+    assert [len(batch) for batch in batches] == [500, 500, 201]
+    assert [ligand for batch in batches for ligand in batch] == ligands
+    assert len(frame) == 1201
+
+
+def test_read_scores_second_pass_is_per_batch() -> None:
+    """A missing ligand is asked again with its own batch, not with the others."""
+    ligands = [f"l{i}" for i in range(600)]
+    rows = [pose_row(ligand, 1.0) for ligand in ligands if ligand != "l550"]
+    client = client_with(rows)
+
+    frame = read(client, ligands)
+
+    sizes = [len(call["filter"]["ligand_id"]["in"]) for call in client.results.calls]
+    assert sizes == [500, 100, 1]
+    assert client.results.calls[-1]["filter"]["ligand_id"] == {"in": ["l550"]}
+    assert len(frame) == 599
+
+
+def test_read_scores_reads_a_repeated_ligand_once() -> None:
+    """A ligand id given twice is asked for once and appears once."""
+    client = client_with([pose_row("a", 5.0)])
+
+    frame = read(client, ["a", "a", "a"])
+
+    assert client.results.calls[0]["filter"]["ligand_id"] == {"in": ["a"]}
+    assert len(frame) == 1
+
+
+def test_read_scores_uses_unlimited_paging() -> None:
+    """Every request pages without a limit, asks for poses only and never uses the keyword id."""
+    client = client_with([pose_row("a", 5.0, best=None)])
+
+    read(client, ["a"])
+
+    assert len(client.results.calls) == 2
+    for call in client.results.calls:
+        assert call["limit"] is None
+        assert call["page_size"] == 1000
+        assert call["result_type"] == "pose"
+        assert call["compute_job_id"] is None
+        assert call["select"] == [
+            "id",
+            "ligand_id",
+            "compute_job_id",
+            "tool_version",
+            "measured_at",
+            "data",
+        ]
+
+
+# -- read_scores: the fallback for a refused operator -------------------------------
+
+
+def _refused(status: int = 400) -> DeepOriginException:
+    """Return the error the client raises when the platform refuses a request."""
+    return DeepOriginException(
+        title="Request to platform API failed.",
+        message="Unsupported operator 'in' for compute_job_id",
+        http_status=status,
+    )
+
+
+def test_read_scores_falls_back_when_in_operator_is_refused() -> None:
+    """A refused ``in`` becomes one search per execution, with the same result."""
+    rows = [
+        pose_row("a", 5.0, execution="e1"),
+        pose_row("b", 6.0, execution="e2"),
+        pose_row("a", 99.0, execution=FOREIGN),
+    ]
+    client = client_with(rows, refuse_in=_refused())
+
+    frame = read(client, ["a", "b"], execution_ids=["e1", "e2"])
+
+    assert scores_by_ligand(frame) == {"a": 5.0, "b": 6.0}
+    filters = [call["filter"]["compute_job_id"] for call in client.results.calls]
+    assert filters == [{"in": ["e1", "e2"]}, {"eq": "e1"}, {"eq": "e2"}]
+    assert all(call["compute_job_id"] is None for call in client.results.calls)
+
+
+def test_read_scores_remembers_that_the_in_operator_is_refused() -> None:
+    """After the first refusal, later batches go straight to one search per execution."""
+    ligands = [f"l{i}" for i in range(501)]
+    client = client_with(
+        [pose_row(ligand, 1.0, execution="e1") for ligand in ligands],
+        refuse_in=_refused(422),
+    )
+
+    frame = read(client, ligands, execution_ids=["e1", "e2"])
+
+    operators = [
+        next(iter(call["filter"]["compute_job_id"])) for call in client.results.calls
+    ]
+    assert operators == ["in", "eq", "eq", "eq", "eq"]
+    assert len(frame) == 501
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        _refused(500),
+        _refused(401),
+        PlatformRestrictionError("limit reached", http_status=400),
+        TimeoutError("timed out"),
+    ],
+)
+def test_read_scores_does_not_fall_back_on_other_errors(error: BaseException) -> None:
+    """Only a refused filter is worked around; any other failure reaches the caller."""
+    client = client_with([pose_row("a", 5.0)], refuse_in=error)
+
+    with pytest.raises(type(error)):
+        read(client, ["a"])
+
+    assert len(client.results.calls) == 1
+
+
+def test_read_scores_raises_when_the_one_execution_search_is_refused_too() -> None:
+    """If the fallback is refused as well, the error is not swallowed."""
+    client = client_with([], refuse_in=_refused())
+    original = client.results.get
+
+    def refuse_everything(**kwargs: Any) -> Any:
+        original(**kwargs)
+        raise _refused()
+
+    client.results.get = refuse_everything  # type: ignore[method-assign]
+
+    with pytest.raises(DeepOriginException):
+        read(client, ["a"])
+
+
+def test_read_scores_does_not_read_a_malformed_answer_as_no_results() -> None:
+    """An answer without a list of rows stops with a stage error, never with 'no scores'."""
+    for response in ({"data": None}, {"meta": {}}, ["x"], "oops"):
+        client = client_with([], response=response)
+        with pytest.raises(StageError):
+            read(client, ["a"])
+
+
+def test_read_scores_skips_rows_that_are_not_records() -> None:
+    """A stray non-mapping row or a row without data is ignored."""
+    rows: list[Any] = [
+        "stray",
+        None,
+        {"id": "x", "ligand_id": "a", "compute_job_id": RUN, "data": "text"},
+        pose_row("a", 5.0),
+    ]
+
+    frame = read(client_with(rows, apply_filters=False), ["a"])
+
+    assert scores_by_ligand(frame) == {"a": 5.0}
+
+
+# -- read_scores: empty and invalid input ------------------------------------------
+
+
+def test_read_scores_empty_inputs_make_no_calls() -> None:
+    """With no ligands or no executions there is nothing to ask, and nothing is asked."""
+    client = client_with([pose_row("a", 5.0)])
+
+    no_ligands = read(client, [])
+    no_executions = read(client, ["a"], execution_ids=[])
+
+    for frame in (no_ligands, no_executions):
+        assert frame.empty
+        assert list(frame.columns) == OUTPUT_COLUMNS
+        assert str(frame["pose_score"].dtype) == "float64"
+        assert str(frame["constrained"].dtype) == "boolean"
+    assert client.results.calls == []
+
+
+def test_read_scores_with_nothing_found_is_an_empty_frame() -> None:
+    """Ligands without any row give an empty frame with the columns, not an error."""
+    frame = read(client_with([]), ["a", "b"])
+
+    assert frame.empty
+    assert list(frame.columns) == OUTPUT_COLUMNS
+
+
+@pytest.mark.parametrize("protein", ["", None, 5])
+def test_read_scores_requires_a_protein(protein: Any) -> None:
+    """Reading without a protein would mix proteins: refused even before looking at the ids."""
+    client = client_with([])
+
+    with pytest.raises(ValueError, match="protein_id"):
+        read_scores(client, ligand_ids=[], execution_ids=[], protein_id=protein)
+
+    assert client.results.calls == []
+
+
+@pytest.mark.parametrize(
+    ("ligands", "executions", "name"),
+    [
+        (["a", None], [RUN], "ligand_ids"),
+        (["a", ""], [RUN], "ligand_ids"),
+        ("abc", [RUN], "ligand_ids"),
+        (["a"], [None], "execution_ids"),
+        (["a"], RUN, "execution_ids"),
+    ],
+)
+def test_read_scores_rejects_ids_that_are_not_text(
+    ligands: Any, executions: Any, name: str
+) -> None:
+    """An id that is not a non-empty string is refused before any request."""
+    client = client_with([])
+
+    with pytest.raises(ValueError, match=name):
+        read_scores(
+            client, ligand_ids=ligands, execution_ids=executions, protein_id=PROTEIN
+        )
+
+    assert client.results.calls == []
+
+
+# -- CostLedger ------------------------------------------------------------------------
+
+
+def executions(rows: list[dict[str, Any]]) -> pd.DataFrame:
+    """Build the frame ``list_run_executions`` returns, from short row descriptions.
+
+    Each row needs ``status`` and may give ``quote``, ``step``, ``started_at`` and
+    ``started_known`` (defaults: a docking row whose ``startedAt`` is known).
+    """
+    full = []
+    for i, row in enumerate(rows):
+        started_at = row.get("started_at")
+        full.append(
+            {
+                "name": f"cw:abcdefgh:dock:{i}:000000",
+                "execution_id": f"e{i}",
+                "status": row["status"],
+                "created_at": f"2026-01-01T10:00:0{i % 10}.000Z",
+                "started_at": started_at,
+                "started_known": row.get("started_known", True),
+                "quote": row.get("quote", math.nan),
+                "step": row.get("step", EXECUTION_STEP_DOCK),
+                "index": str(i),
+                "hash": "000000",
+                "status_reason": None,
+                "tool_key": "deeporigin.constrained-docking",
+            }
+        )
+    frame = pd.DataFrame(full)
+    frame["quote"] = frame["quote"].astype("float64")
+    frame["started_known"] = frame["started_known"].astype("bool")
+    return frame
+
+
+def test_ledger_reserve_release_and_remaining() -> None:
+    """Reserving sets an amount aside, refuses what does not fit, and release gives it back."""
+    ledger = CostLedger(100.0)
+
+    assert ledger.cap == 100.0
+    assert ledger.committed == 0.0
+    assert ledger.remaining == 100.0
+    assert ledger.reserve(40.0) is True
+    assert (ledger.reserved, ledger.remaining) == (40.0, 60.0)
+    assert ledger.reserve(60.5) is False
+    assert (ledger.reserved, ledger.remaining) == (40.0, 60.0)
+    assert ledger.reserve(60.0) is True, "an amount that fits exactly is allowed"
+    assert (ledger.reserved, ledger.remaining) == (100.0, 0.0)
+    assert ledger.reserve(0.0) is True, "nothing needs no room"
+    assert ledger.reserve(0.01) is False
+    ledger.release(40.0)
+    assert (ledger.reserved, ledger.remaining) == (60.0, 40.0)
+    ledger.release(1000.0)
+    assert ledger.reserved == 0.0, "release never goes below zero"
+    assert ledger.committed == 0.0
+
+
+def test_ledger_without_a_cap_always_reserves() -> None:
+    """With no cap every reservation succeeds and nothing is left to report."""
+    ledger = CostLedger()
+
+    assert ledger.cap is None
+    assert ledger.remaining is None
+    assert ledger.reserve(1e12) is True
+    assert ledger.reserved == 1e12
+    assert ledger.remaining is None
+
+
+def test_ledger_reserve_counts_the_committed_total() -> None:
+    """What was confirmed counts against the cap together with what is reserved."""
+    ledger = CostLedger.from_executions(
+        executions([{"status": "Completed", "quote": 60.0}]), cap=100.0
+    )
+
+    assert ledger.committed == 60.0
+    assert ledger.remaining == 40.0
+    assert ledger.reserve(41.0) is False
+    assert ledger.reserve(40.0) is True
+    assert ledger.remaining == 0.0
+
+
+def test_ledger_ignores_rounding_noise_at_the_cap() -> None:
+    """Decimal prices that add up to the cap fit, although their float sum is a hair over."""
+    ledger = CostLedger(0.3)
+
+    assert ledger.reserve(0.1) is True
+    assert ledger.reserve(0.2) is True
+    assert ledger.reserve(0.001) is False
+    ledger.release(0.1)
+    ledger.release(0.2)
+    assert ledger.reserved == 0.0
+
+
+def test_ledger_remaining_can_be_negative_when_the_cap_is_lower_than_what_was_spent() -> (
+    None
+):
+    """A resumed run with a lower cap shows a negative remainder and reserves nothing."""
+    ledger = CostLedger.from_executions(
+        executions([{"status": "Completed", "quote": 80.0}]), cap=50.0
+    )
+
+    assert ledger.remaining == -30.0
+    assert ledger.reserve(0.5) is False
+
+
+def test_ledger_rederive_counts_confirmed_and_ignores_quoted() -> None:
+    """Only quotes that were confirmed are committed; parked and refused ones are not."""
+    rows = executions(
+        [
+            {"status": "Running", "quote": 10.0},
+            {"status": "Completed", "quote": 5.0},
+            {"status": "Quoted", "quote": 7.0},
+            {"status": "FailedQuotation", "quote": 3.0},
+            {"status": "InsufficientFunds", "quote": 2.0},
+            {"status": "Completed", "quote": 99.0, "step": EXECUTION_STEP_ENUM},
+            {"status": "Completed"},
+        ]
+    )
+    ledger = CostLedger(1000.0)
+
+    assert ledger.rederive(rows) == 15.0
+    assert ledger.committed == 15.0
+
+
+def test_ledger_counts_failed_and_completed_quotes() -> None:
+    """A confirmed shard costs what it was quoted whether it finished or failed."""
+    rows = executions(
+        [
+            {"status": "Failed", "quote": 4.0},
+            {"status": "Completed", "quote": 6.0},
+            {"status": "Running", "quote": 1.0},
+            {"status": "Created", "quote": 2.0},
+        ]
+    )
+
+    assert CostLedger.from_executions(rows, cap=None).committed == 13.0
+
+
+def test_ledger_ignores_cancelled_never_started_quote() -> None:
+    """A quote cancelled before it started (a startedAt that is present and null) is free."""
+    rows = executions(
+        [
+            {
+                "status": "Cancelled",
+                "quote": 50.0,
+                "started_known": True,
+                "started_at": None,
+            }
+        ]
+    )
+
+    assert CostLedger.from_executions(rows, cap=None).committed == 0.0
+
+
+def test_ledger_counts_cancelled_started_and_unknown() -> None:
+    """A cancelled execution that started, or whose start is unknown, is counted."""
+    rows = executions(
+        [
+            {"status": "Cancelled", "quote": 5.0, "started_at": "2026-01-01T10:00:00Z"},
+            {"status": "Cancelled", "quote": 7.0, "started_known": False},
+        ]
+    )
+
+    assert CostLedger.from_executions(rows, cap=None).committed == 12.0
+
+
+def test_cap_stop_then_raised_cap_does_not_double_count() -> None:
+    """After a stop on the cap the cancelled quotes cost nothing, so a raised cap pays only once."""
+    rows = executions(
+        [
+            {"status": "Cancelled", "quote": 100.0, "started_known": True},
+            {"status": "Cancelled", "quote": 100.0, "started_known": True},
+            {"status": "Running", "quote": 100.0, "started_at": "2026-01-01T10:00:00Z"},
+        ]
+    )
+
+    stopped = CostLedger.from_executions(rows, cap=100.0)
+    raised = CostLedger.from_executions(rows, cap=250.0)
+
+    assert stopped.committed == 100.0
+    assert stopped.reserve(100.0) is False, (
+        "the cap that stopped the run still stops it"
+    )
+    assert raised.committed == 100.0, "only the confirmed shard is held"
+    assert raised.reserve(100.0) is True, "the next shard fits the raised cap"
+    assert raised.reserve(100.0) is False, "a third full shard does not fit"
+    assert raised.remaining == 50.0
+
+
+def test_ledger_rederive_replaces_the_total_and_clears_reservations() -> None:
+    """A re-derivation takes the platform's total and drops every reservation."""
+    ledger = CostLedger(100.0)
+    ledger.reserve(30.0)
+
+    first = ledger.rederive(executions([{"status": "Completed", "quote": 10.0}]))
+    ledger.reserve(20.0)
+    second = ledger.rederive(executions([{"status": "Completed", "quote": 4.0}]))
+
+    assert first == 10.0
+    assert second == 4.0
+    assert ledger.committed == 4.0, "the total is replaced, not added to"
+    assert ledger.reserved == 0.0
+    assert ledger.remaining == 96.0
+
+
+def test_ledger_of_no_executions_is_zero() -> None:
+    """An empty listing, with or without columns, commits nothing."""
+    empty_with_columns = executions([{"status": "Completed"}]).iloc[0:0]
+
+    assert CostLedger.from_executions(empty_with_columns, cap=1.0).committed == 0.0
+    assert CostLedger.from_executions(pd.DataFrame(), cap=1.0).committed == 0.0
+
+
+def test_ledger_names_a_missing_column() -> None:
+    """Rows that lack a column the total needs are refused with the column named."""
+    rows = executions([{"status": "Completed", "quote": 1.0}]).drop(
+        columns=["started_known"]
+    )
+
+    with pytest.raises(ValueError, match="started_known"):
+        CostLedger(None).rederive(rows)
+
+
+def test_ledger_total_equals_the_run_listing_total() -> None:
+    """The ledger and the listing of runs agree on what a run has committed."""
+    run_id = "abcdefgh-0000-0000-0000-000000000000"
+    dtos = [
+        _dto(run_id, "0", "Completed", 10.0),
+        _dto(run_id, "1", "Quoted", 20.0),
+        _dto(run_id, "2", "Cancelled", 30.0, started_at=None),
+        _dto(run_id, "3", "Cancelled", 40.0),
+        _dto(run_id, "4", "Failed", 50.0, started_at="2026-01-01T10:00:00.000Z"),
+    ]
+    client = SimpleNamespace(
+        executions=SimpleNamespace(list=lambda **_: {"data": dtos})
+    )
+
+    rows = list_run_executions(client, run_id=run_id, project_id="project-1")
+    ledger = CostLedger.from_executions(rows, cap=None)
+    runs = list_runs(client, project_id="project-1")
+
+    assert ledger.committed == 100.0
+    assert runs.loc[0, "committed_cost"] == ledger.committed
+
+
+_UNSET = object()
+
+
+def _dto(
+    run_id: str,
+    index: str,
+    status: str,
+    quote: float,
+    *,
+    started_at: Any = _UNSET,
+) -> dict[str, Any]:
+    """Return an execution as the platform lists it, with a quote."""
+    dto: dict[str, Any] = {
+        "executionId": f"id-{index}",
+        "name": execution_name(run_id, EXECUTION_STEP_DOCK, index, {"shard": index}),
+        "status": status,
+        "session": run_id,
+        "projectId": "project-1",
+        "createdAt": f"2026-01-01T10:00:0{index}.000Z",
+        "quotationResult": {"successfulQuotations": [{"priceTotal": quote}]},
+        "tool": {"key": "deeporigin.constrained-docking"},
+    }
+    if started_at is not _UNSET:
+        dto["startedAt"] = started_at
+    return dto
+
+
+@pytest.mark.parametrize(
+    "amount", [-1.0, -0.01, math.nan, math.inf, -math.inf, True, "5", None]
+)
+def test_ledger_rejects_bad_amounts(amount: Any) -> None:
+    """An amount must be a finite number of at least zero; a bad one changes nothing."""
+    ledger = CostLedger(100.0)
+    ledger.reserve(10.0)
+
+    with pytest.raises(ValueError, match="amount"):
+        ledger.reserve(amount)
+    with pytest.raises(ValueError, match="amount"):
+        ledger.release(amount)
+
+    assert (ledger.committed, ledger.reserved) == (0.0, 10.0)
+
+
+@pytest.mark.parametrize("cap", [-1.0, math.nan, math.inf, True, "100"])
+def test_ledger_rejects_a_bad_cap(cap: Any) -> None:
+    """A cap that is not a finite number of at least zero is refused; NaN would never stop anything."""
+    with pytest.raises(ValueError, match="cap"):
+        CostLedger(cap)
+    with pytest.raises(ValueError, match="cap"):
+        CostLedger.from_executions(pd.DataFrame(), cap=cap)
+
+
+def test_ledger_with_a_zero_cap_reserves_nothing_but_zero() -> None:
+    """A cap of zero is a cap: only an amount of zero fits."""
+    ledger = CostLedger(0.0)
+
+    assert ledger.reserve(0.0) is True
+    assert ledger.reserve(0.5) is False
+
+
+def test_ledger_is_thread_safe() -> None:
+    """Many threads reserving and releasing leave consistent totals, and the cap holds."""
+    ledger = CostLedger(10.0)
+    start = threading.Barrier(64)
+    outcomes: list[bool] = []
+    guard = threading.Lock()
+
+    def reserve_once() -> None:
+        start.wait()
+        result = ledger.reserve(1.0)
+        with guard:
+            outcomes.append(result)
+
+    threads = [threading.Thread(target=reserve_once) for _ in range(64)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert sum(outcomes) == 10, "exactly the amounts that fit were reserved"
+    assert ledger.reserved == 10.0
+    assert ledger.remaining == 0.0
+
+    churn = CostLedger(None)
+
+    def reserve_and_release() -> None:
+        for _ in range(500):
+            churn.reserve(2.0)
+            churn.release(2.0)
+
+    workers = [threading.Thread(target=reserve_and_release) for _ in range(16)]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join()
+
+    assert churn.reserved == 0.0
+
+
+def test_ledger_rederive_is_safe_beside_reservations() -> None:
+    """Re-deriving while other threads reserve never raises and leaves a consistent state."""
+    ledger = CostLedger(None)
+    rows = executions([{"status": "Completed", "quote": 3.0}])
+    errors: list[BaseException] = []
+
+    def churn() -> None:
+        try:
+            for _ in range(300):
+                ledger.reserve(1.0)
+                ledger.release(1.0)
+        except BaseException as error:  # noqa: BLE001
+            errors.append(error)
+
+    def rederive() -> None:
+        try:
+            for _ in range(300):
+                assert ledger.rederive(rows) == 3.0
+        except BaseException as error:  # noqa: BLE001
+            errors.append(error)
+
+    threads = [threading.Thread(target=churn) for _ in range(4)] + [
+        threading.Thread(target=rederive)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert errors == []
+    assert ledger.committed == 3.0
+    assert ledger.reserved == 0.0
