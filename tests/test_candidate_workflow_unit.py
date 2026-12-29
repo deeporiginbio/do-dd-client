@@ -445,6 +445,31 @@ def test_run_client_copies_timeout_and_retry_settings() -> None:
     assert run_client._org_key == base._org_key
 
 
+def test_run_client_keeps_the_base_clients_url_credentials_application_and_visibility() -> (
+    None
+):
+    """Nothing but the session and the project differs from the caller's client, and each of these differs from a default."""
+    base = DeepOriginClient(
+        base_url="http://run-client.invalid",
+        token=unsigned_token(time.time() + 10**6),
+        org_key="another-organisation",
+        _app=f"unit-{uuid.uuid4().hex[:8]}",
+        _visibility="hidden",
+        retry_backoff_factor=0.0,
+    )
+
+    run_client = make_workflow(client=base)._client
+
+    assert run_client is not base
+    assert run_client.base_url == "http://run-client.invalid/"
+    assert run_client.token == base.token
+    assert run_client._org_key == "another-organisation"
+    assert run_client._app == base._app
+    assert run_client._app != "python-client"
+    assert run_client._visibility == "hidden"
+    assert run_client._session == RUN_ID
+
+
 def test_run_client_is_shared_per_run_id_and_takes_the_callers_current_settings() -> (
     None
 ):
