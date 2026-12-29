@@ -1,0 +1,1493 @@
+"""Unit tests for candidate_pool (pure pandas and RDKit, no platform client)."""
+
+from __future__ import annotations
+
+import ast
+import itertools
+import logging
+from pathlib import Path
+import re
+
+import numpy as np
+import pandas as pd
+import pytest
+from rdkit import Chem, DataStructs
+from rdkit.Chem import (
+    Crippen,
+    Descriptors,
+    Lipinski,
+    rdFingerprintGenerator,
+    rdMolDescriptors,
+)
+
+from deeporigin.drug_discovery import candidate_pool
+from deeporigin.drug_discovery.candidate_pool import (
+    DEFAULT_PROPERTY_FILTERS,
+    AssemblyResult,
+    StageCount,
+    assemble_candidates,
+    attachment_sites,
+    enumeration_to_candidates,
+    search_hits_to_candidates,
+)
+from deeporigin.drug_discovery.candidate_selection import (
+    PropertyFilter,
+    allocate_budget,
+    normalize_structure,
+)
+from deeporigin.exceptions import StageError
+from deeporigin.utils.constants import (
+    CANDIDATE_MAX_SEED,
+    CANDIDATE_MORGAN_BITS,
+    CANDIDATE_MORGAN_RADIUS,
+    CANDIDATE_REASON_BELOW_BUDGET,
+    CANDIDATE_REASON_DUPLICATE,
+    CANDIDATE_REASON_EXCLUDED_KNOWN,
+    CANDIDATE_REASON_FIXED_CORE_LOST,
+    CANDIDATE_REASON_MISSING_PROPERTY,
+    CANDIDATE_REASON_UNPARSABLE_STRUCTURE,
+    CANDIDATE_REASON_UNSUPPORTED_NOTATION,
+    CANDIDATE_REASONS,
+    CANDIDATE_STAGES,
+    CANDIDATE_TABLE_DTYPES,
+)
+
+HIT = "CC(=O)Nc1ccc(O)cc1"
+RUN_ID = "abcdefgh-1234"
+RUN_PREFIX = "abcdefgh"
+BENZENE = "c1ccccc1"
+ACETAMIDE_CORE = "c1ccc(cc1)NC(C)=O"
+ENHANCED_STEREO = "C[C@H](O)c1ccccc1 |&1:1|"
+BORONIC_ACID = "OB(O)c1ccccc1"
+TWO_COMPONENT_SALT = "C[NH3+].F[B-](F)(F)F"
+MOLECULAR_WEIGHT_WINDOW = "property:molecular_weight <= 500"
+LOGP_WINDOW = "property:logp <= 5"
+ENUM_S1 = "enum:s1"
+ENUM_S2 = "enum:s2"
+SEARCH_ECFP4 = "search:ecfp4"
+SEARCH_MCS = "search:mcs"
+SHARES = {"score": 0.2, "diversity": 0.2, "coverage": 0.6}
+
+# Para-, meta- and ortho-substituted acetanilides: distinct, drug-like structures.
+_SUBSTITUENTS = ("Cl", "Br", "F", "C", "CC", "OC", "N", "C#N", "C(F)(F)F", "S", "I")
+
+
+def _para(substituent: str) -> str:
+    return f"CC(=O)Nc1ccc({substituent})cc1"
+
+
+def _meta(substituent: str) -> str:
+    return f"CC(=O)Nc1cccc({substituent})c1"
+
+
+def _ortho(substituent: str) -> str:
+    return f"CC(=O)Nc1ccccc1{substituent}"
+
+
+def _enum(smiles: list, site: str = "s1", **columns) -> pd.DataFrame:
+    """Build the enumeration rows of one site through the adapter."""
+    frame = pd.DataFrame(
+        {"smiles": smiles, "row_id": range(1, len(smiles) + 1), **columns}
+    )
+    return enumeration_to_candidates(frame, site=site, parent_smiles=HIT)
+
+
+def _search(
+    smiles: list, mode: str = "ECFP4", scores: list | None = None, **columns
+) -> pd.DataFrame:
+    """Build the search rows of one mode through the adapter."""
+    size = len(smiles)
+    frame = pd.DataFrame(
+        {
+            "smiles": smiles,
+            "row_id": range(1, size + 1),
+            "score": scores if scores is not None else [0.5] * size,
+            "library": ["onepot"] * size,
+            **columns,
+        }
+    )
+    return search_hits_to_candidates(frame, mode=mode, parent_smiles=HIT)
+
+
+def _run(sources: dict, **overrides) -> AssemblyResult:
+    """Assemble with defaults that keep every ordinary row."""
+    arguments = {"hit_smiles": HIT, "budget": 100, "run_id": RUN_ID, **overrides}
+    return assemble_candidates(sources, **arguments)
+
+
+def _stage(result: AssemblyResult) -> StageCount:
+    assert len(result.stages) == 1
+    return result.stages[0]
+
+
+def _fingerprint(smiles: str):
+    generator = rdFingerprintGenerator.GetMorganGenerator(
+        radius=CANDIDATE_MORGAN_RADIUS, fpSize=CANDIDATE_MORGAN_BITS
+    )
+    return generator.GetFingerprint(Chem.MolFromSmiles(smiles))
+
+
+def _symbols(smiles: str, indices: tuple[int, ...]) -> list[str]:
+    mol = Chem.MolFromSmiles(smiles)
+    return [mol.GetAtomWithIdx(i).GetSymbol() for i in indices]
+
+
+def _pool_of_many() -> dict:
+    """Three enumeration sites and one search of distinct structures (37 rows)."""
+    return {
+        ENUM_S1: _enum([_para(x) for x in _SUBSTITUENTS], site="s1"),
+        ENUM_S2: _enum([_meta(x) for x in _SUBSTITUENTS], site="s2"),
+        "enum:s3": _enum([_ortho(x) for x in _SUBSTITUENTS], site="s3"),
+        SEARCH_ECFP4: _search(
+            [_para("OCC"), _para("CCC"), _para("NC"), _para("SC")],
+            scores=[0.9, 0.8, 0.7, 0.6],
+        ),
+    }
+
+
+# -- attachment_sites -----------------------------------------------------------
+
+
+def test_sites_for_simple_substituted_core() -> None:
+    """The substituent of a core becomes one site with its atom indices."""
+    sites = attachment_sites("Cc1ccccc1", BENZENE)
+
+    assert sites == {"s1": (0,)}
+
+
+def test_sites_use_the_index_space_of_the_given_string() -> None:
+    """Indices refer to the string as written, not to its canonical form."""
+    written = "Clc1ccc(NC(C)=O)cc1"
+    canonical = Chem.MolToSmiles(Chem.MolFromSmiles(written))
+    assert canonical != written
+
+    sites = attachment_sites(written, BENZENE)
+
+    assert _symbols(written, sites["s1"]) == ["Cl"]
+    assert _symbols(written, sites["s2"]) == ["N", "C", "C", "O"]
+    # the canonical string numbers the atoms differently, and its sites follow that numbering
+    canonical_sites = attachment_sites(canonical, BENZENE)
+    assert canonical_sites != sites
+    assert sorted(
+        sorted(_symbols(canonical, atoms)) for atoms in canonical_sites.values()
+    ) == [["C", "C", "N", "O"], ["Cl"]]
+
+
+def test_no_core_match_raises() -> None:
+    """A core that is not in the hit is an error that says so."""
+    with pytest.raises(ValueError, match="does not match the hit"):
+        attachment_sites("CCCCO", BENZENE)
+
+
+def test_ambiguous_core_raises_unless_allowed() -> None:
+    """A core found in two places needs an explicit decision."""
+    hit = "c1ccccc1Cc1ccccc1"
+
+    with pytest.raises(ValueError, match="ambiguous") as excinfo:
+        attachment_sites(hit, BENZENE)
+    assert "allow_multiple_matches" in str(excinfo.value)
+
+    sites = attachment_sites(hit, BENZENE, allow_multiple_matches=True)
+
+    assert list(sites) == ["s1"]
+    assert len(sites["s1"]) == 7  # the other ring and the linking carbon
+
+
+def test_core_without_attachment_labels_works() -> None:
+    """A core written as a plain structure, and one with labels, find the same sites."""
+    hit = "Cc1ccc(Cl)cc1"
+
+    plain = attachment_sites(hit, BENZENE)
+    labelled = attachment_sites(hit, "[*:1]c1ccc([*:2])cc1")
+    as_smiles = attachment_sites(hit, "[*:1]c1ccc([*:2])cc1", core_format="smiles")
+
+    assert plain == labelled == as_smiles
+    assert _symbols(hit, plain["s2"]) == ["Cl"]
+
+
+def test_core_with_an_open_position_matches_where_the_hit_has_hydrogen() -> None:
+    """An attachment point on an unsubstituted atom is open, not a site."""
+    sites = attachment_sites("Cc1ccccc1", "[*:1]c1ccccc1[*:2]")
+
+    assert sites == {"s1": (0,)}
+
+
+def test_core_with_element_alternatives_is_part_of_the_core() -> None:
+    """A query atom without an element of its own inside the core is not an attachment point."""
+    sites = attachment_sites("Cc1ccccc1", "[c,n]1ccccc1")
+
+    assert sites == {"s1": (0,)}
+
+
+def test_no_substituent_raises() -> None:
+    """A hit that is the core, or has only hydrogen outside it, has no site."""
+    with pytest.raises(ValueError, match="no substituents outside the core"):
+        attachment_sites(BENZENE, BENZENE)
+    with pytest.raises(ValueError, match="no substituents outside the core"):
+        attachment_sites("[2H]c1ccccc1", BENZENE)
+
+
+def test_two_substituents_give_two_sites_ordered() -> None:
+    """Sites are numbered by the lowest atom index they contain."""
+    hit = "COc1ccc(Cl)cc1"
+
+    sites = attachment_sites(hit, BENZENE)
+
+    assert sites == {"s1": (0, 1), "s2": (6,)}
+    assert _symbols(hit, sites["s1"]) == ["C", "O"]
+    assert _symbols(hit, sites["s2"]) == ["Cl"]
+    assert min(sites["s1"]) < min(sites["s2"])
+
+
+def test_multi_component_hit_is_rejected() -> None:
+    """A salt or mixture is not a hit."""
+    with pytest.raises(ValueError, match="single component"):
+        attachment_sites("Cc1ccccc1.Cl", BENZENE)
+
+
+def test_unparsable_hit_raises() -> None:
+    """A string that is not a structure is an error naming the string."""
+    with pytest.raises(ValueError, match="could not be parsed"):
+        attachment_sites("not a structure", BENZENE)
+    with pytest.raises(ValueError, match="hit_smiles"):
+        attachment_sites("", BENZENE)
+    with pytest.raises(ValueError, match="hit_smiles"):
+        attachment_sites(None, BENZENE)  # type: ignore[arg-type]
+
+
+def test_hit_with_an_extension_block_is_accepted() -> None:
+    """Enhanced stereo does not stop the core check; indices follow the written string."""
+    sites = attachment_sites(ENHANCED_STEREO, BENZENE)
+
+    assert sites == {"s1": (0, 1, 2)}
+
+
+def test_hit_that_cannot_be_normalized_raises() -> None:
+    """A structure with no carbon is parsed but cannot be checked against a core."""
+    with pytest.raises(ValueError, match="cannot be normalized"):
+        attachment_sites("[Na+]", "[Na+]")
+
+
+def test_core_found_only_in_the_normalized_form_raises() -> None:
+    """The core must match the string as written, not only its normalized form."""
+    with pytest.raises(ValueError, match="does not match the hit"):
+        attachment_sites("[NH3+]CC([O-])=O", "[N;H2]CC(=O)O")
+
+
+def test_match_is_checked_for_ambiguity_in_the_written_form() -> None:
+    """Two different places in the written string are refused unless allowed."""
+    mol = Chem.MolFromSmiles("c1ccccc1Cc1ccccc1")
+    query = Chem.MolFromSmarts(BENZENE)
+
+    with pytest.raises(ValueError, match="2 different places"):
+        candidate_pool._choose_match(mol, query, False)
+    assert len(candidate_pool._choose_match(mol, query, True)) == 6
+
+
+def test_unexpected_decomposition_status_is_explained() -> None:
+    """A status the checks do not know is reported with its reason."""
+    text = candidate_pool._core_problem("error", "RDKit failed")
+
+    assert "error" in text
+    assert "RDKit failed" in text
+
+
+@pytest.mark.parametrize(
+    ("core", "core_format", "message"),
+    [
+        ("", "smarts", "core"),
+        ("c1ccc", "smarts", "Could not parse"),
+        ("c1ccc cc1", "smarts", "whitespace"),
+        ("[*:1]", "smarts", "attachment"),
+        (BENZENE, "inchi", "core_format"),
+    ],
+)
+def test_unusable_core_raises_with_the_cause(
+    core: str, core_format: str, message: str
+) -> None:
+    """Every way a core can be wrong is a ValueError that names the cause."""
+    with pytest.raises(ValueError, match=message):
+        attachment_sites("Cc1ccccc1", core, core_format=core_format)
+
+
+# -- adapters -------------------------------------------------------------------
+
+
+def _search_results() -> pd.DataFrame:
+    return pd.DataFrame(
+        {
+            "row_id": [1, 2, 3],
+            "smiles": [_para("Cl"), _para("Br"), _para("F")],
+            "inchikey": ["", "", ""],
+            "library": ["onepot", "onepot", "enamine_real_synthons"],
+            "price_usd": [10.0, 20.0, np.nan],
+            "vendor_name": ["a", "b", "c"],
+            "score": [0.9, 0.0, 0.7],
+            "score_is_lower_bound": ["True", "False", ""],
+            "vendor_molecular_weight": [170.6, 215.1, 154.2],
+            "vendor_logp": [1.9, 2.1, 1.4],
+            "vendor_tpsa": [29.1, 29.1, 29.1],
+            "hbd": [1, 1, 1],
+            "hba": [1, 1, 1],
+            "rotatable_bonds": [1, 1, 1],
+            "heavy_atoms": [11, 11, 11],
+        }
+    )
+
+
+def test_search_adapter_renames_vendor_columns_and_dtypes() -> None:
+    """Vendor columns take the common names and the table dtypes; extras are not carried."""
+    results = _search_results()
+
+    out = search_hits_to_candidates(results, mode="ECFP4", parent_smiles=HIT)
+
+    assert list(out.columns) == list(candidate_pool._ADAPTER_COLUMNS)
+    for column in out.columns:
+        assert str(out[column].dtype) == CANDIDATE_TABLE_DTYPES[column], column
+    assert out["molecular_weight"].tolist() == [170.6, 215.1, 154.2]
+    assert out["logp"].tolist() == [1.9, 2.1, 1.4]
+    assert out["tpsa"].tolist() == [29.1] * 3
+    assert out["hbond_donor_count"].tolist() == [1.0] * 3
+    assert out["hbond_acceptor_count"].tolist() == [1.0] * 3
+    assert out["rotatable_bond_count"].tolist() == [1.0] * 3
+    assert out["heavy_atoms"].tolist() == [11, 11, 11]
+    assert out["source_score"].tolist() == [0.9, 0.0, 0.7]
+    assert out["source_row_id"].tolist() == [1, 2, 3]
+    assert out["score_is_lower_bound"].tolist()[:2] == [True, False]
+    assert pd.isna(out["score_is_lower_bound"].iloc[2])
+    assert out["smiles"].tolist() == results["smiles"].tolist()
+    assert out["library"].tolist() == results["library"].tolist()
+    assert set(out["source"]) == {SEARCH_ECFP4}
+    assert set(out["origin"]) == {"search"}
+    assert set(out["search_mode"]) == {"ECFP4"}
+    assert set(out["site"]) == {"search"}
+    assert set(out["parent_smiles"]) == {HIT}
+    assert out["parent_ligand_id"].isna().all()
+    assert out["replace_ix"].isna().all()
+    for dropped in ("inchikey", "price_usd", "vendor_name", "vendor_molecular_weight"):
+        assert dropped not in out.columns
+
+
+def test_search_adapter_mode_is_lowercased_in_the_label_only() -> None:
+    """The label uses the lower-case mode, the column keeps the mode as given."""
+    out = search_hits_to_candidates(_search_results(), mode="MCS", parent_smiles=HIT)
+
+    assert set(out["source"]) == {SEARCH_MCS}
+    assert set(out["search_mode"]) == {"MCS"}
+
+
+@pytest.mark.parametrize(
+    "empty",
+    [
+        pd.DataFrame(),
+        pd.DataFrame({"smiles": [], "score": []}),
+        _search_results().iloc[0:0],
+    ],
+    ids=["no columns", "header only", "no rows"],
+)
+def test_search_adapter_header_only_frame_gives_empty_contract_frame(
+    empty: pd.DataFrame,
+) -> None:
+    """An empty result has every adapter column and its dtype."""
+    out = search_hits_to_candidates(empty, mode="ECFP4", parent_smiles=HIT)
+
+    assert out.empty
+    assert list(out.columns) == list(candidate_pool._ADAPTER_COLUMNS)
+    for column in out.columns:
+        assert str(out[column].dtype) == CANDIDATE_TABLE_DTYPES[column], column
+
+
+def test_search_adapter_requires_smiles() -> None:
+    """A result without a structure column is refused and the message lists what is there."""
+    results = _search_results().rename(columns={"smiles": "SMILES"})
+
+    with pytest.raises(KeyError, match="SMILES") as excinfo:
+        search_hits_to_candidates(results, mode="ECFP4", parent_smiles=HIT)
+    assert "'smiles'" in str(excinfo.value)
+    assert "row_id" in str(excinfo.value)
+
+
+def test_search_adapter_rejects_bad_arguments_and_values() -> None:
+    """Arguments and cells that cannot be read raise before a wrong table is built."""
+    results = _search_results()
+    with pytest.raises(TypeError, match="DataFrame"):
+        search_hits_to_candidates([1], mode="ECFP4", parent_smiles=HIT)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="mode"):
+        search_hits_to_candidates(results, mode="", parent_smiles=HIT)
+    with pytest.raises(ValueError, match="parent_smiles"):
+        search_hits_to_candidates(results, mode="ECFP4", parent_smiles=" ")
+    bad_flag = results.assign(score_is_lower_bound=["True", "perhaps", ""])
+    with pytest.raises(ValueError, match="perhaps"):
+        search_hits_to_candidates(bad_flag, mode="ECFP4", parent_smiles=HIT)
+    bad_number = results.assign(vendor_logp=["1.9", "high", "1.4"])
+    with pytest.raises(ValueError, match="vendor_logp|logp"):
+        search_hits_to_candidates(bad_number, mode="ECFP4", parent_smiles=HIT)
+    twice = pd.concat([results, results[["smiles"]]], axis=1)
+    with pytest.raises(ValueError, match="more than once"):
+        search_hits_to_candidates(twice, mode="ECFP4", parent_smiles=HIT)
+
+
+def test_search_adapter_reads_true_false_and_blank_flags_of_any_type() -> None:
+    """The flag may be text, real booleans with gaps, or numbers."""
+    base = _search_results()
+    as_text = search_hits_to_candidates(
+        base.assign(score_is_lower_bound=["true", " FALSE ", None]),
+        mode="ECFP4",
+        parent_smiles=HIT,
+    )
+    as_objects = search_hits_to_candidates(
+        base.assign(
+            score_is_lower_bound=pd.Series([True, False, np.nan], dtype=object)
+        ),
+        mode="ECFP4",
+        parent_smiles=HIT,
+    )
+    as_numbers = search_hits_to_candidates(
+        base.assign(score_is_lower_bound=[1.0, 0, np.nan]),
+        mode="ECFP4",
+        parent_smiles=HIT,
+    )
+    missing_column = search_hits_to_candidates(
+        base.drop(columns=["score_is_lower_bound"]), mode="ECFP4", parent_smiles=HIT
+    )
+
+    for out in (as_text, as_objects, as_numbers):
+        assert out["score_is_lower_bound"].tolist()[:2] == [True, False]
+        assert pd.isna(out["score_is_lower_bound"].iloc[2])
+    assert missing_column["score_is_lower_bound"].isna().all()
+
+
+def _enumeration_results() -> pd.DataFrame:
+    return pd.DataFrame(
+        {
+            "row_id": [1, 2, 3],
+            "smiles": [_para("Cl"), _para("Br"), _para("F")],
+            "parent_smiles": [HIT, HIT, np.nan],
+            "enumeration_mode": ["MMP"] * 3,
+            "parent_ligand_id": ["", "", ""],
+            "job_type": ["ANALOGUE"] * 3,
+            "replace_ix": ["[11]", "[11]", "[11]"],
+            "radius": [3, 3, 3],
+            "formal_charge": [0, 0, 0],
+            "molecular_weight": [170.6, 215.1, np.nan],
+            "hbond_donor_count": [1, 1, 1],
+            "hbond_acceptor_count": [1, 1, 1],
+            "logp": [1.9, 2.1, 1.4],
+            "tpsa": [29.1, 29.1, 29.1],
+            "rotatable_bond_count": [1, 1, 1],
+        }
+    )
+
+
+def test_enumeration_adapter_keeps_names_and_marks_origin() -> None:
+    """Enumeration rows keep their descriptor names and carry their site."""
+    out = enumeration_to_candidates(
+        _enumeration_results(), site="s2", parent_smiles="CC(=O)Nc1ccc(O)cc1"
+    )
+
+    assert list(out.columns) == list(candidate_pool._ADAPTER_COLUMNS)
+    for column in out.columns:
+        assert str(out[column].dtype) == CANDIDATE_TABLE_DTYPES[column], column
+    assert set(out["source"]) == {ENUM_S2}
+    assert set(out["origin"]) == {"enumeration"}
+    assert set(out["library"]) == {"enumerator"}
+    assert set(out["site"]) == {"s2"}
+    assert out["search_mode"].isna().all()
+    assert out["source_score"].isna().all()
+    assert out["score_is_lower_bound"].isna().all()
+    assert out["heavy_atoms"].isna().all()
+    assert out["source_row_id"].tolist() == [1, 2, 3]
+    assert out["replace_ix"].tolist() == ["[11]"] * 3
+    assert (
+        out["parent_smiles"].tolist() == [HIT] * 3
+    )  # the missing cell takes the argument
+    assert out["molecular_weight"].iloc[:2].tolist() == [170.6, 215.1]
+    assert pd.isna(out["molecular_weight"].iloc[2])
+    assert "formal_charge" not in out.columns
+    assert "radius" not in out.columns
+
+
+def test_enumeration_adapter_empty_and_invalid_inputs() -> None:
+    """Empty results give the empty contract frame; bad inputs are refused."""
+    empty = enumeration_to_candidates(pd.DataFrame(), site="s1", parent_smiles=HIT)
+
+    assert empty.empty
+    assert list(empty.columns) == list(candidate_pool._ADAPTER_COLUMNS)
+    for column in empty.columns:
+        assert str(empty[column].dtype) == CANDIDATE_TABLE_DTYPES[column], column
+    with pytest.raises(KeyError, match="smiles"):
+        enumeration_to_candidates(
+            pd.DataFrame({"row_id": [1]}), site="s1", parent_smiles=HIT
+        )
+    with pytest.raises(ValueError, match="site"):
+        enumeration_to_candidates(_enumeration_results(), site="", parent_smiles=HIT)
+    with pytest.raises(TypeError, match="DataFrame"):
+        enumeration_to_candidates("rows", site="s1", parent_smiles=HIT)  # type: ignore[arg-type]
+
+
+def test_enumeration_adapter_takes_the_parent_when_the_column_is_absent() -> None:
+    """Without a parent column every row carries the argument, and replace_ix stays text."""
+    rows = pd.DataFrame({"smiles": [_para("Cl")], "replace_ix": [[11]]})
+
+    out = enumeration_to_candidates(rows, site="s1", parent_smiles=HIT)
+
+    assert out["parent_smiles"].tolist() == [HIT]
+    assert out["replace_ix"].tolist() == ["[11]"]
+    assert out["parent_ligand_id"].isna().all()
+
+
+def test_source_row_id_is_not_used_as_key() -> None:
+    """Two sites that both number their rows from 1 lose no candidate."""
+    first = [_para(x) for x in ("Cl", "Br", "F")]
+    second = [_meta(x) for x in ("Cl", "Br", "F")]
+    sources = {ENUM_S1: _enum(first, site="s1"), ENUM_S2: _enum(second, site="s2")}
+    assert sources[ENUM_S1]["source_row_id"].tolist() == [1, 2, 3]
+    assert sources[ENUM_S2]["source_row_id"].tolist() == [1, 2, 3]
+
+    result = _run(sources)
+
+    assert len(result.candidates) == 6
+    assert _stage(result).reasons == {}
+    assert sorted(result.candidates["source_row_id"].tolist()) == [1, 1, 2, 2, 3, 3]
+
+
+# -- table shape -----------------------------------------------------------------
+
+
+def test_candidates_have_the_table_columns_and_dtypes() -> None:
+    """The candidate table and the dropped frame have the documented columns and dtypes."""
+    result = _run(
+        {
+            ENUM_S1: _enum([_para("Cl"), _para("Br")]),
+            SEARCH_ECFP4: _search([_para("F")]),
+        }
+    )
+
+    assert list(result.candidates.columns) == list(CANDIDATE_TABLE_DTYPES)
+    for column, dtype in CANDIDATE_TABLE_DTYPES.items():
+        assert str(result.candidates[column].dtype) == dtype, column
+    assert list(result.dropped.columns) == [
+        "smiles",
+        "source",
+        "stage",
+        "reason",
+        "detail",
+    ]
+    assert result.dropped.empty
+    assert set(map(str, result.dropped.dtypes)) == {"object"}
+    assert isinstance(result.candidates["sources"].iloc[0], list)
+    assert result.candidates.index.tolist() == list(range(len(result.candidates)))
+
+
+def test_reason_and_stage_vocabulary_is_complete() -> None:
+    """The constants the later steps import cover the whole vocabulary."""
+    assert len(CANDIDATE_REASONS) == len(set(CANDIDATE_REASONS)) == 18
+    assert CANDIDATE_REASON_DUPLICATE in CANDIDATE_REASONS
+    assert "annotate_skipped_existing" in CANDIDATE_REASONS
+    assert CANDIDATE_STAGES == (
+        "decompose",
+        "search",
+        "enumerate",
+        "assemble",
+        "prescreen",
+        "register",
+        "dock",
+        "rank",
+        "annotate",
+    )
+
+
+# -- assemble: collapsing and counting ---------------------------------------------
+
+
+def test_duplicates_collapse_and_are_counted() -> None:
+    """Rows of one structure become one, counted but not listed row by row."""
+    spelled_twice = [
+        "CC(=O)Nc1ccc(Cl)cc1",
+        "Clc1ccc(NC(C)=O)cc1",
+        "CC(=O)Nc1ccc(Cl)cc1",
+    ]
+    sources = {
+        ENUM_S1: _enum(spelled_twice + [_para("Br")]),
+        ENUM_S2: _enum([_para("Cl"), _para("F")], site="s2"),
+    }
+
+    result = _run(sources)
+    stage = _stage(result)
+
+    assert len(result.candidates) == 3
+    assert result.candidates["structure_key"].is_unique
+    assert stage.n_in == 6
+    assert stage.n_out == 3
+    assert stage.reasons == {CANDIDATE_REASON_DUPLICATE: 3}
+    assert stage.n_dropped == 3
+    assert result.dropped.empty  # duplicates are counted, not listed
+    chlorine = result.candidates[
+        result.candidates["structure_key"] == normalize_structure(_para("Cl"))
+    ]
+    assert chlorine["duplicate_count"].iloc[0] == 4
+    assert sorted(chlorine["sources"].iloc[0]) == [ENUM_S1, ENUM_S2]
+
+
+def test_similarity_identical_for_duplicates() -> None:
+    """Two spellings of one structure give one row with the one similarity."""
+    spelled = ["CC(=O)Nc1ccc(Cl)cc1", "Clc1ccc(NC(C)=O)cc1"]
+    result = _run({ENUM_S1: _enum(spelled)})
+
+    assert len(result.candidates) == 1
+    expected = DataStructs.TanimotoSimilarity(
+        _fingerprint(HIT), _fingerprint(spelled[0])
+    )
+    other = DataStructs.TanimotoSimilarity(_fingerprint(HIT), _fingerprint(spelled[1]))
+    assert expected == other
+    assert result.candidates["similarity"].iloc[0] == pytest.approx(expected)
+    assert result.candidates["duplicate_count"].iloc[0] == 2
+
+
+def test_similarity_of_hit_to_itself_is_one() -> None:
+    """The hit scores one against itself, and so does a mirror image of a stereo hit."""
+    hit_key = normalize_structure(HIT)
+    scores = candidate_pool._hit_similarity(hit_key, [Chem.MolFromSmiles(hit_key)])
+    assert scores.tolist() == [1.0]
+    assert scores.dtype == np.float64
+
+    stereo_hit = "C[C@H](O)c1ccccc1"
+    mirror = "C[C@@H](O)c1ccccc1"
+    result = _run({ENUM_S1: _enum([mirror, _para("Cl")])}, hit_smiles=stereo_hit)
+
+    by_key = result.candidates.set_index("structure_key")["similarity"].to_dict()
+    assert by_key[normalize_structure(mirror)] == pytest.approx(1.0)
+    assert result.candidates["similarity"].dtype == np.float64
+
+
+def test_zero_native_score_still_wins_a_tie_against_a_missing_score() -> None:
+    """A search row with score 0.0 is kept over an enumerated copy that has no score."""
+    sources = {
+        ENUM_S1: _enum([_para("Cl")]),
+        SEARCH_MCS: _search([_para("Cl")], mode="MCS", scores=[0.0]),
+    }
+
+    result = _run(sources)
+
+    assert len(result.candidates) == 1
+    row = result.candidates.iloc[0]
+    assert row["source"] == SEARCH_MCS
+    assert row["source_score"] == 0.0
+
+
+def test_unparsable_structures_are_dropped_with_reason() -> None:
+    """Missing, malformed, carbon-free and oversized structures are listed and counted."""
+    oversized = "C" * 6000
+    rows = ["not a structure", "", None, np.nan, "[Na+]", oversized, _para("Cl")]
+    frame = _enum(rows)
+
+    result = _run({ENUM_S1: frame})
+    stage = _stage(result)
+
+    assert result.candidates["smiles"].tolist() == [_para("Cl")]
+    assert stage.n_in == 7
+    assert stage.reasons == {CANDIDATE_REASON_UNPARSABLE_STRUCTURE: 6}
+    listed = result.dropped
+    assert len(listed) == 6
+    assert set(listed["reason"]) == {CANDIDATE_REASON_UNPARSABLE_STRUCTURE}
+    assert set(listed["stage"]) == {"assemble"}
+    assert set(listed["source"]) == {ENUM_S1}
+    assert "not a structure" in listed["smiles"].tolist()
+    assert "[Na+]" in listed["smiles"].tolist()
+
+
+def test_hit_and_exclude_set_are_removed_with_reason() -> None:
+    """The hit, its salt form and every excluded structure never become candidates."""
+    known = _para("Cl")
+    sources = {
+        ENUM_S1: _enum(
+            [
+                HIT,
+                f"{HIT}.Cl",
+                "Clc1ccc(NC(C)=O)cc1",  # the excluded structure, written another way
+                _para("Br"),
+                _para("F"),
+            ]
+        )
+    }
+
+    result = _run(sources, exclude=[known, "not a structure", 5, _para("I")])
+    stage = _stage(result)
+
+    assert sorted(result.candidates["smiles"]) == sorted([_para("Br"), _para("F")])
+    assert stage.reasons == {
+        CANDIDATE_REASON_DUPLICATE: 1,  # the salt form collapses into the hit
+        CANDIDATE_REASON_EXCLUDED_KNOWN: 2,
+    }
+    listed = result.dropped
+    assert set(listed["reason"]) == {CANDIDATE_REASON_EXCLUDED_KNOWN}
+    assert sorted(listed["detail"]) == ["", "the hit"]
+    assert any("2 entries could not be read" in note for note in stage.notes)
+
+
+def test_property_completion_fills_only_missing_values() -> None:
+    """RDKit supplies what a source lacks and never replaces a value that is there."""
+    smiles = _para("Cl")
+    mol = Chem.MolFromSmiles(normalize_structure(smiles))
+    frame = _enum(
+        [smiles],
+        molecular_weight=[123.0],
+        logp=[np.nan],
+    )
+    frame["heavy_atoms"] = pd.array([99], dtype="Int64")
+
+    row = _run({ENUM_S1: frame}).candidates.iloc[0]
+
+    assert row["molecular_weight"] == 123.0  # supplied value kept
+    assert row["heavy_atoms"] == 99  # supplied value kept
+    assert row["logp"] == pytest.approx(Crippen.MolLogP(mol))
+    assert row["tpsa"] == pytest.approx(rdMolDescriptors.CalcTPSA(mol))
+    assert row["hbond_donor_count"] == Lipinski.NumHDonors(mol)
+    assert row["hbond_acceptor_count"] == Lipinski.NumHAcceptors(mol)
+    assert row["rotatable_bond_count"] == Lipinski.NumRotatableBonds(mol)
+    other = _run({ENUM_S1: _enum([smiles])}).candidates.iloc[0]
+    assert other["molecular_weight"] == pytest.approx(Descriptors.MolWt(mol))
+    assert other["heavy_atoms"] == mol.GetNumHeavyAtoms()
+
+
+def _with_properties(smiles: str, **values) -> pd.DataFrame:
+    """One enumeration row with every descriptor given, so none is computed."""
+    properties = {
+        "molecular_weight": 300.0,
+        "logp": 2.0,
+        "tpsa": 60.0,
+        "hbond_donor_count": 1,
+        "hbond_acceptor_count": 3,
+        "rotatable_bond_count": 2,
+        **values,
+    }
+    return _enum([smiles], **{name: [value] for name, value in properties.items()})
+
+
+def test_filters_count_reasons_per_window() -> None:
+    """Rows outside a window are removed under that window; a row that fails two counts once."""
+    frames = [
+        _with_properties(_para("Cl"), molecular_weight=600.0),
+        _with_properties(_para("Br"), logp=6.0),
+        _with_properties(_para("F"), molecular_weight=700.0, logp=7.0),
+        _with_properties(_para("I")),
+    ]
+    sources = {f"enum:s{n}": frame for n, frame in enumerate(frames, 1)}
+
+    result = _run(sources)
+    stage = _stage(result)
+
+    assert result.candidates["smiles"].tolist() == [_para("I")]
+    assert stage.reasons == {MOLECULAR_WEIGHT_WINDOW: 2, LOGP_WINDOW: 1}
+    assert stage.n_dropped == 3
+    listed = result.dropped.set_index("smiles")
+    assert listed.loc[_para("Cl"), "reason"] == MOLECULAR_WEIGHT_WINDOW
+    assert listed.loc[_para("Cl"), "detail"] == ""
+    assert listed.loc[_para("F"), "reason"] == MOLECULAR_WEIGHT_WINDOW
+    assert "failed logp <= 5" in listed.loc[_para("F"), "detail"]
+    assert "failed molecular_weight <= 500" in listed.loc[_para("F"), "detail"]
+    assert any("failures per window" in note for note in stage.notes)
+
+
+def test_filters_use_two_sided_windows_and_can_be_disabled() -> None:
+    """A window may have both bounds; an empty tuple applies none."""
+    frame = pd.concat(
+        [
+            _with_properties(_para("Cl"), tpsa=10.0),
+            _with_properties(_para("Br"), tpsa=50.0),
+        ],
+        ignore_index=True,
+    )
+    window = PropertyFilter("tpsa", minimum=20, maximum=100)
+
+    narrowed = _run({ENUM_S1: frame}, property_filters=[window])
+    unfiltered = _run({ENUM_S1: frame}, property_filters=())
+
+    assert narrowed.candidates["smiles"].tolist() == [_para("Br")]
+    assert _stage(narrowed).reasons == {"property:20 <= tpsa <= 100": 1}
+    assert len(unfiltered.candidates) == 2
+    assert _stage(unfiltered).reasons == {}
+    assert DEFAULT_PROPERTY_FILTERS[0].describe() == "molecular_weight <= 500"
+    assert [f.column for f in DEFAULT_PROPERTY_FILTERS] == [
+        "molecular_weight",
+        "logp",
+        "hbond_donor_count",
+        "hbond_acceptor_count",
+        "rotatable_bond_count",
+        "tpsa",
+    ]
+    assert [f.maximum for f in DEFAULT_PROPERTY_FILTERS] == [500, 5, 5, 10, 10, 140]
+
+
+def test_missing_property_is_counted_not_silent() -> None:
+    """A window on a column that has no value for a row removes it as missing, not as failed."""
+    sources = {
+        ENUM_S1: _enum([_para("Cl")]),  # no native score
+        SEARCH_ECFP4: _search([_para("Br"), _para("F")], scores=[0.9, 0.1]),
+    }
+    window = PropertyFilter("source_score", minimum=0.5)
+
+    result = _run(sources, property_filters=[window])
+    stage = _stage(result)
+
+    assert result.candidates["smiles"].tolist() == [_para("Br")]
+    assert stage.reasons == {
+        CANDIDATE_REASON_MISSING_PROPERTY: 1,
+        "property:source_score >= 0.5": 1,
+    }
+    listed = result.dropped.set_index("smiles")
+    assert listed.loc[_para("Cl"), "reason"] == CANDIDATE_REASON_MISSING_PROPERTY
+    assert listed.loc[_para("Cl"), "detail"] == "missing source_score"
+
+
+def test_fixed_core_filters_enumerated_rows_only_by_default() -> None:
+    """Enumerated rows must keep the core; search hits are similar, not built on it."""
+    sources = {
+        ENUM_S1: _enum([_para("Cl"), "CC(=O)Oc1ccc(Cl)cc1"]),
+        SEARCH_ECFP4: _search(["CC(=O)Oc1ccc(Br)cc1", _para("F")]),
+    }
+
+    result = _run(sources, fixed_core=ACETAMIDE_CORE)
+    stage = _stage(result)
+
+    assert sorted(result.candidates["smiles"]) == sorted(
+        [_para("Cl"), "CC(=O)Oc1ccc(Br)cc1", _para("F")]
+    )
+    assert stage.reasons == {CANDIDATE_REASON_FIXED_CORE_LOST: 1}
+    assert result.dropped["smiles"].tolist() == ["CC(=O)Oc1ccc(Cl)cc1"]
+    assert result.dropped["reason"].tolist() == [CANDIDATE_REASON_FIXED_CORE_LOST]
+
+
+def test_fixed_core_scope_all() -> None:
+    """With scope all the core is required of search hits too; a labelled core works."""
+    sources = {
+        ENUM_S1: _enum([_para("Cl"), "CC(=O)Oc1ccc(Cl)cc1"]),
+        SEARCH_ECFP4: _search(["CC(=O)Oc1ccc(Br)cc1", _para("F")]),
+    }
+
+    plain = _run(sources, fixed_core=ACETAMIDE_CORE, fixed_core_scope="all")
+    labelled = _run(
+        sources, fixed_core="[*:1]c1ccc([*:2])cc1NC(C)=O", fixed_core_scope="all"
+    )
+    as_smiles = _run(
+        sources,
+        fixed_core=ACETAMIDE_CORE,
+        fixed_core_format="smiles",
+        fixed_core_scope="all",
+    )
+
+    assert sorted(plain.candidates["smiles"]) == sorted([_para("Cl"), _para("F")])
+    assert _stage(plain).reasons == {CANDIDATE_REASON_FIXED_CORE_LOST: 2}
+    assert sorted(labelled.candidates["smiles"]) == sorted(plain.candidates["smiles"])
+    assert sorted(as_smiles.candidates["smiles"]) == sorted(plain.candidates["smiles"])
+
+
+def test_fixed_core_is_not_applied_to_a_structure_that_a_search_also_found() -> None:
+    """A structure seen by a search counts as a search hit for the core, whichever row survived."""
+    sources = {
+        ENUM_S1: _enum(["CC(=O)Oc1ccc(Cl)cc1"]),
+        SEARCH_ECFP4: _search(["CC(=O)Oc1ccc(Cl)cc1"], scores=[0.8]),
+    }
+
+    result = _run(sources, fixed_core=ACETAMIDE_CORE)
+
+    assert len(result.candidates) == 1
+    assert result.candidates["origin"].iloc[0] == "search"
+    assert _stage(result).reasons == {CANDIDATE_REASON_DUPLICATE: 1}
+
+
+# -- assemble: the cut ---------------------------------------------------------------
+
+
+def test_cut_respects_budget_and_shares() -> None:
+    """The batch has the budget's size and the strategies take their shares."""
+    sources = _pool_of_many()
+    shares = {"score": 0.2, "diversity": 0.3, "coverage": 0.5}
+
+    result = _run(sources, budget=10, shares=shares)
+    stage = _stage(result)
+
+    assert len(result.candidates) == 10
+    assert stage.n_in == 37
+    assert stage.reasons == {CANDIDATE_REASON_BELOW_BUDGET: stage.n_in - 10}
+    counts = result.candidates["selected_by"].value_counts().to_dict()
+    assert (
+        counts
+        == allocate_budget(10, shares)
+        == {"score": 2, "diversity": 3, "coverage": 5}
+    )
+    default_counts = _run(sources, budget=10).candidates["selected_by"].value_counts()
+    assert default_counts.to_dict() == {"score": 5, "diversity": 3, "coverage": 2}
+    assert len(result.dropped) == stage.n_in - 10
+    assert set(result.dropped["reason"]) == {CANDIDATE_REASON_BELOW_BUDGET}
+    chosen = set(result.candidates["smiles"])
+    assert chosen.isdisjoint(result.dropped["smiles"])
+
+
+def test_cut_without_enumerated_rows_still_fills_the_budget() -> None:
+    """With search hits only, the share meant for site coverage goes to other strategies."""
+    smiles = [_para(x) for x in _SUBSTITUENTS] + [_meta(x) for x in _SUBSTITUENTS]
+    sources = {
+        SEARCH_ECFP4: _search(smiles, scores=list(np.linspace(0.9, 0.1, len(smiles))))
+    }
+
+    result = _run(sources, budget=7)
+
+    assert len(result.candidates) == 7
+    assert set(result.candidates["site"]) == {"search"}
+    assert set(result.candidates["origin"]) == {"search"}
+    assert _stage(result).reasons == {CANDIDATE_REASON_BELOW_BUDGET: len(smiles) - 7}
+
+
+def test_budget_larger_than_pool_takes_all() -> None:
+    """A pool no larger than the budget is returned whole and labelled as such."""
+    result = _run(_pool_of_many(), budget=500)
+
+    assert len(result.candidates) == 37
+    assert set(result.candidates["selected_by"]) == {"all"}
+    assert CANDIDATE_REASON_BELOW_BUDGET not in _stage(result).reasons
+    assert _stage(result).n_out == 37
+
+
+def test_candidate_ids_are_deterministic_and_unique() -> None:
+    """Ids come from the run id and the sorted structure keys of the chosen rows."""
+    sources = _pool_of_many()
+
+    first = _run(sources, budget=12)
+    second = _run(
+        dict(reversed(sources.items())),
+        budget=12,
+        run_id=f"{RUN_PREFIX}-different-tail",
+    )
+
+    ids = first.candidates["candidate_id"]
+    assert ids.is_unique
+    assert ids.str.fullmatch(rf"{RUN_PREFIX}-\d{{6}}").all()
+    by_key = first.candidates.sort_values("structure_key")["candidate_id"].tolist()
+    assert by_key == [f"{RUN_PREFIX}-{n:06d}" for n in range(1, 13)]
+    assert (
+        first.candidates["candidate_id"].tolist()
+        == second.candidates["candidate_id"].tolist()
+    )
+    other_run = _run(sources, budget=12, run_id="zzzzzzzz-1")
+    assert other_run.candidates["candidate_id"].str.startswith("zzzzzzzz-").all()
+
+
+def test_dock_order_puts_score_picks_first() -> None:
+    """The docking order follows the strategy, then similarity, then the id."""
+    result = _run(_pool_of_many(), budget=14)
+    table = result.candidates
+    rank = {"score": 0, "all": 0, "diversity": 1, "coverage": 2, "fill": 3}
+
+    assert table["dock_order"].tolist() == list(range(len(table)))
+    assert table["dock_order"].dtype == np.int64
+    ranks = table["selected_by"].map(rank).tolist()
+    assert ranks == sorted(ranks)
+    assert table["selected_by"].iloc[0] == "score"
+    for _, group in table.groupby(table["selected_by"].map(rank)):
+        similarity = group["similarity"].tolist()
+        assert similarity == sorted(similarity, reverse=True)
+
+
+def _shuffled(frame: pd.DataFrame, seed: int) -> pd.DataFrame:
+    return frame.sample(frac=1.0, random_state=seed).reset_index(drop=True)
+
+
+def test_assembly_is_repeatable_and_row_order_independent() -> None:
+    """The same inputs give the same table, whatever the order of the rows."""
+    sources = _pool_of_many()
+    sources[ENUM_S2] = pd.concat(
+        [sources[ENUM_S2], _enum([_para("Cl")], site="s2")], ignore_index=True
+    )  # a structure that two sites produce
+    reference = _run(sources, budget=15, seed=3)
+
+    again = _run(sources, budget=15, seed=3)
+    pd.testing.assert_frame_equal(reference.candidates, again.candidates)
+
+    for seed in range(4):
+        shuffled = {label: _shuffled(frame, seed) for label, frame in sources.items()}
+        result = _run(shuffled, budget=15, seed=3)
+        pd.testing.assert_frame_equal(reference.candidates, result.candidates)
+        assert _stage(result).reasons == _stage(reference).reasons
+
+
+def test_survivor_among_equal_rows_does_not_depend_on_row_order() -> None:
+    """With no scores and no row ids, the first spelling in text order is kept in any row order."""
+    spellings = ["Clc1ccc(NC(C)=O)cc1", "CC(=O)Nc1ccc(Cl)cc1", "c1cc(Cl)ccc1NC(C)=O"]
+    frame = pd.DataFrame({"smiles": spellings})
+
+    survivors = {
+        _run({ENUM_S1: frame.iloc[list(order)].reset_index(drop=True)})
+        .candidates["smiles"]
+        .iloc[0]
+        for order in itertools.permutations(range(3))
+    }
+
+    assert survivors == {sorted(spellings)[0]}
+
+
+def test_missing_row_ids_sort_last() -> None:
+    """Of two identical rows the one with a row id is kept, whichever comes first."""
+    smiles = _para("Cl")
+    for ids in ([pd.NA, 5], [5, pd.NA]):
+        frame = _enum([smiles, smiles])
+        frame["source_row_id"] = pd.array(ids, dtype="Int64")
+
+        result = _run({ENUM_S1: frame})
+
+        assert result.candidates["source_row_id"].tolist() == [5]
+
+
+def _critic_frames() -> dict:
+    """Three frames that overlap, with a structure both searched and enumerated."""
+    common = [_para("Cl"), _para("Br"), _para("F")]
+    common_other_spelling = [
+        "Clc1ccc(NC(C)=O)cc1",
+        "Brc1ccc(NC(C)=O)cc1",
+        "Fc1ccc(NC(C)=O)cc1",
+    ]
+    return {
+        ENUM_S1: _enum(common + [_para("C"), _para("CC"), _para("OC")], site="s1"),
+        ENUM_S2: _enum(
+            common_other_spelling + [_para("N"), _para("C#N"), _para("C(F)(F)F")],
+            site="s2",
+        ),
+        SEARCH_ECFP4: _search([_para("Cl"), _para("S")], scores=[0.55, 0.55]),
+    }
+
+
+def test_assembly_is_independent_of_frame_order() -> None:
+    """Every order of the frames gives the same candidates, with shares that bind."""
+    frames = _critic_frames()
+    results = []
+    for order in itertools.permutations(frames):
+        results.append(
+            _run({label: frames[label] for label in order}, budget=6, shares=SHARES)
+        )
+
+    for result in results[1:]:
+        pd.testing.assert_frame_equal(results[0].candidates, result.candidates)
+        assert _stage(result).reasons == _stage(results[0]).reasons
+    assert len(results[0].candidates) == 6
+    assert len({tuple(r.candidates["structure_key"]) for r in results}) == 1
+
+
+def test_structure_in_search_and_enumeration_keeps_enumeration_site_and_search_origin() -> (
+    None
+):
+    """A structure found both ways keeps its enumeration site and counts as a search hit."""
+    shared = _para("Cl")
+    sources = {
+        ENUM_S2: _enum([shared], site="s2"),
+        SEARCH_ECFP4: _search([shared], scores=[0.7]),
+        ENUM_S1: _enum([shared, _para("Br")], site="s1"),
+    }
+
+    forward = _run(sources)
+    backward = _run(dict(reversed(sources.items())))
+
+    for result in (forward, backward):
+        row = result.candidates[result.candidates["smiles"] == shared].iloc[0]
+        assert (
+            row["source"] == SEARCH_ECFP4
+        )  # the survivor is the row with the native score
+        assert row["origin"] == "search"
+        assert row["site"] == "s1"
+        assert row["sources"] == [ENUM_S1, ENUM_S2, SEARCH_ECFP4]
+        assert row["duplicate_count"] == 3
+        only_enumerated = result.candidates[
+            result.candidates["smiles"] == _para("Br")
+        ].iloc[0]
+        assert only_enumerated["origin"] == "enumeration"
+        assert only_enumerated["site"] == "s1"
+    pd.testing.assert_frame_equal(forward.candidates, backward.candidates)
+
+
+def test_site_choice_among_enumerations_is_the_first_in_text_order() -> None:
+    """The first label in text order is used: s10 comes before s2."""
+    shared = _para("Cl")
+    sources = {
+        "enum:s2": _enum([shared], site="s2"),
+        "enum:s10": _enum([shared], site="s10"),
+    }
+
+    result = _run(sources)
+
+    assert result.candidates["site"].tolist() == ["s10"]
+    assert result.candidates["origin"].tolist() == ["enumeration"]
+
+
+def test_extension_notation_is_dropped_and_counted() -> None:
+    """Enhanced stereo is not passed on; a boronic acid and a two-component salt are."""
+    sources = {
+        ENUM_S1: _enum([ENHANCED_STEREO, BORONIC_ACID, TWO_COMPONENT_SALT, _para("Cl")])
+    }
+    assert " |" in normalize_structure(ENHANCED_STEREO)
+
+    result = _run(sources)
+    stage = _stage(result)
+
+    assert stage.reasons == {CANDIDATE_REASON_UNSUPPORTED_NOTATION: 1}
+    assert result.dropped["smiles"].tolist() == [ENHANCED_STEREO]
+    assert result.dropped["reason"].tolist() == [CANDIDATE_REASON_UNSUPPORTED_NOTATION]
+    assert result.dropped["detail"].tolist() == ["SMILES extension block"]
+    kept = result.candidates["smiles"].tolist()
+    assert BORONIC_ACID in kept
+    assert TWO_COMPONENT_SALT in kept
+    assert not result.candidates["structure_key"].str.contains(" |", regex=False).any()
+
+
+# -- assemble: empty pools and invariants -------------------------------------------
+
+
+def _counts_in_message(message: str) -> dict[str, int]:
+    inside = re.search(r"\((.*)\)", message)
+    assert inside is not None, message
+    return {
+        name.strip(): int(number)
+        for name, number in re.findall(r"([\w:<=>. -]+?): (\d+)", inside.group(1))
+    }
+
+
+def test_empty_pool_raises_stage_error() -> None:
+    """When nothing is left the error says how many rows went for which reason."""
+    frame = _enum(["not a structure", "[Na+]", _para("Cl")])
+
+    with pytest.raises(StageError) as excinfo:
+        _run({ENUM_S1: frame}, exclude=[_para("Cl")])
+
+    error = excinfo.value
+    assert error.stage == "assemble"
+    assert "all 3 rows were removed" in str(error)
+    assert _counts_in_message(str(error)) == {
+        CANDIDATE_REASON_UNPARSABLE_STRUCTURE: 2,
+        CANDIDATE_REASON_EXCLUDED_KNOWN: 1,
+    }
+    with pytest.raises(StageError, match="contain no rows"):
+        _run({ENUM_S1: _enum([]), SEARCH_ECFP4: _search([])})
+
+
+def _all_removed_cases() -> dict:
+    return {
+        "all unparsable": ({ENUM_S1: _enum(["x", "y", "[Cu]"])}, {}),
+        "all excluded": (
+            {ENUM_S1: _enum([_para("Cl"), "Clc1ccc(NC(C)=O)cc1"])},
+            {"exclude": [_para("Cl")]},
+        ),
+        "all notation": ({ENUM_S1: _enum([ENHANCED_STEREO])}, {}),
+        "all outside a window": (
+            {
+                ENUM_S1: _enum(
+                    [_para("Cl"), _para("Br")], molecular_weight=[900.0, 800.0]
+                )
+            },
+            {},
+        ),
+        "all lost the core": (
+            {ENUM_S1: _enum(["CC(=O)Oc1ccc(Cl)cc1", "CCCCO"])},
+            {"fixed_core": ACETAMIDE_CORE},
+        ),
+    }
+
+
+@pytest.mark.parametrize("case", list(_all_removed_cases()))
+def test_stage_invariant_holds_for_every_case(case: str) -> None:
+    """Every row that goes in comes out or is counted, also when nothing comes out."""
+    sources, options = _all_removed_cases()[case]
+    total = sum(len(frame) for frame in sources.values())
+
+    with pytest.raises(StageError) as excinfo:
+        _run(sources, **options)
+
+    assert f"all {total} rows were removed" in str(excinfo.value)
+    assert sum(_counts_in_message(str(excinfo.value)).values()) == total
+
+
+def _kept_cases() -> dict:
+    return {
+        "all duplicates": (
+            {ENUM_S1: _enum([_para("Cl")] * 3 + ["Clc1ccc(NC(C)=O)cc1"])},
+            {},
+        ),
+        "mixed removals": (
+            {
+                ENUM_S1: _enum(["x", HIT, _para("Cl"), _para("Cl"), ENHANCED_STEREO]),
+                SEARCH_ECFP4: _search([_para("Br"), _para("F")]),
+            },
+            {"exclude": [_para("F")], "budget": 1},
+        ),
+        "duplicates and cut": (
+            _pool_of_many(),
+            {"budget": 9, "fixed_core": ACETAMIDE_CORE},
+        ),
+        "no removals": ({ENUM_S1: _enum([_para("Cl"), _para("Br")])}, {}),
+    }
+
+
+@pytest.mark.parametrize("case", list(_kept_cases()))
+def test_stage_counts_add_up_when_candidates_remain(case: str) -> None:
+    """The counts of a stage that keeps rows add up, are plain integers and name every reason."""
+    sources, options = _kept_cases()[case]
+    total = sum(len(frame) for frame in sources.values())
+
+    result = _run(sources, **options)
+    stage = _stage(result)
+
+    assert stage.stage == "assemble"
+    assert stage.n_in == total
+    assert stage.n_out == len(result.candidates)
+    assert (
+        stage.n_in == stage.n_out + stage.n_dropped + stage.n_failed + stage.n_skipped
+    )
+    assert (
+        sum(stage.reasons.values())
+        == stage.n_dropped + stage.n_failed + stage.n_skipped
+    )
+    assert stage.n_failed == stage.n_skipped == 0
+    for count in (stage.n_in, stage.n_out, stage.n_dropped, *stage.reasons.values()):
+        assert type(count) is int
+    listed = stage.n_dropped - stage.reasons.get(CANDIDATE_REASON_DUPLICATE, 0)
+    assert len(result.dropped) == listed
+
+
+def test_stage_count_rejects_inconsistent_counts() -> None:
+    """The invariants are checked when a stage count is made."""
+    ok = StageCount("dock", 10, 6, 2, 1, 1, {"a": 2, "b": 2}, ("note",))
+    assert ok.notes == ("note",)
+    with pytest.raises(ValueError, match="10 rows in"):
+        StageCount("dock", 10, 6, 2, 1, 0, {"a": 3})
+    with pytest.raises(ValueError, match="add up"):
+        StageCount("dock", 10, 6, 2, 1, 1, {"a": 1})
+    with pytest.raises(ValueError, match="negative"):
+        StageCount("dock", 1, 2, 0, 0, -1, {"a": -1})
+    with pytest.raises(ValueError, match="whole number"):
+        StageCount("dock", 1.5, 1, 0, 0, 0, {})  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="whole number"):
+        StageCount("dock", True, 1, 0, 0, 0, {})  # type: ignore[arg-type]
+    coerced = StageCount(
+        "dock",
+        np.int64(3),
+        np.int64(2),
+        np.int64(1),
+        0,
+        0,
+        {"a": np.int64(1)},
+        ["x"],  # type: ignore[arg-type]
+    )
+    assert type(coerced.n_in) is int
+    assert type(coerced.reasons["a"]) is int
+    assert coerced.notes == ("x",)
+
+
+def test_reason_text_the_filter_writes_maps_to_reason_codes() -> None:
+    """Failed windows, missing values and unexpected text all get a reason code."""
+    assert candidate_pool._reason_code("failed tpsa <= 140") == "property:tpsa <= 140"
+    assert (
+        candidate_pool._reason_code("missing logp") == CANDIDATE_REASON_MISSING_PROPERTY
+    )
+    assert candidate_pool._reason_code("something else") == "property:something else"
+    assert candidate_pool._property_failures("failed a <= 1; missing b") == [
+        "failed a <= 1",
+        "missing b",
+    ]
+    assert candidate_pool._failure_detail(["failed a <= 1"]) == ""
+    assert candidate_pool._failure_detail(["missing b"]) == "missing b"
+
+
+def test_ledger_needs_one_reason_per_removed_row() -> None:
+    """Listing a removal with the wrong number of reasons is refused."""
+    ledger = candidate_pool._Ledger()
+    frame = pd.DataFrame({"smiles": ["C", "CC"], "source": ["a", "b"]})
+
+    with pytest.raises(ValueError, match="expected 2 values"):
+        ledger.drop(frame, [True, True], ["only one"])
+    kept = ledger.drop(frame, [False, False], "unused")
+    assert kept is frame
+    assert ledger.counts == {}
+    assert ledger.dropped().empty
+
+
+# -- assemble: arguments, logging and isolation -------------------------------------
+
+
+def _valid_sources() -> dict:
+    return {ENUM_S1: _enum([_para("Cl"), _para("Br")])}
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"budget": 0}, "budget"),
+        ({"budget": 2.5}, "budget"),
+        ({"budget": True}, "budget"),
+        ({"seed": -1}, "seed"),
+        ({"seed": CANDIDATE_MAX_SEED + 1}, "seed"),
+        ({"seed": "7"}, "seed"),
+        ({"shares": {"score": 1.0, "luck": 1.0}}, "unknown strategies"),
+        ({"shares": {"score": -1.0}}, "negative"),
+        ({"shares": {"score": 0.0}}, "positive"),
+        ({"shares": {}}, "at least one"),
+        ({"shares": {"score": "half"}}, "numbers"),
+        ({"shares": [0.5, 0.5]}, "mapping"),
+        ({"hit_smiles": "not a structure"}, "cannot be parsed"),
+        ({"hit_smiles": 7}, "hit_smiles"),
+        ({"fixed_core": "c1ccc"}, "Could not parse"),
+        ({"fixed_core": "[*:1]"}, "attachment"),
+        ({"fixed_core": ACETAMIDE_CORE, "fixed_core_format": "inchi"}, "core_format"),
+        ({"fixed_core_scope": "some"}, "fixed_core_scope"),
+        ({"run_id": "short"}, "run_id"),
+        ({"run_id": "under_score1"}, "run_id"),
+        ({"run_id": "abc-defgh1"}, "run_id"),
+        ({"run_id": "abcdefgh\n"}, "run_id"),
+        ({"run_id": "a" * 65}, "run_id"),
+        ({"run_id": None}, "run_id"),
+        ({"exclude": _para("Cl")}, "not one string"),
+        ({"property_filters": ["logp"]}, "PropertyFilter"),
+        (
+            {"property_filters": [PropertyFilter("price", maximum=1)]},
+            "cannot be applied",
+        ),
+    ],
+)
+def test_invalid_arguments_raise_before_work(
+    overrides: dict, message: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A bad argument is reported before any row is read, even if a source is unusable."""
+    unusable = {"search:ecfp4": pd.DataFrame({"not_smiles": ["C"]})}
+    arguments = {"hit_smiles": HIT, "budget": 5, "run_id": RUN_ID, **overrides}
+
+    with caplog.at_level(logging.INFO, logger=candidate_pool.logger.name):
+        with pytest.raises(ValueError, match=message):
+            assemble_candidates(unusable, **arguments)
+
+    assert not caplog.records
+
+
+@pytest.mark.parametrize(
+    "sources",
+    [{}, [], {"": pd.DataFrame()}, {1: pd.DataFrame()}, {ENUM_S1: [1, 2]}],
+    ids=["empty", "not a mapping", "empty label", "label type", "not a frame"],
+)
+def test_invalid_sources_raise(sources) -> None:
+    """The sources must be a non-empty mapping of text labels to frames."""
+    with pytest.raises(ValueError, match="sources|source"):
+        assemble_candidates(sources, hit_smiles=HIT, budget=5, run_id=RUN_ID)
+
+
+def test_source_without_smiles_column_names_the_columns() -> None:
+    """A table with rows and no structure column is refused with the columns it has."""
+    with pytest.raises(KeyError, match="smiles") as excinfo:
+        _run({"search:ecfp4": pd.DataFrame({"structure": ["C"]})})
+
+    assert "structure" in str(excinfo.value)
+
+
+def test_assembly_logs_each_step_with_counts_and_time(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Every sub-step logs at INFO level its row counts and elapsed seconds."""
+    with caplog.at_level(logging.INFO, logger=candidate_pool.logger.name):
+        _run({ENUM_S1: _enum([_para("Cl"), "Clc1ccc(NC(C)=O)cc1", _para("Br")])})
+
+    messages = [record.getMessage() for record in caplog.records]
+    assert {record.levelno for record in caplog.records} == {logging.INFO}
+    assert any(m.startswith("assemble: merge: 3 rows from 1 sources") for m in messages)
+    assert any("collapse duplicates: 3 -> 2 rows" in m for m in messages)
+    for step in ("similarity", "property filters", "fixed core", "cut to budget"):
+        assert any(f"assemble: {step}:" in m for m in messages), step
+    assert all(m.endswith(" s") for m in messages)
+    assert caplog.records[0].name == "deeporigin.drug_discovery.candidate_pool"
+
+
+def test_caller_frames_are_not_modified_and_labels_win() -> None:
+    """The input frames are left as they were and the label is the source of its rows."""
+    frame = _enum([_para("Cl"), _para("Br")])
+    frame["source"] = "something else"
+    frame["extra"] = 1
+    snapshot = frame.copy()
+
+    result = _run({ENUM_S2: frame})
+
+    pd.testing.assert_frame_equal(frame, snapshot)
+    assert set(result.candidates["source"]) == {ENUM_S2}
+    assert set(result.candidates["site"]) == {"s2"}  # recomputed from the label
+    assert "extra" not in result.candidates.columns
+
+
+def test_sources_may_be_plain_frames_with_only_smiles() -> None:
+    """A table with just the structures works: descriptors come from RDKit."""
+    result = _run({ENUM_S1: pd.DataFrame({"smiles": [_para("Cl"), _para("Br")]})})
+
+    assert len(result.candidates) == 2
+    assert result.candidates["molecular_weight"].notna().all()
+    assert result.candidates["heavy_atoms"].notna().all()
+    assert result.candidates["source_row_id"].isna().all()
+    assert list(result.candidates.columns) == list(CANDIDATE_TABLE_DTYPES)
+
+
+def test_an_empty_source_contributes_nothing() -> None:
+    """An empty search next to a populated source changes neither rows nor dtypes."""
+    plain = _run({ENUM_S1: _enum([_para("Cl"), _para("Br")])})
+    with_empty = _run(
+        {ENUM_S1: _enum([_para("Cl"), _para("Br")]), SEARCH_ECFP4: _search([])}
+    )
+
+    pd.testing.assert_frame_equal(plain.candidates, with_empty.candidates)
+    assert _stage(with_empty).n_in == 2
+
+
+def test_best_native_score_survives_a_duplicate() -> None:
+    """Of two search rows for one structure, the higher native score is kept."""
+    sources = {
+        SEARCH_ECFP4: _search([_para("Cl")], scores=[0.4]),
+        SEARCH_MCS: _search([_para("Cl")], mode="MCS", scores=[0.9]),
+    }
+
+    result = _run(sources)
+
+    assert len(result.candidates) == 1
+    assert result.candidates["source"].tolist() == [SEARCH_MCS]
+    assert result.candidates["source_score"].tolist() == [0.9]
+    assert result.candidates["search_mode"].tolist() == ["MCS"]
+    assert result.candidates["sources"].iloc[0] == [SEARCH_ECFP4, SEARCH_MCS]
+
+
+def test_a_descriptor_that_cannot_be_computed_leaves_the_value_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When RDKit cannot compute a value the row is removed as missing, not guessed."""
+
+    def fail(_mol):
+        raise ValueError("no value")
+
+    monkeypatch.setitem(candidate_pool._DESCRIPTORS, "logp", fail)
+    sources = {ENUM_S1: _enum([_para("Cl")]), ENUM_S2: _enum([_para("Br")], site="s2")}
+
+    with pytest.raises(StageError) as excinfo:
+        _run(sources)
+    assert _counts_in_message(str(excinfo.value)) == {
+        CANDIDATE_REASON_MISSING_PROPERTY: 2
+    }
+    unfiltered = _run(sources, property_filters=())
+    assert unfiltered.candidates["logp"].isna().all()
+    assert np.isnan(candidate_pool._describe(fail, Chem.MolFromSmiles("C")))
+
+
+def test_module_imports_no_platform_or_client_code() -> None:
+    """The module is pure pandas and RDKit apart from the repository's own helpers."""
+    tree = ast.parse(Path(candidate_pool.__file__).read_text())
+    imported = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            imported.add(node.module or "")
+        elif isinstance(node, ast.Import):
+            imported.update(alias.name for alias in node.names)
+
+    repository = {name for name in imported if name.startswith("deeporigin")}
+    assert repository == {
+        "deeporigin.drug_discovery.candidate_selection",
+        "deeporigin.drug_discovery.rgroup_decomposition",
+        "deeporigin.exceptions",
+        "deeporigin.utils.constants",
+    }
+    assert not {"requests", "httpx"} & imported
