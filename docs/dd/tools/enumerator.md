@@ -111,6 +111,44 @@ df.head()
 `REACTION` accepts up to 16 sites. Each site must match a hit returned by
 `AVAILABLE_REACTIONS` on the same parent, otherwise the tool rejects the request.
 
+## Limiting and repeating a run
+
+The tool applies its own limit to the number of products it returns. Two optional
+inputs let you set that limit and make the result repeatable. Both apply to
+`SCAFFOLD`, `ANALOGUE` and `REACTION`; `AVAILABLE_REACTIONS` uses neither, and
+setting one for it raises a `ValueError`.
+
+| Input | Accepted values | What it does |
+| --- | --- | --- |
+| `target_count` | an integer from 1 to 10,000 | Upper bound on the number of products returned |
+| `seed` | an integer from 0 to 4,294,967,295 | Seed of the sampling that picks the products to keep |
+
+`target_count` is a bound, not a promise: a run can return fewer products when
+fewer exist. When more are available, the products kept are an arbitrary sample
+rather than a chemistry-aware selection, and `cap_hit` is `True` after the run.
+The same inputs and the same `seed` return the same products on the same tool
+version; a different `seed` picks a different sample. If you leave `seed` unset
+the tool chooses one itself, so two separate runs can return different samples.
+
+```{.python notest}
+analogue = Enumerator(
+    ligand=parent,
+    job_type="ANALOGUE",
+    replace_ix=[0, 1],
+    target_count=500,
+    seed=7,
+)
+df = analogue.run()
+print(len(df), analogue.cap_hit)
+```
+
+Both inputs are sent only when you set them, so a call that sets neither is
+unchanged and works with any enumerator tool version. Setting either one needs a
+tool version that accepts it: an older version rejects the request.
+
+To recognise a run later, set a `name` before calling `run()` (for example
+`analogue.name = "site-1"`). The name is stored with the execution.
+
 ## Existing executions
 
 Reconstruct an `Enumerator` from an existing tools execution ID (for example to
@@ -130,6 +168,8 @@ df = enum.get_results()
 ```
 
 If you already have the execution payload from `client.executions.get`, use
-`Enumerator.from_dto(dto)` instead.
+`Enumerator.from_dto(dto)` instead. A reconstructed `Enumerator` carries the
+`target_count`, `seed` and `name` the execution recorded, and `get_results()` sets
+`cap_hit` again from the stored result.
 
 See the [API reference](../ref/enumerator.md) for the full signature.
