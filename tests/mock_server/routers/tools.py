@@ -1984,7 +1984,7 @@ def create_tools_router(
         # never stored, so they are always scored.
         stored = (
             set()
-            if inputs.get("recompute")
+            if inputs.get("recompute") or inputs.get("self_test")
             else {
                 (rec["data"].get("ligand_id"), rec["data"].get("uniprot_id"))
                 for rec in results
@@ -2131,6 +2131,16 @@ def create_tools_router(
         # so a self_test docking run publishes zero panel_poses rows. No
         # index fallback here (unlike the ligand-ml builder): a fallback
         # would mask that real, currently-unsupported combination.
+        # A cell with a stored pose is not docked again unless ``recompute``.
+        stored = (
+            set()
+            if user_inputs.get("recompute")
+            else {
+                (rec["data"].get("ligand_id"), rec["data"].get("uniprot_id"))
+                for rec in results
+                if rec.get("result_type") == "panelpose" and rec.get("tool_key") == tkey
+            }
+        )
         rows: list[dict[str, Any]] = []
         for lig in ligands_in:
             raw_id = lig.get("id")
@@ -2139,6 +2149,8 @@ def create_tools_router(
             smiles = str(lig.get("smiles") or "")
             lid = str(raw_id)
             for accession, gene, pdb_id in panel:
+                if (lid, accession) in stored:
+                    continue
                 rows.append(
                     _synthesize_secondary_pharma_panel_pose_row(
                         ligand_id=lid,

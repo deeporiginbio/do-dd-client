@@ -57,6 +57,22 @@ _CFG = TOOL_KEYS_AND_VERSIONS["secondary_pharma"]
 _PANEL_ACCESSIONS = [accession for accession, _, _ in MOCK_SECONDARY_PHARMA_PANEL]
 
 
+@pytest.fixture(autouse=True)
+def _empty_panel_store(test_server: Any) -> None:
+    """Start each test with no stored panel results.
+
+    A run reuses stored cells, so results left by an earlier test would turn a later
+    run's own rows into reused ones. Tests that exercise reuse store what they need
+    themselves. Does nothing against a real environment.
+    """
+    if test_server is not None:
+        test_server._results[:] = [
+            rec
+            for rec in test_server._results
+            if rec.get("tool_key") != _CFG["tool_key"]
+        ]
+
+
 def _assert_tool_available(client: DeepOriginClient) -> None:
     """Require the mock secondary-pharma definition."""
     assert check_tool_exists(client, _CFG["tool_key"], _CFG["tool_version"])
@@ -964,7 +980,9 @@ def test_secondary_pharma_show_panel_pose_requires_receptor_file_path(
         job.show_panel_pose(ligand_id="L1", uniprot_id=_PANEL_ACCESSIONS[0])
 
 
-def _completed_docking_job(client: DeepOriginClient) -> SecondaryPharmacology:
+def _completed_docking_job(
+    client: DeepOriginClient, *, recompute: bool = False
+) -> SecondaryPharmacology:
     """Run a docking job to completion on the local mock, receptor and SDF staged."""
     _assert_tool_available(client)
     client.files.upload(
@@ -975,7 +993,7 @@ def _completed_docking_job(client: DeepOriginClient) -> SecondaryPharmacology:
     job = SecondaryPharmacology(
         ligands=[Ligand.from_smiles("CCO")], method="docking", client=client
     )
-    job.start()
+    job.start(recompute=recompute)
     elapsed = 0.0
     while elapsed < 5.0:
         job.sync()
@@ -1633,40 +1651,49 @@ def test_secondary_pharma_run_waits_for_result_ingestion(
 # --- ligand-ml get_results() source precedence -----------------------------------
 
 
-def test_secondary_pharma_get_results_ligand_ml_prefers_job_outputs(
+def test_secondary_pharma_get_results_ligand_ml_payload_fills_what_the_index_lacks(
     client: DeepOriginClient,
 ) -> None:
-    """A supplied payload's rows win over the indexed copy.
+    """The index's latest row wins a cell; the payload supplies cells it lacks.
 
     Ligand-ml is served, so its response carries every row before indexing has
-    necessarily caught up; reading the index first could silently truncate.
+    necessarily caught up. A cell already indexed reads as the index's latest
+    result; a cell the index does not hold yet is filled from the payload.
     """
     _assert_tool_available(client)
     ligand = Ligand.from_smiles("CCO")
-    job = SecondaryPharmacology(ligands=[ligand], method="ligand-ml", client=client)
-    job.run()
+    _ligand_ml_job(ligand, client, uniprots=[_PANEL_ACCESSIONS[0]]).run()
 
-    # One row, distinguishable from the whole panel the index now holds.
-    only_row = _synthesize_secondary_pharma_ligand_ml_row(
-        smiles="CCO",
-        ligand_id=ligand.id,
-        uniprot_id=_PANEL_ACCESSIONS[0],
-        gene_name=MOCK_SECONDARY_PHARMA_PANEL[0][1],
-    )
+    def _payload_row(accession: str, gene: str) -> dict:
+        row = _synthesize_secondary_pharma_ligand_ml_row(
+            smiles="CCO",
+            ligand_id=ligand.id,
+            uniprot_id=accession,
+            gene_name=gene,
+        )
+        row["p_active"] = 0.123456  # distinguishable from any stored value
+        return row
+
+    job = _ligand_ml_job(ligand, client)
     df = job.get_results(
         {
-            "executionId": job.id,
+            "executionId": "payload-only",
+            "status": "Completed",
             "tool": {"key": _CFG["tool_key"], "version": "1"},
-            "jobOutputs": {"ligand_ml_predictions": [only_row]},
+            "jobOutputs": {
+                "ligand_ml_predictions": [
+                    _payload_row(*MOCK_SECONDARY_PHARMA_PANEL[0][:2]),
+                    _payload_row(*MOCK_SECONDARY_PHARMA_PANEL[1][:2]),
+                ]
+            },
         }
     )
 
-    # The payload's row leads and its cell is not read a second time from the
-    # index; the other members come back as stored cells the run reused.
-    assert df["uniprot_id"].iloc[0] == _PANEL_ACCESSIONS[0]
-    assert df["p_active"].iloc[0] == only_row["p_active"]
+    by_member = df.set_index("uniprot_id")["p_active"]
+    assert by_member[_PANEL_ACCESSIONS[0]] != 0.123456, "the stored row wins its cell"
+    assert by_member[_PANEL_ACCESSIONS[1]] == 0.123456
     assert not df.duplicated(["ligand_id", "uniprot_id"]).any()
-    assert set(df["uniprot_id"]) == set(_PANEL_ACCESSIONS)
+    assert _PANEL_ACCESSIONS[2] not in set(df["uniprot_id"])
 
 
 def test_secondary_pharma_get_results_ligand_ml_falls_back_to_explorer(
@@ -1703,9 +1730,9 @@ def test_secondary_pharma_fetch_results_latest_wins(
     _assert_tool_available(client)
     ligand = Ligand.from_smiles("CCCCCCO")
     for _ in range(2):
-        # force: a plain rerun would reuse every stored cell and write no new row.
+        # recompute: a plain rerun would reuse every stored cell and write no new row.
         SecondaryPharmacology(ligands=[ligand], method="ligand-ml", client=client).run(
-            force=True
+            recompute=True
         )
 
     keys = ["method", "ligand_id", "uniprot_id"]
@@ -1730,7 +1757,8 @@ def test_secondary_pharma_fetch_results_latest_wins_on_docking(
     column to rank by and skips itself, returning the whole history instead.
     """
     first = _completed_docking_job(client)
-    _completed_docking_job(client)  # same SMILES, so the same ligand runs twice
+    # Same SMILES, so the same ligand runs twice; recompute, or the second reuses.
+    _completed_docking_job(client, recompute=True)
     ligand = first.ligands[0]
 
     keys = ["method", "ligand_id", "uniprot_id"]
@@ -1801,19 +1829,21 @@ def test_secondary_pharma_run_scores_only_missing_members(
     assert not df.duplicated(["ligand_id", "uniprot_id"]).any()
 
 
-def test_secondary_pharma_force_scores_every_cell(client: DeepOriginClient) -> None:
-    """``force=True`` is sent as ``recompute`` and scores stored cells again."""
+def test_secondary_pharma_recompute_scores_every_cell(
+    client: DeepOriginClient,
+) -> None:
+    """``recompute=True`` is sent to the tool and scores stored cells again."""
     _assert_tool_available(client)
     ligand = Ligand.from_smiles("CCCCCCCCCO")
     _ligand_ml_job(ligand, client).run()
 
     job = _ligand_ml_job(ligand, client)
-    df = job.run(force=True)
+    df = job.run(recompute=True)
 
     assert len(_computed_rows(client, job)) == len(_PANEL_ACCESSIONS)
     assert len(df) == len(_PANEL_ACCESSIONS)
     assert client.executions.get(job.id)["userInputs"]["recompute"] is True
-    assert SecondaryPharmacology.from_id(job.id, client=client)._force is True
+    assert SecondaryPharmacology.from_id(job.id, client=client)._recompute is True
 
 
 def test_secondary_pharma_reuse_respects_uniprots(client: DeepOriginClient) -> None:
@@ -1827,26 +1857,124 @@ def test_secondary_pharma_reuse_respects_uniprots(client: DeepOriginClient) -> N
     assert df["uniprot_id"].tolist() == [_PANEL_ACCESSIONS[0]]
 
 
-def test_secondary_pharma_empty_load_stands_only_for_a_succeeded_run(
+def test_secondary_pharma_empty_load_needs_a_run_that_found_everything_stored(
     client: DeepOriginClient,
 ) -> None:
-    """No computed rows is a reuse when the run succeeded and a failure otherwise."""
+    """No rows of its own is a reuse only when the run says it computed nothing."""
     from deeporigin.drug_discovery import secondary_pharma
 
-    job = _ligand_ml_job(Ligand.from_smiles("CCCCCCCCCCCO"), client)
-    reused = [{"ligand_id": "L", "uniprot_id": "P00533"}]
+    ligand = Ligand.from_smiles("CCCCCCCCCCCO")
+    _ligand_ml_job(ligand, client).run()
+    job = _ligand_ml_job(ligand, client)
+    job.run()
 
     def _nothing() -> list[dict]:
         raise secondary_pharma._NoRowsError(title="missing", message="none")
 
-    with patch.object(SecondaryPharmacology, "_reused_rows", return_value=reused):
-        assert job._own_and_reused_rows(_nothing, dto={"status": "Succeeded"}) == (
-            [],
-            reused,
-        )
-        with pytest.raises(secondary_pharma._NoRowsError):
-            job._own_and_reused_rows(_nothing, dto={"status": "Failed"})
+    served = {"status": "Completed", "jobOutputs": {"ligand_ml_predictions": []}}
+    assert len(job._run_rows(_nothing, dto=served)) == len(_PANEL_ACCESSIONS)
 
-    with patch.object(SecondaryPharmacology, "_reused_rows", return_value=[]):
-        with pytest.raises(secondary_pharma._NoRowsError):
-            job._own_and_reused_rows(_nothing, dto={"status": "Succeeded"})
+    # The response named no rows at all, so the read failed: not a reuse.
+    with pytest.raises(secondary_pharma._NoRowsError):
+        job._run_rows(_nothing, dto={"status": "Completed", "jobOutputs": {}})
+    # A run that did not succeed never reads as one that found everything stored.
+    with pytest.raises(secondary_pharma._NoRowsError):
+        job._run_rows(_nothing, dto={**served, "status": "Failed"})
+    # recompute wrote every cell itself, so an empty read is an error.
+    job._recompute = True
+    with pytest.raises(secondary_pharma._NoRowsError):
+        job._run_rows(_nothing, dto=served)
+
+
+def test_secondary_pharma_docking_rerun_reuses_poses(client: DeepOriginClient) -> None:
+    """A docking rerun docks nothing, yet its table, poses and gap checks cover every cell."""
+    first = _completed_docking_job(client)
+    second = _completed_docking_job(client)
+
+    own = client.results.get(
+        compute_job_id=second.id, result_type="panelpose", limit=None
+    )
+    assert own["data"] == [], "the rerun should have docked nothing itself"
+
+    df = second.get_results()
+    assert set(df["uniprot_id"]) == set(_PANEL_ACCESSIONS)
+    assert not df.duplicated(["ligand_id", "uniprot_id"]).any()
+    assert second.get_missing_pairs() is None
+    assert second.get_undocked_ligands() is None
+    assert len(second.get_poses()) == len(_PANEL_ACCESSIONS)
+    assert first.get_results().shape[0] == len(_PANEL_ACCESSIONS)
+
+
+def test_secondary_pharma_docking_recompute_docks_every_cell(
+    client: DeepOriginClient,
+) -> None:
+    """``start(recompute=True)`` is sent to the tool, which docks stored cells again."""
+    _completed_docking_job(client)
+    again = _completed_docking_job(client, recompute=True)
+
+    own = client.results.get(
+        compute_job_id=again.id, result_type="panelpose", limit=None
+    )
+    assert len(own["data"]) == len(_PANEL_ACCESSIONS)
+    assert client.executions.get(again.id)["userInputs"]["recompute"] is True
+
+
+def test_secondary_pharma_start_rejects_an_unknown_keyword(
+    client: DeepOriginClient,
+) -> None:
+    """A misspelt ``recompute`` fails instead of silently reusing stored results."""
+    job = SecondaryPharmacology(
+        ligands=[Ligand.from_smiles("CCO")], method="docking", client=client
+    )
+    with pytest.raises(TypeError):
+        job.start(recomptue=True)
+
+
+def test_secondary_pharma_reuse_ignores_a_target_left_out_of_the_panel(
+    client: DeepOriginClient, test_server: Any
+) -> None:
+    """A stored cell for a target no longer in the panel is not part of the run's table."""
+    if test_server is None:
+        pytest.skip("seeds the local mock's result store")
+    _assert_tool_available(client)
+    ligand = Ligand.from_smiles("CCCCCCCCCCCCCO")
+    _ligand_ml_job(ligand, client).run()
+    # A row for a target the panel no longer lists, stored by an earlier run.
+    stale = dict(
+        next(
+            rec
+            for rec in test_server._results
+            if rec.get("result_type") == "ligandmlprediction"
+        )
+    )
+    stale["data"] = {**stale["data"], "uniprot_id": "P99999", "gene_name": "GONE"}
+    test_server._results.append(stale)
+
+    df = _ligand_ml_job(ligand, client).run()
+
+    assert "P99999" not in set(df["uniprot_id"])
+    assert set(df["uniprot_id"]) == set(_PANEL_ACCESSIONS)
+    # fetch_results is the way to read it, and still can.
+    everything = SecondaryPharmacology.fetch_results(ligand, client=client)
+    assert "P99999" in set(everything["uniprot_id"])
+
+
+def test_secondary_pharma_reads_the_index_once_per_run_object(
+    client: DeepOriginClient,
+) -> None:
+    """Repeated reads of one run reuse the stored rows already fetched."""
+    _assert_tool_available(client)
+    ligand = Ligand.from_smiles("CCCCCCCCCCCCCCO")
+    _ligand_ml_job(ligand, client).run()
+    job = _ligand_ml_job(ligand, client)
+    job.run()  # reuses every cell, so it reads the index
+
+    with patch.object(
+        SecondaryPharmacology,
+        "fetch_results",
+        wraps=SecondaryPharmacology.fetch_results,
+    ) as spy:
+        job.get_results()
+        job.get_results()
+
+    assert spy.call_count == 0, "the run's own read already cached the stored rows"

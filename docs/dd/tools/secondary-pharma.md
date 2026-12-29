@@ -49,28 +49,30 @@ response, the same as [`Docking.get_results()`](../ref/docking.md).
     result in the project. A stored result counts whichever panel version,
     model version or docking `effort` produced it, so docking at `effort=5` a
     ligand already docked at `effort=1` computes nothing for that cell. Pass
-    `force=True` to compute every cell again.
+    `recompute=True` to compute every cell again.
 
 ```{.python notest}
 job = SecondaryPharmacology(ligands=[ligand], method="ligand-ml")
-df = job.run()               # computes the cells with no stored result
-df = job.run(force=True)     # computes every cell again
+df = job.run()                  # computes the cells with no stored result
+df = job.run(recompute=True)    # computes every cell again
 
 dock = SecondaryPharmacology(ligands=[ligand], method="docking", effort=5)
-dock.start(force=True)       # docks every cell again, at effort 5
+dock.start(recompute=True)      # docks every cell again, at effort 5
 ```
 
-`get_results()` and the table `run()` returns hold every cell the run covers:
-those it computed and the stored ones it reused. A run that finds every cell
-stored computes nothing, and a docking run in that state finishes at once.
-Rows carry `panel_version`, `model_version` and `effort` where the method records
-them, so a reused row says what produced it. The run's own log says how many
-cells were reused. `get_poses()` and `show_panel_pose()` cover the poses a run
-docked itself; read a reused cell's pose with `fetch_results(ligands,
-method="docking")`.
+`get_results()` and the table `run()` returns hold, for each of the run's
+ligands and panel members, the latest stored result: the cells the run computed
+and the ones it reused. A cell that was computed again later reads as the newer
+result; older results stay stored and come back from `fetch_results(...,
+latest=False)`. A run that finds every cell stored computes nothing, and a
+docking run in that state finishes at once. Poses and gap checks follow the same
+table, so `get_poses()`, `show_panel_pose()`, `get_missing_pairs()` and
+`get_undocked_ligands()` cover reused cells too. The run's own log says how many
+cells were reused.
 
 Ligands are registered with the platform before the run, since only a ligand
-with a platform id has results to find or reuse.
+with a platform id has results to find or reuse. Results are looked up in the
+project the client is scoped to; other projects' results are never read.
 
 ## Ligand-ML scoring
 
@@ -172,8 +174,9 @@ over `batch_size`. Ignored on the ligand-ml path.
 
 ## All of a ligand's results
 
-`get_results()` returns one execution's rows. To gather everything the panel
-has on a ligand, whichever run produced it, ask by ligand instead.
+`get_results()` returns the latest result for each of one run's ligands and panel
+members. To gather everything the panel has on a ligand, whichever run produced
+it and including older results, ask by ligand instead.
 
 Results are looked up by the ligand's platform id, so pass a ligand the
 platform already knows -- one you have run, or one loaded back by id:
