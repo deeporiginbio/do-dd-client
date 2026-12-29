@@ -85,6 +85,7 @@ class Call:
     name: str | None = None
     approve_amount: Any = None
     ligands: tuple[str, ...] = ()
+    pairs: tuple[tuple[str, str], ...] = ()
     retry: Any = None
     timeout: Any = None
 
@@ -451,7 +452,9 @@ class FakeDocking:
     def _start(self, quote: bool, approve_amount: int | None) -> None:
         """Do the work of ``start`` once it is counted."""
         amount = -1 if quote else approve_amount
-        ligands = tuple(ligand.id for ligand in self.kwargs["ligands"].ligands)
+        sent = self.kwargs["ligands"].ligands
+        ligands = tuple(ligand.id for ligand in sent)
+        pairs = tuple((ligand.id, ligand.smiles) for ligand in sent)
         name = self.kwargs["name"]
         self.p.maybe_block("create")
         hook = self.p.create_hooks.pop(0) if self.p.create_hooks else None
@@ -464,6 +467,7 @@ class FakeDocking:
                     name=name,
                     approve_amount=amount,
                     ligands=ligands,
+                    pairs=pairs,
                     execution_id=None,
                 )
             )
@@ -1445,6 +1449,29 @@ def test_create_time_rejection_stops_with_stage_error_naming_the_execution() -> 
     assert "the tool rejected the inputs" in message
     assert "nothing was spent" in message
     assert platform.of("confirm") == []
+
+
+def test_each_ligand_is_sent_with_its_own_structure_in_every_shard_and_round() -> None:
+    """Every create pairs a ligand id with the structure of that candidate: in shards, in split parts and in gap rounds."""
+    platform = FakePlatform(max_create_ligands=8)
+    platform.verdict = never_scored("L003", "L012")
+    candidates = candidates_of(20)
+    wanted = dict(
+        zip(candidates["ligand_id"], candidates["structure_key"], strict=True)
+    )
+    assert len(set(wanted.values())) == 20, "each candidate has a structure of its own"
+
+    run_dock(platform, candidates, settings=DockingSettings(shard_size=16))
+
+    creates = platform.of("create")
+    sent = [pair for call in creates for pair in call.pairs]
+    assert all(wanted[ligand] == structure for ligand, structure in sent)
+    assert {ligand for ligand, _ in sent} == set(wanted)
+    assert creates_with_index(platform, "r0-s0-0"), "a shard was split"
+    gap = [call for call in creates if ":r1-s" in str(call.name)]
+    assert [sorted(call.pairs) for call in gap] == [
+        [("L003", wanted["L003"]), ("L012", wanted["L012"])]
+    ], "the gap round sends the same pairs again"
 
 
 def test_ligands_without_id_are_never_submitted() -> None:

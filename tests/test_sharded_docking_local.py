@@ -573,3 +573,37 @@ def test_mock_refuses_to_confirm_an_execution_that_is_not_quoted(
         "the refusal says it in plain words, with no platform error-code name"
     )
     assert client.executions.get(execution_id)["status"] == "Completed"
+
+
+def test_dock_stored_inputs_pair_each_ligand_with_its_own_structure_on_mock(
+    client, registered_protein, unregistered_pocket, run, mock_faults: MockFaults
+) -> None:
+    """The platform stores every ligand id next to its own structure: in split parts and in a gap round too."""
+    candidates = candidates_of(8)
+    wanted = dict(
+        zip(candidates["ligand_id"], candidates["structure_key"], strict=True)
+    )
+    mock_faults.docking_create_413_above = 4
+    mock_faults.docking_fail_ligands = {candidates.loc[1, "ligand_id"]}
+
+    dock_with(
+        client,
+        registered_protein,
+        unregistered_pocket,
+        run,
+        candidates,
+        settings=DockingSettings(shard_size=8, max_gap_rounds=1),
+    )
+
+    rows = docking_executions(client, run)
+    names = [parse_execution_name(dto["name"])[2] for dto in rows]
+    assert "r0-s0-0" in names and "r1-s0" in names, (
+        "a shard was split and a gap re-docked"
+    )
+    stored_pairs = [
+        (ligand["id"], ligand["smiles"])
+        for dto in rows
+        for ligand in dto["userInputs"]["ligands"]
+    ]
+    assert all(wanted[ligand] == smiles for ligand, smiles in stored_pairs)
+    assert {ligand for ligand, _ in stored_pairs} == set(wanted)
