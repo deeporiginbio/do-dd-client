@@ -32,8 +32,8 @@ import pandas as pd
 
 from deeporigin.drug_discovery.run_identity import (
     EXECUTION_STEP_DOCK,
-    _committed_cost,
-    _counts_toward_cost,
+    committed_cost,
+    counts_toward_cost,
 )
 from deeporigin.exceptions import (
     DeepOriginException,
@@ -539,7 +539,7 @@ def _unquoted_confirmed(rows: pd.DataFrame) -> int:
     return sum(
         1
         for _, row in docking.iterrows()
-        if _counts_toward_cost(row) and bool(pd.isna(row[_QUOTE]))
+        if counts_toward_cost(row) and bool(pd.isna(row[_QUOTE]))
     )
 
 
@@ -572,7 +572,7 @@ def _committed_from(rows: pd.DataFrame) -> float:
             "nothing to the committed cost, so the total may be too low",
             unquoted,
         )
-    return _committed_cost(rows)
+    return committed_cost(rows)
 
 
 # -- read-back by ligand -----------------------------------------------------
