@@ -179,6 +179,10 @@ TOOL_KEYS_AND_VERSIONS: dict[str, dict[str, str]] = {
         "tool_key": "deeporigin.enumerator",
         "tool_version": "1",
     },
+    "ligand_search": {
+        "tool_key": "deeporigin.ligand-search",
+        "tool_version": "3",
+    },
     "admet": {
         "tool_key": "deeporigin.admet-properties",
         "tool_version": "2",
