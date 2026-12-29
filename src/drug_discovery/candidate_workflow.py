@@ -2122,11 +2122,7 @@ class CandidateWorkflow:
                     )
                 )
         if not sources:
-            raise StageError(
-                "No candidates: the searches and enumerations returned no rows.",
-                stage=_STAGE_ASSEMBLE,
-                fix="Widen the search (lower the threshold, raise the limit) or check the core.",
-            )
+            raise _no_rows_error(searches, enumerations)
         return assemble_candidates(
             sources,
             hit_smiles=self._hit_smiles,
@@ -2626,6 +2622,44 @@ def _raise_for_failures(
             "Look at the reasons above. Call plan() again with the same run id to "
             "try again, or raise limits.max_free_step_attempts."
         ),
+    )
+
+
+def _step_counts(name: str, outcomes: Sequence[_StepOutcome]) -> str:
+    """Say how many steps of a stage were asked for, how many completed and which were empty.
+
+    Args:
+        name: What the steps are called, in the plural.
+        outcomes: The outcomes of the stage's steps.
+
+    Returns:
+        The counts as one phrase.
+    """
+    done = [outcome for outcome in outcomes if outcome.result is not None]
+    empty = [outcome.step.label for outcome in done if _rows_of(outcome).empty]
+    text = f"{name}: {len(outcomes)} requested, {len(done)} completed"
+    return f"{text}, empty: {', '.join(empty)}" if empty else text
+
+
+def _no_rows_error(
+    searches: Sequence[_StepOutcome], enumerations: Sequence[_StepOutcome]
+) -> StageError:
+    """Build the error for searches and enumerations that returned no row at all.
+
+    Args:
+        searches: The outcomes of the searches.
+        enumerations: The outcomes of the enumerations.
+
+    Returns:
+        The error, which gives the counts of each stage.
+    """
+    counts = "; ".join(
+        (_step_counts("searches", searches), _step_counts("enumerations", enumerations))
+    )
+    return StageError(
+        f"No candidates: the searches and enumerations returned no rows ({counts}).",
+        stage=_STAGE_ASSEMBLE,
+        fix="Widen the search (lower the threshold, raise the limit) or check the core.",
     )
 
 

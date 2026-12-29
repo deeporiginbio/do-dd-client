@@ -1497,11 +1497,27 @@ def test_plan_stops_with_counts_when_nothing_was_found(
         workflow.plan()
 
     assert raised.value.stage == "assemble"
+    assert "searches: 2 requested, 2 completed, empty: ECFP4, MCS" in str(raised.value)
+    assert "enumerations: 1 requested, 1 completed, empty: s1" in str(raised.value)
     assert [stage.stage for stage in workflow._stages] == [
         "decompose",
         "search",
         "enumerate",
     ]
+
+
+def test_plan_with_enumeration_off_counts_no_enumeration_when_nothing_was_found(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The message separates the steps that returned nothing from the ones that were not asked for."""
+    workflow = make_workflow(enumeration=EnumerationSettings(enabled=False))
+    scripted_steps(monkeypatch, [outcome_of(search_step("MCS"), [])], [])
+
+    with pytest.raises(StageError, match="No candidates") as raised:
+        workflow.plan()
+
+    assert "searches: 1 requested, 1 completed, empty: MCS" in str(raised.value)
+    assert "enumerations: 0 requested, 0 completed" in str(raised.value)
 
 
 def test_plan_surfaces_an_assembly_that_leaves_nothing(
