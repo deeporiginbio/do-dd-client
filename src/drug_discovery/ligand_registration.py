@@ -324,10 +324,12 @@ def find_ligands(
 
 
 def _http_status(error: BaseException) -> int | None:
-    """Return the HTTP status an error carries, if it carries one."""
+    """Return the HTTP status an error carries, if it carries one.
+
+    The client turns every HTTP error status into an exception that holds the
+    status as ``http_status``, so that is the only place it is read from.
+    """
     status = getattr(error, "http_status", None)
-    if status is None:
-        status = getattr(getattr(error, "response", None), "status_code", None)
     return status if isinstance(status, int) else None
 
 
