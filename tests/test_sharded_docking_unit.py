@@ -90,6 +90,26 @@ class Call:
 
 
 @dataclass
+class Trigger:
+    """A scripted event: ``action`` runs once, the ``nth`` time a listing finds ``when`` true.
+
+    Attributes:
+        action: What happens, for instance another driver confirming a shard.
+        when: The condition on the platform's recorded calls, checked at every listing.
+        nth: Which of the listings that find the condition true runs the action.
+        seen: How many listings have found the condition true.
+        fired: Whether the action has run. A test asserts it, so that a trigger
+            that no listing ever reached cannot pass unnoticed.
+    """
+
+    action: Callable[[], None]
+    when: Callable[[], bool]
+    nth: int = 1
+    seen: int = 0
+    fired: bool = False
+
+
+@dataclass
 class FakePlatform:
     """A scripted stand-in for the platform that sharded docking talks to.
 
@@ -103,6 +123,8 @@ class FakePlatform:
         publish_at: When the pose rows become readable: ``"finish"`` or ``"ingestion"``.
         max_create_ligands: A create with more ligands answers HTTP 413.
         block: A name of a call (``"create"`` or ``"wait"``) that blocks until released.
+        triggers: Events that run at a listing, see :class:`Trigger`.
+        create_hooks: Actions for the next creates, one per create, consumed in order.
     """
 
     run_id: str = RUN_ID
@@ -118,7 +140,7 @@ class FakePlatform:
     publish_at: str = "finish"
     max_create_ligands: int | None = None
     block: str | None = None
-    list_hooks: list[Callable[[], None] | None] = field(default_factory=list)
+    triggers: list[Trigger] = field(default_factory=list)
     create_hooks: list[Callable[[], None] | None] = field(default_factory=list)
 
     def __post_init__(self) -> None:
@@ -140,6 +162,35 @@ class FakePlatform:
             executions=self.executions,
             results=self.results,
         )
+
+    # -- scripting events ------------------------------------------------------
+
+    def on_list(
+        self, action: Callable[[], None], *, when: Callable[[], bool], nth: int = 1
+    ) -> Trigger:
+        """Run ``action`` at the ``nth`` listing that finds ``when`` true, and return the trigger."""
+        trigger = Trigger(action, when, nth)
+        self.triggers.append(trigger)
+        return trigger
+
+    def quoted(self, shards: int) -> Callable[[], bool]:
+        """Return the condition: ``shards`` creates are recorded and no confirm was sent yet.
+
+        The first listing that finds it true is the one that follows the
+        creates; the second is the one just before the first wave.
+        """
+        return lambda: len(self.of("create")) >= shards and not self.of("confirm")
+
+    def run_triggers(self) -> None:
+        """Run the triggers whose turn has come; called at every listing."""
+        with self.lock:
+            for trigger in self.triggers:
+                if trigger.fired or not trigger.when():
+                    continue
+                trigger.seen += 1
+                if trigger.seen == trigger.nth:
+                    trigger.fired = True
+                    trigger.action()
 
     # -- what the tests read ---------------------------------------------------
 
@@ -283,10 +334,8 @@ class FakeExecutions:
             return copy.deepcopy(self.p.dtos[execution_id])
 
     def list(self, **kwargs: Any) -> dict[str, Any]:
-        """Return every execution, after running the next list hook."""
-        hook = self.p.list_hooks.pop(0) if self.p.list_hooks else None
-        if hook is not None:
-            hook()
+        """Return every execution, after running the triggers that are due."""
+        self.p.run_triggers()
         with self.p.lock:
             self.p.calls.append(Call("list"))
             return {"data": copy.deepcopy(list(self.p.dtos.values()))}
@@ -633,11 +682,12 @@ def test_cap_reached_midway_skips_remaining_shards() -> None:
         name = execution_name(RUN_ID, EXECUTION_STEP_DOCK, "r0-s9", {"other": 1})
         platform.store(name, ["X"], status="Running", quote=4.0, started=True)
 
-    # lists: the first reads before the round, the second starts it, the third
-    # follows the creates and the fourth comes just before the first wave
-    platform.list_hooks[:] = [None, None, None, spend_elsewhere]
+    # the listing just before the first wave is the second one after the creates
+    spend = platform.on_list(spend_elsewhere, when=platform.quoted(3), nth=2)
 
     outcome = run_dock(platform, candidates_of(9), max_cost=9.0)
+
+    assert spend.fired
 
     assert len(platform.of("confirm")) == 1, "only the first shard fit under the cap"
     assert statuses_of(outcome) == ["scored"] * 3 + ["skipped"] * 6
@@ -992,10 +1042,12 @@ def test_oldest_duplicate_wins_when_it_belongs_to_another_driver() -> None:
     def another_driver_quoted_first() -> None:
         platform.clone(platform.exec_id("r0-s0"), created_at=EARLIER)
 
-    # the third list follows the creates and precedes the duplicates being settled
-    platform.list_hooks[:] = [None, None, another_driver_quoted_first]
+    # the first listing after the creates precedes the duplicates being settled
+    twin = platform.on_list(another_driver_quoted_first, when=platform.quoted(3))
 
     outcome = run_dock(platform, candidates_of(9))
+
+    assert twin.fired
 
     ours = platform.exec_id("r0-s0", nth=0)
     theirs = platform.exec_id("r0-s0", nth=1)
@@ -1016,9 +1068,11 @@ def test_younger_duplicate_is_cancelled_before_confirm() -> None:
     def another_driver_confirmed_first() -> None:
         platform.clone(platform.exec_id("r0-s1"), created_at=EARLIER, status="Running")
 
-    platform.list_hooks[:] = [None, None, another_driver_confirmed_first]
+    twin = platform.on_list(another_driver_confirmed_first, when=platform.quoted(3))
 
     outcome = run_dock(platform, candidates_of(9))
+
+    assert twin.fired
 
     ours = platform.exec_id("r0-s1", nth=0)
     theirs = platform.exec_id("r0-s1", nth=1)
@@ -1039,9 +1093,11 @@ def test_younger_foreign_duplicate_is_left_running_and_reported() -> None:
     def another_driver_confirmed_later() -> None:
         platform.clone(platform.exec_id("r0-s2"), created_at=LATER, status="Running")
 
-    platform.list_hooks[:] = [None, None, another_driver_confirmed_later]
+    twin = platform.on_list(another_driver_confirmed_later, when=platform.quoted(3))
 
     outcome = run_dock(platform, candidates_of(9))
+
+    assert twin.fired
 
     ours, twin = platform.exec_id("r0-s2", nth=0), platform.exec_id("r0-s2", nth=1)
     assert platform.confirms_of(ours) == 1
@@ -1106,6 +1162,64 @@ def test_two_interleaved_drivers_confirm_each_shard_once() -> None:
         assert outcome.committed_cost == pytest.approx(9.0)
     cancelled = {c.execution_id for c in platform.of("cancel")}
     assert cancelled.isdisjoint(confirmed)
+
+
+def test_a_twin_that_appears_while_an_earlier_wave_runs_is_settled_before_the_next_wave() -> (
+    None
+):
+    """Another driver confirms an older twin of a later shard during wave one: wave two adopts it and never confirms ours."""
+    platform = FakePlatform()
+    real_wait = platform.executions.wait
+    fired: list[bool] = []
+
+    def wait(ids: list[str], *, poll_interval: float, timeout: float | None = None):
+        if not fired:
+            fired.append(True)
+            platform.clone(
+                platform.exec_id("r0-s1"), created_at=EARLIER, status="Running"
+            )
+        return real_wait(ids, poll_interval=poll_interval, timeout=timeout)
+
+    platform.executions.wait = wait  # type: ignore[method-assign]
+
+    outcome = run_dock(
+        platform,
+        candidates_of(12),
+        settings=DockingSettings(shard_size=4, max_parallel_shards=1),
+    )
+
+    assert fired, "the twin was added while the first wave was waited for"
+    ours, twin = platform.exec_id("r0-s1", nth=0), platform.exec_id("r0-s1", nth=1)
+    assert platform.statuses()[ours] == "Cancelled"
+    assert platform.confirms_of(ours) == 0 and platform.confirms_of(twin) == 0
+    assert len(platform.of("confirm")) == 2, "the other two shards are confirmed here"
+    assert statuses_of(outcome) == ["scored"] * 12
+    assert outcome.committed_cost == pytest.approx(12.0), "each shard is paid once"
+
+
+def test_a_twin_confirmed_before_the_gate_does_not_stop_a_call_that_fits_the_cap() -> (
+    None
+):
+    """Our quote of a shard that another driver already runs is not counted as still to be paid: the cap equals the true need."""
+    platform = FakePlatform()
+    twin = platform.on_list(
+        lambda: platform.clone(
+            platform.exec_id("r0-s1"), created_at=EARLIER, status="Running"
+        ),
+        when=platform.quoted(3),
+    )
+
+    outcome = run_dock(
+        platform,
+        candidates_of(12),
+        settings=DockingSettings(shard_size=4),
+        max_cost=12.0,
+    )
+
+    assert twin.fired
+    assert len(platform.of("confirm")) == 2
+    assert statuses_of(outcome) == ["scored"] * 12
+    assert outcome.committed_cost == pytest.approx(12.0)
 
 
 # -- gaps and rounds -------------------------------------------------------------------
@@ -2313,12 +2427,11 @@ def case_cap_stop_midway() -> DockOutcome:
     """The cap runs out between waves."""
     platform = FakePlatform()
     name = execution_name(RUN_ID, EXECUTION_STEP_DOCK, "r0-s9", {"other": 1})
-    platform.list_hooks[:] = [
-        None,
-        None,
-        None,
+    platform.on_list(
         lambda: platform.store(name, ["X"], status="Running", quote=4.0, started=True),
-    ]
+        when=platform.quoted(3),
+        nth=2,
+    )
     return run_dock(platform, candidates_of(9), max_cost=9.0)
 
 
