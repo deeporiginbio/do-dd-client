@@ -679,6 +679,19 @@ def test_cap_error_carries_the_partial_outcome_with_every_row_accounted_for() ->
     assert_stage_adds_up(outcome)
 
 
+def test_a_shard_quoted_at_exactly_zero_is_confirmed_like_any_other() -> None:
+    """A quote of zero is a quote: it is neither a missing quote nor a reason to stop."""
+    platform = FakePlatform(price=0.0)
+
+    outcome = run_dock(platform, candidates_of(9), max_cost=1.0)
+
+    assert len(platform.of("confirm")) == 3
+    assert statuses_of(outcome) == ["scored"] * 9
+    assert outcome.committed_cost == 0.0
+    assert list(outcome.executions["quote"]) == [0.0, 0.0, 0.0]
+    assert platform.of("cancel") == []
+
+
 def test_total_quote_exactly_at_the_cap_is_confirmed() -> None:
     """A total equal to the cap fits: the cap is a limit, not an exclusive bound."""
     platform = FakePlatform()
