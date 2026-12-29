@@ -99,6 +99,7 @@ from deeporigin.utils.constants import (
     CANDIDATE_REASON_COST_CAP,
     CANDIDATE_REASON_INGESTION_PENDING,
     CANDIDATE_REASON_NO_POSE,
+    CANDIDATE_REASON_REGISTRATION_UNRESOLVED,
     CANDIDATE_STRUCTURE_KEY_COLUMN,
     DATA_PLATFORM_INGESTION_TIMEOUT_SECONDS,
     LIGAND_ID_QUERY_BATCH_SIZE,
@@ -1078,7 +1079,8 @@ class DockOutcome:
             ``dock_execution_id``, ``dock_tool_version`` and ``dock_round``
             (0 for the first pass, later rounds dock again the ligands that had no
             pose). A candidate without a ``ligand_id`` is never docked: it keeps
-            the status it came with, or ``pending``.
+            the status it came with, or is ``skipped`` with the reason
+            ``registration_unresolved``.
         dropped: The candidates that ended ``failed``, ``skipped`` or ``pending``
             with a reason, with the columns ``smiles``, ``source``, ``stage``,
             ``reason`` and ``detail`` (all of ``object`` dtype). The detail of a
@@ -1095,9 +1097,10 @@ class DockOutcome:
             executions after docking.
         executions: The docking executions of the run, with the columns ``name``,
             ``execution_id``, ``status``, ``quote``, ``round`` and ``shard``.
-        has_gaps: Whether any candidate ended ``failed`` or ``skipped``. A
-            candidate that is only ``pending`` (its result not readable yet) is
-            not a gap, and nothing is docked again on its account.
+        has_gaps: Whether any candidate ended ``failed`` or ``skipped``, a
+            candidate without a ligand id included. A candidate that is only
+            ``pending`` (its result not readable yet) is not a gap, and nothing
+            is docked again on its account.
         free_docked: Scored candidates whose pose was docked without the
             constraint. They are scored rows, not dropped ones.
     """
@@ -3168,7 +3171,8 @@ def _dock_columns(candidates: pd.DataFrame, verdicts: _Verdicts) -> pd.DataFrame
         A frame on the candidates' index with the columns and dtypes of
         :data:`~deeporigin.utils.constants.CANDIDATE_DOCK_TABLE_DTYPES`. A
         candidate without a ligand id keeps what the table already held in those
-        columns, with ``pending`` as its status when it held none.
+        columns; when it held no status it is ``skipped`` with the reason
+        ``registration_unresolved``, because it has no ligand to dock.
     """
     names = list(CANDIDATE_DOCK_TABLE_DTYPES)
     columns: dict[str, list[Any]] = {name: [None] * len(candidates) for name in names}
@@ -3181,8 +3185,12 @@ def _dock_columns(candidates: pd.DataFrame, verdicts: _Verdicts) -> pd.DataFrame
             columns[name][position] = values[position]
         if _is_blank(columns[CANDIDATE_DOCK_STATUS_COLUMN][position]):
             columns[CANDIDATE_DOCK_STATUS_COLUMN][position] = (
-                CANDIDATE_DOCK_STATUS_PENDING
+                CANDIDATE_DOCK_STATUS_SKIPPED
             )
+            if _is_blank(columns[CANDIDATE_DOCK_REASON_COLUMN][position]):
+                columns[CANDIDATE_DOCK_REASON_COLUMN][position] = (
+                    CANDIDATE_REASON_REGISTRATION_UNRESOLVED
+                )
     return pd.DataFrame(
         {
             name: pd.Series(
@@ -3573,7 +3581,9 @@ def dock_in_shards(
         reference_pose: The 3D reference pose of that ligand.
         candidates: The candidates to dock, most important first. Needs a
             ``ligand_id`` column and a ``structure_key`` (else ``smiles``)
-            column. A row without a ligand id is never docked.
+            column. A row without a ligand id is never docked; it ends
+            ``skipped`` with the reason ``registration_unresolved`` unless the
+            table already gives it a status.
         run_id: The run id.
         project_id: The project the run works in.
         max_cost: The most the run may commit in total, quotes of earlier calls

@@ -2053,7 +2053,7 @@ def test_total_quote_a_hair_above_the_cap_by_float_rounding_is_confirmed() -> No
 
 
 def test_ligands_without_id_are_never_submitted() -> None:
-    """Rows with no ligand id are not docked, keep their status, and are not counted in the stage."""
+    """Rows with no ligand id are not docked, keep a status they came with, else are skipped for it, and are not counted in the stage."""
     platform = FakePlatform()
     frame = candidates_of(4)
     frame.loc[1, "ligand_id"] = None
@@ -2065,16 +2065,23 @@ def test_ligands_without_id_are_never_submitted() -> None:
     outcome = run_dock(platform, frame)
 
     assert {ligand for c in platform.of("create") for ligand in c.ligands} == {"L000"}
-    assert statuses_of(outcome) == ["scored", "failed", "pending", "skipped"]
+    assert statuses_of(outcome) == ["scored", "failed", "skipped", "skipped"]
+    assert list(outcome.table["dock_reason"]) == [
+        None,
+        "no_pose",
+        "registration_unresolved",
+        "cost_cap",
+    ]
     stage = outcome.stages[0]
     assert (stage.n_in, stage.n_out, stage.n_failed, stage.n_skipped) == (1, 1, 0, 0)
     assert len(outcome.dropped) == 0, (
         "rows that were never docked are not dropped by this stage"
     )
+    assert outcome.has_gaps
 
 
 def test_a_table_with_no_ligand_ids_is_returned_untouched_without_spending() -> None:
-    """With nothing to dock, no execution is created and every row is pending."""
+    """With nothing to dock, no execution is created and every row is skipped for want of a ligand, which is a gap."""
     platform = FakePlatform()
     frame = candidates_of(3)
     frame["ligand_id"] = [None, None, None]
@@ -2082,9 +2089,10 @@ def test_a_table_with_no_ligand_ids_is_returned_untouched_without_spending() -> 
     outcome = run_dock(platform, frame)
 
     assert platform.of("create") == [] and platform.of("confirm") == []
-    assert statuses_of(outcome) == ["pending"] * 3
+    assert statuses_of(outcome) == ["skipped"] * 3
+    assert set(outcome.table["dock_reason"]) == {"registration_unresolved"}
     assert outcome.stages[0].n_in == 0
-    assert not outcome.has_gaps
+    assert outcome.has_gaps
     assert_stage_adds_up(outcome)
 
 
