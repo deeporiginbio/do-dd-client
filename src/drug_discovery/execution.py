@@ -573,7 +573,7 @@ class Execution:
         if result:
             self.update_from_dto(result)
 
-    def _wait_for_result_ingestion(self) -> None:
+    def _wait_for_result_ingestion(self) -> bool:
         """Block until data platform has ingested this execution's result rows.
 
         A sync ``run()`` returns as soon as the tool finishes, but its result
@@ -585,7 +585,14 @@ class Execution:
         A wait that times out, a wait that fails (the gateway refuses the
         stream, or a data-platform read fails), or an ingestion that ends
         without success only warns: the run itself succeeded, and
-        ``get_results`` can still fall back to ``jobOutputs``.
+        ``get_results`` can still fall back to ``jobOutputs`` where the tool sets
+        them.
+
+        Returns:
+            ``True`` when ingestion finished successfully, ``False`` when the
+            wait timed out or failed or ingestion did not succeed. Callers with
+            no other source for their results use it to tell "not ingested yet"
+            from "nothing was produced".
         """
         exec_id = self._ensure_id()
         executions_client: Any = self.client.executions
@@ -601,7 +608,7 @@ class Execution:
                 "results may be incomplete or lack data-platform ids.",
                 stacklevel=3,
             )
-            return
+            return False
         except DeepOriginException as error:
             warnings.warn(
                 f"Could not wait for data platform to ingest results for execution "
@@ -609,7 +616,7 @@ class Execution:
                 "lack data-platform ids.",
                 stacklevel=3,
             )
-            return
+            return False
         status = normalize_platform_status(row.get("status"))
         if not is_success_status(status):
             warnings.warn(
@@ -618,6 +625,8 @@ class Execution:
                 "data-platform ids.",
                 stacklevel=3,
             )
+            return False
+        return True
 
     def wait(
         self,

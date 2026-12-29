@@ -82,6 +82,7 @@ class MockServer:
             "deeporigin.admet-properties": 0.1,
             "deeporigin.secondary-pharma": 0.1,  # short poll for local docking start
             "deeporigin.import-dataset": 0.05,
+            "deeporigin.ligand-search": 0.1,  # short poll for local LigandSearch.start
         }
         self.docking_speed = docking_speed
         self._load_execution_fixtures()
