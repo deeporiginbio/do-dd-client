@@ -1839,23 +1839,36 @@ def test_plan_warns_when_the_checks_remove_more_than_half_of_the_rows(
     assert logged == (expected if warned else [])
 
 
+@pytest.mark.parametrize(
+    ("repeated", "budget", "reasons"),
+    [
+        pytest.param(True, 100, {"duplicate": 16}, id="repeated-rows"),
+        pytest.param(False, 3, {"below_budget": 5}, id="cut-to-the-budget"),
+    ],
+)
 def test_plan_does_not_warn_about_repeated_rows_or_the_cut_to_the_budget(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    repeated: bool,
+    budget: int,
+    reasons: dict[str, int],
 ) -> None:
-    """Rows that repeat another row and rows cut to the budget leave in every run, so they are not what the warning is about."""
+    """Rows that repeat another row and rows cut to the budget leave in every run, so they are not what the warning is about, however many they are."""
     rows = pool("O", 8)
-    scripted_steps(
-        monkeypatch,
-        [outcome_of(search_step("ECFP4"), rows), outcome_of(search_step("MCS"), rows)],
-        [],
-    )
-    workflow = make_workflow(budget=3)
+    searches = [outcome_of(search_step("ECFP4"), rows)]
+    enumerations = []
+    if repeated:
+        searches.append(outcome_of(search_step("MCS"), rows))
+        enumerations.append(outcome_of(step_of(EXECUTION_STEP_ENUM, "s1"), rows))
+    scripted_steps(monkeypatch, searches, enumerations)
+    workflow = make_workflow(budget=budget)
 
     with caplog.at_level(logging.WARNING, logger=candidate_workflow.logger.name):
         plan = workflow.plan()
 
     assemble = stage_named(plan, "assemble")
-    assert assemble.reasons == {"duplicate": 8, "below_budget": 5}
+    assert assemble.reasons == reasons
+    assert sum(reasons.values()) > assemble.n_in / 2
     assert not [w for w in plan.warnings if w.startswith("the checks removed")]
     assert not [m for m in caplog.messages if m.startswith("the checks removed")]
 
