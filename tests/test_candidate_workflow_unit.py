@@ -208,7 +208,9 @@ class FakeExecutions:
         self, ids: list[str], poll_interval: float = 0.0, timeout: float = 0.0
     ) -> list[dict[str, Any]]:
         """Record the call and finish the execution as scripted."""
-        self.calls.append(("wait", {"ids": ids, "timeout": timeout}))
+        self.calls.append(
+            ("wait", {"ids": ids, "timeout": timeout, "poll_interval": poll_interval})
+        )
         if self.wait_error is not None:
             raise self.wait_error
         row = self.find(ids[0])
@@ -1091,6 +1093,138 @@ def test_runner_leaves_at_once_when_it_is_told_to_stop() -> None:
         runner_of(platform, stop=stop).run([step])
 
     assert "wait" not in platform.executions.kinds()
+
+
+# -- the settings reach the step runner ------------------------------------------
+
+
+def search_only_workflow(platform: FakePlatform, **overrides: Any) -> CandidateWorkflow:
+    """Build a workflow that searches with one mode and enumerates nothing, over a fake platform."""
+    workflow = make_workflow(
+        search=overrides.pop("search", SearchSettings(modes=("MCS",))),
+        enumeration=EnumerationSettings(enabled=False),
+        **overrides,
+    )
+    workflow._client = platform
+    return workflow
+
+
+def listed_search(
+    workflow: CandidateWorkflow, status: str, *, mode: str = "MCS", **kwargs: Any
+) -> dict[str, Any]:
+    """Return the execution the platform lists for the search the workflow would make for a mode."""
+    return make_dto(
+        run_id=RUN_ID,
+        step=EXECUTION_STEP_SEARCH,
+        index=mode.lower(),
+        name=workflow._factory().search_step(mode).name,
+        status=status,
+        session=RUN_ID,
+        project=PROJECT,
+        **kwargs,
+    )
+
+
+def test_plan_waits_for_a_search_as_long_and_as_often_as_its_settings_say(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The timeout of the search settings and the poll interval of the limits are what the wait uses."""
+    platform = FakePlatform()
+    workflow = search_only_workflow(
+        platform,
+        search=SearchSettings(modes=("MCS",), timeout_seconds=5.5),
+        limits=RunLimits(poll_interval_seconds=0.25),
+    )
+    platform.executions.rows.append(listed_search(workflow, RUNNING))
+    monkeypatch.setattr(
+        _StepFactory,
+        "_read_search",
+        lambda self, dto: _Read(pd.DataFrame({"smiles": pool("O", 4)}), None),
+    )
+
+    plan = workflow.plan()
+
+    [wait] = [call for kind, call in platform.executions.calls if kind == "wait"]
+    assert 5.0 < wait["timeout"] <= 5.5
+    assert wait["poll_interval"] == 0.25
+    assert len(plan.candidates) == 4
+
+
+def test_plan_creates_a_failed_search_again_only_while_the_limit_allows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With one attempt allowed, one failed search on the platform is the end: the plan stops and names it."""
+    platform = FakePlatform()
+    workflow = search_only_workflow(
+        platform, limits=RunLimits(max_free_step_attempts=1)
+    )
+    failed = listed_search(workflow, FAILED, reason={"message": "out of memory"})
+    platform.executions.rows.append(failed)
+    created: list[str] = []
+    monkeypatch.setattr(
+        _StepFactory,
+        "_create_search",
+        lambda self, mode, name: created.append(mode) or pytest.fail("created again"),
+    )
+
+    with pytest.raises(StageError, match="out of memory") as raised:
+        workflow.plan()
+
+    assert failed["executionId"] in str(raised.value)
+    assert created == []
+
+
+def test_plan_creates_a_failed_search_again_when_the_limit_allows_another_attempt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The same failed search with two attempts allowed is created once more, which is what the limit is for."""
+    platform = FakePlatform()
+    workflow = search_only_workflow(
+        platform, limits=RunLimits(max_free_step_attempts=2)
+    )
+    platform.executions.rows.append(
+        listed_search(workflow, FAILED, reason={"message": "out of memory"})
+    )
+    created: list[str] = []
+
+    def create(self: _StepFactory, mode: str, name: str) -> tuple[dict, _Read]:
+        created.append(mode)
+        dto = listed_search(workflow, COMPLETED)
+        return dto, _Read(pd.DataFrame({"smiles": pool("O", 4)}), None)
+
+    monkeypatch.setattr(_StepFactory, "_create_search", create)
+
+    plan = workflow.plan()
+
+    assert created == ["MCS"]
+    assert len(plan.candidates) == 4
+
+
+def test_plan_checks_the_token_before_every_create_not_only_at_its_start(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A token that is fine when the plan starts but runs short after the first search stops the plan before the second is created."""
+    holder = SimpleNamespace(token=unsigned_token(time.time() + 10**6))
+    platform = FakePlatform()
+    workflow = search_only_workflow(
+        platform, search=SearchSettings(modes=("ECFP4", "MCS"))
+    )
+    workflow._guard = _TokenGuard(holder, margin_seconds=900.0, min_start_seconds=0.0)
+    created: list[str] = []
+
+    def create(self: _StepFactory, mode: str, name: str) -> tuple[dict, _Read]:
+        created.append(mode)
+        holder.token = unsigned_token(time.time() + 60)
+        dto = listed_search(workflow, COMPLETED, mode=mode)
+        platform.executions.rows.append(dto)
+        return dto, _Read(pd.DataFrame({"smiles": pool("O", 4)}), None)
+
+    monkeypatch.setattr(_StepFactory, "_create_search", create)
+
+    with pytest.raises(TokenExpiryError):
+        workflow.plan()
+
+    assert created == ["ECFP4"]
 
 
 # -- the factory -----------------------------------------------------------------
