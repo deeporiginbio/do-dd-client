@@ -2862,10 +2862,11 @@ class _Driver:
             stage=_DOCK_STAGE,
             fix=(
                 "If many ligands fail the same check, remove them from the "
-                "candidates. Otherwise raise max_isolation_creates and call again "
-                "with the same run id: the limit counts the splits found from "
-                "earlier calls too, and shards that were rejected are not created "
-                "again."
+                "candidates and use a new run id: the shards change, and this run "
+                "id refuses them. Otherwise raise max_isolation_creates and call "
+                "again with the same run id: the limit counts the splits found "
+                "from earlier calls too, and shards that were rejected are not "
+                "created again."
             ),
         )
 
@@ -2914,9 +2915,11 @@ class _Driver:
             stage=_DOCK_STAGE,
             fix=(
                 "That many rejections point at a fault. If they are only a few "
-                "molecules, raise max_rejected_fraction; otherwise remove the "
-                "ligands the checks name. Then call again with the same run id: "
-                "rejected shards are found by name and are not created again."
+                "molecules, raise max_rejected_fraction and call again with the "
+                "same run id: rejected shards are found by name and are not "
+                "created again. To remove the ligands the checks name from the "
+                "candidates, use a new run id: the shards change, and this run id "
+                "refuses them."
             ),
         )
 

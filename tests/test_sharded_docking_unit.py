@@ -2317,6 +2317,35 @@ def test_rejected_fraction_above_the_bound_stops(
     assert set(platform.statuses().values()) <= {"Cancelled", "Failed"}
 
 
+def test_the_advice_after_a_rejection_stop_is_one_that_works() -> None:
+    """The text says to raise the share or use a new run id; removing the ligands under the same run id is in fact refused."""
+    platform = FakePlatform(
+        rejections=dict.fromkeys(_REJECTED_OF_EIGHT, UNSUPPORTED_ELEMENT)
+    )
+    candidates = candidates_of(8)
+    with pytest.raises(StageError) as info:
+        run_dock(platform, candidates, settings=DockingSettings(shard_size=8))
+
+    footer = info.value.footer
+    assert "raise max_rejected_fraction" in footer and "same run id" in footer
+    assert "new run id" in footer
+
+    kept = candidates[~candidates["ligand_id"].isin(_REJECTED_OF_EIGHT)]
+    with pytest.raises(RunMismatchError):
+        run_dock(platform, kept, settings=DockingSettings(shard_size=8))
+
+    outcome = run_dock(
+        platform,
+        candidates,
+        settings=DockingSettings(shard_size=8, max_rejected_fraction=0.5),
+    )
+
+    assert statuses_of(outcome).count("scored") == 5
+    assert create_positions(platform).count("r0-s0") == 1, (
+        "the rejected shard is found by name, not made again"
+    )
+
+
 def test_the_isolation_budget_grows_with_the_shards_of_the_round() -> None:
     """Each shard of a round has its own budget: a fault in every shard is not stopped by a limit sized for one."""
     platform = FakePlatform(
