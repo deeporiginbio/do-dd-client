@@ -1771,6 +1771,95 @@ def test_plan_logs_every_stage_with_its_counts_and_elapsed_time(
         )
 
 
+def test_plan_logs_the_start_of_the_assembly_and_of_the_screen_before_their_counts(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Each stage that follows the free steps says when it starts and what it starts with, ahead of the line with its counts."""
+    workflow = make_workflow()
+    scripted_steps(
+        monkeypatch,
+        [
+            outcome_of(search_step("ECFP4"), pool("O", 4)),
+            outcome_of(search_step("MCS"), pool("N", 3)),
+        ],
+        [],
+    )
+
+    with caplog.at_level(logging.INFO, logger=candidate_workflow.logger.name):
+        plan = workflow.plan()
+
+    messages = [record.getMessage() for record in caplog.records]
+    assembling = messages.index("starting assemble: 7 row(s) from 2 source(s)")
+    assembled = next(i for i, m in enumerate(messages) if m.startswith("assemble:"))
+    screening = messages.index(
+        f"starting prescreen: {len(plan.candidates)} candidate(s)"
+    )
+    screened = next(i for i, m in enumerate(messages) if m.startswith("prescreen:"))
+    assert assembling < assembled < screening < screened
+
+
+def test_plan_logs_no_start_of_the_screen_when_it_is_off(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """With the screen off there is no screen to start, and the assembly still says when it starts."""
+    workflow = make_workflow(docking=DockingSettings(prescreen=False))
+    scripted_steps(monkeypatch, [outcome_of(search_step("MCS"), pool("O", 4))], [])
+
+    with caplog.at_level(logging.INFO, logger=candidate_workflow.logger.name):
+        workflow.plan()
+
+    messages = [record.getMessage() for record in caplog.records]
+    assert "starting assemble: 4 row(s) from 1 source(s)" in messages
+    assert not any(message.startswith("starting prescreen") for message in messages)
+
+
+@pytest.mark.parametrize(("excluded", "warned"), [(4, False), (5, True), (7, True)])
+def test_plan_warns_when_the_checks_remove_more_than_half_of_the_rows(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    excluded: int,
+    warned: bool,
+) -> None:
+    """Rows the checks rejected, above half of those that entered, are warned about in the plan and in the log, with the count and the reason."""
+    rows = pool("O", 8)
+    scripted_steps(monkeypatch, [outcome_of(search_step("MCS"), rows)], [])
+    workflow = make_workflow(budget=100, exclude=rows[:excluded])
+
+    with caplog.at_level(logging.WARNING, logger=candidate_workflow.logger.name):
+        plan = workflow.plan()
+
+    expected = [
+        f"the checks removed {excluded} of 8 candidate rows "
+        f"(excluded_known: {excluded}): look at dropped for each one"
+    ]
+    assert stage_named(plan, "assemble").reasons == {"excluded_known": excluded}
+    shown = [w for w in plan.warnings if w.startswith("the checks removed")]
+    logged = [m for m in caplog.messages if m.startswith("the checks removed")]
+    assert shown == (expected if warned else [])
+    assert logged == (expected if warned else [])
+
+
+def test_plan_does_not_warn_about_repeated_rows_or_the_cut_to_the_budget(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Rows that repeat another row and rows cut to the budget leave in every run, so they are not what the warning is about."""
+    rows = pool("O", 8)
+    scripted_steps(
+        monkeypatch,
+        [outcome_of(search_step("ECFP4"), rows), outcome_of(search_step("MCS"), rows)],
+        [],
+    )
+    workflow = make_workflow(budget=3)
+
+    with caplog.at_level(logging.WARNING, logger=candidate_workflow.logger.name):
+        plan = workflow.plan()
+
+    assemble = stage_named(plan, "assemble")
+    assert assemble.reasons == {"duplicate": 8, "below_budget": 5}
+    assert not [w for w in plan.warnings if w.startswith("the checks removed")]
+    assert not [m for m in caplog.messages if m.startswith("the checks removed")]
+
+
 def test_enumerator_cap_hit_is_noted(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

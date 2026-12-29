@@ -102,6 +102,8 @@ from deeporigin.platform.constants import (
 )
 from deeporigin.utils.constants import (
     CANDIDATE_MAX_SEED,
+    CANDIDATE_REASON_BELOW_BUDGET,
+    CANDIDATE_REASON_DUPLICATE,
     CANDIDATE_REASON_EXECUTION_FAILED,
     CANDIDATE_REASON_NO_POSE,
     CANDIDATE_STAGES,
@@ -187,6 +189,12 @@ _COLLECT_SLICE_SECONDS = 0.2
 _SOURCE_SEARCH_PREFIX = "search:"
 _SOURCE_ENUM_PREFIX = "enum:"
 _DEFAULT_FINAL_SIZE = 100
+_FILTERED_WARNING_FRACTION = 0.5
+"""The share of the rows entering the assembly that its checks may remove before a warning."""
+_NOT_A_REJECTION = frozenset(
+    {CANDIDATE_REASON_DUPLICATE, CANDIDATE_REASON_BELOW_BUDGET}
+)
+"""Why a row leaves the assembly without being rejected: it repeats another row, or it is cut to the budget."""
 CoreFormat = Literal["smarts", "smiles"]
 """How the core is written: SMARTS or SMILES."""
 CoreScope = Literal["enumeration", "all"]
@@ -1956,7 +1964,12 @@ class CandidateWorkflow:
         assembled = self._assemble(searches, enumerations)
         candidates, dropped = assembled.candidates, assembled.dropped
         self._record(assembled.stages[0])
+        filtered = _filtered_warning(assembled.stages[0])
+        if filtered is not None:
+            warnings.append(filtered)
+            logger.warning("%s", filtered)
         if self._docking.prescreen:
+            logger.info("starting prescreen: %d candidate(s)", len(candidates))
             screened = screen_for_docking(candidates)
             self._record(screened.stages[0])
             dropped = _join_dropped(dropped, screened.dropped)
@@ -2175,6 +2188,11 @@ class CandidateWorkflow:
                 )
         if not sources:
             raise _no_rows_error(searches, enumerations)
+        logger.info(
+            "starting assemble: %d row(s) from %d source(s)",
+            sum(len(frame) for frame in sources.values()),
+            len(sources),
+        )
         return assemble_candidates(
             sources,
             hit_smiles=self._hit_smiles,
@@ -2726,6 +2744,34 @@ def _rows_of(outcome: _StepOutcome) -> pd.DataFrame:
     """
     assert outcome.result is not None
     return outcome.result.frame
+
+
+def _filtered_warning(stage: StageCount) -> str | None:
+    """Say so when the assembly's checks removed most of the rows that entered it.
+
+    Rows that repeat another row, and rows cut to the budget, are not counted:
+    they leave in every run. What is counted is what the checks rejected.
+
+    Args:
+        stage: The assembly stage count.
+
+    Returns:
+        The warning text, or ``None`` when the checks removed no more than the
+        share ``_FILTERED_WARNING_FRACTION`` of the rows.
+    """
+    rejected = {
+        reason: number
+        for reason, number in stage.reasons.items()
+        if reason not in _NOT_A_REJECTION
+    }
+    total = sum(rejected.values())
+    if stage.n_in == 0 or total <= _FILTERED_WARNING_FRACTION * stage.n_in:
+        return None
+    listing = ", ".join(f"{reason}: {number}" for reason, number in rejected.items())
+    return (
+        f"the checks removed {total} of {stage.n_in} candidate rows ({listing}): "
+        "look at dropped for each one"
+    )
 
 
 def _prescreen_warning(stage: StageCount) -> str:
