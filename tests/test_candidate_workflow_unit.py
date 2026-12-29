@@ -4549,6 +4549,18 @@ def test_a_table_without_the_constrained_column_ranks_everything() -> None:
     assert ranked_ids(ranked) == ["c-1", "c-0"]
 
 
+def test_a_table_without_the_tool_version_column_ranks_everything() -> None:
+    """A table that does not record the tool version cannot be mixed, so it is ranked."""
+    table = ranking_input([{"score": 1.0}, {"score": 2.0}]).drop(
+        columns=["dock_tool_version"]
+    )
+
+    ranked, stage = rank(table)
+
+    assert ranked_ids(ranked) == ["c-1", "c-0"]
+    assert not any(note.startswith("mixed") for note in stage.notes)
+
+
 def test_ranked_view_lists_the_ranked_then_the_listed_apart() -> None:
     """The view is the ranked candidates best first, then the free-docked ones that were left out, best score first."""
     table = ranking_input(
