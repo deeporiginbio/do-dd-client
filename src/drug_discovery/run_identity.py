@@ -35,7 +35,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 import pandas as pd
 
-from deeporigin.exceptions import RunMismatchError
+from deeporigin.exceptions import RunMismatchError, StageError
 from deeporigin.platform.executions import quotation_total
 from deeporigin.utils.constants import EXECUTION_NAME_PREFIX, RUN_ID_PATTERN
 
@@ -85,6 +85,7 @@ _SEPARATOR = ":"
 _NAME_FIELDS = 5
 _FORBIDDEN_IN_INDEX = re.compile(r"[\s:]")
 _PAGE_SIZE = 1000
+_COUNT = "count"
 
 _QUOTED = "Quoted"
 _FAILED = "Failed"
@@ -413,16 +414,47 @@ def _ordered(frame: pd.DataFrame) -> pd.DataFrame:
 
 
 def _listed(response: Any) -> list[Mapping[str, Any]]:
-    """Return the execution rows of a list response.
+    """Return the execution rows of a list response, or stop when it cannot be trusted.
+
+    An empty list is a listing: nothing exists. Anything that is not a mapping
+    with a list as ``data`` is not, and neither is an answer that holds fewer
+    rows than its own ``count`` says exist (a page smaller than the one asked
+    for). Reading either as "nothing, or less, exists" would make a run miss its
+    own executions and so miscount what it has spent.
 
     Args:
         response: What ``client.executions.list`` returned.
 
     Returns:
         The ``data`` rows that are mappings.
+
+    Raises:
+        StageError: If the answer is not a mapping with a list as ``data``, or
+            has fewer rows than its ``count``.
     """
     data = response.get("data") if isinstance(response, Mapping) else None
-    return [row for row in data or [] if isinstance(row, Mapping)]
+    if not isinstance(data, list):
+        raise StageError(
+            "The platform's list of executions did not come back as a list "
+            f"(it answered with {type(response).__name__}"
+            f"{'' if data is None else ', data being ' + type(data).__name__}). "
+            "A run that cannot see its executions cannot count what it has "
+            "spent, so nothing was started or confirmed.",
+            fix="Call again with the same run id once the listing answers.",
+        )
+    count = response.get(_COUNT)
+    if isinstance(count, int) and not isinstance(count, bool) and len(data) < count:
+        raise StageError(
+            f"The platform's list of executions holds {len(data)} of the {count} "
+            "executions it counts: it served a smaller page than the one asked "
+            f"for ({_PAGE_SIZE}). A run that cannot see all of its executions "
+            "cannot count what it has spent, so nothing was started or confirmed.",
+            fix=(
+                "Call again with the same run id; if this repeats, the platform's "
+                "page size is below the one the client asks for."
+            ),
+        )
+    return [row for row in data if isinstance(row, Mapping)]
 
 
 def _belongs_to(record: Mapping[str, Any], *, run_id: str, project_id: str) -> bool:
@@ -455,7 +487,9 @@ def list_run_executions(
     parses as one of ours with the run's first 8 characters, and it is not
     recorded under another project. An execution that merely looks like ours,
     or that has no session, is therefore never returned and never adopted. An
-    execution that the paged listing returned twice is kept once.
+    execution that the paged listing returned twice is kept once. An answer that
+    is not a list, or that holds fewer rows than it counts, stops the call
+    instead of being read as a shorter listing.
 
     Args:
         client: A client of the platform.
@@ -474,6 +508,8 @@ def list_run_executions(
 
     Raises:
         ValueError: If ``run_id`` has the wrong format.
+        StageError: If the platform's answer is not a list of executions, or
+            holds fewer rows than it counts.
     """
     validate_run_id(run_id)
     response = client.executions.list(
@@ -605,6 +641,10 @@ def list_runs(
         ``states`` (a dictionary from status to number of executions),
         ``committed_cost`` (the quotes of the docking executions that were
         confirmed, see :func:`_counts_toward_cost`) and ``n_docking``.
+
+    Raises:
+        StageError: If the platform's answer is not a list of executions, or
+            holds fewer rows than it counts.
     """
     response = client.executions.list(
         project_id=project_id,
