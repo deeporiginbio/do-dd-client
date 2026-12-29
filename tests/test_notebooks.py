@@ -104,3 +104,8 @@ def test_secondary_pharma_notebook():
 def test_candidate_selection_notebook():
     """Execute the candidate selection notebook end-to-end (local, no platform)."""
     _execute_notebook(NOTEBOOKS_DIR / "candidate-selection.ipynb")
+
+
+def test_candidate_workflow_notebook():
+    """Execute the candidate workflow notebook end-to-end (local, no platform)."""
+    _execute_notebook(NOTEBOOKS_DIR / "candidate-workflow.ipynb")
