@@ -33,6 +33,7 @@ import pandas as pd
 from deeporigin.drug_discovery.run_identity import (
     EXECUTION_STEP_DOCK,
     _committed_cost,
+    _counts_toward_cost,
 )
 from deeporigin.exceptions import (
     DeepOriginException,
@@ -106,7 +107,9 @@ _SCORE_DTYPES: dict[str, str] = {
 }
 """Columns of the frame :func:`read_scores` returns, with their pandas dtypes."""
 
-_LEDGER_COLUMNS = ("step", "status", "quote", "started_known", "started_at")
+_STEP = "step"
+_QUOTE = "quote"
+_LEDGER_COLUMNS = (_STEP, "status", _QUOTE, "started_known", "started_at")
 _INTEGER_SETTINGS: tuple[tuple[str, int, int | None, bool], ...] = (
     ("effort", 1, 5, True),
     ("batch_size", 1, None, True),
@@ -493,8 +496,28 @@ class CostLedger:
         return ledger
 
 
+def _unquoted_confirmed(rows: pd.DataFrame) -> int:
+    """Count the docking executions that count as confirmed but have no readable quote.
+
+    Args:
+        rows: Executions with the ledger columns.
+
+    Returns:
+        How many add nothing to the committed total for want of a quote.
+    """
+    docking = rows[rows[_STEP] == EXECUTION_STEP_DOCK]
+    return sum(
+        1
+        for _, row in docking.iterrows()
+        if _counts_toward_cost(row) and bool(pd.isna(row[_QUOTE]))
+    )
+
+
 def _committed_from(rows: pd.DataFrame) -> float:
     """Sum the confirmed quotes of the docking executions in ``rows``.
+
+    A confirmed execution whose quote cannot be read adds nothing, which can
+    hide spending, so it is reported in the log.
 
     Args:
         rows: Executions with the columns of
@@ -512,6 +535,13 @@ def _committed_from(rows: pd.DataFrame) -> float:
     missing = [column for column in _LEDGER_COLUMNS if column not in rows.columns]
     if missing:
         raise ValueError(f"the executions lack the column(s) {', '.join(missing)}")
+    unquoted = _unquoted_confirmed(rows)
+    if unquoted:
+        logger.warning(
+            "%d confirmed docking execution(s) have no readable quote and add "
+            "nothing to the committed cost, so the total may be too low",
+            unquoted,
+        )
     return _committed_cost(rows)
 
 

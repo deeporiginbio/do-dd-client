@@ -34,6 +34,7 @@ from deeporigin.exceptions import (
     PlatformRestrictionError,
     StageError,
 )
+from tests.mock_server.faults import MockFaults
 
 PROTEIN = "protein-1"
 RUN = "exec-run-1"
@@ -180,6 +181,27 @@ def read(client: SimpleNamespace, ligands: list[str], **kwargs: Any) -> pd.DataF
 def scores_by_ligand(frame: pd.DataFrame) -> dict[str, float]:
     """Return ``{ligand_id: pose_score}`` of a read-back frame."""
     return dict(zip(frame["ligand_id"], frame["pose_score"], strict=True))
+
+
+def test_mock_docking_faults_default_to_nothing_and_reset_to_it(
+    mock_faults: MockFaults,
+) -> None:
+    """Every docking fault is off by default, and a reset turns the ones a test set back off."""
+    assert mock_faults.docking_fail_ligands == set()
+    assert mock_faults.docking_fail_execution_after is None
+    assert mock_faults.docking_free_dock_ligands == set()
+    assert mock_faults.docking_price_per_ligand is None
+
+    mock_faults.docking_fail_ligands = {"a"}
+    mock_faults.docking_fail_execution_after = 0
+    mock_faults.docking_free_dock_ligands = {"b"}
+    mock_faults.docking_price_per_ligand = 0.0
+    mock_faults.reset()
+
+    assert mock_faults.docking_fail_ligands == set()
+    assert mock_faults.docking_fail_execution_after is None
+    assert mock_faults.docking_free_dock_ligands == set()
+    assert mock_faults.docking_price_per_ligand is None
 
 
 # -- DockingSettings -----------------------------------------------------------
@@ -1128,6 +1150,41 @@ def test_ledger_of_no_executions_is_zero() -> None:
 
     assert CostLedger.from_executions(empty_with_columns, cap=1.0).committed == 0.0
     assert CostLedger.from_executions(pd.DataFrame(), cap=1.0).committed == 0.0
+
+
+def test_ledger_warns_about_a_confirmed_execution_without_a_quote(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A confirmed shard whose quote cannot be read adds nothing, and the log says so."""
+    rows = executions(
+        [
+            {"status": "Completed", "quote": 6.0},
+            {"status": "Running"},
+            {"status": "Quoted"},
+            {"status": "Cancelled", "started_known": True},
+            {"status": "Completed", "step": EXECUTION_STEP_ENUM},
+        ]
+    )
+
+    with caplog.at_level("WARNING", logger="deeporigin.drug_discovery.sharded_docking"):
+        committed = CostLedger.from_executions(rows, cap=None).committed
+
+    assert committed == 6.0
+    messages = [record.getMessage() for record in caplog.records]
+    assert len(messages) == 1
+    assert messages[0].startswith("1 confirmed docking execution")
+
+
+def test_ledger_does_not_warn_when_every_confirmed_execution_has_a_quote(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """No warning when nothing is missing."""
+    rows = executions([{"status": "Completed", "quote": 6.0}, {"status": "Quoted"}])
+
+    with caplog.at_level("WARNING", logger="deeporigin.drug_discovery.sharded_docking"):
+        CostLedger.from_executions(rows, cap=None)
+
+    assert caplog.records == []
 
 
 def test_ledger_names_a_missing_column() -> None:
