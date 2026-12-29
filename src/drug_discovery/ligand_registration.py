@@ -780,7 +780,11 @@ class _Registrar:
         Returns:
             The chunks.
         """
-        if not small_first or chunk_size <= LIGAND_REGISTRATION_FIRST_CHUNK_ROWS:
+        if (
+            not rows
+            or not small_first
+            or chunk_size <= LIGAND_REGISTRATION_FIRST_CHUNK_ROWS
+        ):
             return list(_batches(rows, chunk_size))
         return [
             rows[:LIGAND_REGISTRATION_FIRST_CHUNK_ROWS],
