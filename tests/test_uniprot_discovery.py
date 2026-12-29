@@ -197,7 +197,7 @@ def test_import_proteins_requires_project(
     """Discovery and import fail closed when ``client.project_id`` is unset."""
     monkeypatch.setattr(client, "_project_id", None)
     job = UniprotDiscovery(uniprot_accession="P00533", client=client)
-    with pytest.raises(DeepOriginException, match="client.project_id"):
+    with pytest.raises(DeepOriginException, match="projects.load"):
         job.run()
 
 

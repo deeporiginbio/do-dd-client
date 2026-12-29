@@ -22,15 +22,23 @@ for that process (again, no disk write).
 Only `projects.load(...)` and `projects.create(...)` switch from one selected
 project to another, and every change is logged. Anything else that needs a
 different project raises, so work never moves without you asking. With no project
-selected, restoring a run selects that run's project.
+selected, restoring a run with `from_id` or `from_dto` selects that run's project.
+`list()` selects none.
 
 ## What is refused across projects
 
-Writing and running never cross projects on their own. Syncing, uploading,
-updating or registering an object, running a tool on it, and confirming or
-cancelling a run all raise if that object or run belongs to a project other than
-the client's. Switch with `projects.load(...)`, or pass a client bound to the
-other project for that one task. Loading by id is not restricted.
+Writing and running never cross projects on their own:
+
+- Syncing, uploading, updating or registering an object, and running a tool on
+  it, raise if the object belongs to a project other than the client's. With no
+  project selected they raise for any object that already has a project.
+- Confirming a run raises unless the client is on the run's project.
+- `duplicate()` keeps a job in its project. To run elsewhere, build a new job
+  from inputs in that project.
+- Cancelling a run is always allowed.
+
+Switch with `projects.load(...)`, or pass a client bound to the other project
+for that one task. Calls that take plain ids or paths are not checked.
 
 ## Working in a second project
 

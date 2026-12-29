@@ -32,8 +32,9 @@ def require_client_project_id(
         raise DeepOriginException(
             title="Project required",
             message=(
-                "Set client.project_id (constructor, DO_PROJECT_ID, or the "
-                "project_id property) before running tools or syncing entities."
+                "Select a project with projects.load(...), or pass "
+                "client=client.for_project(...), before running tools or "
+                "syncing entities."
             ),
         )
     resolved = str(client_proj).strip()
@@ -165,15 +166,17 @@ def require_same_project(client: DeepOriginClient, *values: Any) -> None:
         refuse_cross_project(client, _object_project_id(obj))
 
 
-def assign_project(value: Any, project_id: str) -> None:
+def assign_project(value: Any, project_id: str, *, keep: Any = ()) -> None:
     """Record that the objects in *value* belong to *project_id*.
 
     Args:
         value: Objects, possibly nested in containers.
         project_id: Their project.
+        keep: Objects, possibly nested, whose project is left as it is.
     """
+    kept = {id(obj) for obj in _scoped_objects(keep)}
     for obj in _scoped_objects(value):
-        if hasattr(obj, "project_id"):
+        if id(obj) not in kept and hasattr(obj, "project_id"):
             obj.project_id = project_id
 
 

@@ -1501,7 +1501,6 @@ class Protein(Entity):
         require_client_project_id(client, entity_project_id=self.project_id)
 
         tool_meta = TOOL_KEYS_AND_VERSIONS["protein_prep"]
-        require_same_project(client, self)
         dto = client.executions.create(  # ty:ignore[unresolved-attribute]
             tool_key=tool_meta["tool_key"],
             tool_version=tool_meta["tool_version"],

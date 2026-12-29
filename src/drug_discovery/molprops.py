@@ -264,6 +264,7 @@ class Molprops(Execution, SyncExecutableMixin):
         Returns:
             ``self`` for chaining.
         """
+        self._require_own_project()
         for idx, lig in enumerate(self._ligands):
             if lig.id is None:
                 lig.id = str(idx)

@@ -116,10 +116,12 @@ def _stamps_run_project(getter: Any) -> Any:
 
     @functools.wraps(getter)
     def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
+        # `self` may be a plain argument: some getters are also called on the class.
+        inputs = list(getattr(self, "__dict__", {}).values())
         result = getter(self, *args, **kwargs)
         project_id = self._run_project()
         if project_id:
-            assign_project(result, project_id)
+            assign_project(result, project_id, keep=inputs)
         return result
 
     wrapper._stamps_project = True
@@ -127,9 +129,10 @@ def _stamps_run_project(getter: Any) -> Any:
 
 
 def _restores_project(from_dto: Any) -> Any:
-    """Wrap ``from_dto``: undo a project selection if the restore fails.
+    """Wrap ``from_dto``: select the run's project only if the restore succeeds.
 
-    On success, the objects the run holds take its project.
+    A client with no project restores through a throwaway client bound to the
+    run's project. On success, the objects the run holds take its project.
     """
     func = from_dto.__func__
 
@@ -141,18 +144,13 @@ def _restores_project(from_dto: Any) -> Any:
             from deeporigin.platform.client import DeepOriginClient
 
             client = DeepOriginClient()
-        if client.project_id is not None:
-            instance = func(cls, dto, client=client)
+        project_id = str(dto.get("projectId") or "").strip()
+        if client.project_id is None and project_id:
+            instance = func(cls, dto, client=client.for_project(project_id))
+            client.project_id = project_id
+            instance.client = client
         else:
-            # Held so that no one else selects while this may still be undone.
-            with client._project_lock:
-                selected = client.project_id
-                try:
-                    instance = func(cls, dto, client=client)
-                except Exception:
-                    if selected is None and client.project_id is not None:
-                        client._switch_project(None)
-                    raise
+            instance = func(cls, dto, client=client)
         adopt_scope(list(vars(instance).values()), client)
         return instance
 
@@ -425,7 +423,7 @@ class Execution:
             raise ValueError(
                 f"Cannot confirm: execution is in {status!r} state, not 'Quoted'."
             )
-        self._require_own_project()
+        refuse_cross_project(self.client, self._run_project())
         try:
             dto = self.client.executions.confirm(  # ty:ignore[unresolved-attribute]
                 self._id,
@@ -473,6 +471,10 @@ class Execution:
 
         Returns:
             A new instance sharing the same domain-specific configuration.
+
+        Raises:
+            DeepOriginException: If the new instance's client is not on this
+                job's project. A job is never duplicated into another project.
         """
         new = copy.copy(self)
         new._source_project = self._run_project()
@@ -485,6 +487,16 @@ class Execution:
                 delattr(new, attr)
         if client is not None:
             new.client = client
+        source = new._source_project
+        if source and new.client.project_id != source:
+            raise DeepOriginException(
+                title="Cross-project action refused",
+                message=(
+                    f"A job from project {source!r} cannot be duplicated into "
+                    f"{new.client.project_id or 'none'!r}."
+                ),
+                fix="Build a new job from inputs in the project you want to run in.",
+            )
         return new
 
     @staticmethod

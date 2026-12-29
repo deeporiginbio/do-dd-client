@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
-import random
+import itertools
 import uuid
 
 import pytest
 
 from deeporigin import projects
-from deeporigin.drug_discovery import Admet, SecondaryPharmacology
+from deeporigin.drug_discovery import Admet, Molprops, SecondaryPharmacology
 from deeporigin.drug_discovery.docking_common import _pose_record_to_row
 from deeporigin.drug_discovery.structures.ligand import Ligand, LigandSet
+from deeporigin.drug_discovery.structures.pose import Pose, PoseSet
 from deeporigin.drug_discovery.structures.prepared_system import PreparedSystem
+from deeporigin.drug_discovery.structures.protein import Protein
 from deeporigin.exceptions import DeepOriginException
 from deeporigin.platform.client import DeepOriginClient
 from deeporigin.platform.project_scope import require_same_project
@@ -34,11 +36,12 @@ def other(home):
     return home.for_project(f"other-{uuid.uuid4().hex}")
 
 
+_CHAINS = itertools.count(5)
+
+
 def _new_ligand() -> Ligand:
     """A ligand no other test has registered: the mock reuses rows by SMILES."""
-    return Ligand.from_smiles(
-        "C" * random.randint(5, 60) + "O" + "C" * random.randint(1, 60)
-    )
+    return Ligand.from_smiles("C" * next(_CHAINS) + "OCCN")
 
 
 def _synced(client: DeepOriginClient) -> Ligand:
@@ -130,16 +133,59 @@ def _quoted(client: DeepOriginClient) -> Admet:
     return job
 
 
-def test_quoted_runs_cannot_be_acted_on_from_another_project(home) -> None:
+def test_another_projects_run_can_be_cancelled_but_not_confirmed(home) -> None:
     job = _quoted(home)
     home._switch_project(f"next-{uuid.uuid4().hex}")
 
-    for action in (job.confirm, job.cancel):
-        with pytest.raises(DeepOriginException, match=_REFUSED):
-            action()
+    with pytest.raises(DeepOriginException, match=_REFUSED):
+        job.confirm()
+    job.cancel()
 
 
-def test_listing_with_no_project_selects_none_and_cannot_act(other) -> None:
+def test_confirm_only_checks_the_runs_project(home, other) -> None:
+    job = _quoted(home)
+    job._ligands = [_synced(other)]
+
+    job.confirm()
+
+
+@pytest.mark.parametrize(
+    "duplicate",
+    [
+        lambda job, other: job.duplicate(client=other),
+        lambda job, other: (
+            job.client._switch_project(other.project_id),
+            job.duplicate(),
+        ),
+    ],
+    ids=["other-client", "after-switch"],
+)
+def test_a_job_is_not_duplicated_into_another_project(home, other, duplicate) -> None:
+    job = _quoted(home)
+
+    with pytest.raises(DeepOriginException, match="duplicated"):
+        duplicate(job, other)
+
+
+@pytest.mark.parametrize(
+    "act",
+    [
+        lambda ligand, home: PoseSet(
+            poses=[Pose(ligand_id="l", protein_id="p", project_id=ligand.project_id)]
+        ).sync(client=home),
+        lambda ligand, home: Molprops(ligands=[ligand], client=home).run(),
+        lambda ligand, home: Protein(
+            name="p", structure=None, id="p", project_id=ligand.project_id
+        ).mark_prepared(client=home),
+    ],
+    ids=["pose-set-sync", "molprops", "mark-prepared"],
+)
+def test_other_writes_and_runs_are_refused(home, other, act) -> None:
+    with pytest.raises(DeepOriginException, match=_REFUSED):
+        act(_synced(other), home)
+
+
+def test_listing_with_no_project_selects_none_and_cannot_confirm(other) -> None:
     job = _quoted(other)
     unselected = DeepOriginClient.from_local(_session=uuid.uuid4().hex)
 
@@ -149,6 +195,7 @@ def test_listing_with_no_project_selects_none_and_cannot_act(other) -> None:
     assert unselected.project_id is None and mine.client is unselected
     with pytest.raises(DeepOriginException, match=_REFUSED):
         mine.confirm()
+    mine.cancel()
 
 
 def test_a_duplicate_runs_in_its_own_project(home) -> None:

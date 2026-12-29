@@ -1593,6 +1593,7 @@ class SecondaryPharmacology(
         self._ensure_platform_inputs()
         payload = self._make_payload(approve_amount=approve_amount, sync=False)
         execution_dto = self._create_execution(data=payload)
+        self._dto = execution_dto
         self._id = execution_dto.get("executionId")
         self.status = execution_dto.get("status")
 

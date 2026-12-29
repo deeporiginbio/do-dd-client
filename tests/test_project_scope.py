@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
 import copy
 import logging
 import pickle
@@ -50,7 +49,7 @@ def test_require_client_project_id_returns_client_value(shared) -> None:
 
 
 def test_require_client_project_id_rejects_missing(shared) -> None:
-    with pytest.raises(DeepOriginException, match="client.project_id"):
+    with pytest.raises(DeepOriginException, match="projects.load"):
         require_client_project_id(shared)
 
 
@@ -165,23 +164,38 @@ def test_a_failed_restore_selects_nothing(shared, value) -> None:
     assert shared.project_id is None
 
 
-def test_only_one_of_two_concurrent_selections_wins(shared) -> None:
-    barrier = threading.Barrier(2)
+def test_a_selection_waits_for_the_one_in_progress(shared) -> None:
     refused: list[str] = []
 
-    def select(project_id: str) -> None:
-        barrier.wait()
+    def select() -> None:
         try:
-            shared.project_id = project_id
+            shared.project_id = "B"
         except DeepOriginException:
-            refused.append(project_id)
+            refused.append("B")
 
-    for _ in range(200):
-        shared._project_id = None
-        refused.clear()
-        with ThreadPoolExecutor(2) as pool:
-            list(pool.map(select, ["A", "B"]))
-        assert len(refused) == 1 and refused[0] != shared.project_id
+    with shared._project_lock:
+        thread = threading.Thread(target=select)
+        thread.start()
+        thread.join(0.2)
+        assert shared.project_id is None
+        shared.project_id = "A"
+    thread.join(5)
+
+    assert shared.project_id == "A" and refused == ["B"]
+
+
+def test_a_getter_stamps_results_but_not_the_runs_inputs(shared) -> None:
+    class _Getter(_Run):
+        def get_results(self) -> list:
+            return [self.held, Ligand.from_smiles("CCN")]
+
+    run = _Getter.from_dto(_dto("A"), client=shared)
+    run.held = Ligand.from_smiles("CCO")
+    run.held.project_id = "elsewhere"
+
+    held, produced = run.get_results()
+
+    assert (held.project_id, produced.project_id) == ("elsewhere", "A")
 
 
 def test_env_project_preselection_is_logged(monkeypatch, caplog) -> None:

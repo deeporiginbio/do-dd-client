@@ -162,6 +162,5 @@ class AsyncExecutableMixin:
                 f"Only jobs in {cancellable} can be cancelled."
             )
 
-        self._require_own_project()
         self.client.executions.cancel(self._id)  # ty:ignore[unresolved-attribute]
         self.sync()

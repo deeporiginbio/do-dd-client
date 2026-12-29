@@ -245,7 +245,7 @@ def test_executions_create_requires_client_project_id():
         lambda: "test-cluster-id"
     )
 
-    with pytest.raises(DeepOriginException, match="client.project_id"):
+    with pytest.raises(DeepOriginException, match="projects.load"):
         client.executions.create(
             tool_key="test.tool",
             tool_version="1.0.0",

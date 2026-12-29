@@ -175,6 +175,7 @@ class Protonation(Execution, SyncExecutableMixin):
                 f"Protonation failed. Expected pH {self._ph}, got {outputs.get('pH')}"
             )
 
+        self._dto = response
         self._responses = [response]
         cost = Execution._quotation_total(response)
         if cost is not None and cost > 0:

@@ -385,9 +385,6 @@ class DeepOriginClient(metaclass=_DeepOriginMeta):
         """
         return super().__new__(cls)
 
-    # Fallback for mocks built from this class; each real client makes its own.
-    _project_lock = threading.RLock()
-
     @overload
     def __init__(
         self,
