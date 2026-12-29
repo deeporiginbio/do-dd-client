@@ -1,5 +1,6 @@
 """Shared fixtures and helpers for tests."""
 
+from collections.abc import Iterator
 import math
 from pathlib import Path
 from typing import Optional
@@ -9,6 +10,7 @@ import pytest
 from deeporigin.drug_discovery import BRD_DATA_DIR, Ligand, Pocket, Protein
 from deeporigin.platform import DeepOriginClient
 from tests.integration_project import apply_integration_project
+from tests.mock_server.faults import MOCK_FAULTS, MockFaults
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures"
 
@@ -40,6 +42,19 @@ def _reset_deeporigin_client_cache() -> None:
     :meth:`~deeporigin.platform.client.DeepOriginClient.close_all` runs.
     """
     DeepOriginClient.close_all()
+
+
+@pytest.fixture()
+def mock_faults() -> Iterator[MockFaults]:
+    """Hand a test the switches of the mock server and reset them afterwards.
+
+    Yields:
+        The shared fault switches the mock routers read. Every field is at its
+        default when the test starts and again when it ends.
+    """
+    MOCK_FAULTS.reset()
+    yield MOCK_FAULTS
+    MOCK_FAULTS.reset()
 
 
 PROTEIN_REMOTE_PATH = "testing/brd.pdb"

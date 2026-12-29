@@ -5,12 +5,16 @@ from __future__ import annotations
 from collections.abc import Callable
 import copy
 from datetime import datetime, timezone
+import functools
 import hashlib
+import secrets
 from typing import Any
 import uuid
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, HTTPException, Request
 from rdkit import Chem
+
+from ..faults import MOCK_FAULTS
 
 MOCK_CANONICAL_PROTEIN_ID = "brd"
 MOCK_CANONICAL_PROTEIN_FILE_PATH = "testing/brd.pdb"
@@ -27,6 +31,15 @@ MOCK_DEFAULT_PROJECT_NAME = "python-client-test-project-kfsresf"
 MOCK_DEFAULT_PROJECT_ID = "09DEFAULTPROJECT00"
 
 _FIELD_MISSING = object()
+
+# Ligand ids on the platform are 13 characters of the Crockford base32 alphabet.
+_CROCKFORD_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+_LIGAND_ID_LENGTH = 13
+# The platform clamps every search page to 1..1000 rows.
+_SEARCH_MAX_PAGE_SIZE = 1000
+_HTTP_BAD_REQUEST = 400
+_HTTP_CONFLICT = 409
+_HTTP_GATEWAY_TIMEOUT = 504
 
 
 def _base_default_project_record() -> dict[str, Any]:
@@ -240,6 +253,7 @@ def _apply_search_filters(
     *,
     limit: int = 100,
     offset: int = 0,
+    strict_project: bool = False,
 ) -> dict[str, Any]:
     """Apply search filters to an in-memory record store.
 
@@ -251,6 +265,9 @@ def _apply_search_filters(
         filter_dict: Filter criteria from the search request body.
         limit: Maximum number of results to return.
         offset: Number of results to skip.
+        strict_project: When true, a ``project_id`` filter matches only records
+            of exactly that project. By default fixture records also match, so
+            that lookups of pre-seeded ligands resolve in any project.
 
     Returns:
         Dict with ``data`` (list of matching records) and ``count``
@@ -274,6 +291,9 @@ def _apply_search_filters(
                 target = value["eq"]
             else:
                 target = value
+            if strict_project:
+                results = [r for r in results if r.get("project_id") == target]
+                continue
             results = [
                 r
                 for r in results
@@ -398,6 +418,212 @@ def _make_ligand_record(smiles: str, extra: dict[str, Any]) -> dict[str, Any]:
     }
     record.update(extra)
     return record
+
+
+def _new_ligand_id(taken: dict[str, Any]) -> str:
+    """Return a fresh platform-style ligand id: 13 Crockford base32 characters.
+
+    Args:
+        taken: Mapping whose keys are ids already in use.
+
+    Returns:
+        An id that is not a key of ``taken``.
+    """
+    while True:
+        candidate = "".join(
+            secrets.choice(_CROCKFORD_ALPHABET) for _ in range(_LIGAND_ID_LENGTH)
+        )
+        if candidate not in taken:
+            return candidate
+
+
+@functools.lru_cache(maxsize=65536)
+def _canonical_identity(smiles: str) -> str | None:
+    """Return the canonical form that decides whether two ligands are the same.
+
+    Args:
+        smiles: Input SMILES string.
+
+    Returns:
+        The RDKit canonical SMILES, or ``None`` when RDKit cannot parse it.
+    """
+    mol = Chem.MolFromSmiles(smiles) if smiles else None
+    return None if mol is None else Chem.MolToSmiles(mol)
+
+
+def _alternate_spelling(smiles: str) -> str:
+    """Return a valid spelling of the same molecule that is not the canonical one.
+
+    The molecule is written starting from each atom in turn, and the first
+    spelling that differs from the canonical form is returned. A molecule whose
+    every spelling is the same (for example benzene) has no alternative, and its
+    canonical form is returned unchanged.
+
+    Args:
+        smiles: Input SMILES string that RDKit can parse.
+
+    Returns:
+        A different spelling of the molecule, or its canonical form when there
+        is none.
+    """
+    mol = Chem.MolFromSmiles(smiles)
+    canonical = Chem.MolToSmiles(mol)
+    for atom_index in range(mol.GetNumAtoms()):
+        spelling = Chem.MolToSmiles(mol, rootedAtAtom=atom_index)
+        if spelling != canonical:
+            return spelling
+    return canonical
+
+
+def _ligand_identity_key(record: dict[str, Any]) -> tuple[str, str, str] | None:
+    """Return what makes a stored ligand "the same structure" within a project.
+
+    Args:
+        record: A stored ligand record.
+
+    Returns:
+        ``(project_id, canonical form, variant)``, or ``None`` when the record
+        has no structure RDKit can read.
+    """
+    identity = _canonical_identity(
+        str(record.get("smiles") or record.get("canonical_smiles") or "")
+    )
+    if identity is None:
+        return None
+    return (
+        str(record.get("project_id")),
+        identity,
+        str(record.get("variant_name_tag") or ""),
+    )
+
+
+def _plan_ligand_batch(
+    rows: list[dict[str, Any]],
+) -> list[tuple[tuple[str, str, str], dict[str, Any]]]:
+    """Check a whole batch before anything is stored.
+
+    Rows whose structure the database would skip (it cannot be parsed, or a
+    fault lists it) are left out without an error. Two rows that name the same
+    structure in the same project and variant make the whole batch fail.
+
+    Args:
+        rows: The rows of a batch create request.
+
+    Returns:
+        ``(identity key, row)`` for every row that will be stored, in input order.
+
+    Raises:
+        HTTPException: 409 when two rows of the batch are the same structure.
+    """
+    skipped = MOCK_FAULTS.registration_drop_canonical
+    planned: list[tuple[tuple[str, str, str], dict[str, Any]]] = []
+    seen: set[tuple[str, str, str]] = set()
+    for row in rows:
+        smiles = str(row.get("smiles") or "")
+        identity = _canonical_identity(smiles)
+        if identity is None or smiles in skipped or identity in skipped:
+            continue
+        key = (
+            str(row.get("project_id", MOCK_DEFAULT_PROJECT_ID)),
+            identity,
+            str(row.get("variant_name_tag") or ""),
+        )
+        if key in seen:
+            raise HTTPException(
+                status_code=_HTTP_CONFLICT,
+                detail=(
+                    "Key (project_scope_key, canonical_smiles, variant_name_tag)"
+                    f"=({key[0]}, {identity}, {key[2]}) already exists."
+                ),
+            )
+        seen.add(key)
+        planned.append((key, row))
+    return planned
+
+
+def _store_ligand_batch(
+    ligands: dict[str, dict[str, Any]],
+    planned: list[tuple[tuple[str, str, str], dict[str, Any]]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Store the rows of a checked batch the way the platform does.
+
+    A structure that is new to the project becomes a new ligand with a fresh id.
+    A structure the project already has is merged: when the row changes the name
+    or the tags the ligand gets a new version with them overwritten, and when it
+    changes nothing the ligand is returned as it is.
+
+    Args:
+        ligands: The ligand store (changed in place).
+        planned: The output of :func:`_plan_ligand_batch`.
+
+    Returns:
+        The inserted, the updated and the already-existing records, each in
+        reverse input order so that nothing can rely on the order of a request.
+    """
+    index = {
+        key: ligand_id
+        for ligand_id, record in ligands.items()
+        if not record.get("deleted") and (key := _ligand_identity_key(record))
+    }
+    inserted: list[dict[str, Any]] = []
+    updated: list[dict[str, Any]] = []
+    already: list[dict[str, Any]] = []
+    for key, row in planned:
+        existing_id = index.get(key)
+        if existing_id is None:
+            extra = dict(row)
+            extra.setdefault("id", _new_ligand_id(ligands))
+            extra.setdefault("project_id", MOCK_DEFAULT_PROJECT_ID)
+            smiles = str(row["smiles"])
+            if smiles in MOCK_FAULTS.canonicalizer_mismatch or key[1] in (
+                MOCK_FAULTS.canonicalizer_mismatch
+            ):
+                extra["canonical_smiles"] = _alternate_spelling(smiles)
+            record = _make_ligand_record(smiles, extra)
+            ligands[record["id"]] = record
+            index[key] = record["id"]
+            inserted.append(record)
+            continue
+        previous = ligands[existing_id]
+        changes = {
+            field: row[field]
+            for field in ("name", "tags")
+            if field in row and row[field] != previous.get(field)
+        }
+        if not changes:
+            already.append(previous)
+            continue
+        record = {**previous, **changes}
+        record["version"] = previous.get("version", 1) + 1
+        record["valid_from"] = (
+            datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+        )
+        record["modified_by"] = "mock-server"
+        ligands[existing_id] = record
+        updated.append(record)
+    return inserted[::-1], updated[::-1], already[::-1]
+
+
+def _raise_registration_fault(n_rows: int) -> None:
+    """Raise the error a registration fault asks for, before anything is stored.
+
+    Args:
+        n_rows: Number of rows in the batch create request.
+
+    Raises:
+        HTTPException: With the status that ``registration_status_once`` names
+            (once), or 409 when ``registration_conflict_on_n_rows`` is set and
+            the batch is at least that large.
+    """
+    status = MOCK_FAULTS.registration_status_once
+    if status is not None:
+        MOCK_FAULTS.registration_status_once = None
+        raise HTTPException(status_code=status, detail="injected fault")
+    threshold = MOCK_FAULTS.registration_conflict_on_n_rows
+    if threshold is not None and n_rows >= threshold:
+        raise HTTPException(
+            status_code=_HTTP_CONFLICT, detail="injected fault: batch rolled back"
+        )
 
 
 def _field_value(record: dict[str, Any], key: str) -> Any:
@@ -1050,7 +1276,7 @@ def create_data_platform_router(
         """Search an entity with optional filters and pagination."""
         body = await request.json()
         filter_dict = body.get("filter", {})
-        limit = body.get("limit", 100)
+        limit = max(1, min(int(body.get("limit", 100)), _SEARCH_MAX_PAGE_SIZE))
         cursor = body.get("cursor")
         offset = int(cursor) if cursor else body.get("offset", 0)
         store = _entity_stores.get(entity, {})
@@ -1119,7 +1345,17 @@ def create_data_platform_router(
                 dp_rows, filter_dict, limit=limit, offset=offset
             )
 
-        return _apply_search_filters(store, filter_dict, limit=limit, offset=offset)
+        result = _apply_search_filters(
+            store,
+            filter_dict,
+            limit=limit,
+            offset=offset,
+            strict_project=entity == "ligands",
+        )
+        select = body.get("select")
+        if entity == "ligands" and select:
+            result["data"] = [{k: r.get(k) for k in select} for r in result["data"]]
+        return result
 
     @router.post("/data-platform/{org_key}/projects")
     async def create_project(org_key: str, request: Request) -> dict[str, Any]:
@@ -1175,24 +1411,50 @@ def create_data_platform_router(
 
     @router.post("/data-platform/{org_key}/ligands/batch/create")
     async def batch_create_ligands(org_key: str, request: Request) -> dict[str, Any]:
-        """Batch-create ligands (returns 409 on duplicate key)."""
+        """Batch-create ligands the way the platform does.
+
+        The whole batch is checked before anything is stored. A structure the
+        project does not have yet is inserted. One it already has is merged into
+        a new version (name and tags overwritten), or returned as it is when the
+        row changes neither. The response lists the inserted, then the updated,
+        then the already-existing records, each group in reverse input order, so
+        it matches the rows neither in length nor in order. A structure the
+        database cannot parse is skipped without an error.
+        """
         body = await request.json()
         rows = body.get("rows", [])
         returning = body.get("returning", [])
+        if not rows:
+            raise HTTPException(
+                status_code=_HTTP_BAD_REQUEST, detail="'rows' must be a non-empty array"
+            )
 
-        created: list[dict[str, Any]] = []
-        for row in rows:
-            smiles = row.get("smiles", "")
-            record = _insert_ligand(smiles, row)
+        _raise_registration_fault(len(rows))
+        planned = _plan_ligand_batch(rows)
+        inserted, updated, already = _store_ligand_batch(ligands, planned)
 
-            response_data = record.copy()
-            if returning:
-                response_data = {
-                    k: v for k, v in response_data.items() if k in returning
-                }
-            created.append(response_data)
+        if MOCK_FAULTS.registration_timeout_once:
+            MOCK_FAULTS.registration_timeout_once = False
+            raise HTTPException(
+                status_code=_HTTP_GATEWAY_TIMEOUT, detail="injected fault: timeout"
+            )
 
-        return {"data": created, "meta": {"inserted": len(created)}}
+        records = [*inserted, *updated, *already]
+        if returning:
+            records = [{k: v for k, v in r.items() if k in returning} for r in records]
+        if MOCK_FAULTS.registration_unechoed > 0:
+            records = records[
+                : max(0, len(records) - MOCK_FAULTS.registration_unechoed)
+            ]
+
+        return {
+            "data": records,
+            "meta": {
+                "inserted": len(inserted),
+                "updated": len(updated),
+                "already_existed": len(already),
+            },
+        }
 
     @router.post("/data-platform/{org_key}/proteins")
     async def create_protein(org_key: str, request: Request) -> dict[str, Any]:

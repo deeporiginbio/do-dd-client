@@ -12,7 +12,7 @@ The mock server is organized into routers, each handling a group of related endp
 
 | Router | File | Responsibilities |
 |---|---|---|
-| **data_platform** | `routers/data_platform.py` | Entity CRUD (proteins, ligands), entity search (`offset` or `cursor`, with `meta.nextCursor` while more rows remain), result-explorer search |
+| **data_platform** | `routers/data_platform.py` | Entity CRUD (proteins, ligands, including a batch create that follows the platform: see [Ligand batch create and search](#ligand-batch-create-and-search)), entity search (`offset` or `cursor`, with `meta.nextCursor` while more rows remain), result-explorer search |
 | **tools** | `routers/tools.py` | Tool executions (list/get/cancel/confirm/run), clusters |
 | **files** | `routers/files.py` | File upload/download |
 | **entities** | `routers/entities.py` | Entity management |
@@ -251,6 +251,36 @@ The mock server maintains in-memory dicts for proteins and ligands. These start 
 3. `tests/fixtures/ligand_*.json`
 
 Ligand IDs are **deterministic** — derived from a SHA-256 hash of the canonical SMILES. This means the same ligand always gets the same ID across test runs, which is important for fixture matching.
+
+### Ligand batch create and search
+
+`POST /data-platform/{org}/ligands/batch/create` follows the platform's endpoint, so code that works against the mock does not rely on anything the platform does not promise:
+
+- The whole batch is checked before anything is stored. Two rows that are the same structure (same canonical form, project and variant) fail the request with HTTP 409 and store nothing. A structure the database cannot read is skipped without an error and is absent from the answer. An empty `rows` list is HTTP 400.
+- A structure the project does not have yet is inserted with a new id (13 characters of the Crockford base32 alphabet), unless the row carries its own `id`. The row's `name`, `tags` and `project_id` are stored; a row without a `project_id` lands in the default mock project.
+- A structure the project already has is merged. When the row changes the name or the tags, the ligand gets a new `version` with the new values (its id stays); when the row changes neither, the ligand is returned as it is.
+- The answer lists the inserted records, then the updated ones, then the unchanged ones, each group in reverse input order, and `meta` counts `inserted`, `updated` and `already_existed`. It matches the rows neither in length nor in order, so code that binds ids by position or by count fails against the mock too. Rows are matched by the echoed `name`.
+
+A ligand search with a `project_id` filter matches only the ligands of exactly that project. The pre-loaded ligands belong to the default mock project, so a project of your own starts empty. A `props` entry with the operator `in` can filter on the stored `smiles` column as well as on `canonical_smiles`. `select` is honoured for ligands, a page is clamped to 1 to 1,000 rows, and `meta.nextCursor` pages through larger results.
+
+### Faults
+
+`tests/mock_server/faults.py` defines `MockFaults`, a small dataclass of switches that make the ligand registration endpoints misbehave in one chosen way. The mock runs in the same process as the tests, so a test changes a field and the next request sees it. All fields default to a falsy value, and with the defaults nothing changes. The `mock_faults` fixture in `tests/conftest.py` hands the shared instance to a test and resets it afterwards.
+
+| Field | What it simulates |
+|---|---|
+| `registration_drop_canonical` | Structures (as sent, or in canonical form) that the database skips silently: not stored, not echoed, no error. |
+| `registration_unechoed` | A number of records that are stored but left out of the answer, so the answer is shorter than what landed. |
+| `registration_timeout_once` | The next batch create stores its rows and then answers HTTP 504, once: the request landed but its answer was lost. |
+| `registration_status_once` | The next batch create answers with the given status without storing anything, once. |
+| `registration_conflict_on_n_rows` | A batch with at least this many rows fails with HTTP 409 and stores nothing. |
+| `canonicalizer_mismatch` | For the listed structures the database stores and returns another valid spelling of the molecule as its canonical form, so a search by the expected canonical form misses it. The stored `smiles` is kept. |
+
+```{.python notest}
+def test_registration_survives_a_lost_answer(mock_faults):
+    mock_faults.registration_timeout_once = True
+    ...
+```
 
 ### Result-explorer pre-population
 
