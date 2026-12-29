@@ -617,7 +617,12 @@ class Entities:
             body=body,
         )
 
-    def batch_create_ligands(self, *, rows: list[dict[str, Any]]) -> dict:
+    def batch_create_ligands(
+        self,
+        *,
+        rows: list[dict[str, Any]],
+        retry: bool = True,
+    ) -> dict:
         """Batch create ligands.
 
         Each row should contain at minimum a ``smiles`` key. Optional keys
@@ -625,10 +630,18 @@ class Entities:
         ``formal_charge``, ``molecular_weight``, etc.).  The platform will
         compute ``canonical_smiles``, ``inchi``, and other derived fields.
 
+        The platform has no idempotency key, and a structure that already
+        exists in the project is merged into a new version of the existing
+        ligand rather than rejected. A caller that must know whether a request
+        landed should pass ``retry=False`` and look the rows up after a failure,
+        instead of letting the client send the same request again.
+
         Args:
             rows: List of dicts, each describing one ligand to create.  Every
                 dict must contain ``smiles`` (str).  All other keys are
                 optional and mirror the ``set`` payload of ``create_ligand``.
+            retry: If False, perform a single HTTP attempt (no client-level
+                retries). Defaults to True.
 
         Returns:
             Dictionary containing the batch creation response with a ``data``
@@ -645,6 +658,7 @@ class Entities:
         return self._c.post_json(
             f"/data-platform/{self._c.org_key}/ligands/batch/create",
             body=body,
+            retry=retry,
         )
 
     def update_ligand(

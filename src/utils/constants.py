@@ -861,3 +861,35 @@ and ``Int64`` and ``boolean`` are the nullable pandas types (a missing value is
 floats so that a missing value can be represented until it is completed.
 Columns added by later steps (platform ids, docking results, ranks) are not
 listed."""
+
+CANDIDATE_REGISTRATION_CREATED = "created"
+"""Registration of a candidate: the run made the platform ligand, so it owns it."""
+
+CANDIDATE_REGISTRATION_EXISTING = "existing"
+"""Registration of a candidate: the ligand existed before the run (or was merged into)."""
+
+CANDIDATE_REGISTRATION_UNRESOLVED = "unresolved"
+"""Registration of a candidate: no platform ligand could be matched to it."""
+
+LIGAND_TAG_RUN_NAME = "cw_run_name"
+"""Ligand tag key that holds the run's name for the ligand.
+
+Writing it is part of annotating a ligand the run owns, so a ligand that carries
+it was annotated by the run whose session it also carries. Registration reads it
+to tell such a ligand from one an earlier write of the same run merely touched.
+"""
+
+LIGAND_TAG_PARENT = "cw_parent"
+"""Ligand tag key that holds the identifier of the hit a candidate was derived from."""
+
+LIGAND_TAG_RANK = "cw_rank"
+"""Ligand tag key that holds the rank a candidate reached in the run."""
+
+LIGAND_REGISTRATION_MAX_CHUNK_SIZE = 1000
+"""Largest number of ligands one registration request may carry."""
+
+LIGAND_LOOKUP_BATCH_SIZE = 500
+"""Number of structures looked up per search request when finding ligands."""
+
+LIGAND_REGISTRATION_MAX_SPLIT_DEPTH = 3
+"""How many times a timed-out registration request is split in two before giving up."""

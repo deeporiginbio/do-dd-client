@@ -10,6 +10,7 @@ __all__ = [
     "PlatformRestrictionError",
     "WorkflowError",
     "StageError",
+    "RegistrationError",
     "MethodDeprecatedError",
     "install_silent_error_handler",
 ]
@@ -178,6 +179,52 @@ class StageError(WorkflowError):
     that is not specific to one ligand, an ingestion timeout, an empty pool and
     similar stops.
     """
+
+
+class RegistrationError(WorkflowError):
+    """Registering candidates as platform ligands stopped before any docking.
+
+    Raised before the first write when the project has no room for the new
+    ligands, and after the last write when too many candidates could not be
+    matched to a ligand. Nothing is lost either way: ligands that were created
+    stay, and calling the registration again finds them and sends nothing for
+    them.
+
+    Attributes:
+        registered: Candidates that have a platform ligand (created or found).
+        unresolved: Candidates that could not be matched to a ligand.
+        remaining: Candidates that still have to be created. It is only set
+            when the stop came before the first write.
+        outcome: The partial result, or ``None`` when the stop came before any
+            candidate was looked at. It is typed loosely because the result type
+            belongs to the code that raises the error.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        registered: int = 0,
+        unresolved: int = 0,
+        remaining: int = 0,
+        outcome: object | None = None,
+        fix: str | None = None,
+    ):
+        """Store the message, the counts and the partial result.
+
+        Args:
+            message: What went wrong.
+            registered: Candidates that have a platform ligand.
+            unresolved: Candidates that could not be matched to a ligand.
+            remaining: Candidates that still have to be created.
+            outcome: The partial result, if there is one.
+            fix: What the caller can do next.
+        """
+        super().__init__(message, stage="register", fix=fix)
+        self.registered = registered
+        self.unresolved = unresolved
+        self.remaining = remaining
+        self.outcome = outcome
 
 
 def _silent_error_handler(shell, etype, evalue, tb, tb_offset=None):
