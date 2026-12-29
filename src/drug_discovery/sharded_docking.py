@@ -33,11 +33,19 @@ and its rules are the reason this module exists:
   cancelled before any confirm.
 - Results are read by ligand after ingestion has finished. A ligand has a score
   or it does not; the status of the execution never decides it.
+- The docking tool checks its inputs when an execution is created and rejects
+  the whole request if one ligand fails a check. The platform keeps such an
+  execution as failed and never quotes it, so nothing is spent. When the checks
+  that failed can be caused by a single ligand, the shard is split in halves to
+  find the ligands at fault, which costs only creates, and the rest is docked;
+  when the rejection could be about anything else, the call stops. The ligands
+  found are counted and reported, never dropped silently.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections import Counter
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent import futures
 from dataclasses import dataclass, field
 import functools
@@ -96,10 +104,13 @@ from deeporigin.utils.constants import (
     CANDIDATE_POSE_ID_COLUMN,
     CANDIDATE_POSE_SCORE_COLUMN,
     CANDIDATE_REASON_COST_CAP,
+    CANDIDATE_REASON_DOCK_PREFLIGHT_REJECTED,
     CANDIDATE_REASON_INGESTION_PENDING,
     CANDIDATE_REASON_NO_POSE,
     CANDIDATE_STRUCTURE_KEY_COLUMN,
     DATA_PLATFORM_INGESTION_TIMEOUT_SECONDS,
+    DOCKING_ENTITY_RESOLUTION_CHECK,
+    DOCKING_PER_LIGAND_CHECKS,
     LIGAND_ID_QUERY_BATCH_SIZE,
 )
 
@@ -1032,6 +1043,10 @@ _SHARD_OF_INDEX = re.compile(r"^r\d+-(.+)$")
 _ROUND = "round"
 _SHARD = "shard"
 _DETAIL = "detail"
+_HASH = "hash"
+_TITLE = "title"
+_LIGAND_RESOLUTION_PREFIX = "Failed to resolve ligand"
+"""Start of the message of the resolution check when it is about a ligand."""
 _SOURCE = "source"
 _SMILES = "smiles"
 _CANDIDATE_ID = "candidate_id"
@@ -1051,6 +1066,10 @@ _SCORE_FIELDS = (
 _DETAIL_NOT_RETRIED = (
     "no pose came back for this ligand, and it was not docked again because the "
     "spending cap was reached: raise max_cost and call again to dock it again"
+)
+_DETAIL_REJECTED = (
+    "the docking tool's input checks rejected this ligand ({checks}), so it was "
+    "not docked"
 )
 _DETAIL_BY_REASON = {
     CANDIDATE_REASON_NO_POSE: "no pose came back for this ligand after every round",
@@ -1079,14 +1098,18 @@ class DockOutcome:
             with a reason, with the columns ``smiles``, ``source``, ``stage``,
             ``reason`` and ``detail`` (all of ``object`` dtype). The detail of a
             ``failed`` candidate says so when the spending cap ended the rounds
-            before it was docked again.
+            before it was docked again, and names the checks when the tool's
+            input checks rejected the ligand (reason ``dock_preflight_rejected``).
         stages: One :class:`~deeporigin.drug_discovery.candidate_pool.StageCount`
             for the docking stage. Its rows in are the candidates that have a
             ligand id; ``n_failed`` counts those without a pose after every round
-            and ``n_skipped`` those that were not docked because of the spending
-            cap or are only not readable yet (``ingestion_pending``). The notes
-            are ``rounds``, ``shards``, ``free_docked``, ``shard_split`` and
-            ``duplicates`` counts.
+            and those the tool's input checks rejected, and ``n_skipped`` those
+            that were not docked because of the spending cap or are only not
+            readable yet (``ingestion_pending``). The notes are ``rounds``,
+            ``shards``, ``free_docked``, ``shard_split``, ``duplicates`` and
+            ``isolation_creates`` (the creates that finding the rejected ligands
+            took), then ``rejected_check:<name>=<count>`` for every check that
+            rejected a ligand.
         committed_cost: What the run has committed in total, from the platform's
             executions after docking.
         executions: The docking executions of the run, with the columns ``name``,
@@ -1111,7 +1134,9 @@ class DockOutcome:
 class _Shard:
     """One docking execution of a round, as the driver follows it.
 
-    A shard that had to be split has ``children`` and no execution of its own.
+    A shard that had to be split has ``children`` and no execution of its own. A
+    shard of one ligand that the tool's input checks rejected has neither: it
+    keeps the names of the checks in ``rejected``.
     """
 
     round: int
@@ -1128,6 +1153,7 @@ class _Shard:
     capped: bool = False
     unread: bool = False
     hold: bool = False
+    rejected: tuple[str, ...] = ()
     children: list[_Shard] = field(default_factory=list)
 
     @property
@@ -1163,14 +1189,19 @@ def _leaves(shards: Sequence[_Shard]) -> list[_Shard]:
     """Return the shards that have an execution of their own, in order.
 
     Args:
-        shards: Shards, some of which may have been split into children.
+        shards: Shards, some of which may have been split into children or
+            rejected by the tool's input checks.
 
     Returns:
-        The shards without children, found depth first.
+        The shards without children, found depth first, without the ligands that
+        the tool rejected (they have no execution to confirm).
     """
     leaves: list[_Shard] = []
     for shard in shards:
-        leaves.extend(_leaves(shard.children) if shard.children else [shard])
+        if shard.children:
+            leaves.extend(_leaves(shard.children))
+        elif not shard.rejected:
+            leaves.append(shard)
     return leaves
 
 
@@ -1619,31 +1650,165 @@ def _adopt(shard: _Shard, row: pd.Series) -> None:
     shard.started = bool(row[_STARTED_KNOWN]) and not pd.isna(row[_STARTED_AT])
 
 
-def _rejection_error(shard: _Shard, dto: Mapping[str, Any]) -> StageError:
-    """Build the error for a shard the tool's input checks rejected at create time.
+def _problems(status_reason: Any) -> list[tuple[str, Mapping[str, Any]]]:
+    """Pair each problem of a create-time rejection with the check it names.
+
+    Args:
+        status_reason: The ``statusReason`` of an execution, as given.
+
+    Returns:
+        ``(check name, problem)`` for each problem in its ``detail`` list that is
+        a mapping. Empty when there is no such list.
+    """
+    detail = status_reason.get(_DETAIL) if isinstance(status_reason, Mapping) else None
+    if not isinstance(detail, list):
+        return []
+    found = [problem for problem in detail if isinstance(problem, Mapping)]
+    return list(zip(rejection_check_names(status_reason), found, strict=True))
+
+
+def _is_ligand_problem(check: str, problem: Mapping[str, Any]) -> bool:
+    """Return whether one problem of a rejection can be caused by a single ligand.
+
+    Args:
+        check: The name of the check that failed.
+        problem: The problem, as the platform stores it.
+
+    Returns:
+        ``True`` for a check that is on the list of per-ligand checks. The
+        resolution check is also used for the pocket and the reference, so it
+        counts only when its message says that a ligand could not be resolved.
+    """
+    if check not in DOCKING_PER_LIGAND_CHECKS:
+        return False
+    if check != DOCKING_ENTITY_RESOLUTION_CHECK:
+        return True
+    text = problem.get(_DETAIL)
+    return isinstance(text, str) and text.startswith(_LIGAND_RESOLUTION_PREFIX)
+
+
+def _ligand_checks(status_reason: Any) -> tuple[str, ...] | None:
+    """Return the checks of a rejection that every problem of is about ligands.
+
+    Anything that cannot be identified is not taken for a ligand's: a rejection
+    without a readable problem, with an unknown check, or with a problem about
+    something other than a ligand is a rejection of the request itself.
+
+    Args:
+        status_reason: The ``statusReason`` of a create-time rejection.
+
+    Returns:
+        The distinct names of the failed checks in order, or ``None`` when the
+        rejection is not specific to ligands.
+    """
+    problems = _problems(status_reason)
+    if not problems or not all(_is_ligand_problem(c, p) for c, p in problems):
+        return None
+    return tuple(dict.fromkeys(check for check, _ in problems))
+
+
+def _stored_rejection(shard: _Shard, rows: pd.DataFrame) -> Any:
+    """Find the rejection of a shard that an earlier call stored, if it was about ligands.
+
+    The platform keeps the shard's execution as ``Failed``, so a call that is
+    made again finds it by name and splits the shard the same way, without
+    creating it again. A rejection that was not about ligands is not returned:
+    its cause may be gone, so the shard is created again, which costs nothing.
+
+    Args:
+        shard: The shard, with its name and hash set.
+        rows: The run's executions.
+
+    Returns:
+        The ``statusReason`` of the oldest stored rejection, or ``None``.
+    """
+    if rows.empty:
+        return None
+    docking = _docking_rows(rows)
+    same = docking[
+        (docking[_INDEX] == shard.index)
+        & (docking[_HASH] == shard.digest)
+        & (docking[_STATUS] == _FAILED)
+    ]
+    for _, row in _ordered(same).iterrows():
+        reason = row[_STATUS_REASON]
+        if is_create_rejection(reason) and _ligand_checks(reason) is not None:
+            return reason
+    return None
+
+
+def _problem_text(check: str, problem: Mapping[str, Any]) -> str:
+    """Say in words what one problem of a rejection reports.
+
+    Args:
+        check: The name of the check that failed.
+        problem: The problem, as the platform stores it.
+
+    Returns:
+        The check with its title and the problem's message, whichever it has.
+    """
+    title = problem.get(_TITLE)
+    label = f"{title} ({check})" if isinstance(title, str) and title else check
+    text = problem.get(_DETAIL)
+    return f"{label}: {text}" if isinstance(text, str) and text else label
+
+
+def _rejection_error(shard: _Shard, status_reason: Any) -> StageError:
+    """Build the error for a rejection that is not specific to single ligands.
 
     The execution was stored as failed before it was quoted, so nothing was spent.
 
     Args:
         shard: The shard.
-        dto: The execution as the platform answers it.
+        status_reason: The ``statusReason`` of the rejected execution.
 
     Returns:
-        The error to raise, which names the execution, the checks that failed and
-        the platform's message.
+        The error to raise, which names the execution and gives the title and
+        message of every problem the platform reported.
     """
-    reason = dto.get(_DTO_STATUS_REASON)
-    checks = ", ".join(sorted(set(rejection_check_names(reason)))) or "unknown"
+    problems = _problems(status_reason)
+    said = "; ".join(_problem_text(c, p) for c, p in problems) or _reason_text(
+        status_reason
+    )
     return StageError(
-        f"The docking tool rejected {shard.label} before quoting it, so nothing was "
-        f"spent. Checks that failed: {checks}. The platform says: "
-        f"{_reason_text(reason)}",
+        f"The docking tool rejected {shard.label} for a reason that is not "
+        f"specific to single ligands, so splitting it would not help: {said}. "
+        "Nothing was spent.",
         stage=_DOCK_STAGE,
         fix=(
-            "Remove the ligand or ligands the checks name from the candidates and "
-            "call again."
+            "Correct what the message names (the protein, the pocket or the "
+            "reference) and call again with the same run id: the request is made "
+            "again at no cost."
         ),
     )
+
+
+def _check_counts(failed: Iterable[tuple[str, ...]]) -> dict[str, int]:
+    """Count the rejected ligands that failed each check.
+
+    Args:
+        failed: The checks that each rejected ligand failed, one entry per ligand.
+
+    Returns:
+        The number of ligands per check name, ordered by name.
+    """
+    counts = Counter(check for checks in failed for check in checks)
+    return dict(sorted(counts.items()))
+
+
+def _checks_summary(rejected: Mapping[str, tuple[str, ...]]) -> str:
+    """Name the checks that rejected ligands failed, for an error message.
+
+    Args:
+        rejected: For each rejected ligand, the checks it failed.
+
+    Returns:
+        ``" (checks: name=count, ...)"``, or an empty string when none is known.
+    """
+    counts = _check_counts(rejected.values())
+    if not counts:
+        return ""
+    return " (checks: " + ", ".join(f"{k}={v}" for k, v in counts.items()) + ")"
 
 
 # -- docking in shards: the driver -----------------------------------------------
@@ -1672,18 +1837,22 @@ class _Driver:
             max_workers=ctx.settings.max_parallel_shards,
             thread_name_prefix="dock-shard",
         )
+        self._lock = threading.Lock()
         self._own_ids: set[str] = set()
         self._zero_fail: dict[str, list[tuple[str | None, str]]] = {}
         self._cap_reached = False
+        self._round_mark = 0
         self.scores: dict[str, dict[str, Any]] = {}
         self.unread: set[str] = set()
         self.capped: set[str] = set()
         self.refused: set[str] = set()
         self.unretried: set[str] = set()
+        self.quarantined: dict[str, tuple[str, ...]] = {}
         self.n_rounds = 0
         self.n_shards = 0
         self.n_splits = 0
         self.n_duplicates = 0
+        self.n_isolation = 0
 
     # plumbing
 
@@ -1771,9 +1940,11 @@ class _Driver:
 
         Returns:
             The ligands that still have no score once the rounds are over and
-            that were not skipped or left pending. If the cap was reached before
-            the last round, the ligands that a further round would have docked
-            again are also kept in ``unretried``.
+            that were not skipped, left pending or rejected by the tool's input
+            checks (a rejected ligand would be rejected again, so no round docks
+            it again). If the cap was reached before the last round, the ligands
+            that a further round would have docked again are also kept in
+            ``unretried``.
         """
         pending = list(ligand_ids)
         for round_no in range(self._ctx.settings.max_gap_rounds + 1):
@@ -1787,6 +1958,7 @@ class _Driver:
                 if ligand not in self.scores
                 and ligand not in self.unread
                 and ligand not in self.capped
+                and ligand not in self.quarantined
             ]
             if self._cap_reached:
                 if round_no < self._ctx.settings.max_gap_rounds:
@@ -1801,6 +1973,7 @@ class _Driver:
             round_no: The round, 0 for the first pass.
             ligand_ids: The ligands of the round.
         """
+        self._round_mark = self.n_isolation
         shards = self._plan(round_no, ligand_ids)
         try:
             leaves = self._quote_all(shards)
@@ -1868,15 +2041,16 @@ class _Driver:
         Raises:
             ApprovalError: If what is committed plus the quotes that are still
                 parked is above the cap.
-            StageError: If a shard cannot be quoted.
+            StageError: If a shard cannot be quoted, or the tool's input checks
+                rejected too much of the round.
         """
         rows = self._list()
         self._ledger.rederive(rows)
         self._collect(
             [self._pool.submit(self._prepare, shard, rows) for shard in shards]
         )
+        self._check_rejected_fraction(shards)
         leaves = _leaves(shards)
-        self.n_splits += len(leaves) - len(shards)
         self.n_shards += len(leaves)
         rows = self._list()
         self._settle(leaves, rows)
@@ -1886,6 +2060,10 @@ class _Driver:
 
     def _prepare(self, shard: _Shard, rows: pd.DataFrame) -> None:
         """Adopt the execution of a shard if there is one, else create and quote it.
+
+        A shard that the tool's input checks rejected when an earlier call created
+        it has its rejection stored on the platform: it is found by name and
+        split again the same way, never created or quoted a second time.
 
         Runs in a worker thread.
 
@@ -1897,14 +2075,17 @@ class _Driver:
             return
         self._identify(shard)
         row = self._find(shard, rows)
+        rejection = _stored_rejection(shard, rows) if row is None else None
         if row is not None and row[_STATUS] != _QUOTED:
             self._take(shard, row)
+        elif rejection is not None:
+            self._isolate(shard, rejection, rows)
         elif self._has_parts(shard, rows):
             self._adopt_parts(shard, row, rows)
         elif row is not None:
             self._take(shard, row)
         else:
-            self._create(shard)
+            self._create(shard, rows)
 
     def _identify(self, shard: _Shard) -> None:
         """Give a shard its name and the hash of its inputs.
@@ -2039,7 +2220,7 @@ class _Driver:
             **chosen,
         )
 
-    def _create(self, shard: _Shard) -> None:
+    def _create(self, shard: _Shard, rows: pd.DataFrame) -> None:
         """Create the execution of a shard as a quote and read its quote.
 
         Runs in a worker thread. Whatever the shard's size, the execution is
@@ -2047,6 +2228,7 @@ class _Driver:
 
         Args:
             shard: The shard.
+            rows: The run's executions as listed at the start of the round.
 
         Raises:
             PlatformRestrictionError: If the platform refuses the request.
@@ -2063,7 +2245,7 @@ class _Driver:
             return
         shard.execution_id = docking.id
         self._own_ids.add(shard.execution_id)
-        self._read_created(shard)
+        self._read_created(shard, rows)
 
     def _recover_create(self, shard: _Shard, error: Exception) -> None:
         """Deal with a create that raised: adopt it if it landed, split it, or stop.
@@ -2081,12 +2263,19 @@ class _Driver:
         """
         rows = self._list()
         row = self._find(shard, rows)
+        rejection = _stored_rejection(shard, rows) if row is None else None
         if row is not None:
             logger.warning(
                 "creating %s raised an error, but the execution exists: adopting it",
                 shard.label,
             )
             _adopt(shard, row)
+        elif rejection is not None:
+            logger.warning(
+                "creating %s raised an error, but the tool's input checks rejected it",
+                shard.label,
+            )
+            self._isolate(shard, rejection, rows)
         elif _too_large(error, len(shard.ligand_ids)):
             logger.warning(
                 "dock: %s with %d ligands is too large; splitting it in two",
@@ -2116,6 +2305,17 @@ class _Driver:
                 "platform and is too small to split further.",
                 stage=_DOCK_STAGE,
             )
+        with self._lock:
+            self.n_splits += 1
+        self._divide(shard, rows)
+
+    def _divide(self, shard: _Shard, rows: pd.DataFrame) -> None:
+        """Replace a shard by its two halves and prepare each, depth first.
+
+        Args:
+            shard: The shard, of at least two ligands.
+            rows: The run's executions, for adopting parts that already exist.
+        """
         shard.children.extend(self._parts(shard))
         for child in shard.children:
             self._prepare(child, rows)
@@ -2149,17 +2349,22 @@ class _Driver:
             )
         ]
 
-    def _read_created(self, shard: _Shard) -> None:
+    def _read_created(self, shard: _Shard, rows: pd.DataFrame) -> None:
         """Read the execution that was just created and check that it is a quote.
+
+        An execution that the tool's input checks rejected is not an error when
+        the rejection can be caused by single ligands: the shard is split to
+        find them (see :meth:`_isolate`).
 
         Args:
             shard: The shard, with its execution id set.
+            rows: The run's executions as listed at the start of the round.
 
         Raises:
             PlatformRestrictionError: If the answer carries a platform restriction.
             StageError: If the execution is not a quote: the tool's checks rejected
-                it, it could not be quoted, or it is in a state that was never
-                asked for.
+                it for a reason that is not about single ligands, it could not be
+                quoted, or it is in a state that was never asked for.
         """
         dto = self._client.executions.get(shard.execution_id)
         shard.status = _status_of(dto)
@@ -2169,13 +2374,153 @@ class _Driver:
             return
         raise_for_platform_restriction(dto)
         if shard.status == _FAILED and is_create_rejection(shard.status_reason):
-            raise _rejection_error(shard, dto)
+            self._isolate(shard, shard.status_reason, rows)
+            return
         raise StageError(
             f"{shard.label} was created as a quote but the platform reports it as "
             f"{shard.status}: {_reason_text(shard.status_reason)}. Nothing was "
             "confirmed by this call.",
             stage=_DOCK_STAGE,
             fix="Call again with the same run id once the cause is cleared.",
+        )
+
+    # shards the tool's input checks rejected
+
+    def _isolate(self, shard: _Shard, status_reason: Any, rows: pd.DataFrame) -> None:
+        """Deal with a shard that the tool's input checks rejected at create time.
+
+        The tool rejects a whole request when any one ligand fails a check, and
+        the platform stores the execution as failed before it is quoted, so
+        nothing was spent. If the rejection is not about ligands, splitting would
+        not help and the call stops. Otherwise a lone ligand is quarantined, and a
+        shard of several is split in two halves that are created (or, when an
+        earlier call made them, adopted) in turn, so the ligands at fault are found
+        by bisection with creates that cost nothing. Not every message names the
+        ligand, which is why the shard is split instead of read.
+
+        Args:
+            shard: The rejected shard.
+            status_reason: The ``statusReason`` of its rejected execution.
+            rows: The run's executions as listed at the start of the round.
+
+        Raises:
+            StageError: If the rejection is not specific to ligands, or finding
+                the ligands takes more creates than the settings allow.
+        """
+        checks = _ligand_checks(status_reason)
+        if checks is None:
+            raise _rejection_error(shard, status_reason)
+        if len(shard.ligand_ids) == 1:
+            self._quarantine(shard, checks)
+            return
+        self._count_isolation(shard)
+        logger.debug(
+            "dock: %s with %d ligands was rejected by the tool's input checks (%s); "
+            "splitting it to find the ligands at fault",
+            shard.name,
+            len(shard.ligand_ids),
+            ", ".join(checks),
+        )
+        self._divide(shard, rows)
+
+    def _quarantine(self, shard: _Shard, checks: tuple[str, ...]) -> None:
+        """Set a ligand aside because the tool's input checks reject it.
+
+        Args:
+            shard: The shard of that one ligand.
+            checks: The names of the checks it failed.
+        """
+        shard.rejected = checks
+        ligand = shard.ligand_ids[0]
+        with self._lock:
+            self.quarantined[ligand] = checks
+        logger.warning(
+            "dock: the tool's input checks reject ligand %s (%s); it is not docked",
+            ligand,
+            ", ".join(checks),
+        )
+
+    def _count_isolation(self, shard: _Shard) -> None:
+        """Count the two creates that splitting a rejected shard takes, against the round's limit.
+
+        The halves are counted when they are planned, so a call that finds the
+        splits of an earlier call counts them again: the limit bounds the work of
+        a round whichever call does it.
+
+        Args:
+            shard: The shard about to be split.
+
+        Raises:
+            StageError: If the round has used more creates than
+                ``max_isolation_creates`` allows.
+        """
+        with self._lock:
+            self.n_isolation += 2
+            used = self.n_isolation - self._round_mark
+            found = dict(self.quarantined)
+        limit = self._ctx.settings.max_isolation_creates
+        if used <= limit:
+            return
+        raise StageError(
+            f"Finding which ligands the docking tool rejects needs more than the "
+            f"{limit} creates that max_isolation_creates allows in one round "
+            f"(stopped at {shard.label}); {len(found)} ligand(s) are found so far"
+            f"{_checks_summary(found)}. Nothing was spent.",
+            stage=_DOCK_STAGE,
+            fix=(
+                "If many ligands fail the same check, remove them from the "
+                "candidates. Otherwise raise max_isolation_creates and call again "
+                "with the same run id: the limit counts the splits found from "
+                "earlier calls too, and shards that were rejected are not created "
+                "again."
+            ),
+        )
+
+    def _check_rejected_fraction(self, shards: list[_Shard]) -> None:
+        """Stop the round if the tool's input checks rejected more of it than allowed.
+
+        Done once all shards are created and nothing is confirmed, so a stop here
+        spends nothing. That many rejections point at a fault, not at a few
+        molecules.
+
+        Args:
+            shards: The shards of the round, as planned.
+
+        Raises:
+            StageError: If the rejected ligands are more than
+                ``max_rejected_fraction`` of the round's ligands.
+        """
+        in_round = {ligand for shard in shards for ligand in shard.ligand_ids}
+        with self._lock:
+            found = {
+                ligand: checks
+                for ligand, checks in self.quarantined.items()
+                if ligand in in_round
+            }
+        if not found:
+            return
+        allowed = self._ctx.settings.max_rejected_fraction
+        logger.info(
+            "dock: the tool's input checks reject %d of %d ligands of the round "
+            "(%d creates to find them)",
+            len(found),
+            len(in_round),
+            self.n_isolation - self._round_mark,
+        )
+        if len(found) <= allowed * len(in_round) + _TOLERANCE:
+            return
+        raise StageError(
+            f"The docking tool's input checks reject {len(found)} of the "
+            f"{len(in_round)} ligands of this round ({len(found) / len(in_round):.1%}),"
+            f" more than the {allowed:.1%} that max_rejected_fraction allows"
+            f"{_checks_summary(found)}. Nothing was confirmed or spent.",
+            stage=_DOCK_STAGE,
+            fix=(
+                "That many rejections point at a fault. If they are only a few "
+                "molecules, raise max_rejected_fraction; otherwise remove the "
+                "ligands the checks name. Then call again with the same run id: "
+                "rejected shards are found by name and are not created again."
+            ),
         )
 
     # duplicates and the gate
@@ -2728,6 +3073,7 @@ class _Verdicts:
     pending: frozenset[str]
     unretried: frozenset[str]
     exec_round: dict[str, int]
+    rejected: Mapping[str, tuple[str, ...]]
 
 
 @dataclass(frozen=True)
@@ -2738,6 +3084,7 @@ class _Tally:
     shards: int
     splits: int
     duplicates: int
+    isolations: int
 
 
 def _verdict(ligand_id: str, verdicts: _Verdicts) -> tuple[str, str | None]:
@@ -2750,11 +3097,14 @@ def _verdict(ligand_id: str, verdicts: _Verdicts) -> tuple[str, str | None]:
     Returns:
         The ``dock_status`` and ``dock_reason``. A ligand with a score is
         ``scored`` whatever else is known about it; one that is not scored is
-        ``skipped`` for the cap, else ``pending`` for ingestion, else ``failed``
-        for want of a pose.
+        ``failed`` when the tool's input checks rejected it, else ``skipped`` for
+        the cap, else ``pending`` for ingestion, else ``failed`` for want of a
+        pose.
     """
     if ligand_id in verdicts.scores:
         return CANDIDATE_DOCK_STATUS_SCORED, None
+    if ligand_id in verdicts.rejected:
+        return CANDIDATE_DOCK_STATUS_FAILED, CANDIDATE_REASON_DOCK_PREFLIGHT_REJECTED
     if ligand_id in verdicts.skipped:
         return CANDIDATE_DOCK_STATUS_SKIPPED, CANDIDATE_REASON_COST_CAP
     if ligand_id in verdicts.pending:
@@ -2840,33 +3190,36 @@ def _column_or_none(frame: pd.DataFrame, *names: str) -> list[Any]:
     return [None] * len(frame)
 
 
-def _detail_of(reason: str, ligand_id: Any, unretried: frozenset[str]) -> str:
+def _detail_of(reason: str, ligand_id: Any, verdicts: _Verdicts) -> str:
     """Say in words why a candidate ended without a score.
 
     Args:
         reason: The ``dock_reason`` of the candidate.
         ligand_id: The candidate's ligand id.
-        unretried: The ligands that no further round docked again because the
-            cap was reached.
+        verdicts: What is known of every ligand: the ones no further round docked
+            again because the cap was reached, and the checks that rejected a
+            ligand.
 
     Returns:
-        The text for the ``detail`` column.
+        The text for the ``detail`` column. For a ligand the tool rejected it
+        names the checks it failed.
     """
-    if reason == CANDIDATE_REASON_NO_POSE and ligand_id in unretried:
+    if reason == CANDIDATE_REASON_DOCK_PREFLIGHT_REJECTED:
+        return _DETAIL_REJECTED.format(checks=", ".join(verdicts.rejected[ligand_id]))
+    if reason == CANDIDATE_REASON_NO_POSE and ligand_id in verdicts.unretried:
         return _DETAIL_NOT_RETRIED
     return _DETAIL_BY_REASON[reason]
 
 
 def _dropped_frame(
-    candidates: pd.DataFrame, table: pd.DataFrame, unretried: frozenset[str]
+    candidates: pd.DataFrame, table: pd.DataFrame, verdicts: _Verdicts
 ) -> pd.DataFrame:
     """List the candidates that were docked and ended without a score.
 
     Args:
         candidates: The candidates that were passed in.
         table: The candidates with their docking columns.
-        unretried: The ligands that no further round docked again because the
-            cap was reached.
+        verdicts: What is known of every ligand.
 
     Returns:
         One row per candidate that has a ligand id and a reason (``failed``,
@@ -2886,7 +3239,7 @@ def _dropped_frame(
             "stage": _DOCK_STAGE,
             "reason": reasons,
             _DETAIL: [
-                f"{identity}: {_detail_of(reason, ligand, unretried)}"
+                f"{identity}: {_detail_of(reason, ligand, verdicts)}"
                 for identity, reason, ligand in zip(who, reasons, ligands, strict=True)
             ],
         },
@@ -2911,7 +3264,10 @@ def _free_docked(candidates: pd.DataFrame, table: pd.DataFrame) -> int:
 
 
 def _stage_count(
-    candidates: pd.DataFrame, table: pd.DataFrame, tally: _Tally
+    candidates: pd.DataFrame,
+    table: pd.DataFrame,
+    tally: _Tally,
+    verdicts: _Verdicts,
 ) -> StageCount:
     """Count what docking did to the candidates that have a ligand id.
 
@@ -2919,12 +3275,16 @@ def _stage_count(
         candidates: The candidates that were passed in.
         table: The candidates with their docking columns.
         tally: Counts of what the call did.
+        verdicts: What is known of every ligand.
 
     Returns:
         The stage count. Rows in are the candidates with a ligand id. Rows out
         are the scored ones, free-docked ones included (they are noted, not
-        dropped). Failed rows have no pose, skipped rows were left undocked for
-        the cap or are pending only because their result is not readable yet.
+        dropped). Failed rows have no pose or were rejected by the tool's input
+        checks (the reason says which), skipped rows were left undocked for the
+        cap or are pending only because their result is not readable yet. The
+        notes also give the creates that finding the rejected ligands took and
+        how many ligands each check rejected.
     """
     docked = table[~candidates[_LIGAND_ID].map(_is_blank)]
     reasons = docked[CANDIDATE_DOCK_REASON_COLUMN].value_counts()
@@ -2932,17 +3292,25 @@ def _stage_count(
         reason: int(reasons.get(reason, 0))
         for reason in (
             CANDIDATE_REASON_NO_POSE,
+            CANDIDATE_REASON_DOCK_PREFLIGHT_REJECTED,
             CANDIDATE_REASON_COST_CAP,
             CANDIDATE_REASON_INGESTION_PENDING,
         )
     }
     scored = docked[CANDIDATE_DOCK_STATUS_COLUMN] == CANDIDATE_DOCK_STATUS_SCORED
+    rejected = docked[CANDIDATE_DOCK_REASON_COLUMN] == (
+        CANDIDATE_REASON_DOCK_PREFLIGHT_REJECTED
+    )
+    by_check = _check_counts(
+        verdicts.rejected[ligand] for ligand in docked.loc[rejected, _LIGAND_ID]
+    )
     return StageCount(
         _DOCK_STAGE,
         n_in=len(docked),
         n_out=int(scored.sum()),
         n_dropped=0,
-        n_failed=by_reason[CANDIDATE_REASON_NO_POSE],
+        n_failed=by_reason[CANDIDATE_REASON_NO_POSE]
+        + by_reason[CANDIDATE_REASON_DOCK_PREFLIGHT_REJECTED],
         n_skipped=by_reason[CANDIDATE_REASON_COST_CAP]
         + by_reason[CANDIDATE_REASON_INGESTION_PENDING],
         reasons={reason: count for reason, count in by_reason.items() if count},
@@ -2952,6 +3320,8 @@ def _stage_count(
             f"free_docked:{_free_docked(candidates, table)}",
             f"shard_split:{tally.splits}",
             f"duplicates:{tally.duplicates}",
+            f"isolation_creates:{tally.isolations}",
+            *(f"rejected_check:{name}={count}" for name, count in by_check.items()),
         ),
     )
 
@@ -3027,8 +3397,8 @@ def _build_outcome(
         table[name] = columns[name]
     return DockOutcome(
         table=table,
-        dropped=_dropped_frame(candidates, table, verdicts.unretried),
-        stages=(_stage_count(candidates, table, tally),),
+        dropped=_dropped_frame(candidates, table, verdicts),
+        stages=(_stage_count(candidates, table, tally, verdicts),),
         committed_cost=committed,
         executions=_executions_frame(rows),
         has_gaps=bool(
@@ -3076,7 +3446,8 @@ def _verdicts(driver: _Driver, rows: pd.DataFrame) -> _Verdicts:
     Returns:
         The scores, the ligands skipped for the cap, the ligands whose result is
         not readable yet, the ligands that were left without a pose because the
-        cap ended the rounds, and the round of every execution.
+        cap ended the rounds, the round of every execution and the ligands the
+        tool's input checks rejected, with the checks.
     """
     return _Verdicts(
         scores=driver.scores,
@@ -3084,6 +3455,7 @@ def _verdicts(driver: _Driver, rows: pd.DataFrame) -> _Verdicts:
         pending=frozenset(driver.unread),
         unretried=frozenset(driver.unretried),
         exec_round=_execution_rounds(rows),
+        rejected=dict(driver.quarantined),
     )
 
 
@@ -3155,6 +3527,16 @@ def dock_in_shards(
        half the size, and a second time of the same is an error. Those ligands
        are planned after the others of the round, so that a cap that runs out
        leaves them undocked first.
+    6. A shard that the tool's input checks reject when it is created is
+       stored as failed, never quoted, so finding the cause costs nothing. If
+       every check that failed is about single ligands, the shard is split in
+       halves, each created in turn, until the ligands at fault are alone; they
+       are set aside (``dock_preflight_rejected``) and never docked again, and
+       the rest is quoted and docked as usual. Any other rejection stops the
+       call at once, with the text the platform gave, because splitting would
+       not help. The search is limited by ``settings.max_isolation_creates`` for
+       a round, and a round in which more than ``settings.max_rejected_fraction``
+       of the ligands are rejected stops before anything is confirmed.
 
     The platform is the only memory. Names are derived from the inputs and the
     round, so calling again with the same run id adopts what exists and creates
@@ -3209,7 +3591,11 @@ def dock_in_shards(
         PlatformRestrictionError: If the platform refuses the request for a
             reason of the account.
         StageError: If a shard cannot be created, quoted, confirmed or waited
-            for, or ingestion does not finish, or the call was interrupted.
+            for, or ingestion does not finish, or the call was interrupted. Also
+            if the tool rejects a request for a reason that is not about single
+            ligands, if finding the rejected ligands takes more creates than
+            ``max_isolation_creates`` allows, or if more than
+            ``max_rejected_fraction`` of a round's ligands are rejected.
     """
     cap = _check_amount(max_cost)
     _check_waiting(on_ingestion_timeout, poll_interval, ingestion_timeout)
@@ -3262,7 +3648,13 @@ def dock_in_shards(
         _verdicts(driver, rows),
         rows,
         committed,
-        _Tally(driver.n_rounds, driver.n_shards, driver.n_splits, driver.n_duplicates),
+        _Tally(
+            driver.n_rounds,
+            driver.n_shards,
+            driver.n_splits,
+            driver.n_duplicates,
+            driver.n_isolation,
+        ),
     )
     if approval is not None:
         raise _partial_outcome(approval, outcome)

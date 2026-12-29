@@ -755,3 +755,94 @@ def test_mock_pocket_rejection_names_a_check_that_is_not_about_a_ligand(
     reason = client.executions.get(docking.id)["statusReason"]
     assert rejection_check_names(reason) == ["input_entity_resolution"]
     assert reason["detail"][0]["detail"].startswith("Failed to resolve pocket")
+
+
+def test_create_time_rejection_isolates_the_offender_on_mock(
+    client, registered_protein, unregistered_pocket, run, mock_faults: MockFaults
+) -> None:
+    """One ligand the tool rejects is found by splitting, the other seven are docked and nothing is paid for the rest."""
+    candidates = candidates_of(8)
+    bad_id = candidates.loc[5, "ligand_id"]
+    mock_faults.docking_preflight_reject_ligands = {bad_id}
+
+    outcome = dock_with(
+        client,
+        registered_protein,
+        unregistered_pocket,
+        run,
+        candidates,
+        settings=DockingSettings(shard_size=8, max_rejected_fraction=0.2),
+    )
+
+    statuses = list(outcome.table["dock_status"])
+    assert statuses == ["scored"] * 5 + ["failed"] + ["scored"] * 2
+    assert outcome.table.loc[5, "dock_reason"] == "dock_preflight_rejected"
+    assert outcome.table["pose_score"].drop(5).between(5.0, 15.0).all()
+    rows = docking_executions(client, run)
+    rejected = [dto for dto in rows if dto["status"] == "Failed"]
+    assert len(rejected) == 4, "the shard and the halves that held the ligand"
+    assert all(is_create_rejection(dto["statusReason"]) for dto in rejected)
+    assert all(not dto.get("quotationResult") for dto in rejected)
+    docked = [dto for dto in rows if dto["status"] != "Failed"]
+    assert sorted(len(ligands_of(dto)) for dto in docked) == [1, 2, 4]
+    assert bad_id not in {ligand for dto in docked for ligand in ligands_of(dto)}
+    assert outcome.committed_cost == pytest.approx(7 * _QUOTE_PER_LIGAND)
+    stage = outcome.stages[0]
+    assert (stage.n_in, stage.n_out, stage.n_failed) == (8, 7, 1)
+    assert stage.reasons == {"dock_preflight_rejected": 1}
+    assert "rejected_check:ligand_pdbqt_unsupported_elements=1" in stage.notes
+    assert outcome.has_gaps
+
+
+def test_global_rejection_stops_on_mock(
+    client, registered_protein, unregistered_pocket, run, mock_faults: MockFaults
+) -> None:
+    """A rejection that names the pocket stops the call after one create, with nothing confirmed or spent."""
+    mock_faults.docking_preflight_reject_pocket = True
+
+    with pytest.raises(StageError) as stopped:
+        dock_with(
+            client,
+            registered_protein,
+            unregistered_pocket,
+            run,
+            candidates_of(8),
+            settings=DockingSettings(shard_size=8),
+        )
+
+    assert "not specific to single ligands" in stopped.value.user_message
+    assert "Failed to resolve pocket" in stopped.value.user_message
+    rows = docking_executions(client, run)
+    assert len(rows) == 1
+    assert rows[0]["status"] == "Failed"
+    assert rows[0]["executionId"] in stopped.value.user_message
+
+
+def test_isolation_is_found_again_without_new_creates_on_mock(
+    client, registered_protein, unregistered_pocket, run, mock_faults: MockFaults
+) -> None:
+    """Calling again with the same run finds the stored rejections by name: nothing is created or confirmed again."""
+    candidates = candidates_of(8)
+    mock_faults.docking_preflight_reject_ligands = {candidates.loc[2, "ligand_id"]}
+    settings = DockingSettings(shard_size=8, max_rejected_fraction=0.2)
+    first = dock_with(
+        client,
+        registered_protein,
+        unregistered_pocket,
+        run,
+        candidates,
+        settings=settings,
+    )
+    before = {dto["executionId"] for dto in docking_executions(client, run)}
+
+    again = dock_with(
+        client,
+        registered_protein,
+        unregistered_pocket,
+        run,
+        candidates,
+        settings=settings,
+    )
+
+    assert {dto["executionId"] for dto in docking_executions(client, run)} == before
+    pd.testing.assert_frame_equal(first.table, again.table)
