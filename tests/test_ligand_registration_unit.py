@@ -541,6 +541,49 @@ def test_short_registration_return_counts_unresolved_and_blocks_docking_over_the
     assert_stage_invariant(outcome)
 
 
+@pytest.mark.parametrize("shuffle", [False, True])
+def test_every_row_of_the_table_carries_the_state_of_its_own_ligand(
+    shuffle: bool,
+) -> None:
+    """With the input out of order and mixed states, each row's label is its own.
+
+    One candidate is adopted from another session (existing), two are never
+    stored (unresolved) and the rest are created; the labels and the missing ids
+    must stay with the candidates they belong to, not with their position.
+    """
+    candidates = make_candidates(6, shuffle=shuffle)
+    keys = dict(
+        zip(candidates["candidate_id"], candidates["structure_key"], strict=True)
+    )
+    fake = FakeEntities()
+    fake.add(keys["abcdefgh-000000"], session=OTHER_SESSION)
+    fake.skip = {keys["abcdefgh-000002"], keys["abcdefgh-000003"]}
+
+    outcome = register(fake, candidates, max_unresolved_fraction=0.5)
+
+    labels = dict(
+        zip(outcome.table["candidate_id"], outcome.table["registration"], strict=True)
+    )
+    assert labels == {
+        "abcdefgh-000000": EXISTING,
+        "abcdefgh-000001": CREATED,
+        "abcdefgh-000002": UNRESOLVED,
+        "abcdefgh-000003": UNRESOLVED,
+        "abcdefgh-000004": CREATED,
+        "abcdefgh-000005": CREATED,
+    }
+    without_ligand = {
+        candidate
+        for candidate, missing in zip(
+            outcome.table["candidate_id"],
+            outcome.table["ligand_id"].isna(),
+            strict=True,
+        )
+        if missing
+    }
+    assert without_ligand == {"abcdefgh-000002", "abcdefgh-000003"}
+
+
 def test_database_skipped_row_is_reported_not_retried() -> None:
     """A structure the database skips is listed once and is not sent again."""
     fake = FakeEntities()
