@@ -99,3 +99,8 @@ def test_projects_notebook():
 def test_secondary_pharma_notebook():
     """Execute the secondary-pharma notebook end-to-end (ligand-ml and docking)."""
     _execute_notebook(NOTEBOOKS_DIR / "secondary-pharma.ipynb")
+
+
+def test_candidate_selection_notebook():
+    """Execute the candidate selection notebook end-to-end (local, no platform)."""
+    _execute_notebook(NOTEBOOKS_DIR / "candidate-selection.ipynb")
