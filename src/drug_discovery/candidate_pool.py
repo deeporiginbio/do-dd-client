@@ -966,7 +966,9 @@ def assemble_candidates(
         sources: Candidate tables by source label, such as ``"search:ecfp4"`` or
             ``"enum:s1"`` (see :func:`search_hits_to_candidates` and
             :func:`enumeration_to_candidates`). Every table with rows needs a
-            ``smiles`` column.
+            ``smiles`` column. Only the two prefixes mark a search or a site: a
+            label that starts with neither is treated as an enumeration source
+            with the site ``search``, so ``fixed_core`` applies to its rows.
         hit_smiles: The hit the candidates are compared with.
         budget: Most candidates to return, at least 1.
         run_id: Identifier of the run, 8 to 64 characters of letters, digits and

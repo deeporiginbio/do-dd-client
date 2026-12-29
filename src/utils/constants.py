@@ -791,8 +791,8 @@ CANDIDATE_REASONS: tuple[str, ...] = (
 
 A property window adds one more family of codes that is not listed because the
 window is part of the code: :data:`CANDIDATE_PROPERTY_REASON_PREFIX` followed by
-the window. Only the first eight codes are written when candidates are
-assembled; the others belong to the later steps."""
+the window. Assembling candidates writes only the first seven codes and that
+family; the others belong to the later steps."""
 
 CANDIDATE_STAGES: tuple[str, ...] = (
     "decompose",
@@ -807,33 +807,48 @@ CANDIDATE_STAGES: tuple[str, ...] = (
 )
 """Stages of a candidate run, in the order they happen, for stage counts."""
 
+_TEXT_DTYPE = "object"
+_FLOAT_DTYPE = "float64"
+
+# The structure column and the descriptor columns of the table are the ones the
+# enumerator results already name; taking them from there defines each name once.
+_SMILES_COLUMN = ENUMERATOR_RESULTS_CSV_COLUMNS[1]
+(
+    _MOLECULAR_WEIGHT_COLUMN,
+    _DONOR_COUNT_COLUMN,
+    _ACCEPTOR_COUNT_COLUMN,
+    _LOGP_COLUMN,
+    _TPSA_COLUMN,
+    _ROTATABLE_COUNT_COLUMN,
+) = ENUMERATOR_RDKIT_DESCRIPTOR_COLUMNS
+
 CANDIDATE_TABLE_DTYPES = MappingProxyType(
     {
-        "candidate_id": "object",
-        "smiles": "object",
-        CANDIDATE_STRUCTURE_KEY_COLUMN: "object",
-        "source": "object",
-        CANDIDATE_SOURCES_COLUMN: "object",
+        "candidate_id": _TEXT_DTYPE,
+        _SMILES_COLUMN: _TEXT_DTYPE,
+        CANDIDATE_STRUCTURE_KEY_COLUMN: _TEXT_DTYPE,
+        "source": _TEXT_DTYPE,
+        CANDIDATE_SOURCES_COLUMN: _TEXT_DTYPE,
         CANDIDATE_DUPLICATE_COUNT_COLUMN: "int64",
-        "origin": "object",
-        "library": "object",
-        "search_mode": "object",
-        "site": "object",
-        "parent_smiles": "object",
-        "parent_ligand_id": "object",
+        "origin": _TEXT_DTYPE,
+        "library": _TEXT_DTYPE,
+        "search_mode": _TEXT_DTYPE,
+        "site": _TEXT_DTYPE,
+        "parent_smiles": _TEXT_DTYPE,
+        "parent_ligand_id": _TEXT_DTYPE,
         "source_row_id": "Int64",
-        "replace_ix": "object",
-        "similarity": "float64",
-        "source_score": "float64",
+        "replace_ix": _TEXT_DTYPE,
+        "similarity": _FLOAT_DTYPE,
+        "source_score": _FLOAT_DTYPE,
         "score_is_lower_bound": "boolean",
-        "molecular_weight": "float64",
-        "logp": "float64",
-        "tpsa": "float64",
-        "hbond_donor_count": "float64",
-        "hbond_acceptor_count": "float64",
-        "rotatable_bond_count": "float64",
+        _MOLECULAR_WEIGHT_COLUMN: _FLOAT_DTYPE,
+        _LOGP_COLUMN: _FLOAT_DTYPE,
+        _TPSA_COLUMN: _FLOAT_DTYPE,
+        _DONOR_COUNT_COLUMN: _FLOAT_DTYPE,
+        _ACCEPTOR_COUNT_COLUMN: _FLOAT_DTYPE,
+        _ROTATABLE_COUNT_COLUMN: _FLOAT_DTYPE,
         "heavy_atoms": "Int64",
-        CANDIDATE_SELECTED_BY_COLUMN: "object",
+        CANDIDATE_SELECTED_BY_COLUMN: _TEXT_DTYPE,
         "dock_order": "int64",
     }
 )
