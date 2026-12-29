@@ -1200,6 +1200,24 @@ def test_search_object_gets_the_settings_and_only_the_tool_version_that_was_set(
     assert plain.tool_version != "9.9.9"
 
 
+def test_search_object_searches_the_hit_in_the_libraries_that_were_chosen() -> None:
+    """The query is the hit and the libraries are the chosen ones, in the order given: they decide who receives the hit."""
+    client = base_client()
+    client.project_id = PROJECT
+    libraries = ("onepot", "enamine_real_synthons")
+
+    chosen = factory_of(client, search=SearchSettings(libraries=libraries)).make_search(
+        "MCS"
+    )
+    default = factory_of(client).make_search("MCS")
+
+    assert chosen.libraries == list(libraries)
+    assert chosen.query.smiles == HIT
+    assert chosen.fingerprint == "MCS"
+    assert default.libraries == list(SearchSettings().libraries)
+    assert default.libraries != chosen.libraries
+
+
 def test_enumerator_gets_only_the_settings_that_were_set() -> None:
     """With the defaults nothing new is sent, so an older tool version still accepts the call."""
     client = base_client()
@@ -1214,6 +1232,27 @@ def test_enumerator_gets_only_the_settings_that_were_set() -> None:
     assert plain.target_count is None
     assert plain.seed is None
     assert (tuned.target_count, tuned.seed) == (30, 4)
+
+
+def test_enumerator_gets_the_hit_the_job_type_the_radius_the_size_and_every_site_atom() -> (
+    None
+):
+    """What decides which analogues are made is passed as set: no atom of a site is lost, and no setting falls back to a default."""
+    client = base_client()
+    client.project_id = PROJECT
+    tuned = EnumerationSettings(job_type="SCAFFOLD", radius=3, max_fragment_size=7)
+
+    default = factory_of(client).make_enumerator([0, 1, 2, 3])
+    scaffold = factory_of(client, enumeration=tuned).make_enumerator([8])
+
+    assert default.ligand.smiles == HIT
+    assert default.job_type == "ANALOGUE"
+    assert default.replace_ix == [0, 1, 2, 3]
+    assert (default.radius, default.max_fragment_size) == (1, 10)
+    assert scaffold.ligand.smiles == HIT
+    assert scaffold.job_type == "SCAFFOLD"
+    assert scaffold.replace_ix == [8]
+    assert (scaffold.radius, scaffold.max_fragment_size) == (3, 7)
 
 
 def test_hydration_puts_the_clients_project_back(

@@ -214,6 +214,54 @@ def test_every_execution_carries_the_run_id_as_its_session_and_a_parsable_name(
     assert {dto["approveAmount"] for dto in searches} == {0}
 
 
+@pytest.mark.parametrize(
+    ("hit", "job_type", "sites"),
+    [
+        (HIT, "ANALOGUE", {"s1": (0, 1, 2, 3), "s2": (8,)}),
+        (SINGLE_ATOM_SITES_HIT, "SCAFFOLD", {"s1": (0,), "s2": (5,)}),
+    ],
+)
+def test_the_stored_executions_carry_the_inputs_the_settings_ask_for(
+    run: tuple[str, str],
+    base: DeepOriginClient,
+    hit: str,
+    job_type: str,
+    sites: dict[str, tuple[int, ...]],
+) -> None:
+    """What the platform holds for each step is what the settings and the sites say, as the mock cannot tell."""
+    libraries = ("enamine_real_synthons", "onepot")
+    workflow = workflow_for(
+        run,
+        base,
+        reference_ligand=Ligand.from_smiles(hit),
+        search=SearchSettings(libraries=libraries, limit=40, threshold=0.4),
+        enumeration=EnumerationSettings(
+            job_type=job_type, radius=2, max_fragment_size=6, target_count=50, seed=3
+        ),
+    )
+
+    plan = workflow.plan()
+
+    by_step: dict[tuple[str, str], dict[str, Any]] = {}
+    for dto in stored(run):
+        _, step, index, _ = parse_execution_name(dto["name"])
+        by_step[(step, index)] = dto["userInputs"]
+    assert plan.sites == sites
+    for mode in ("ECFP4", "MCS"):
+        sent = by_step[(EXECUTION_STEP_SEARCH, mode.lower())]
+        assert sent["libraries"] == list(libraries)
+        assert sent["fingerprint"] == mode
+        assert (sent["limit"], sent["threshold"]) == (40, 0.4)
+        assert sent["query"]["smiles"] == hit
+    for site, atoms in plan.sites.items():
+        sent = by_step[(EXECUTION_STEP_ENUM, site)]
+        assert sent["replace_ix"] == list(atoms)
+        assert sent["job_type"] == job_type
+        assert (sent["radius"], sent["max_fragment_size"]) == (2, 6)
+        assert (sent["target_count"], sent["seed"]) == (50, 3)
+        assert sent["ligand"]["smiles"] == hit
+
+
 def test_a_second_plan_and_a_new_instance_create_no_execution(
     run: tuple[str, str], base: DeepOriginClient
 ) -> None:
