@@ -262,6 +262,28 @@ that names the run id and the missing execution ids, before it registers or
 confirms anything: a run that cannot see its own work would create and quote it
 again. Wait a moment and call again with the same run id.
 
+The same rule covers docking. The listing is read again after the candidates are
+registered and must still show every execution it showed at the start of the
+call, free steps and earlier docking alike; during docking it must also show
+every execution the call itself created. An answer that is not a list, or a
+listing with fewer rows than it counts (a page smaller than the one asked for),
+is refused the same way and is never read as "the run has no executions". In
+every case nothing more is confirmed, and what the call has confirmed stays
+counted against the cap: the committed cost is never read lower than what this
+call confirmed. Wait a moment and call again with the same run id.
+
+**A look-up that cannot be trusted.** Registration looks up each candidate's
+structure before it creates a ligand, and a create that finds an existing
+ligand merges into it and overwrites its name and tags. An answer that is not a
+list of ligands stops the call with a `RegistrationError` before anything is
+written. Before the first create, one structure that the project is known to
+hold is looked up as a check, and a look-up that does not find it stops the call
+the same way. If a create merges into a ligand the call did not know about,
+registration stops after the chunk that did it, with the partial result, so one
+chunk is the most that can be affected. Find out why the look-up missed the
+structure before calling again: the merged ligand is found and used as it is.
+Set `RunLimits.allow_ligand_merges` to accept merges and go on.
+
 **One live call per run id.** The platform does not keep execution names
 unique. The workflow settles duplicates it can see, keeping the oldest and
 cancelling its own younger quote, but two callers working on one run id at the
@@ -408,6 +430,7 @@ keyword-only and the defaults are shown.
 | `registration_chunk_size` | `500` | Candidates per registration request, 1 to 1000 |
 | `cancel_quoted_on_stop` | `True` | Cancel parked quotes when the run stops on the cap or an error |
 | `allow_mixed_tool_versions` | `False` | Rank scores from several tool versions |
+| `allow_ligand_merges` | `False` | Go on registering after a create merged into a ligand the project already had (its name and tags are overwritten); the default stops after that chunk |
 | `on_ingestion_timeout` | `'stop'` | `'stop'` ends the run with an error (a later call waits again); `'read_partial'` reads what is visible and leaves the rest `pending` |
 | `free_docked` | `'list_apart'` | `'list_apart'` or `'rank'`; see [Reading the result](#reading-the-result) |
 
