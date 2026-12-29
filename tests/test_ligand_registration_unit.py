@@ -2031,6 +2031,22 @@ def test_the_canary_is_not_needed_when_there_is_nothing_to_create() -> None:
     assert [s for s in fake.searches if s["limit"] == 1] == []
 
 
+@pytest.mark.usefixtures("single_row_first_chunk")
+def test_no_request_is_sent_when_everything_is_found_and_merges_are_not_allowed() -> (
+    None
+):
+    """With every candidate found, the small first chunk of a guarded run is not an empty request."""
+    fake = FakeEntities()
+    candidates = make_candidates(3)
+    for key in candidates["structure_key"]:
+        fake.add(key, session=RUN_ID)
+
+    outcome = register(fake, candidates, allow_merges=False)
+
+    assert fake.creates == [], "an empty create is refused by the platform"
+    assert set(outcome.table["registration"]) == {CREATED}, "all three were adopted"
+
+
 def test_the_canary_answer_must_be_a_listing_too() -> None:
     """The probe for a known ligand is read with the same rule as any look-up."""
     fake = FakeEntities()
