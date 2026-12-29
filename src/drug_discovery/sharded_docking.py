@@ -1758,6 +1758,10 @@ class _Driver:
 
         Ligands whose last shard failed with no result at all are planned with
         half the shard size (not below the smallest), the others at the full size.
+        The others come first, in the order given, and the ligands that failed
+        that way come after them, also in the order given. The shards are
+        numbered in that order and confirmed in it, so a cap that runs out
+        leaves undocked first the ligands that have already failed outright.
 
         Args:
             round_no: The round.
@@ -2925,7 +2929,9 @@ def dock_in_shards(
     5. Results are read by ligand. The ligands of a round that have no score are
        docked again in the next round, up to ``settings.max_gap_rounds`` times.
        A shard that failed with no result for any ligand is docked again once at
-       half the size, and a second time of the same is an error.
+       half the size, and a second time of the same is an error. Those ligands
+       are planned after the others of the round, so that a cap that runs out
+       leaves them undocked first.
 
     The platform is the only memory. Names are derived from the inputs and the
     round, so calling again with the same run id adopts what exists and creates

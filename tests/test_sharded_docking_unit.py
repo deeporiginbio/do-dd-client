@@ -718,6 +718,38 @@ def test_cap_reached_midway_skips_remaining_shards() -> None:
     assert_stage_adds_up(outcome)
 
 
+def spend_elsewhere(platform: FakePlatform, amount: float) -> Callable[[], None]:
+    """Return an action that makes another call of the run confirm work worth ``amount``."""
+
+    def spend() -> None:
+        name = execution_name(RUN_ID, EXECUTION_STEP_DOCK, "r0-s9", {"other": 1})
+        platform.store(name, ["X"], status="Running", quote=amount, started=True)
+
+    return spend
+
+
+def test_a_shard_that_no_longer_fits_skips_every_later_shard_even_a_smaller_one() -> (
+    None
+):
+    """Once the cap is reached the rest of the round is left undocked, although a smaller shard would still fit."""
+    platform = FakePlatform()  # 7 ligands in shards of 4 and 3: quotes of 4 and 3
+    spend = platform.on_list(
+        spend_elsewhere(platform, 4.0), when=platform.quoted(2), nth=2
+    )
+
+    outcome = run_dock(platform, candidates_of(7), max_cost=7.0)
+
+    assert spend.fired
+    assert platform.of("confirm") == [], "4 does not fit next to the 4 already spent"
+    assert statuses_of(outcome) == ["skipped"] * 7, "and the 3 is skipped with it"
+    assert [platform.statuses()[platform.exec_id(f"r0-s{n}")] for n in (0, 1)] == [
+        "Cancelled",
+        "Cancelled",
+    ]
+    assert outcome.committed_cost == pytest.approx(4.0)
+    assert_stage_adds_up(outcome)
+
+
 def test_confirm_is_called_with_retry_false() -> None:
     """The confirm is a single attempt with the long timeout: the SDK's own retries are off."""
     platform = FakePlatform()
@@ -1406,6 +1438,57 @@ def test_gap_round_is_requoted_and_cap_checked() -> None:
     assert statuses_of(outcome) == ["scored", "skipped", "scored", "scored"]
     assert outcome.committed_cost == pytest.approx(4.0)
     assert_stage_adds_up(outcome)
+
+
+def test_a_gap_round_under_a_cap_that_admits_one_shard_docks_the_first_ligands_of_the_gap() -> (
+    None
+):
+    """The gap keeps the order of the candidates between rounds: when the cap fits one shard it is the first one."""
+    platform = FakePlatform()
+
+    def first_four_only_in_round_zero(dto: dict[str, Any], ids: list[str]) -> Verdict:
+        in_round_zero = ":r0-s" in str(dto["name"])
+        return Verdict(scored=[x for x in ids if not in_round_zero or x < "L004"])
+
+    platform.verdict = first_four_only_in_round_zero
+    # round zero commits 12, then the gap of 8 ligands is quoted in two shards of 4
+    # (20 in all, which the cap of 20 allows) and another call spends 4 before the wave
+    spend = platform.on_list(
+        spend_elsewhere(platform, 4.0),
+        when=lambda: len(platform.of("create")) >= 5
+        and len(platform.of("confirm")) == 3,
+        nth=2,
+    )
+
+    outcome = run_dock(platform, candidates_of(12), max_cost=20.0)
+
+    assert spend.fired
+    first, second = (creates_with_index(platform, f"r1-s{n}")[0] for n in (0, 1))
+    assert first.ligands == ("L004", "L005", "L006", "L007")
+    assert second.ligands == ("L008", "L009", "L010", "L011")
+    assert platform.confirms_of(platform.exec_id("r1-s0")) == 1
+    assert platform.statuses()[platform.exec_id("r1-s1")] == "Cancelled"
+    assert statuses_of(outcome) == ["scored"] * 8 + ["skipped"] * 4
+    assert_stage_adds_up(outcome)
+
+
+def test_ligands_that_failed_with_no_result_are_planned_after_the_others() -> None:
+    """In a gap round the ligands whose shard failed outright come last, so a cap that runs out spares the others."""
+    platform = FakePlatform()
+    platform.verdict = verdict_for(
+        **{
+            "r0-s0": Verdict("Failed", scored=[], reason=FAILURE),
+            "r0-s1": Verdict(scored=["L004", "L005", "L007"]),
+        }
+    )
+
+    outcome = run_dock(platform, candidates_of(8))
+
+    fresh = creates_with_index(platform, "r1-s0")[0]
+    after_failure = creates_with_index(platform, "r1-s1")[0]
+    assert fresh.ligands == ("L006",), "L006 only lacked a pose"
+    assert after_failure.ligands == ("L000", "L001", "L002", "L003")
+    assert statuses_of(outcome) == ["scored"] * 8
 
 
 def test_zero_pose_failed_shard_is_halved_then_stops() -> None:
