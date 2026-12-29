@@ -141,6 +141,7 @@ _PAGE_SIZE = 1000
 _REFUSED_FILTER_STATUSES = frozenset((400, 422))
 _TOLERANCE = 1e-9
 """Amounts closer than this are equal: rounding noise in a sum of prices must not decide a cap."""
+_AMOUNT = "amount"
 
 _LIGAND_ID = "ligand_id"
 _PROTEIN_ID = "protein_id"
@@ -480,7 +481,10 @@ class CostLedger:
     confirmed and cannot spend its cap twice. ``reserved`` is the quotes of
     shards that are about to be confirmed: :meth:`reserve` sets one aside
     before the confirm call, and :meth:`release` gives it back when the call
-    did not take effect. All methods are safe to call from several threads.
+    did not take effect. A quote that the ledger's owner has confirmed itself is
+    recorded with :meth:`confirm`, and :meth:`rederive` never sets the committed
+    total below the sum of those: a listing that does not show them cannot free
+    their room under the cap. All methods are safe to call from several threads.
     """
 
     def __init__(self, cap: float | None = None) -> None:
@@ -497,6 +501,7 @@ class CostLedger:
         self._lock = threading.Lock()
         self._committed = 0.0
         self._reserved = 0.0
+        self._confirmed = 0.0
 
     @property
     def cap(self) -> float | None:
@@ -545,7 +550,7 @@ class CostLedger:
         Raises:
             ValueError: If ``amount`` is a ``bool``, not finite, or negative.
         """
-        amount = _require_amount("amount", amount)
+        amount = _require_amount(_AMOUNT, amount)
         with self._lock:
             total = self._committed + self._reserved + amount
             if self._cap is not None and total > self._cap + _TOLERANCE:
@@ -562,10 +567,33 @@ class CostLedger:
         Raises:
             ValueError: If ``amount`` is a ``bool``, not finite, or negative.
         """
-        amount = _require_amount("amount", amount)
+        amount = _require_amount(_AMOUNT, amount)
         with self._lock:
             remainder = self._reserved - amount
             self._reserved = remainder if remainder > _TOLERANCE else 0.0
+
+    def confirm(self, amount: float) -> None:
+        """Record a quote that the ledger's owner confirmed, after it was set aside.
+
+        The amount moves from the reserved total to the committed total, so what
+        is left under the cap does not change. It also joins the floor that
+        :meth:`rederive` keeps: the committed total is never set below the sum of
+        the amounts confirmed here, however little the platform's listing shows.
+        The floor may count a quote that the platform does not bill in the end
+        (one cancelled before it started); it errs towards stopping early.
+
+        Args:
+            amount: The quote of the shard that was confirmed.
+
+        Raises:
+            ValueError: If ``amount`` is a ``bool``, not finite, or negative.
+        """
+        amount = _require_amount(_AMOUNT, amount)
+        with self._lock:
+            remainder = self._reserved - amount
+            self._reserved = remainder if remainder > _TOLERANCE else 0.0
+            self._committed += amount
+            self._confirmed += amount
 
     def rederive(self, rows: pd.DataFrame) -> float:
         """Replace the committed total with what the platform's executions show.
@@ -578,7 +606,9 @@ class CostLedger:
         A quote that a stop on the cap cancelled before it started therefore
         does not count, and a run resumed with a higher cap quotes that shard
         again without paying for it twice. Every reservation is cleared: call
-        this between waves, or after releasing the reservations of a wave.
+        this between waves, or after releasing the reservations of a wave. The
+        total is never below the sum of the amounts recorded with
+        :meth:`confirm`, so a listing that is blind to them does not lower it.
 
         Args:
             rows: The run's executions, as
@@ -592,8 +622,9 @@ class CostLedger:
             ValueError: If ``rows`` has rows but lacks one of the columns the
                 total is derived from.
         """
-        committed = _committed_from(rows)
+        derived = _committed_from(rows)
         with self._lock:
+            committed = max(derived, self._confirmed)
             self._committed = committed
             self._reserved = 0.0
         return committed
@@ -1073,6 +1104,7 @@ _CANDIDATE_ID = "candidate_id"
 _EXECUTION_COLUMNS = (_NAME, _EXECUTION_ID, _STATUS, _QUOTE, _ROUND, _SHARD)
 _DROPPED_COLUMNS = (_SMILES, _SOURCE, "stage", "reason", _DETAIL)
 _DOCK_STAGE = "dock"
+_MISSING_LISTED = 5
 _SCORE_FIELDS = (
     (CANDIDATE_POSE_SCORE_COLUMN, _POSE_SCORE),
     (CANDIDATE_BINDING_ENERGY_COLUMN, _BINDING_ENERGY),
@@ -1309,6 +1341,20 @@ def _docking_rows(rows: pd.DataFrame) -> pd.DataFrame:
         The rows of the docking step, in the order given.
     """
     return rows[rows[_STEP] == EXECUTION_STEP_DOCK]
+
+
+def _listed_ids(rows: pd.DataFrame) -> set[str]:
+    """Return the execution ids a listing shows.
+
+    Args:
+        rows: The run's executions, possibly with no rows.
+
+    Returns:
+        The ids that are text.
+    """
+    if rows.empty:
+        return set()
+    return {i for i in rows[_EXECUTION_ID] if isinstance(i, str)}
 
 
 def _execution_ids_upto(rows: pd.DataFrame, last_round: int) -> list[str]:
@@ -1858,6 +1904,8 @@ class _Driver:
         )
         self._lock = threading.Lock()
         self._own_ids: set[str] = set()
+        self._seen: set[str] = set()
+        self._seen_lock = threading.Lock()
         self._zero_fail: dict[str, list[tuple[str | None, str]]] = {}
         self._cap_reached = False
         self._round_mark = 0
@@ -1890,9 +1938,87 @@ class _Driver:
             self._ctx.token_check()
 
     def _list(self) -> pd.DataFrame:
-        """List the run's executions from the platform."""
-        return list_run_executions(
+        """List the run's executions from the platform, and check that the list is whole.
+
+        The ledger and the choice of what to create or adopt come from this
+        list, so a list that does not show an execution this call created, or
+        one that an earlier list of this call showed, is not used: the call
+        stops before anything more is confirmed.
+
+        Returns:
+            The run's executions, as
+            :func:`~deeporigin.drug_discovery.run_identity.list_run_executions`
+            returns them.
+
+        Raises:
+            StageError: If the list does not show an execution that this call
+                created or has seen listed before.
+        """
+        rows = list_run_executions(
             self._client, run_id=self._ctx.run_id, project_id=self._ctx.project_id
+        )
+        self._require_visible(rows)
+        return rows
+
+    def listing(self) -> pd.DataFrame:
+        """List the run's executions, checked as the driver checks every list.
+
+        Returns:
+            The run's executions.
+
+        Raises:
+            StageError: If the list does not show an execution that this call
+                created or has seen listed before.
+        """
+        return self._list()
+
+    def remember(self, rows: pd.DataFrame) -> None:
+        """Note the executions a list showed, so that every later list must show them too.
+
+        Args:
+            rows: A listing of the run's executions.
+        """
+        with self._seen_lock:
+            self._seen.update(_listed_ids(rows))
+
+    def _require_visible(self, rows: pd.DataFrame) -> None:
+        """Check that a listing shows every execution this call created or saw listed.
+
+        Executions are not removed while a run goes on, so one that is missing
+        means the listing is blind or lagging, not that it is gone. Whatever the
+        reason, the cost ledger would count too little and a round would be
+        docked again, so the call stops here, before any confirm.
+
+        Args:
+            rows: A fresh listing of the run's executions.
+
+        Raises:
+            StageError: If an execution that was created or seen before is not in
+                ``rows``; the message names the run id and the missing ids.
+        """
+        shown = _listed_ids(rows)
+        with self._seen_lock:
+            missing = sorted((self._seen | self._own_ids) - shown)
+            self._seen |= shown
+        if not missing:
+            return
+        listed = ", ".join(missing[:_MISSING_LISTED])
+        more = (
+            f" and {len(missing) - _MISSING_LISTED} more"
+            if len(missing) > _MISSING_LISTED
+            else ""
+        )
+        raise StageError(
+            f"The listing of run {self._ctx.run_id} does not show {len(missing)} "
+            f"execution(s) that this call created or saw before: {listed}{more}. A "
+            "run that cannot see its own executions cannot count what it spends, "
+            "so nothing more was confirmed.",
+            stage=_DOCK_STAGE,
+            fix=(
+                "Wait a moment and call again with the same run id: quotes that "
+                "are still parked are adopted or cancelled, and an execution "
+                "that was confirmed is counted once the listing shows it."
+            ),
         )
 
     def _collect(self, pending: list[futures.Future]) -> None:
@@ -2882,8 +3008,8 @@ class _Driver:
             self._ledger.release(shard.quote or 0.0)
             raise
         shard.status = status
+        self._ledger.confirm(shard.quote or 0.0)
         if not direct:
-            self._ledger.release(shard.quote or 0.0)
             self._ledger.rederive(self._list())
 
     # waiting and ingestion
@@ -3567,6 +3693,12 @@ def dock_in_shards(
     before any confirm, but a younger execution that is already confirmed is left
     to run and billed (it is counted in the stage notes as ``duplicates``).
 
+    The cost cap is only as good as the listing. A listing that is not a list,
+    that holds fewer rows than it counts, or that does not show an execution this
+    call created or saw listed earlier, stops the call before anything more is
+    confirmed: the ledger could not count what it spends. A quote that this call
+    confirmed is also kept in the committed total whatever the listing shows.
+
     Args:
         client: The client of the run, whose session is the run id and whose
             project is ``project_id``.
@@ -3614,7 +3746,9 @@ def dock_in_shards(
             if the tool rejects a request for a reason that is not about single
             ligands, if finding the rejected ligands takes more creates than
             ``max_isolation_creates`` allows, or if more than
-            ``max_rejected_fraction`` of a round's ligands are rejected.
+            ``max_rejected_fraction`` of a round's ligands are rejected. Also if
+            the listing of the run's executions is not a list, is short, or does
+            not show an execution this call created or saw before.
     """
     cap = _check_amount(max_cost)
     _check_waiting(on_ingestion_timeout, poll_interval, ingestion_timeout)
@@ -3650,6 +3784,7 @@ def dock_in_shards(
     ledger = ledger if ledger is not None else CostLedger.from_executions(rows, cap)
     ledger.rederive(rows)
     driver = _Driver(ctx, ledger)
+    driver.remember(rows)
     approval: ApprovalError | None = None
     try:
         driver.run(ids)
@@ -3660,7 +3795,7 @@ def dock_in_shards(
         approval = error
     finally:
         driver.close()
-    rows = list_run_executions(client, run_id=run_id, project_id=project_id)
+    rows = driver.listing()
     committed = ledger.rederive(rows)
     outcome = _build_outcome(
         candidates,

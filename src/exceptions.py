@@ -187,10 +187,11 @@ class RegistrationError(WorkflowError):
     """Registering candidates as platform ligands stopped before any docking.
 
     Raised before the first write when the project has no room for the new
-    ligands, and after the last write when too many candidates could not be
-    matched to a ligand. Nothing is lost either way: ligands that were created
-    stay, and calling the registration again finds them and sends nothing for
-    them.
+    ligands or when a look-up of the project's ligands cannot be trusted, after
+    a chunk whose create merged into an existing ligand, and after the last
+    write when too many candidates could not be matched to a ligand. Nothing is
+    lost either way: ligands that were created stay, and calling the
+    registration again finds them and sends nothing for them.
 
     Attributes:
         registered: Candidates that have a platform ligand (created or found)
