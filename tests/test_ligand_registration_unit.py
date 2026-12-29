@@ -1167,6 +1167,27 @@ def test_one_row_conflict_binds_a_ligand_made_meanwhile_and_does_not_overwrite_i
     assert not any("existing ligands" in r.getMessage() for r in caplog.records)
 
 
+def test_one_row_conflict_on_a_ligand_of_this_run_at_a_later_version_is_no_overwrite(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A refused one-row request wrote nothing, whatever the ligand it finds carries."""
+    fake = FakeEntities()
+    found = fake.add(ETHANOL, session=RUN_ID, version=3)  # merged by an earlier call
+    fake.blind_searches = 2  # the adoption look-ups miss it
+    fake.fault = lambda rows: Fault(http_error(409))
+
+    with caplog.at_level(logging.WARNING, logger=LOGGER_NAME):
+        outcome = register(fake, one_candidate())
+
+    assert len(fake.creates) == 1
+    assert outcome.table.loc[0, "ligand_id"] == found["id"]
+    assert outcome.table.loc[0, "registration"] == EXISTING
+    assert outcome.n_overwritten == 0
+    assert "overwritten:0" in outcome.stages[0].notes
+    assert found["version"] == 3
+    assert not any("overwritten" in r.getMessage() for r in caplog.records)
+
+
 def test_conflict_on_a_row_re_sent_alone_after_a_timeout_is_looked_up() -> None:
     """The one-row rule also holds for the halves of a timed-out request."""
     fake = FakeEntities()
@@ -1458,6 +1479,29 @@ def test_restriction_in_the_single_row_fallback_is_reraised() -> None:
         register(fake, make_candidates(3), max_workers=2)
 
     assert info.value is restriction
+
+
+def test_restriction_in_the_single_row_fallback_is_logged_with_the_counts(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The progress made so far is logged when the fallback meets a restriction too."""
+    fake = FakeEntities()
+    candidates = make_candidates(4)
+    fake.add(candidates.loc[0, "structure_key"], session=RUN_ID)  # one is adopted
+    restriction = PlatformRestrictionError("limit reached")
+    fake.fault = lambda rows: (
+        Fault(http_error(409)) if len(rows) > 1 else Fault(restriction)
+    )
+
+    with caplog.at_level(logging.WARNING, logger=LOGGER_NAME):
+        with pytest.raises(PlatformRestrictionError) as info:
+            register(fake, candidates, max_workers=2)
+
+    assert info.value is restriction
+    assert len(fake.creates) == 1 + 3  # the batch, then each of its three rows
+    refused = [r.getMessage() for r in caplog.records if "refused" in r.getMessage()]
+    assert len(refused) == 1
+    assert "1 of 4" in refused[0]
 
 
 @pytest.mark.parametrize("status", [400, 401, 422, 500, 502, 503])
