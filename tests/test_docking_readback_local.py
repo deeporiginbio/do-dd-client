@@ -7,17 +7,39 @@ import uuid
 import pandas as pd
 import pytest
 
-from deeporigin.drug_discovery import BRD_DATA_DIR, ConstrainedDocking, Ligand
+from deeporigin.drug_discovery import BRD_DATA_DIR, ConstrainedDocking, Ligand, Protein
 from deeporigin.drug_discovery.sharded_docking import read_scores
 from deeporigin.drug_discovery.structures.ligand import LigandSet
 from deeporigin.platform import DeepOriginClient
 from deeporigin.platform.executions import quotation_total
+from tests.ligand_registration_helpers import new_project_id, new_run_id, run_client
 from tests.mock_server.faults import MockFaults
 
 _REFERENCE_LIGAND_ID = "brd-2"
 _QUOTE_PER_LIGAND = 0.2
 _SCORE_LOW, _SCORE_HIGH = 5.0, 15.0
 _WAIT = {"poll_interval": 0.05, "timeout": 60.0}
+_PROTEIN_REMOTE_PATH = "testing/brd.pdb"
+
+
+@pytest.fixture()
+def client() -> DeepOriginClient:
+    """Return a client of the local mock server, in a project of its own.
+
+    It replaces the shared ``client`` fixture for this module on purpose: these
+    tests confirm docking executions, so they must never reach a live platform,
+    whatever ``--env`` says.
+    """
+    return run_client(new_run_id(), new_project_id())
+
+
+@pytest.fixture()
+def registered_protein(client: DeepOriginClient) -> Protein:
+    """Register the test protein with the mock platform and return it."""
+    protein = Protein.from_file(BRD_DATA_DIR / "brd.pdb")
+    protein.remove_water()
+    protein.sync(client=client, remote_path=_PROTEIN_REMOTE_PATH)
+    return protein
 
 
 def new_ligand_ids(n: int) -> list[str]:
