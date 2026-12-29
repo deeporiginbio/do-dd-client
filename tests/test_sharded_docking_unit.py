@@ -875,6 +875,29 @@ def test_a_confirm_whose_outcome_cannot_be_read_back_is_never_cancelled() -> Non
     assert ledger.reserved == 0.0
 
 
+def test_a_restriction_on_the_read_back_of_a_confirm_is_raised_as_it_is() -> None:
+    """A platform restriction while reading back a confirm is not turned into a stage error, and the shard is still not cancelled."""
+    platform = FakePlatform()
+    platform.confirm_script[:] = ["lost_response"]
+    real_get = platform.executions.get
+
+    def get(execution_id: str) -> dict[str, Any]:
+        if platform.of("confirm"):
+            raise PlatformRestrictionError(
+                "the account is over its limit", action="raise the limit"
+            )
+        return real_get(execution_id)
+
+    platform.executions.get = get  # type: ignore[method-assign]
+
+    with pytest.raises(PlatformRestrictionError):
+        run_dock(platform, candidates_of(5))
+
+    first = platform.exec_id("r0-s0")
+    assert platform.statuses()[first] == "Running"
+    assert first not in [c.execution_id for c in platform.of("cancel")]
+
+
 def test_failed_quotation_answer_to_a_confirm_stops_the_round() -> None:
     """A confirm answered with a refused quotation is an error that names the shard."""
     platform = FakePlatform()
@@ -2191,6 +2214,21 @@ def test_a_late_parent_quote_is_left_alone_but_never_confirmed_when_quotes_are_k
     assert platform.of("cancel") == []
     assert platform.statuses()[late] == "Quoted"
     assert statuses_of(again) == ["scored"] * 120
+
+
+def test_parts_that_were_only_cancelled_quotes_are_not_adopted() -> None:
+    """After a stop on the cap the parts are cancelled quotes: a call with a higher cap quotes the shard again, once."""
+    platform, candidates, settings = split_run("timeout")
+    raises_approval(platform, candidates, settings=settings, max_cost=10.0)
+    assert [len(c.ligands) for c in platform.of("create")] == [120, 60, 60]
+    assert set(platform.statuses().values()) == {"Cancelled"}
+
+    outcome = run_dock(platform, candidates, settings=settings)
+
+    assert [len(c.ligands) for c in platform.of("create")] == [120, 60, 60, 120]
+    assert len(platform.of("confirm")) == 1
+    assert statuses_of(outcome) == ["scored"] * 120
+    assert outcome.committed_cost == pytest.approx(120.0), "paid once"
 
 
 def test_a_parent_that_was_confirmed_is_adopted_and_its_parts_are_left_alone() -> None:
