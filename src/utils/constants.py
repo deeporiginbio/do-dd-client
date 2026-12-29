@@ -475,6 +475,18 @@ ENUMERATOR_MAX_FRAGMENT_SIZE_MAX = 15
 ENUMERATOR_MAX_REACTION_SITES = 16
 """Maximum number of ``reaction_sites`` accepted per REACTION enumeration."""
 
+ENUMERATOR_TARGET_COUNT_MIN = 1
+"""Minimum ``target_count`` (cap on returned products) the enumerator accepts."""
+
+ENUMERATOR_TARGET_COUNT_MAX = 10_000
+"""Maximum ``target_count`` (cap on returned products) the enumerator accepts."""
+
+ENUMERATOR_SEED_MIN = 0
+"""Minimum sampling ``seed`` the enumerator accepts."""
+
+ENUMERATOR_SEED_MAX = 4_294_967_295
+"""Maximum sampling ``seed`` the enumerator accepts (an unsigned 32-bit integer)."""
+
 ENUMERATOR_RESULTS_CSV_COLUMNS: tuple[str, ...] = (
     "row_id",
     "smiles",
