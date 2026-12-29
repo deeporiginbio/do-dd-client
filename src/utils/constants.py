@@ -880,7 +880,7 @@ to tell such a ligand from one an earlier write of the same run merely touched.
 """
 
 LIGAND_TAG_PARENT = "cw_parent"
-"""Ligand tag key that holds the identifier of the hit a candidate was derived from."""
+"""Ligand tag key that holds the identifier of the ligand or structure a candidate was derived from."""
 
 LIGAND_TAG_RANK = "cw_rank"
 """Ligand tag key that holds the rank a candidate reached in the run."""
