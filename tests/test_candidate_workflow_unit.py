@@ -3727,6 +3727,7 @@ def test_run_limits_defaults_for_the_run_fields() -> None:
     assert limits.registration_chunk_size == 500
     assert limits.cancel_quoted_on_stop is True
     assert limits.allow_mixed_tool_versions is False
+    assert limits.allow_ligand_merges is False
     assert limits.on_ingestion_timeout == "stop"
     assert limits.free_docked == "list_apart"
 
@@ -3748,6 +3749,7 @@ def test_run_limits_defaults_for_the_run_fields() -> None:
         ("cancel_quoted_on_stop", 1),
         ("cancel_quoted_on_stop", None),
         ("allow_mixed_tool_versions", "yes"),
+        ("allow_ligand_merges", 1),
         ("on_ingestion_timeout", "wait"),
         ("on_ingestion_timeout", None),
         ("free_docked", "ignore"),
@@ -3997,7 +3999,7 @@ def test_free_steps_missing_from_the_listing_stop_the_run_before_registering(
 def test_listing_that_shows_the_free_steps_lets_the_run_go_on(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The check reads the listing once and passes when every execution used is in it."""
+    """The run reads the listing for the free steps and again before docking, and passes when every execution is in it."""
     listed = make_dto(
         run_id=RUN_ID,
         step=EXECUTION_STEP_SEARCH,
@@ -4015,7 +4017,49 @@ def test_listing_that_shows_the_free_steps_lets_the_run_go_on(
     setup.workflow.run(max_cost=100.0)
 
     assert len(setup.registration.calls) == 1
-    assert setup.platform.executions.kinds() == ["list"]
+    assert setup.platform.executions.kinds() == ["list", "list"]
+
+
+def test_a_listing_that_loses_an_execution_while_registering_stops_before_docking(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Spending already counted from the listing must still be in it when docking starts.
+
+    The first listing shows a docking execution of an earlier call; the one read
+    after registration does not. Docking would count nothing against the cap.
+    """
+    setup = rig(monkeypatch, rows=[docking_row()])
+    shows_everything = setup.platform.executions.list
+    reads = {"n": 0}
+
+    def goes_blind(**kwargs: Any) -> dict[str, Any]:
+        reads["n"] += 1
+        if reads["n"] == 1:
+            return shows_everything(**kwargs)
+        return {"data": [], "count": 0}
+
+    setup.platform.executions.list = goes_blind
+
+    with pytest.raises(StageError, match="no longer shows 1 execution") as raised:
+        setup.workflow.run(max_cost=100.0)
+
+    assert raised.value.stage == "dock"
+    assert "no docking was started" in str(raised.value)
+    assert len(setup.registration.calls) == 1
+    assert setup.docking.calls == []
+
+
+def test_the_ledger_docking_starts_from_is_the_listing_read_after_registering(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Docking gets a ledger derived from the listing read just before it, not the earlier one."""
+    setup = rig(monkeypatch, rows=[docking_row()])
+
+    setup.workflow.run(max_cost=100.0)
+
+    (call,) = setup.docking.calls
+    assert call["ledger"].committed == pytest.approx(1.0)
+    assert setup.platform.executions.kinds() == ["list", "list"]
 
 
 # -- running: registration and docking arguments ----------------------------------
@@ -4066,12 +4110,25 @@ def test_run_hands_the_limits_and_the_run_to_registration(
         "chunk_size": 7,
         "ligand_headroom": 50,
         "max_unresolved_fraction": 0.1,
+        "allow_merges": False,
     }
     defaults = rig(monkeypatch)
     defaults.workflow.run(max_cost=100.0)
     sent = defaults.registration.calls[0]
     assert (sent["chunk_size"], sent["ligand_headroom"]) == (500, None)
     assert sent["max_unresolved_fraction"] == 0.02
+    assert sent["allow_merges"] is False
+
+
+def test_run_hands_the_merge_switch_to_registration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A caller who accepts merges into existing ligands says so once, and registration is told."""
+    setup = rig(monkeypatch, limits=RunLimits(allow_ligand_merges=True))
+
+    setup.workflow.run(max_cost=100.0)
+
+    assert setup.registration.calls[0]["allow_merges"] is True
 
 
 def test_unresolved_rows_never_reach_docking(
