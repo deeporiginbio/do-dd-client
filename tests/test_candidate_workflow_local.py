@@ -1,0 +1,482 @@
+"""Mock-server tests for the candidate workflow: the free steps, the plan, status, cancel and run lookup."""
+
+from __future__ import annotations
+
+import time
+from typing import Any
+
+import pandas as pd
+import pytest
+
+from deeporigin.drug_discovery import BRD_DATA_DIR, Ligand, Protein
+from deeporigin.drug_discovery.candidate_workflow import (
+    CandidateWorkflow,
+    EnumerationSettings,
+    RunLimits,
+    SearchSettings,
+)
+from deeporigin.drug_discovery.run_identity import (
+    EXECUTION_STEP_DOCK,
+    EXECUTION_STEP_ENUM,
+    EXECUTION_STEP_SEARCH,
+    execution_name,
+    list_run_executions,
+    parse_execution_name,
+)
+from deeporigin.exceptions import RunMismatchError, StageError
+from deeporigin.platform import DeepOriginClient
+from tests.ligand_registration_helpers import (
+    new_project_id,
+    new_run_id,
+    project_ligands,
+    run_client,
+)
+from tests.mock_server.faults import MockFaults
+from tests.test_sharded_docking_local import (
+    candidates_of,
+    docking_object,
+    reference_pair,
+)
+
+HIT = "CC(=O)Nc1ccc(O)cc1"
+CORE = "c1ccccc1"
+BUDGET = 25
+_PROTEIN_REMOTE_PATH = "testing/brd.pdb"
+_QUOTE_PER_LIGAND = 0.2
+
+
+@pytest.fixture()
+def run() -> tuple[str, str]:
+    """Return a run id and a project id that no other test uses."""
+    return new_run_id(), new_project_id()
+
+
+@pytest.fixture()
+def base() -> DeepOriginClient:
+    """Return a client of the local mock server that is not the run's.
+
+    It replaces the shared ``client`` fixture for this module on purpose: these
+    tests create executions, so they must never reach a live platform, whatever
+    ``--env`` says.
+    """
+    return DeepOriginClient.from_local(retry_backoff_factor=0.0)
+
+
+@pytest.fixture()
+def registered_protein(run: tuple[str, str]) -> Protein:
+    """Register the test protein with the mock platform, in the run's project, and return it."""
+    protein = Protein.from_file(BRD_DATA_DIR / "brd.pdb")
+    protein.remove_water()
+    protein.sync(client=run_client(*run), remote_path=_PROTEIN_REMOTE_PATH)
+    return protein
+
+
+def workflow_for(
+    run: tuple[str, str], base: DeepOriginClient, **overrides: Any
+) -> CandidateWorkflow:
+    """Build a workflow for the run on the mock, with no property window."""
+    kwargs: dict[str, Any] = {
+        "protein": None,
+        "pocket": None,
+        "reference_ligand": Ligand.from_smiles(HIT),
+        "reference_pose": None,
+        "core": CORE,
+        "core_format": "smiles",
+        "budget": BUDGET,
+        "run_id": run[0],
+        "project_id": run[1],
+        "client": base,
+        "property_filters": (),
+        "limits": RunLimits(poll_interval_seconds=0.1),
+    }
+    kwargs.update(overrides)
+    return CandidateWorkflow(**kwargs)
+
+
+def stored(run: tuple[str, str]) -> list[dict[str, Any]]:
+    """Return every execution the mock holds for the run, as the platform lists them."""
+    client = run_client(*run)
+    response = client.executions.list(
+        session=run[0], project_id=run[1], fetch_all_pages=True, page_size=100
+    )
+    return [dto for dto in response["data"] if dto.get("session") == run[0]]
+
+
+def steps_of(rows: pd.DataFrame) -> list[str]:
+    """Return the sorted step and index of every execution of a run listing."""
+    return sorted(f"{row['step']}:{row['index']}" for _, row in rows.iterrows())
+
+
+def assert_nothing_is_lost(workflow: CandidateWorkflow, plan: Any) -> None:
+    """Check the invariant of every stage, and that every candidate that left is accounted for.
+
+    Each stage's inputs equal its outputs plus what it dropped, failed or skipped;
+    the candidates that left the assembly and the screen are either listed with a
+    reason or counted as merged duplicates; and the plan's table is the workflow's.
+    """
+    for stage in plan.stages:
+        assert stage.n_in == (
+            stage.n_out + stage.n_dropped + stage.n_failed + stage.n_skipped
+        ), stage
+    assemble = next(s for s in plan.stages if s.stage == "assemble")
+    prescreen = next((s for s in plan.stages if s.stage == "prescreen"), None)
+    removed = assemble.n_dropped + (prescreen.n_dropped if prescreen else 0)
+    merged = assemble.reasons.get("duplicate", 0)
+    assert len(workflow.dropped) + merged == removed
+    assert len(plan.candidates) == assemble.n_out - (
+        prescreen.n_dropped if prescreen else 0
+    )
+    assert plan.candidates["candidate_id"].tolist() == (
+        workflow.candidates["candidate_id"].tolist()
+    )
+    listed = set(workflow.dropped["smiles"])
+    assert listed.isdisjoint(plan.candidates["smiles"]), "a candidate is in both tables"
+
+
+def test_plan_runs_only_the_free_steps_and_reports_every_stage(
+    run: tuple[str, str], base: DeepOriginClient
+) -> None:
+    """A plan creates the searches and enumerations, nothing that costs, and no ligand."""
+    workflow = workflow_for(run, base)
+
+    started = time.monotonic()
+    plan = workflow.plan()
+    elapsed = time.monotonic() - started
+
+    assert elapsed < 60.0
+    assert [stage.stage for stage in plan.stages] == [
+        "decompose",
+        "search",
+        "enumerate",
+        "assemble",
+        "prescreen",
+    ]
+    search = next(s for s in plan.stages if s.stage == "search")
+    enumerate_ = next(s for s in plan.stages if s.stage == "enumerate")
+    assert (search.n_in, search.n_out, search.n_failed) == (2, 2, 0)
+    assert (enumerate_.n_in, enumerate_.n_out, enumerate_.n_failed) == (2, 2, 0)
+    assert plan.estimated_cost is None
+    assert plan.estimate_basis == "unavailable"
+    assert_nothing_is_lost(workflow, plan)
+
+    listing = list_run_executions(run_client(*run), run_id=run[0], project_id=run[1])
+    assert steps_of(listing) == [
+        f"{EXECUTION_STEP_ENUM}:s1",
+        f"{EXECUTION_STEP_ENUM}:s2",
+        f"{EXECUTION_STEP_SEARCH}:ecfp4",
+        f"{EXECUTION_STEP_SEARCH}:mcs",
+    ]
+    assert not listing["step"].eq(EXECUTION_STEP_DOCK).any()
+    assert project_ligands(run_client(*run)) == []
+
+
+def test_every_stage_keeps_its_counts_and_every_dropped_candidate_is_accounted_for(
+    run: tuple[str, str], base: DeepOriginClient
+) -> None:
+    """What the assembly drops is listed or counted as a duplicate, and the cut set fits the budget."""
+    workflow = workflow_for(run, base)
+
+    plan = workflow.plan()
+
+    assert_nothing_is_lost(workflow, plan)
+    assemble = next(s for s in plan.stages if s.stage == "assemble")
+    prescreen = next(s for s in plan.stages if s.stage == "prescreen")
+    assert assemble.n_in == 30 + 30 + 4
+    assert len(plan.candidates) == prescreen.n_out <= BUDGET
+    assert assemble.reasons.get("duplicate", 0) > 0, (
+        "the two modes and the two sites overlap"
+    )
+    assert plan.candidates["smiles"].is_unique
+
+
+def test_every_execution_carries_the_run_id_as_its_session_and_a_parsable_name(
+    run: tuple[str, str], base: DeepOriginClient
+) -> None:
+    """The run id is stamped on every execution, so the run can be found again from it."""
+    workflow_for(run, base).plan()
+
+    executions = stored(run)
+
+    assert len(executions) == 4
+    assert {dto["session"] for dto in executions} == {run[0]}
+    parts = [parse_execution_name(dto["name"]) for dto in executions]
+    assert all(part is not None for part in parts)
+    assert {part[0] for part in parts if part} == {run[0][:8]}
+    assert {dto["status"] for dto in executions} == {"Completed"}
+    searches = [
+        dto
+        for dto in executions
+        if parse_execution_name(dto["name"])[1] == EXECUTION_STEP_SEARCH
+    ]
+    assert len(searches) == 2
+    assert {dto["approveAmount"] for dto in searches} == {0}
+
+
+def test_a_second_plan_and_a_new_instance_create_no_execution(
+    run: tuple[str, str], base: DeepOriginClient
+) -> None:
+    """The same run id and inputs resume: the steps are found by name and read, never created again."""
+    first = workflow_for(run, base).plan()
+    created = {dto["executionId"] for dto in stored(run)}
+
+    again = workflow_for(run, base)
+    second = again.plan()
+    assert_nothing_is_lost(again, second)
+
+    assert {dto["executionId"] for dto in stored(run)} == created
+    assert (
+        first.candidates["candidate_id"].tolist()
+        == second.candidates["candidate_id"].tolist()
+    )
+    search = next(s for s in second.stages if s.stage == "search")
+    enumerate_ = next(s for s in second.stages if s.stage == "enumerate")
+    assert "adopted:2" in search.notes
+    assert "adopted:2" in enumerate_.notes
+    assert len(again.plan().candidates) == len(second.candidates)
+    assert {dto["executionId"] for dto in stored(run)} == created
+
+
+def test_an_empty_search_mode_is_noted_and_the_run_carries_on(
+    run: tuple[str, str], base: DeepOriginClient, mock_faults: MockFaults
+) -> None:
+    """A search that completes with no hit is a note in its stage, not a failure."""
+    mock_faults.search_empty_modes = {"ECFP4"}
+
+    workflow = workflow_for(run, base)
+    plan = workflow.plan()
+
+    search = next(s for s in plan.stages if s.stage == "search")
+    assert "empty_result:ECFP4" in search.notes
+    assert (search.n_in, search.n_out, search.n_failed) == (2, 2, 0)
+    assert_nothing_is_lost(workflow, plan)
+    assemble = next(s for s in plan.stages if s.stage == "assemble")
+    assert assemble.n_in == 30 + 4
+    assert len(plan.candidates) > 0
+
+
+def test_resuming_with_other_inputs_is_refused_and_creates_nothing(
+    run: tuple[str, str], base: DeepOriginClient
+) -> None:
+    """A run id that already holds a step with other inputs is not silently mixed."""
+    workflow_for(run, base).plan()
+    created = {dto["executionId"] for dto in stored(run)}
+    changed = workflow_for(run, base, search=SearchSettings(threshold=0.7))
+
+    with pytest.raises(RunMismatchError):
+        changed.plan()
+
+    assert {dto["executionId"] for dto in stored(run)} == created
+
+
+def test_a_listing_that_lags_is_noticed_before_anything_is_paid(
+    run: tuple[str, str], base: DeepOriginClient, mock_faults: MockFaults
+) -> None:
+    """If the platform's listing does not show the free steps this run used, the check names them."""
+    workflow = workflow_for(run, base)
+    workflow.plan()
+    workflow._require_free_steps_listed()
+    searches = [
+        dto["executionId"]
+        for dto in stored(run)
+        if f":{EXECUTION_STEP_SEARCH}:" in dto["name"]
+    ]
+    assert len(searches) == 2
+
+    mock_faults.listing_hidden_name_parts = {f":{EXECUTION_STEP_SEARCH}:"}
+
+    with pytest.raises(StageError, match=run[0]) as raised:
+        workflow._require_free_steps_listed()
+
+    assert all(execution_id in str(raised.value) for execution_id in searches)
+    assert not any(
+        part in str(raised.value)
+        for part in (dto["executionId"] for dto in stored(run))
+    )
+
+
+def test_enumeration_can_be_switched_off(
+    run: tuple[str, str], base: DeepOriginClient
+) -> None:
+    """With enumeration off only the searches are created, and the stage says it was disabled."""
+    workflow = workflow_for(run, base, enumeration=EnumerationSettings(enabled=False))
+
+    plan = workflow.plan()
+
+    assert_nothing_is_lost(workflow, plan)
+    enumerate_ = next(s for s in plan.stages if s.stage == "enumerate")
+    assert enumerate_.notes == ("disabled",)
+    assert {dto["name"].split(":")[2] for dto in stored(run)} == {EXECUTION_STEP_SEARCH}
+
+
+def test_status_after_a_plan_reads_the_platform(
+    run: tuple[str, str], base: DeepOriginClient
+) -> None:
+    """After the free steps the run is finished, nothing is committed, and the status says only the free steps ran."""
+    workflow = workflow_for(run, base)
+    workflow.plan()
+    before = len(stored(run))
+
+    status = workflow.status()
+
+    assert status.state == "finished"
+    assert status.committed_cost == 0.0
+    assert status.quoted_cost == 0.0
+    assert status.max_cost is None
+    assert len(status.executions) == 4
+    assert any("only the free steps have run" in note for note in status.notes)
+    assert [stage.stage for stage in status.stages][:3] == [
+        "decompose",
+        "search",
+        "enumerate",
+    ]
+    assert len(stored(run)) == before
+
+
+def test_status_of_a_run_that_was_never_started(
+    run: tuple[str, str], base: DeepOriginClient
+) -> None:
+    """A run id with nothing on the platform is not started, and asking creates nothing."""
+    workflow = workflow_for(run, base)
+
+    status = workflow.status()
+
+    assert status.state == "not_started"
+    assert status.executions.empty
+    assert stored(run) == []
+
+
+def test_status_sees_a_run_through_a_new_instance(
+    run: tuple[str, str], base: DeepOriginClient
+) -> None:
+    """The platform is the only memory: a new object with the run id reads what the first made."""
+    workflow_for(run, base).plan()
+
+    status = workflow_for(run, base).status()
+
+    assert status.state == "finished"
+    assert len(status.executions) == 4
+
+
+def test_find_runs_groups_the_executions_by_run_and_changes_nothing(
+    base: DeepOriginClient,
+) -> None:
+    """Two runs in one project are two rows, with their execution counts, and finding them is read-only."""
+    project = new_project_id()
+    first, second = (new_run_id(), project), (new_run_id(), project)
+    workflow_for(first, base).plan()
+    workflow_for(second, base, enumeration=EnumerationSettings(enabled=False)).plan()
+    held = len(stored(first)) + len(stored(second))
+
+    runs = CandidateWorkflow.find_runs(client=base, project_id=project)
+
+    assert sorted(runs["run_id"]) == sorted([first[0], second[0]]) or set(
+        runs["run8"]
+    ) == {first[0][:8], second[0][:8]}
+    counts = dict(zip(runs["run8"], runs["n_executions"], strict=True))
+    assert counts == {first[0][:8]: 4, second[0][:8]: 2}
+    assert runs["committed_cost"].eq(0.0).all()
+    assert runs["n_docking"].eq(0).all()
+    assert len(stored(first)) + len(stored(second)) == held
+
+
+def test_find_runs_in_a_project_without_runs_is_empty(base: DeepOriginClient) -> None:
+    """A project with no run gives an empty table with the columns."""
+    runs = CandidateWorkflow.find_runs(client=base, project_id=new_project_id())
+
+    assert runs.empty
+    assert "run_id" in runs.columns
+
+
+def test_cancel_cancels_the_parked_quotes_of_the_run(
+    run: tuple[str, str],
+    base: DeepOriginClient,
+    registered_protein: Protein,
+    unregistered_pocket,
+) -> None:
+    """A docking quote left parked is cancelled by name, finished steps are left alone, and the cost stays zero."""
+    workflow = workflow_for(run, base)
+    workflow.plan()
+    client = workflow._client
+    candidates = candidates_of(4)
+    docking = docking_object(
+        client,
+        registered_protein,
+        unregistered_pocket,
+        candidates,
+        execution_name(run[0], EXECUTION_STEP_DOCK, "r0-s0", {"ligands": "x"}),
+    )
+    docking.start(quote=True)
+
+    parked = workflow.status()
+    cancelled = workflow.cancel()
+
+    assert parked.state == "awaiting_approval"
+    assert parked.quoted_cost == pytest.approx(_QUOTE_PER_LIGAND * 4)
+    assert parked.committed_cost == 0.0
+    assert cancelled.state == "finished"
+    assert cancelled.quoted_cost == 0.0
+    assert cancelled.committed_cost == 0.0
+    by_id = {dto["executionId"]: dto["status"] for dto in stored(run)}
+    assert by_id[docking.id] == "Cancelled"
+    ours = {
+        dto["executionId"]: dto["status"]
+        for dto in stored(run)
+        if parse_execution_name(dto["name"]) is not None
+    }
+    assert sorted(ours.values()) == ["Cancelled"] + ["Completed"] * 4
+
+
+def test_cancel_of_a_run_with_nothing_to_cancel_changes_nothing(
+    run: tuple[str, str], base: DeepOriginClient
+) -> None:
+    """Everything has finished, so the cancel finds nothing and the status is the same."""
+    workflow = workflow_for(run, base)
+    workflow.plan()
+    before = {dto["executionId"]: dto["status"] for dto in stored(run)}
+
+    status = workflow.cancel()
+
+    assert {dto["executionId"]: dto["status"] for dto in stored(run)} == before
+    assert status.state == "finished"
+
+
+def test_probe_price_quotes_the_registered_hit_and_never_confirms_it(
+    run: tuple[str, str],
+    base: DeepOriginClient,
+    registered_protein: Protein,
+    unregistered_pocket,
+    mock_faults: MockFaults,
+) -> None:
+    """The probe asks for a quote of the hit alone, reads its price, cancels it, and the run does not count it."""
+    hit, pose = reference_pair()
+    mock_faults.docking_price_per_ligand = 0.5
+    workflow = workflow_for(
+        run,
+        base,
+        protein=registered_protein,
+        pocket=unregistered_pocket,
+        reference_ligand=hit,
+        reference_pose=pose,
+        enumeration=EnumerationSettings(enabled=False),
+    )
+
+    plan = workflow.plan(probe_price=True)
+
+    assert plan.estimate_basis == "probe quote"
+    assert plan.estimated_cost == pytest.approx(0.5 * len(plan.candidates))
+    probes = [
+        dto
+        for dto in stored(run)
+        if str(dto.get("name", "")).startswith("quote-probe-")
+    ]
+    assert len(probes) == 1
+    assert probes[0]["status"] == "Cancelled"
+    assert probes[0]["approveAmount"] == -1
+    assert not any(
+        dto["status"] in {"Running", "Completed"}
+        and "constrained" in dto.get("toolKey", "")
+        for dto in stored(run)
+    )
+    status = workflow.status()
+    assert status.committed_cost == 0.0
+    assert not status.executions["name"].str.startswith("quote-probe-").any()
