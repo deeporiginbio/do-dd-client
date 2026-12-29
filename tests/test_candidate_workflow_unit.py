@@ -504,6 +504,21 @@ def test_tool_classes_check_their_own_settings_at_construction() -> None:
         make_workflow(enumeration=EnumerationSettings(**{"radius": "two"}))
 
 
+def test_every_site_is_checked_against_the_job_type_at_construction() -> None:
+    """A scaffold takes one attachment atom: a later site of several atoms fails now, not after the searches were created."""
+    two_kinds_of_site = hit_ligand("Cc1ccc(N(C)C)cc1")
+    scaffold = EnumerationSettings(job_type="SCAFFOLD")
+
+    workflow = make_workflow(
+        reference_ligand=hit_ligand("Cc1ccc(O)cc1"), enumeration=scaffold
+    )
+    assert [len(atoms) for atoms in workflow._sites.values()] == [1, 1]
+    with pytest.raises(ValueError, match="exactly one replace_ix"):
+        make_workflow(reference_ligand=two_kinds_of_site, enumeration=scaffold)
+    analogue = make_workflow(reference_ligand=two_kinds_of_site)
+    assert [len(atoms) for atoms in analogue._sites.values()] == [1, 3]
+
+
 def test_disabled_enumeration_needs_no_enumerator_check() -> None:
     """With enumeration off its settings are not sent anywhere, so they are not checked."""
     workflow = make_workflow(enumeration=EnumerationSettings(enabled=False))

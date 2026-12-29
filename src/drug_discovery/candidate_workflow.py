@@ -1699,7 +1699,9 @@ class CandidateWorkflow:
         """Check the search and enumeration settings with throwaway tool objects.
 
         The tool classes check their own inputs, so the same checks apply here,
-        and a bad setting fails at construction, before anything is created.
+        and a bad setting fails at construction, before anything is created. Every
+        site is checked, because the job type decides how many atoms a site may
+        have.
 
         Raises:
             ValueError: If a setting is not accepted by its tool class.
@@ -1709,7 +1711,8 @@ class CandidateWorkflow:
             for mode in self._search.modes:
                 factory.make_search(mode)
             if self._enumeration.enabled:
-                factory.make_enumerator(next(iter(self._sites.values())))
+                for atoms in self._sites.values():
+                    factory.make_enumerator(atoms)
         except BeartypeException as error:
             raise ValueError(
                 "a search or enumeration argument has the wrong type (the hit "
