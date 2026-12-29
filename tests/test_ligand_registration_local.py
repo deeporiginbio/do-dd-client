@@ -71,6 +71,27 @@ def test_register_round_trip_on_mock(client: DeepOriginClient) -> None:
     assert len(project_ligands(rc)) == 7
 
 
+def test_permuted_input_keeps_every_id_with_its_own_structure_on_mock() -> None:
+    """Read back from the platform, each ligand holds its own candidate's name and structure."""
+    run_id, project = new_run_id(), new_project_id()
+    rc = run_client(run_id, project)
+    candidates = alcohols(6).iloc[[3, 0, 5, 1, 4, 2]].reset_index(drop=True)
+    ids = candidates["candidate_id"].tolist()
+    assert ids != sorted(ids)  # the table really is out of order
+    structure_of = dict(zip(ids, candidates["structure_key"], strict=True))
+
+    outcome = register(rc, candidates, run_id, chunk_size=4)
+
+    assert outcome.table["candidate_id"].tolist() == ids
+    assert set(outcome.table["registration"]) == {CREATED}
+    assert outcome.table["ligand_id"].is_unique
+    for _, row in outcome.table.iterrows():
+        ligand = rc.entities.get_ligand(row["ligand_id"])
+        assert ligand["name"] == row["candidate_id"]
+        assert ligand["smiles"] == structure_of[row["candidate_id"]]
+    assert len(project_ligands(rc)) == 6
+
+
 def test_run_client_session_is_stamped_on_created_ligands() -> None:
     """The run's client writes its session, and the app, into every created ligand."""
     run_id, project = new_run_id(), new_project_id()

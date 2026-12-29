@@ -465,6 +465,42 @@ def test_input_table_is_not_modified_and_keeps_its_order_and_index() -> None:
     assert outcome.table["registration"].dtype == object
 
 
+@pytest.mark.parametrize(
+    "candidates",
+    [
+        pytest.param(make_candidates(6, shuffle=True), id="reversed"),
+        pytest.param(
+            make_candidates(6).iloc[[3, 0, 5, 1, 4, 2]].reset_index(drop=True),
+            id="permuted",
+        ),
+    ],
+)
+def test_shuffled_input_keeps_every_id_with_its_own_structure(
+    candidates: pd.DataFrame,
+) -> None:
+    """Out of order, each id is sent with, and gets the ligand of, its own structure."""
+    ids = candidates["candidate_id"].tolist()
+    assert ids != sorted(ids)  # the table really is out of order
+    structure_of = dict(zip(ids, candidates["structure_key"], strict=True))
+    fake = FakeEntities()
+
+    outcome = register(fake, candidates, chunk_size=4)
+
+    sent = [row for call in fake.creates for row in call]
+    assert [row["name"] for row in sent] == sorted(ids)
+    for row in sent:
+        assert row["smiles"] == structure_of[row["name"]]
+    stored = {record["id"]: record for record in fake.records}
+    assert outcome.table["candidate_id"].tolist() == ids
+    assert set(outcome.table["registration"]) == {CREATED}
+    for _, row in outcome.table.iterrows():
+        record = stored[row["ligand_id"]]
+        assert row["structure_key"] == structure_of[row["candidate_id"]]
+        assert record["smiles"] == row["structure_key"]
+        assert record["name"] == row["candidate_id"]
+    assert outcome.table["ligand_id"].is_unique
+
+
 # -- unresolved rows -----------------------------------------------------------------
 
 
