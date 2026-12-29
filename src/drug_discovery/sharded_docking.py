@@ -115,6 +115,7 @@ __all__ = [
     "dock_in_shards",
     "plan_shards",
     "read_scores",
+    "sync_inputs",
 ]
 
 logger = logging.getLogger(__name__)
@@ -1556,7 +1557,7 @@ def _check_run(client: Any, run_id: str, project_id: str) -> None:
         raise ValueError("the client's project is not project_id")
 
 
-def _sync_inputs(client: Any, protein: Any, reference_ligand: Any, pose: Any) -> None:
+def sync_inputs(client: Any, protein: Any, reference_ligand: Any, pose: Any) -> None:
     """Register the protein and the reference structures on the platform, once.
 
     Done in the calling thread before any shard is made, so that the threads
@@ -3617,7 +3618,7 @@ def dock_in_shards(
         raise ValueError("the ledger's cap must equal max_cost")
     ids, structures = _candidate_ids(candidates)
     if ids:
-        _sync_inputs(client, protein, reference_ligand, reference_pose)
+        sync_inputs(client, protein, reference_ligand, reference_pose)
     ctx = _Context(
         client=client,
         protein=protein,
