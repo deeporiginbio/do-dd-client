@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 
 from deeporigin.exceptions import (
+    ApprovalError,
     DeepOriginException,
     RegistrationError,
     RunMismatchError,
@@ -106,3 +107,40 @@ def test_run_mismatch_error_without_a_step_and_with_its_own_fix() -> None:
 
     assert (error.step, error.index) == ("", "")
     assert error.footer == "use the first project"
+
+
+def test_approval_error_defaults_and_attributes() -> None:
+    """An approval error is a workflow error that carries no amounts until it is given them."""
+    error = ApprovalError("the quotes are above the cap")
+
+    assert isinstance(error, WorkflowError)
+    assert isinstance(error, DeepOriginException)
+    assert error.quoted is None
+    assert error.committed == 0.0
+    assert error.cap is None
+    assert error.outcome is None
+    assert error.stage is None
+    assert error.level == "warning"
+    assert error.user_message == "the quotes are above the cap"
+
+
+def test_approval_error_keeps_its_amounts_outcome_stage_and_fix() -> None:
+    """The amounts, the partial outcome, the stage and the fix are kept as given."""
+    partial = object()
+    error = ApprovalError(
+        "over the cap",
+        quoted=12.5,
+        committed=3.0,
+        cap=10.0,
+        outcome=partial,
+        stage="dock",
+        fix="raise the cap",
+    )
+
+    assert (error.quoted, error.committed, error.cap) == (12.5, 3.0, 10.0)
+    assert error.outcome is partial
+    assert error.stage == "dock"
+    assert error.footer == "raise the cap"
+    assert "raise the cap" in str(error)
+    with pytest.raises(WorkflowError, match="over the cap"):
+        raise error

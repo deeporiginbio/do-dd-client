@@ -12,6 +12,7 @@ __all__ = [
     "StageError",
     "RegistrationError",
     "RunMismatchError",
+    "ApprovalError",
     "MethodDeprecatedError",
     "install_silent_error_handler",
 ]
@@ -277,6 +278,53 @@ class RunMismatchError(WorkflowError):
         )
         self.step = step
         self.index = index
+
+
+class ApprovalError(WorkflowError):
+    """A step that costs money was stopped because it was not approved.
+
+    Raised before anything is confirmed when the quotes of a set of executions,
+    added to what the run has already committed, are above the spending cap the
+    caller gave. Nothing was spent by the stop. Quotes are free, so raising the
+    cap and calling again quotes the work again at no cost.
+
+    Attributes:
+        quoted: The total of the quotes that were refused, or ``None`` when it
+            is not known (an estimate stopped before any quote).
+        committed: What the run had already committed when it stopped.
+        cap: The spending cap that applied, or ``None`` when there was none.
+        outcome: The partial result when the stop came after some work had been
+            read back, or ``None``. It is typed loosely because the result type
+            belongs to the code that raises the error.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        quoted: float | None = None,
+        committed: float = 0.0,
+        cap: float | None = None,
+        outcome: object | None = None,
+        stage: str | None = None,
+        fix: str | None = None,
+    ):
+        """Store the message and the amounts that decided the stop.
+
+        Args:
+            message: What went wrong.
+            quoted: The total of the refused quotes, or ``None`` if unknown.
+            committed: What the run had already committed.
+            cap: The spending cap, or ``None`` when there was none.
+            outcome: The partial result, if there is one.
+            stage: Name of the stage that stopped.
+            fix: What the caller can do next.
+        """
+        super().__init__(message, stage=stage, fix=fix)
+        self.quoted = quoted
+        self.committed = committed
+        self.cap = cap
+        self.outcome = outcome
 
 
 def _silent_error_handler(shell, etype, evalue, tb, tb_offset=None):
