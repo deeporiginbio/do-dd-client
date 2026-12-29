@@ -26,6 +26,7 @@ from deeporigin.drug_discovery.sharded_docking import (
 from deeporigin.drug_discovery.structures.ligand import LigandSet
 from deeporigin.exceptions import DeepOriginException, StageError
 from deeporigin.platform import DeepOriginClient
+from deeporigin.platform.executions import Executions
 from tests.ligand_registration_helpers import (
     alcohols,
     new_project_id,
@@ -846,3 +847,73 @@ def test_isolation_is_found_again_without_new_creates_on_mock(
 
     assert {dto["executionId"] for dto in docking_executions(client, run)} == before
     pd.testing.assert_frame_equal(first.table, again.table)
+
+
+def hide_docking_rows(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make the platform's execution listing leave out every docking execution.
+
+    The count it reports follows the rows it shows, so the listing is blind, not
+    short. A read of one execution by id still finds it.
+    """
+    real = Executions.list
+
+    def blind(self, **kwargs):
+        response = real(self, **kwargs)
+        data = [d for d in response["data"] if ":dock:" not in str(d.get("name", ""))]
+        return {**response, "data": data, "count": len(data)}
+
+    monkeypatch.setattr(Executions, "list", blind)
+
+
+def test_a_listing_blind_to_docking_rows_confirms_nothing_on_mock(
+    client, registered_protein, unregistered_pocket, run, monkeypatch
+) -> None:
+    """Rows the listing does not show cannot be counted, so the cap would protect nothing.
+
+    The call stops after quoting, before any confirm, and cancels its quotes.
+    """
+    hide_docking_rows(monkeypatch)
+
+    with pytest.raises(StageError, match="does not show"):
+        dock_with(
+            client,
+            registered_protein,
+            unregistered_pocket,
+            run,
+            candidates_of(8),
+            max_cost=1.7,
+        )
+
+    monkeypatch.undo()
+    rows = docking_executions(client, run)
+    assert len(rows) == 2
+    assert {dto["status"] for dto in rows} == {"Cancelled"}
+    assert all(dto["startedAt"] is None for dto in rows)
+
+
+def test_a_paid_run_called_again_under_a_blind_listing_spends_nothing_on_mock(
+    client, registered_protein, unregistered_pocket, run, monkeypatch
+) -> None:
+    """A finished run that is called again while its docking rows are hidden is not docked again."""
+    candidates = candidates_of(8)
+    first = dock_with(
+        client, registered_protein, unregistered_pocket, run, candidates, max_cost=1.7
+    )
+    assert first.committed_cost == pytest.approx(8 * _QUOTE_PER_LIGAND)
+    hide_docking_rows(monkeypatch)
+
+    with pytest.raises(StageError, match="does not show"):
+        dock_with(
+            client,
+            registered_protein,
+            unregistered_pocket,
+            run,
+            candidates,
+            max_cost=1.7,
+        )
+
+    monkeypatch.undo()
+    rows = docking_executions(client, run)
+    paid = [dto for dto in rows if dto["status"] == "Completed"]
+    assert len(paid) == 2, "the two shards of the first call are the only ones that ran"
+    assert {dto["status"] for dto in rows} == {"Completed", "Cancelled"}

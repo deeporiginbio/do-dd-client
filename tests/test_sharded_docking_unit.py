@@ -182,6 +182,9 @@ class FakePlatform:
             ``(check name, message)`` of its problem. A create that includes one
             is stored ``Failed`` before it is quoted, with a problem for each.
         reject_all: A ``(check name, message)`` that rejects every create.
+        list_answer: Turns the rows of a listing, the number of the listing (from
+            1) included, into the answer the platform gives; a test that needs a
+            listing that is blind, short, stale or malformed sets it.
     """
 
     run_id: str = RUN_ID
@@ -201,6 +204,7 @@ class FakePlatform:
     create_hooks: list[Callable[[], None] | None] = field(default_factory=list)
     rejections: dict[str, tuple[str, str]] = field(default_factory=dict)
     reject_all: tuple[str, str] | None = None
+    list_answer: Callable[[list[dict[str, Any]], int], Any] | None = None
 
     def __post_init__(self) -> None:
         self.dtos: dict[str, dict[str, Any]] = {}
@@ -403,7 +407,10 @@ class FakeExecutions:
         self.p.run_triggers()
         with self.p.lock:
             self.p.calls.append(Call("list"))
-            return {"data": copy.deepcopy(list(self.p.dtos.values()))}
+            rows = copy.deepcopy(list(self.p.dtos.values()))
+            if self.p.list_answer is not None:
+                return self.p.list_answer(rows, len(self.p.of("list")))
+            return {"data": rows}
 
     def confirm(
         self, execution_id: str, *, retry: bool = True, timeout: float | None = None
@@ -1614,6 +1621,152 @@ def test_gap_rounds_are_bounded() -> None:
         once, candidates_of(4), settings=DockingSettings(shard_size=4, max_gap_rounds=0)
     )
     assert len(once.of("create")) == 1
+
+
+# -- a listing that cannot be trusted ----------------------------------------------
+
+
+def hiding(part: str) -> Callable[[list[dict[str, Any]], int], Any]:
+    """Return a listing that leaves out every execution whose name has ``part``."""
+
+    def answer(rows: list[dict[str, Any]], number: int) -> dict[str, Any]:
+        shown = [row for row in rows if part not in str(row["name"])]
+        return {"data": shown, "count": len(shown)}
+
+    return answer
+
+
+def assert_nothing_was_confirmed_and_the_quotes_were_cancelled(
+    platform: FakePlatform,
+) -> None:
+    """Check that no execution was confirmed and every quote this call made was cancelled."""
+    assert platform.of("confirm") == []
+    assert platform.of("create"), "the quotes were created before the listing was read"
+    assert {dto["status"] for dto in platform.dtos.values()} == {"Cancelled"}
+
+
+def test_a_listing_blind_to_the_docking_rows_stops_before_any_confirm() -> None:
+    """Quotes that the listing does not show cannot be counted, so none is confirmed.
+
+    Without the check the run docks every shard, finds no pose (it cannot read
+    the executions it made), docks the gap again, and never counts the spending.
+    """
+    platform = FakePlatform()
+    platform.list_answer = hiding(":dock:")
+
+    with pytest.raises(StageError, match="does not show 3 execution") as caught:
+        run_dock(platform, candidates_of(9), max_cost=1000.0)
+
+    assert "cannot count what it spends" in str(caught.value)
+    assert caught.value.stage == "dock"
+    assert_nothing_was_confirmed_and_the_quotes_were_cancelled(platform)
+
+
+def test_a_listing_blind_to_the_docking_rows_cannot_spend_the_cap_again_on_a_resume() -> (
+    None
+):
+    """A finished, paid run is called again while the listing hides its docking rows.
+
+    The second call finds nothing to adopt and creates the shards again; the
+    listing does not show them either, so it stops before confirming one.
+    """
+    platform = FakePlatform()
+    run_dock(platform, candidates_of(9), max_cost=10.0)
+    paid = len(platform.of("confirm"))
+    assert paid == 3
+    platform.list_answer = hiding(":dock:")
+
+    with pytest.raises(StageError, match="does not show"):
+        run_dock(platform, candidates_of(9), max_cost=10.0)
+
+    assert len(platform.of("confirm")) == paid, "nothing more was confirmed"
+    assert len(platform.of("create")) == 6, "the shards were quoted again, for free"
+    again = [d for d in platform.dtos.values() if d["status"] == "Cancelled"]
+    assert len(again) == 3, "and the new quotes were cancelled"
+
+
+@pytest.mark.parametrize("answer", [{}, {"data": None}, [], None, {"data": "x"}])
+@pytest.mark.parametrize("after", [0, 2])
+def test_a_malformed_listing_stops_the_call_before_any_confirm(
+    answer: Any, after: int
+) -> None:
+    """A listing that is not a list is never read as an empty one.
+
+    ``after`` is how many listings are answered properly first: none, or the two
+    that come before the quotes are made.
+    """
+    platform = FakePlatform()
+    platform.list_answer = lambda rows, number: (
+        {"data": rows} if number <= after else answer
+    )
+
+    with pytest.raises(StageError, match="did not come back as a list"):
+        run_dock(platform, candidates_of(9), max_cost=1000.0)
+
+    assert platform.of("confirm") == []
+    assert {c.kind for c in platform.calls} <= {"list", "create", "get", "cancel"}
+    assert all(d["status"] == "Cancelled" for d in platform.dtos.values())
+
+
+def test_a_short_listing_stops_the_call_before_any_confirm() -> None:
+    """A page smaller than the count says exist is a blind listing, not a short run."""
+    platform = FakePlatform()
+    platform.list_answer = lambda rows, number: {
+        "data": rows[:1] if number > 2 else rows,
+        "count": len(rows),
+    }
+
+    with pytest.raises(StageError, match="holds 1 of the"):
+        run_dock(platform, candidates_of(9), max_cost=1000.0)
+
+    assert platform.of("confirm") == []
+
+
+def test_a_listing_that_loses_an_execution_it_showed_before_stops_the_call() -> None:
+    """Executions are not removed while a run goes on, so a missing one is a blind listing."""
+    platform = FakePlatform()
+    earlier = platform.store(f"cw:{RUN_ID[:8]}:dock:r0-s9:abcdef", ["L900"])
+
+    def forgets(rows: list[dict[str, Any]], number: int) -> dict[str, Any]:
+        shown = (
+            rows
+            if number == 1
+            else [r for r in rows if r["executionId"] != earlier["executionId"]]
+        )
+        return {"data": shown, "count": len(shown)}
+
+    platform.list_answer = forgets
+
+    with pytest.raises(StageError, match="saw before"):
+        run_dock(platform, candidates_of(9), max_cost=1000.0)
+
+    assert platform.of("confirm") == []
+
+
+def test_the_ledger_keeps_what_this_call_confirmed_when_the_listing_shows_old_statuses() -> (
+    None
+):
+    """A listing that still shows a confirmed quote as quoted cannot free its room under the cap.
+
+    Round 0 confirms 4 and one ligand has no pose. The listing shows every
+    execution as quoted, so what it derives is 0, but the call itself confirmed
+    4, so the gap round (a quote of 1) does not fit a cap of 4.5.
+    """
+    platform = FakePlatform()
+    platform.verdict = never_scored("L001")
+
+    def stale(rows: list[dict[str, Any]], number: int) -> dict[str, Any]:
+        for row in rows:
+            row["status"] = "Quoted"
+        return {"data": rows, "count": len(rows)}
+
+    platform.list_answer = stale
+
+    error = raises_approval(platform, candidates_of(4), max_cost=4.5)
+
+    assert len(platform.of("confirm")) == 1, "only the first round was confirmed"
+    assert error.committed == pytest.approx(4.0)
+    assert error.quoted == pytest.approx(1.0)
 
 
 def test_gap_round_is_requoted_and_cap_checked() -> None:
