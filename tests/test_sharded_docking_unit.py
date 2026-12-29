@@ -2231,6 +2231,35 @@ def test_parts_that_were_only_cancelled_quotes_are_not_adopted() -> None:
     assert outcome.committed_cost == pytest.approx(120.0), "paid once"
 
 
+def test_a_recall_that_finds_only_the_second_half_of_a_split_shard_adopts_it() -> None:
+    """With the first half gone, the second half is still a part: the first is made again and no whole shard is created."""
+    platform, candidates, settings = split_run("timeout")
+    raises_approval(
+        platform,
+        candidates,
+        settings=settings,
+        max_cost=10.0,
+        cancel_quoted_on_stop=False,
+    )
+    assert [len(c.ligands) for c in platform.of("create")] == [120, 60, 60]
+    gone, kept = platform.exec_id("r0-s0-0"), platform.exec_id("r0-s0-1")
+    original = creates_with_index(platform, "r0-s0-0")[0]
+    platform.dtos[gone]["status"] = "Cancelled"  # cancelled outside this driver
+    made = len(platform.of("create"))
+
+    outcome = run_dock(platform, candidates, settings=settings)
+
+    recall = platform.of("create")[made:]
+    assert [len(c.ligands) for c in recall] == [60], "the first half only"
+    assert (recall[0].name, recall[0].ligands) == (original.name, original.ligands)
+    assert platform.confirms_of(kept) == 1, "the quote of the second half was adopted"
+    assert platform.confirms_of(platform.exec_id("r0-s0-0", nth=1)) == 1
+    assert platform.confirms_of(gone) == 0
+    assert platform.of("cancel") == []
+    assert statuses_of(outcome) == ["scored"] * 120
+    assert outcome.committed_cost == pytest.approx(120.0)
+
+
 def test_a_parent_that_was_confirmed_is_adopted_and_its_parts_are_left_alone() -> None:
     """If the parent itself is running, it is the shard: the parts that are still only quotes are not confirmed too."""
     platform, candidates, settings = split_run("timeout")
