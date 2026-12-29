@@ -2614,6 +2614,31 @@ def test_plain_recall_of_a_completed_multi_round_run_changes_nothing() -> None:
     assert again.committed_cost == first.committed_cost
 
 
+def test_a_pose_that_turns_up_late_for_an_earlier_round_is_found_by_the_next_read() -> (
+    None
+):
+    """A gap round reads every execution of the rounds before it too, so a pose that became readable meanwhile is kept."""
+    platform = FakePlatform()
+    platform.verdict = never_scored("L003")
+
+    def publish_the_pose_of_the_first_round() -> None:
+        first_round = platform.dtos[platform.exec_id("r0-s0")]
+        platform.publish(first_round, Verdict(scored=["L003"]))
+
+    # the first listing after the gap round's create comes after the first round was read
+    late = platform.on_list(
+        publish_the_pose_of_the_first_round,
+        when=lambda: len(platform.of("create")) >= 2,
+    )
+
+    outcome = run_dock(platform, candidates_of(4))
+
+    assert late.fired
+    assert statuses_of(outcome) == ["scored"] * 4
+    assert outcome.table.loc[3, "dock_execution_id"] == platform.exec_id("r0-s0")
+    assert len(platform.of("create")) == 2, "no third round: the ligand has a pose"
+
+
 # -- results and settings ------------------------------------------------------------------
 
 
