@@ -7,6 +7,7 @@ import inspect
 import math
 from pathlib import Path
 import re
+import sys
 import warnings
 
 import pandas as pd
@@ -44,8 +45,8 @@ def _query(ligand_id: str | None = None) -> Ligand:
 def _summary(**overrides) -> dict:
     """Build the body a search returns in its create call.
 
-    This is the key set of the tool's own ``LigandSearchSummary`` model, which
-    the platform stores verbatim as ``jobOutputs``.
+    This is the key set of the tool's own result summary, which the platform
+    stores verbatim as ``jobOutputs``.
     """
     body = {
         "results_csv": "tool-runs/exec-1/results.csv",
@@ -573,13 +574,15 @@ def test_from_dto_leaves_result_metadata_unset() -> None:
         "libraries-none",
     ],
 )
-def test_from_dto_reads_a_stored_input_of_the_wrong_type_as_absent(
+def test_from_dto_reads_a_stored_input_it_cannot_convert_as_absent(
     overrides: dict, attribute: str, default: object
 ) -> None:
-    """One odd stored input takes its default and does not raise.
+    """A stored input that cannot be read as its type takes its default.
 
-    Rehydration is meant to survive any stored record, so list() can return the
-    rest. The other stored inputs are still restored.
+    That is a ``threshold`` or ``limit`` that cannot be converted to a number,
+    and ``libraries`` that is not a non-empty list. Rehydration is meant to
+    survive any stored record, so list() can return the rest. The other stored
+    inputs are still restored.
     """
     search = LigandSearch.from_dto(_dto(**overrides))
     intact = LigandSearch.from_dto(_dto())
@@ -590,6 +593,36 @@ def test_from_dto_reads_a_stored_input_of_the_wrong_type_as_absent(
             assert getattr(search, other) == getattr(intact, other)
     assert search.query is not None
     assert search.query.smiles == _QUERY_SMILES
+
+
+@pytest.mark.parametrize(
+    ("overrides", "attribute", "expected"),
+    [
+        ({"threshold": "0.5"}, "threshold", 0.5),
+        ({"threshold": True}, "threshold", 1.0),
+        ({"limit": "12"}, "limit", 12),
+        ({"limit": 1.9}, "limit", 1),
+        ({"fingerprint": 5}, "fingerprint", "5"),
+    ],
+    ids=[
+        "threshold-numeric-str",
+        "threshold-bool",
+        "limit-numeric-str",
+        "limit-float",
+        "fingerprint-int",
+    ],
+)
+def test_from_dto_converts_a_stored_input_that_is_not_the_expected_type(
+    overrides: dict, attribute: str, expected: object
+) -> None:
+    """A stored input that can be converted is kept, in converted form.
+
+    ``from_dto`` is a record of what ran, not a validation: only a value that
+    cannot be converted falls back to the default (see the test above).
+    Re-running the instance validates the converted value again.
+    """
+    search = LigandSearch.from_dto(_dto(**overrides))
+    assert getattr(search, attribute) == expected
 
 
 @pytest.mark.parametrize(
@@ -627,6 +660,44 @@ def test_from_dto_falls_back_to_legacy_inputs_when_user_inputs_is_not_an_object(
     assert search.query is not None
     assert search.query.smiles == _QUERY_SMILES
     assert search.limit == 25
+
+
+def test_from_dto_prefers_user_inputs_and_skips_an_empty_one() -> None:
+    """``userInputs`` is read first; an empty one falls back to ``inputs``."""
+    stored = {"query": {"smiles": _QUERY_SMILES}}
+
+    both = LigandSearch.from_dto(
+        {
+            "executionId": "e",
+            "tool": _TOOL_BLOCK,
+            "userInputs": {**stored, "limit": 25},
+            "inputs": {**stored, "limit": 50},
+        }
+    )
+    assert both.limit == 25
+
+    empty_user_inputs = LigandSearch.from_dto(
+        {
+            "executionId": "e",
+            "tool": _TOOL_BLOCK,
+            "userInputs": {},
+            "inputs": {**stored, "limit": 50},
+        }
+    )
+    assert empty_user_inputs.limit == 50
+
+
+def test_every_lazily_imported_name_is_in_all() -> None:
+    """A name served by ``__getattr__`` must also be in ``__all__``.
+
+    Tests that iterate ``__all__`` (tab completion and ``import *`` use it too)
+    silently skip a tool whose entry is missing, and nothing else fails,
+    because the lazy import keeps working.
+    """
+    from deeporigin import drug_discovery
+
+    assert set(drug_discovery._LAZY_IMPORTS) <= set(drug_discovery.__all__)
+    assert "LigandSearch" in drug_discovery.__all__
 
 
 def test_repr_names_the_libraries() -> None:
@@ -824,21 +895,45 @@ def test_run_rejects_a_non_positive_timeout_before_submitting(
     assert client.executions.wait_calls == []
 
 
-@pytest.mark.parametrize("poll_interval", [math.nan, math.inf, True, False])
-def test_run_rejects_a_nan_infinite_or_boolean_poll_interval_before_submitting(
+@pytest.mark.parametrize(
+    "poll_interval",
+    [math.nan, math.inf, True, False, 86400.5, 1e10, 1e300, sys.maxsize],
+    ids=[
+        "nan",
+        "inf",
+        "true",
+        "false",
+        "just-over-a-day",
+        "1e10",
+        "1e300",
+        "maxsize",
+    ],
+)
+def test_run_rejects_a_nan_infinite_huge_or_boolean_poll_interval_before_submitting(
     poll_interval: float,
 ) -> None:
-    """A poll interval that is not a real positive number raises up front.
+    """A poll interval that is not a usable positive number raises up front.
 
-    ``NaN`` passes a ``<= 0`` check and then fails in ``time.sleep`` after the
-    execution has been submitted, so it is refused before anything is created.
+    ``NaN`` passes a ``<= 0`` check, and a finite value of about 9.2e9 seconds
+    or more passes a finite check, but both fail in ``time.sleep`` after the
+    execution has been submitted and leave it running. They are refused before
+    anything is created, and the message names the bound.
     """
     running = {**_dto(), "status": "Running"}
     client = _recording_client(created=running, finished=_completed_dto())
-    with pytest.raises(ValueError, match="poll_interval"):
+    with pytest.raises(ValueError, match="poll_interval.*86400"):
         _search(client).run(poll_interval=poll_interval)
     assert client.executions.create_calls == []
     assert client.executions.wait_calls == []
+
+
+@pytest.mark.parametrize("poll_interval", [86400, 86400.0, 0.001])
+def test_run_accepts_a_poll_interval_up_to_a_day(poll_interval: float) -> None:
+    """The bound is inclusive and does not reject a small interval."""
+    running = {**_dto(), "status": "Running"}
+    client = _recording_client(created=running, finished=_completed_dto())
+    _search(client).run(poll_interval=poll_interval)
+    assert client.executions.wait_calls[0]["poll_interval"] == poll_interval
 
 
 @pytest.mark.parametrize("timeout", [math.nan, True, False])

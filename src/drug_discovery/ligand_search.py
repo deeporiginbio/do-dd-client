@@ -55,7 +55,6 @@ never selected by default; pass it explicitly to opt in::
 
 from __future__ import annotations
 
-import math
 import os
 from pathlib import Path
 import tempfile
@@ -102,6 +101,14 @@ from deeporigin.utils.constants import (
 )
 
 _Number = TypeVar("_Number", int, float)
+
+
+_MAX_POLL_INTERVAL_SECONDS = 86_400
+"""Longest ``poll_interval`` (one day) ``run()`` accepts.
+
+Larger values are refused, because a poll interval of a day or more is not
+useful and, from about 9.2e9 seconds, ``time.sleep`` raises ``OverflowError``,
+which would surface only after the search was submitted."""
 
 
 def _is_positive_number(value: float | int) -> bool:
@@ -482,18 +489,24 @@ class LigandSearch(
             :data:`~deeporigin.utils.constants.LIGAND_SEARCH_RESULTS_CSV_COLUMNS`.
 
         Raises:
-            ValueError: If ``poll_interval`` is not a positive, finite number, or
-                ``timeout`` is neither ``None`` nor a positive number. ``NaN``
-                and booleans are refused too. Checked before anything is
-                submitted, so no execution is created.
+            ValueError: If ``poll_interval`` is not a positive number of at most
+                86400 seconds (one day), or ``timeout`` is neither ``None`` nor
+                a positive number. ``NaN``, infinity and booleans are refused
+                too. Checked before anything is submitted, so no execution is
+                created.
             DeepOriginException: If the execution did not complete successfully
                 (the message carries the platform's reason, when it gave one),
-                did not finish within ``timeout``, or no results could be read.
+                did not finish within ``timeout``, or no results CSV could be
+                found.
             PlatformRestrictionError: If licensing or billing rejected the run.
         """
-        if not _is_positive_number(poll_interval) or poll_interval == math.inf:
+        if (
+            not _is_positive_number(poll_interval)
+            or poll_interval > _MAX_POLL_INTERVAL_SECONDS
+        ):
             raise ValueError(
-                f"poll_interval must be a positive, finite number, got {poll_interval!r}."
+                "poll_interval must be a positive number of at most "
+                f"{_MAX_POLL_INTERVAL_SECONDS} seconds, got {poll_interval!r}."
             )
         if timeout is not None and not _is_positive_number(timeout):
             raise ValueError(
@@ -624,7 +637,7 @@ class LigandSearch(
         Raises:
             ValueError: If :attr:`id` is unset.
             DeepOriginException: If the execution has not finished or did not
-                succeed, or no results could be found or parsed.
+                succeed, or no results CSV could be found.
         """
         self._load_results_pointer(dto)
 
@@ -823,9 +836,12 @@ class LigandSearch(
         a self-test), or one that cannot be parsed, is rehydrated with
         :attr:`query` set to ``None`` rather than refused, so one such execution
         never breaks :meth:`list`, :meth:`from_id` or :meth:`from_last_run`.
-        Stored inputs are not re-validated: this is a record of what ran. An
-        input stored with an unexpected type (for example a ``threshold`` that
-        is not a number) is read as absent and takes the tool's default.
+        Stored inputs are not re-validated: this is a record of what ran. A
+        ``threshold`` or ``limit`` that cannot be converted to a number, or
+        ``libraries`` that is not a non-empty list, is read as absent and takes
+        the tool's default. Other stored values are kept as stored, converted
+        where they can be (a numeric string becomes a number, and a
+        non-string ``fingerprint`` goes through ``str``).
 
         Args:
             dto: Execution payload (same shape as ``client.executions.get``).
@@ -835,8 +851,8 @@ class LigandSearch(
             A ``LigandSearch`` with ``id``, pricing fields, and domain inputs set.
         """
         instance = super().from_dto(dto, client=client)
-        # A stored value of the wrong type is read as absent, not raised on: one
-        # odd record must not stop list() from returning the rest.
+        # A stored value that cannot be converted is read as absent, not raised
+        # on: one odd record must not stop list() from returning the rest.
         inputs: dict[str, Any] = next(
             (
                 stored

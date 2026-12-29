@@ -3061,7 +3061,7 @@ def create_tools_router(
         ignores it): a search that includes ``enamine_real_synthons`` is queued,
         returned ``Running`` with no ``jobOutputs``, and completes after its mock
         duration by publishing one result row; any other search is direct,
-        returned ``Completed`` with the tool's ``LigandSearchSummary`` body as
+        returned ``Completed`` with the tool's result summary body as
         ``jobOutputs``. Both write the results CSV into the mock file store.
 
         A query ``ligand_id`` of ``MOCK_LIGAND_SEARCH_FAIL_LIGAND_ID`` ends
@@ -3110,7 +3110,7 @@ def create_tools_router(
         if no_pointer:
             execution["jobOutputs"] = {}
             return execution
-        # The tool's LigandSearchSummary, which the platform stores verbatim.
+        # The tool's result summary, which the platform stores verbatim.
         execution["jobOutputs"] = {
             "results_csv": pointer["csv_file_path"],
             "results_meta": pointer["csv_file_path"].replace(
@@ -3130,10 +3130,9 @@ def create_tools_router(
     def _validate_ligand_search_limit(inputs: dict[str, Any]) -> None:
         """Reject a ``limit`` the ligand-search manifest rejects.
 
-        The ceiling is 100,000, and 1,000 when only Onepot is searched. Those
-        numbers mirror the manifest of the release that raises the ceiling, not
-        the 3.0.x tool deployed today, so this mock cannot show drift against
-        either that tool or the real platform.
+        The mock models a ceiling of 100,000 (1,000 when only Onepot is
+        searched); it is not checked against a deployed tool, so this mock
+        cannot show drift against one.
         """
         limit = inputs.get("limit", 1000)
         libraries = inputs.get("libraries") or ["enamine_real_synthons"]
