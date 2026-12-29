@@ -204,7 +204,8 @@ The columns are the same whichever method answered: a method that produced no
 rows leaves its own columns empty rather than dropping them, so `pose_score`
 and `p_active` are always there to read.
 
-Results are kept, not replaced, so a ligand run twice has two sets of rows.
+Results are kept, not replaced: a ligand run again with `recompute=True` has two
+sets of rows. A run without it computes only the cells with no stored result.
 Only the newer of each ligand and panel member is returned, so a repeated run
 reads as one table rather than two. Pass `latest=False` for the full history:
 
