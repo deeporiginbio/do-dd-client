@@ -1855,3 +1855,28 @@ def test_module_imports_no_platform_or_client_code() -> None:
         "deeporigin.utils.constants",
     }
     assert not {"requests", "httpx"} & imported
+
+
+def test_the_checks_that_the_workflow_reuses_are_public_and_refuse_what_they_should() -> (
+    None
+):
+    """The input checks of the assembly are part of the module's public names, so other modules need no private ones."""
+    for name in (
+        "checked_core",
+        "checked_exclude",
+        "checked_filters",
+        "checked_shares",
+    ):
+        assert name in candidate_pool.__all__
+        assert callable(getattr(candidate_pool, name))
+
+    with pytest.raises(ValueError, match="unknown strategies"):
+        candidate_pool.checked_shares(10, {"no_such_strategy": 1.0})
+    with pytest.raises(ValueError, match="not one string"):
+        candidate_pool.checked_exclude("CCO")
+    with pytest.raises(ValueError, match="PropertyFilter"):
+        candidate_pool.checked_filters(["not a window"])
+    with pytest.raises(ValueError, match="fixed_core_scope"):
+        candidate_pool.checked_core("C", "smarts", "nowhere")
+    assert candidate_pool.checked_filters(None) is DEFAULT_PROPERTY_FILTERS
+    assert candidate_pool.checked_exclude(None) == ()
