@@ -85,6 +85,8 @@ BORON = "CC(=O)Nc1ccc(B(O)O)cc1"
 """A structure the docking tool cannot take: it has an element that is not allowed."""
 TIMEOUT = 5.0
 PAST = 0.0
+CREATED = "Created"
+QUEUED = "Queued"
 
 
 # -- builders -------------------------------------------------------------------
@@ -2838,6 +2840,36 @@ def test_status_derives_cost_ledger_from_executions() -> None:
     assert status.free_docked is None
 
 
+def test_status_counts_only_parked_docking_quotes_as_quoted() -> None:
+    """A search or an enumeration parked as a quote is refused by the run and is not a price that waits for approval."""
+    search = make_dto(
+        run_id=RUN_ID,
+        step=EXECUTION_STEP_SEARCH,
+        index="mcs",
+        status=QUOTED,
+        quote=9.0,
+        session=RUN_ID,
+        project=PROJECT,
+    )
+    enum = make_dto(
+        run_id=RUN_ID,
+        step=EXECUTION_STEP_ENUM,
+        index="s1",
+        status=QUOTED,
+        quote=7.0,
+        session=RUN_ID,
+        project=PROJECT,
+    )
+
+    free_only = status_of([search, enum])
+    with_docking = status_of([search, enum, dock_dto(QUOTED, quote=4.0)])
+
+    assert free_only.quoted_cost == 0.0
+    assert free_only.state == "finished"
+    assert with_docking.quoted_cost == pytest.approx(4.0)
+    assert with_docking.state == "awaiting_approval"
+
+
 def test_status_notes_what_the_totals_do_not_show() -> None:
     """Duplicate names, an enumeration that cannot be cancelled and a run with no docking are noted."""
     enum = make_dto(
@@ -2966,10 +2998,13 @@ def test_deep_status_leaves_the_answers_unknown_and_says_why(
 
 
 def test_cancel_cancels_cancellable_and_reports_direct_executions() -> None:
-    """A parked quote and a running docking are cancelled, an enumeration is noted, finished ones are left alone."""
+    """A parked, created, queued or running execution is cancelled, an enumeration is noted, finished ones are left alone."""
     quote = dock_dto(QUOTED, quote=2.0, index="r0-s0")
     running = dock_dto(RUNNING, index="r0-s1")
     done = dock_dto(COMPLETED, quote=1.0, index="r0-s2")
+    created = dock_dto(CREATED, index="r0-s3")
+    queued = dock_dto(QUEUED, index="r0-s4")
+    failed = dock_dto(FAILED, index="r0-s5")
     enum = make_dto(
         run_id=RUN_ID,
         step=EXECUTION_STEP_ENUM,
@@ -2979,14 +3014,23 @@ def test_cancel_cancels_cancellable_and_reports_direct_executions() -> None:
         project=PROJECT,
     )
     workflow = make_workflow()
-    workflow._client = FakePlatform([quote, running, done, enum])
+    workflow._client = FakePlatform(
+        [quote, running, done, created, queued, failed, enum]
+    )
 
     status = workflow.cancel()
 
     cancelled = [
         target for kind, target in workflow._client.executions.calls if kind == "cancel"
     ]
-    assert sorted(cancelled) == sorted([quote["executionId"], running["executionId"]])
+    assert sorted(cancelled) == sorted(
+        [
+            quote["executionId"],
+            running["executionId"],
+            created["executionId"],
+            queued["executionId"],
+        ]
+    )
     assert any(
         "cannot be cancelled" in note and "enumeration" in note for note in status.notes
     )
