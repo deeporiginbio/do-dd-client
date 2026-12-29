@@ -523,6 +523,20 @@ POCKET = Pocket(
 )
 
 
+def moved_pocket() -> Pocket:
+    """Return the test pocket with another centre."""
+    return Pocket(
+        center=[9.0, 2.0, 3.0], box_size_x=20.0, box_size_y=21.0, box_size_z=22.0
+    )
+
+
+def resized_pocket() -> Pocket:
+    """Return the test pocket with a larger box and the same centre."""
+    return Pocket(
+        center=[1.0, 2.0, 3.0], box_size_x=25.0, box_size_y=21.0, box_size_z=22.0
+    )
+
+
 def entity(entity_id: str | None, **extra: Any) -> SimpleNamespace:
     """Return a stand-in for a synced protein or ligand."""
     return SimpleNamespace(
@@ -550,7 +564,7 @@ def run_dock(
         platform.client,
         protein=kwargs.pop("protein", entity(PROTEIN_ID)),
         pocket=kwargs.pop("pocket", POCKET),
-        reference_ligand=entity(REFERENCE_ID),
+        reference_ligand=kwargs.pop("reference_ligand", entity(REFERENCE_ID)),
         reference_pose=entity(REFERENCE_ID),
         candidates=candidates,
         run_id=platform.run_id,
@@ -2099,6 +2113,38 @@ def test_resume_with_changed_parameters_is_refused() -> None:
     assert platform.of("confirm") == []
 
 
+CHANGED_INPUTS = {
+    "effort": {"settings": DockingSettings(shard_size=4, effort=3)},
+    "constraint_energy": {
+        "settings": DockingSettings(shard_size=4, constraint_energy=9.0)
+    },
+    "mcs_smarts": {"settings": DockingSettings(shard_size=4, mcs_smarts="[#6]")},
+    "mcs_smiles": {"settings": DockingSettings(shard_size=4, mcs_smiles="CC")},
+    "tool_version": {"settings": DockingSettings(shard_size=4, tool_version="9.9")},
+    "protein": {"protein": entity("protein-2")},
+    "reference_ligand": {"reference_ligand": entity("reference-2")},
+    "pocket_centre": {"pocket": moved_pocket()},
+    "pocket_box": {"pocket": resized_pocket()},
+}
+
+
+@pytest.mark.parametrize("name", list(CHANGED_INPUTS))
+def test_resume_under_any_changed_input_is_refused_and_confirms_nothing(
+    name: str,
+) -> None:
+    """A parked quote made under other inputs is never adopted: the run id is refused, whichever input changed."""
+    platform = FakePlatform()
+    raises_approval(
+        platform, candidates_of(4), max_cost=1.0, cancel_quoted_on_stop=False
+    )
+
+    with pytest.raises(RunMismatchError):
+        run_dock(platform, candidates_of(4), **CHANGED_INPUTS[name])
+
+    assert platform.of("confirm") == []
+    assert set(platform.statuses().values()) == {"Quoted"}
+
+
 def test_resume_of_a_finished_run_with_a_lower_cap_reads_it_and_spends_nothing() -> (
     None
 ):
@@ -2262,11 +2308,14 @@ def test_names_record_the_inputs_and_a_default_setting_is_the_tool_default() -> 
         RUN_ID, settings=DockingSettings(shard_size=4, mcs_smarts="[#6]")
     )
     other_protein = name_with(RUN_ID, protein=entity("protein-2"))
-    other_pocket = name_with(
-        RUN_ID,
-        pocket=Pocket(
-            center=[9.0, 2.0, 3.0], box_size_x=20.0, box_size_y=21.0, box_size_z=22.0
-        ),
+    other_pocket = name_with(RUN_ID, pocket=moved_pocket())
+    other_box = name_with(RUN_ID, pocket=resized_pocket())
+    other_reference = name_with(RUN_ID, reference_ligand=entity("reference-2"))
+    other_scaffold_smiles = name_with(
+        RUN_ID, settings=DockingSettings(shard_size=4, mcs_smiles="CC")
+    )
+    other_version = name_with(
+        RUN_ID, settings=DockingSettings(shard_size=4, tool_version="9.9")
     )
 
     assert base == explicit_default
@@ -2277,12 +2326,16 @@ def test_names_record_the_inputs_and_a_default_setting_is_the_tool_default() -> 
                 other_effort,
                 other_energy,
                 other_scaffold,
+                other_scaffold_smiles,
+                other_version,
                 other_protein,
+                other_reference,
                 other_pocket,
+                other_box,
             }
         )
-        == 6
-    )
+        == 10
+    ), "every input a shard is made from is part of its name"
 
 
 def test_the_settings_that_are_set_reach_the_docking_object() -> None:
