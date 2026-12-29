@@ -7,8 +7,9 @@ from typing import Any
 
 import pandas as pd
 import pytest
+from rdkit import Chem
 
-from deeporigin.drug_discovery import BRD_DATA_DIR, Ligand, Protein
+from deeporigin.drug_discovery import BRD_DATA_DIR, Ligand, Protein, candidate_workflow
 from deeporigin.drug_discovery.candidate_workflow import (
     CandidateWorkflow,
     EnumerationSettings,
@@ -23,9 +24,18 @@ from deeporigin.drug_discovery.run_identity import (
     list_run_executions,
     parse_execution_name,
 )
-from deeporigin.exceptions import RunMismatchError, StageError
+from deeporigin.drug_discovery.sharded_docking import DockingSettings
+from deeporigin.exceptions import (
+    ApprovalError,
+    RegistrationError,
+    RunMismatchError,
+    StageError,
+    TokenExpiryError,
+)
 from deeporigin.platform import DeepOriginClient
+from deeporigin.utils.constants import LIGAND_TAG_RANK, LIGAND_TAG_RUN_NAME
 from tests.ligand_registration_helpers import (
+    create_rows,
     new_project_id,
     new_run_id,
     project_ligands,
@@ -40,6 +50,8 @@ from tests.test_sharded_docking_local import (
 
 HIT = "CC(=O)Nc1ccc(O)cc1"
 OTHER_HIT = "CC(=O)Nc1ccc(N)cc1"
+BORONIC_HIT = "CC(=O)Nc1ccc(B(O)O)cc1"
+"""A hit with an element the docking tool does not accept: every product of it keeps the element."""
 """A hit with the same groups outside the core as ``HIT``, so only the hit differs."""
 SINGLE_ATOM_SITES_HIT = "Cc1ccc(O)cc1"
 """A hit whose two groups outside the core are one atom each, as a scaffold needs."""
@@ -669,3 +681,609 @@ def test_probe_price_quotes_the_registered_hit_and_never_confirms_it(
     status = workflow.status()
     assert status.committed_cost == 0.0
     assert not status.executions["name"].str.startswith("quote-probe-").any()
+
+
+# -- running ----------------------------------------------------------------------
+
+RUN_BUDGET = 12
+FINAL_SIZE = 3
+SHARD_SIZE = 4
+CAP = 1000.0
+_HIT_ID = "brd-2"
+_RUN_LIMITS = RunLimits(poll_interval_seconds=0.1, ingestion_timeout_seconds=60.0)
+
+
+def docking_workflow(
+    run: tuple[str, str],
+    base: DeepOriginClient,
+    protein: Protein,
+    pocket: Any,
+    **overrides: Any,
+) -> CandidateWorkflow:
+    """Build a workflow that can dock on the mock: a registered protein, a hit with an id and a pose on the platform."""
+    hit = Ligand.from_smiles(HIT)
+    hit.id = _HIT_ID
+    hit.remote_path = "testing/brd-2.sdf"
+    _, pose = reference_pair()
+    kwargs: dict[str, Any] = {
+        "protein": protein,
+        "pocket": pocket,
+        "reference_ligand": hit,
+        "reference_pose": pose,
+        "budget": RUN_BUDGET,
+        "final_size": FINAL_SIZE,
+        "docking": DockingSettings(shard_size=SHARD_SIZE),
+        "limits": _RUN_LIMITS,
+    }
+    kwargs.update(overrides)
+    return workflow_for(run, base, **kwargs)
+
+
+def docking_rows(run: tuple[str, str]) -> list[dict[str, Any]]:
+    """Return the run's docking executions the mock holds, oldest first."""
+    rows = [
+        dto
+        for dto in stored(run)
+        if (parse_execution_name(dto.get("name")) or ("",) * 4)[1]
+        == EXECUTION_STEP_DOCK
+    ]
+    return sorted(rows, key=lambda dto: (dto["createdAt"], dto["executionId"]))
+
+
+def is_free_step(dto: dict[str, Any]) -> bool:
+    """Return whether an execution is one of the run's searches or enumerations."""
+    parsed = parse_execution_name(dto.get("name"))
+    return parsed is not None and parsed[1] != EXECUTION_STEP_DOCK
+
+
+def assert_run_invariant(workflow: CandidateWorkflow) -> None:
+    """Check every stage's counts and that every candidate the assembly kept is in the table or listed as dropped."""
+    stages = {stage.stage: stage for stage in workflow._stages}
+    for stage in stages.values():
+        removed = stage.n_dropped + stage.n_failed + stage.n_skipped
+        assert stage.n_in == stage.n_out + removed, stage
+        assert sum(stage.reasons.values()) == removed, stage
+    later = workflow.dropped[workflow.dropped["stage"].isin(["prescreen", "register"])]
+    table = workflow.candidates
+    assert len(table) + len(later) == stages["assemble"].n_out
+    assert set(later["smiles"]).isdisjoint(table["structure_key"])
+    assert table["candidate_id"].is_unique
+
+
+def test_run_end_to_end_on_mock(
+    run: tuple[str, str],
+    base: DeepOriginClient,
+    registered_protein: Protein,
+    unregistered_pocket: Any,
+) -> None:
+    """A small run registers, docks in shards, ranks and annotates; the batch is best first and nothing is lost."""
+    workflow = docking_workflow(run, base, registered_protein, unregistered_pocket)
+
+    final = workflow.run(max_cost=CAP)
+
+    assert len(final) == FINAL_SIZE
+    assert final["rank"].tolist() == [1, 2, 3] and final["final"].all()
+    assert final["pose_score"].is_monotonic_decreasing
+    assert final["pose_score"].nunique() == FINAL_SIZE
+    table = workflow.candidates
+    assert len(table) <= RUN_BUDGET
+    assert (table["dock_status"] == "scored").all()
+    assert table["ligand_id"].is_unique and table["ligand_id"].notna().all()
+    assert set(table["registration"]) == {"created"}
+    assert table["rank"].notna().all()
+    assert [stage.stage for stage in workflow._stages] == [
+        "decompose",
+        "search",
+        "enumerate",
+        "assemble",
+        "prescreen",
+        "register",
+        "dock",
+        "rank",
+        "annotate",
+    ]
+    assert_run_invariant(workflow)
+    status = workflow.status()
+    assert status.has_gaps is False and status.free_docked == 0
+    assert status.committed_cost == pytest.approx(len(table) * _QUOTE_PER_LIGAND)
+    docking = docking_rows(run)
+    assert len(docking) >= len(table) // SHARD_SIZE
+    assert {dto["status"] for dto in docking} == {"Completed"}
+    assert {dto["approveAmount"] for dto in docking} == {-1}
+
+
+def after_registration(monkeypatch: pytest.MonkeyPatch, action: Any) -> None:
+    """Call ``action(outcome)`` right after the real registration has finished, before docking starts."""
+    real = candidate_workflow.register_ligands
+
+    def register_then_act(*args: Any, **kwargs: Any) -> Any:
+        outcome = real(*args, **kwargs)
+        action(outcome)
+        return outcome
+
+    monkeypatch.setattr(candidate_workflow, "register_ligands", register_then_act)
+
+
+def test_run_refuses_on_the_estimate_before_registering_on_mock(
+    run: tuple[str, str],
+    base: DeepOriginClient,
+    registered_protein: Protein,
+    unregistered_pocket: Any,
+) -> None:
+    """An estimate above the cap leaves the project without a new ligand and the run without a docking execution."""
+    workflow = docking_workflow(run, base, registered_protein, unregistered_pocket)
+
+    with pytest.raises(ApprovalError, match="estimate") as raised:
+        workflow.run(max_cost=1.0, unit_price=_QUOTE_PER_LIGAND)
+
+    assert raised.value.quoted > 1.0 and raised.value.committed == 0.0
+    assert project_ligands(run_client(*run)) == []
+    assert docking_rows(run) == []
+    assert len(workflow.candidates) > 0, "the free steps' candidates stay readable"
+
+
+@pytest.mark.parametrize("cancel_quoted_on_stop", [True, False])
+def test_run_stops_on_cap_before_any_confirm_on_mock(
+    run: tuple[str, str],
+    base: DeepOriginClient,
+    registered_protein: Protein,
+    unregistered_pocket: Any,
+    cancel_quoted_on_stop: bool,
+) -> None:
+    """With the cap under the quotes nothing is confirmed: every docking execution was created as a quote and none ran."""
+    workflow = docking_workflow(
+        run,
+        base,
+        registered_protein,
+        unregistered_pocket,
+        limits=RunLimits(
+            poll_interval_seconds=0.1, cancel_quoted_on_stop=cancel_quoted_on_stop
+        ),
+    )
+
+    with pytest.raises(ApprovalError) as raised:
+        workflow.run(max_cost=1.0)
+
+    assert raised.value.cap == 1.0 and raised.value.quoted > 1.0
+    docking = docking_rows(run)
+    assert len(docking) >= 2
+    assert {dto["approveAmount"] for dto in docking} == {-1}
+    assert {dto["status"] for dto in docking} == (
+        {"Cancelled"} if cancel_quoted_on_stop else {"Quoted"}
+    )
+    assert not any(dto.get("startedAt") for dto in docking), "nothing ran"
+    status = workflow.status()
+    assert status.committed_cost == 0.0
+    ligands = project_ligands(run_client(*run))
+    assert len(ligands) == len(workflow.candidates)
+    assert not any(LIGAND_TAG_RUN_NAME in (item.get("tags") or {}) for item in ligands)
+    assert workflow.ranked().empty
+    assert "dock_status" in workflow.candidates.columns
+    assert [stage.stage for stage in workflow._stages][-1] == "dock"
+
+
+def test_resume_after_interruption_adopts_instead_of_recreating(
+    run: tuple[str, str],
+    base: DeepOriginClient,
+    registered_protein: Protein,
+    unregistered_pocket: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A run stopped in the middle of docking is called again with its run id: free steps and the confirmed shard are adopted, never created or quoted a second time."""
+    settings = DockingSettings(shard_size=SHARD_SIZE, max_parallel_shards=1)
+    workflow = docking_workflow(
+        run, base, registered_protein, unregistered_pocket, docking=settings
+    )
+    armed = {"on": False}
+    original = workflow._guard.check
+
+    def expiring(required: float = 0.0) -> None:
+        """Pass until a docking shard has been confirmed, then refuse, as a token that expires does."""
+        if armed["on"] and any(
+            dto["status"] not in {"Quoted", "Cancelled"} for dto in docking_rows(run)
+        ):
+            raise TokenExpiryError(
+                "the token expires too soon", seconds_left=1.0, required=required
+            )
+        original(required)
+
+    workflow._guard.check = expiring
+    after_registration(monkeypatch, lambda outcome: armed.update(on=True))
+
+    with pytest.raises(TokenExpiryError):
+        workflow.run(max_cost=CAP)
+
+    before = stored(run)
+    free_ids = {dto["executionId"] for dto in before if is_free_step(dto)}
+    confirmed = [
+        dto for dto in docking_rows(run) if dto["status"] not in {"Quoted", "Cancelled"}
+    ]
+    assert len(free_ids) == 4 and confirmed, "a shard was confirmed before the stop"
+    assert workflow.status().committed_cost > 0.0
+    monkeypatch.undo()
+
+    resumed = docking_workflow(
+        run, base, registered_protein, unregistered_pocket, docking=settings
+    )
+    final = resumed.run(max_cost=CAP)
+
+    after = stored(run)
+    assert free_ids <= {dto["executionId"] for dto in after}
+    assert {dto["executionId"] for dto in after if is_free_step(dto)} == free_ids, (
+        "no free step was created again"
+    )
+    for dto in confirmed:
+        same = [other for other in after if other["name"] == dto["name"]]
+        assert [other["executionId"] for other in same] == [dto["executionId"]], (
+            "the confirmed shard was adopted, not quoted again"
+        )
+    table = resumed.candidates
+    assert len(final) == FINAL_SIZE and (table["dock_status"] == "scored").all()
+    assert resumed.status().committed_cost == pytest.approx(
+        len(table) * _QUOTE_PER_LIGAND
+    ), "every ligand was paid for exactly once"
+    assert_run_invariant(resumed)
+
+
+def test_partial_docking_failure_redocks_gap_and_finishes_with_gaps_on_mock(
+    run: tuple[str, str],
+    base: DeepOriginClient,
+    registered_protein: Protein,
+    unregistered_pocket: Any,
+    mock_faults: MockFaults,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Candidates the tool never scores are docked again alone, and when they still fail the run finishes with gaps and ranks the rest."""
+    failing: list[str] = []
+
+    def fail_two(outcome: Any) -> None:
+        failing.extend(outcome.table["ligand_id"].tolist()[:2])
+        mock_faults.docking_fail_ligands = set(failing)
+
+    after_registration(monkeypatch, fail_two)
+    workflow = docking_workflow(
+        run,
+        base,
+        registered_protein,
+        unregistered_pocket,
+        docking=DockingSettings(shard_size=SHARD_SIZE, max_gap_rounds=1),
+    )
+
+    final = workflow.run(max_cost=CAP)
+
+    table = workflow.candidates
+    failed = table[table["dock_status"] == "failed"]
+    assert set(failed["ligand_id"]) == set(failing) and len(failed) == 2
+    assert failed["dock_reason"].tolist() == ["no_pose"] * 2
+    assert failed["rank"].isna().all()
+    assert (table[table["dock_status"] == "scored"]["rank"].notna()).all()
+    assert len(final) == FINAL_SIZE and set(final["ligand_id"]).isdisjoint(failing)
+    status = workflow.status()
+    assert status.has_gaps is True
+    names = [parse_execution_name(dto["name"])[2] for dto in docking_rows(run)]
+    second_round = [name for name in names if name.startswith("r1-")]
+    assert second_round, "a gap round was made"
+    for dto in docking_rows(run):
+        if parse_execution_name(dto["name"])[2].startswith("r1-"):
+            ids = [row["id"] for row in dto["userInputs"]["ligands"]]
+            assert set(ids) <= set(failing), "only the gap was docked again"
+    dock = next(s for s in workflow._stages if s.stage == "dock")
+    assert dock.n_failed == 2 and dock.reasons == {"no_pose": 2}
+    assert_run_invariant(workflow)
+
+
+def test_annotation_leaves_an_existing_ligand_untouched_on_mock(
+    run: tuple[str, str],
+    base: DeepOriginClient,
+    registered_protein: Protein,
+    unregistered_pocket: Any,
+) -> None:
+    """A ligand the project had under another session is docked and ranked, never renamed or re-tagged."""
+    workflow = docking_workflow(
+        run,
+        base,
+        registered_protein,
+        unregistered_pocket,
+        final_size=RUN_BUDGET,
+    )
+    candidates = workflow.plan().candidates
+    theirs = candidates.loc[3, "structure_key"]
+    owner = run_client(DeepOriginClient.from_local()._session, run[1])
+    seeded = create_rows(
+        owner, [theirs], name="a scientist's ligand", tags={"note": "keep me"}
+    )["data"][0]
+
+    final = workflow.run(max_cost=CAP)
+
+    after = run_client(*run).entities.get_ligand(seeded["id"])
+    assert after["name"] == "a scientist's ligand"
+    assert after["tags"]["note"] == "keep me"
+    assert after["tags"]["session"] == owner._session != run[0]
+    assert LIGAND_TAG_RUN_NAME not in after["tags"]
+    assert after["version"] == 1, "no write reached it"
+    row = final[final["ligand_id"] == seeded["id"]]
+    assert len(row) == 1 and row["registration"].item() == "existing"
+    assert row["dock_status"].item() == "scored" and row["rank"].notna().all()
+    mine = final[final["registration"] == "created"]
+    assert len(mine) == len(final) - 1
+    ligands = {item["id"]: item for item in project_ligands(run_client(*run))}
+    for _, owned in mine.iterrows():
+        written = ligands[owned["ligand_id"]]
+        assert written["name"] == f"{workflow.run_name}-{int(owned['rank']):04d}"
+        assert written["tags"][LIGAND_TAG_RUN_NAME] == workflow.run_name
+        assert written["tags"][LIGAND_TAG_RANK] == int(owned["rank"])
+        assert written["tags"]["session"] == run[0]
+    annotate = next(s for s in workflow._stages if s.stage == "annotate")
+    assert (annotate.n_skipped, annotate.n_out) == (1, len(final) - 1)
+    assert_run_invariant(workflow)
+
+
+def test_run_prescreen_removes_a_boronic_acid_on_mock(
+    run: tuple[str, str],
+    base: DeepOriginClient,
+    registered_protein: Protein,
+    unregistered_pocket: Any,
+) -> None:
+    """Products the docking tool would reject are dropped by the local screen and never registered."""
+    hit = Ligand.from_smiles(BORONIC_HIT)
+    hit.id = _HIT_ID
+    hit.remote_path = "testing/brd-2.sdf"
+    workflow = docking_workflow(
+        run,
+        base,
+        registered_protein,
+        unregistered_pocket,
+        reference_ligand=hit,
+        final_size=RUN_BUDGET,
+        enumeration=EnumerationSettings(target_count=30, seed=1),
+    )
+
+    final = workflow.run(max_cost=CAP)
+
+    rejected = workflow.dropped[workflow.dropped["reason"] == "dock_preflight_rejected"]
+    assert len(rejected) > 0 and set(rejected["stage"]) == {"prescreen"}
+    assert rejected["smiles"].str.contains("B").all()
+    registered = {item["smiles"] for item in project_ligands(run_client(*run))}
+    assert registered.isdisjoint(rejected["smiles"])
+    assert not any(
+        "B(" in smiles or "B" in smiles.replace("Br", "") for smiles in registered
+    )
+    assert len(final) == len(workflow.candidates) > 0
+    prescreen = next(s for s in workflow._stages if s.stage == "prescreen")
+    assert prescreen.n_dropped == len(rejected)
+    assert_run_invariant(workflow)
+
+
+@pytest.mark.parametrize("policy", ["list_apart", "rank"])
+def test_free_docked_ligand_is_listed_apart_on_mock(
+    run: tuple[str, str],
+    base: DeepOriginClient,
+    registered_protein: Protein,
+    unregistered_pocket: Any,
+    mock_faults: MockFaults,
+    monkeypatch: pytest.MonkeyPatch,
+    policy: str,
+) -> None:
+    """A ligand the tool docked without the constraint is scored and counted, and ranked only when asked to."""
+    free: list[str] = []
+
+    def free_one(outcome: Any) -> None:
+        free.append(outcome.table["ligand_id"].tolist()[0])
+        mock_faults.docking_free_dock_ligands = set(free)
+
+    after_registration(monkeypatch, free_one)
+    workflow = docking_workflow(
+        run,
+        base,
+        registered_protein,
+        unregistered_pocket,
+        final_size=RUN_BUDGET,
+        limits=RunLimits(poll_interval_seconds=0.1, free_docked=policy),
+    )
+
+    final = workflow.run(max_cost=CAP)
+
+    table = workflow.candidates
+    row = table[table["ligand_id"] == free[0]].iloc[0]
+    assert row["dock_status"] == "scored" and not pd.isna(row["pose_score"])
+    assert row["dock_constrained"] == False  # noqa: E712
+    assert table[table["ligand_id"] != free[0]]["dock_constrained"].astype(bool).all()
+    assert workflow.status().free_docked == 1
+    assert workflow.status().has_gaps is False
+    in_final = free[0] in set(final["ligand_id"])
+    assert in_final is (policy == "rank")
+    assert pd.isna(row["rank"]) is (policy == "list_apart")
+    assert len(final) == len(table) - (policy == "list_apart")
+    view = workflow.ranked()
+    assert free[0] in set(view["ligand_id"]), "listed apart candidates stay visible"
+    if policy == "list_apart":
+        assert view["ligand_id"].tolist()[-1] == free[0]
+    assert_run_invariant(workflow)
+
+
+def test_session_is_stamped_on_every_registered_ligand_on_mock(
+    run: tuple[str, str],
+    base: DeepOriginClient,
+    registered_protein: Protein,
+    unregistered_pocket: Any,
+) -> None:
+    """Every ligand the run made carries the run id in its tags, and the annotation keeps it."""
+    workflow = docking_workflow(run, base, registered_protein, unregistered_pocket)
+
+    final = workflow.run(max_cost=CAP)
+
+    ligands = project_ligands(run_client(*run))
+    assert len(ligands) == len(workflow.candidates) > FINAL_SIZE
+    assert {item["tags"]["session"] for item in ligands} == {run[0]}
+    annotated = [item for item in ligands if LIGAND_TAG_RUN_NAME in item["tags"]]
+    assert {item["id"] for item in annotated} == set(final["ligand_id"])
+    assert all(item["tags"]["app"] for item in ligands)
+    plain = [item for item in ligands if LIGAND_TAG_RUN_NAME not in item["tags"]]
+    assert all(item["version"] == 1 for item in plain), (
+        "only the final batch was written to"
+    )
+
+
+def test_run_with_changed_parameters_is_refused_on_mock(
+    run: tuple[str, str],
+    base: DeepOriginClient,
+    registered_protein: Protein,
+    unregistered_pocket: Any,
+) -> None:
+    """The run id used again with another docking setting does not adopt the first run's shards, and creates nothing."""
+    first = docking_workflow(run, base, registered_protein, unregistered_pocket)
+    first.run(max_cost=CAP)
+    created = {dto["executionId"] for dto in stored(run)}
+    again = docking_workflow(
+        run,
+        base,
+        registered_protein,
+        unregistered_pocket,
+        docking=DockingSettings(shard_size=SHARD_SIZE, constraint_energy=9.0),
+    )
+
+    with pytest.raises(RunMismatchError) as raised:
+        again.run(max_cost=CAP)
+
+    assert raised.value.step == EXECUTION_STEP_DOCK
+    assert {dto["executionId"] for dto in stored(run)} == created
+
+
+def test_run_again_on_a_new_instance_creates_and_spends_nothing_on_mock(
+    run: tuple[str, str],
+    base: DeepOriginClient,
+    registered_protein: Protein,
+    unregistered_pocket: Any,
+) -> None:
+    """With everything docked a second call finds the ligands and the shards by name: no execution, no ligand, no new cost."""
+    first = docking_workflow(run, base, registered_protein, unregistered_pocket)
+    expected = first.run(max_cost=CAP)
+    created = {dto["executionId"] for dto in stored(run)}
+    ligands = {item["id"] for item in project_ligands(run_client(*run))}
+    spent = first.status().committed_cost
+    again = docking_workflow(run, base, registered_protein, unregistered_pocket)
+
+    final = again.run(max_cost=CAP)
+
+    assert {dto["executionId"] for dto in stored(run)} == created
+    assert {item["id"] for item in project_ligands(run_client(*run))} == ligands
+    assert again.status().committed_cost == pytest.approx(spent)
+    assert final["candidate_id"].tolist() == expected["candidate_id"].tolist()
+    assert final["ligand_id"].tolist() == expected["ligand_id"].tolist()
+    assert set(again.candidates["registration"]) == {"created"}, (
+        "the run still owns what it annotated"
+    )
+    assert final["pose_score"].tolist() == expected["pose_score"].tolist()
+    assert_run_invariant(again)
+
+
+def test_run_again_with_a_lower_cap_on_a_finished_run_spends_nothing_on_mock(
+    run: tuple[str, str],
+    base: DeepOriginClient,
+    registered_protein: Protein,
+    unregistered_pocket: Any,
+) -> None:
+    """A finished run called again with a cap under what it spent reads the results and raises nothing."""
+    first = docking_workflow(run, base, registered_protein, unregistered_pocket)
+    first.run(max_cost=CAP)
+    created = {dto["executionId"] for dto in stored(run)}
+    again = docking_workflow(run, base, registered_protein, unregistered_pocket)
+
+    final = again.run(max_cost=0.01)
+
+    assert len(final) == FINAL_SIZE
+    assert {dto["executionId"] for dto in stored(run)} == created
+
+
+def test_a_listing_that_lags_stops_the_run_before_it_registers_on_mock(
+    run: tuple[str, str],
+    base: DeepOriginClient,
+    registered_protein: Protein,
+    unregistered_pocket: Any,
+    mock_faults: MockFaults,
+) -> None:
+    """If the listing cannot show the free steps the run used, it stops before writing a ligand or quoting anything."""
+    workflow = docking_workflow(run, base, registered_protein, unregistered_pocket)
+    workflow.plan()
+    mock_faults.listing_hidden_name_parts = {f":{EXECUTION_STEP_SEARCH}:"}
+
+    with pytest.raises(StageError, match=run[0]):
+        workflow.run(max_cost=CAP)
+
+    assert project_ligands(run_client(*run)) == []
+    assert docking_rows(run) == []
+
+
+def test_ligand_headroom_stops_the_run_before_the_first_write_on_mock(
+    run: tuple[str, str],
+    base: DeepOriginClient,
+    registered_protein: Protein,
+    unregistered_pocket: Any,
+) -> None:
+    """A project without room for the new ligands is left as it was, and nothing is quoted."""
+    workflow = docking_workflow(
+        run,
+        base,
+        registered_protein,
+        unregistered_pocket,
+        limits=RunLimits(poll_interval_seconds=0.1, ligand_headroom=2),
+    )
+
+    with pytest.raises(RegistrationError):
+        workflow.run(max_cost=CAP)
+
+    assert project_ligands(run_client(*run)) == []
+    assert docking_rows(run) == []
+    assert len(workflow.candidates) > 2
+
+
+def another_spelling(structure: str) -> str:
+    """Return a valid, different spelling of a structure (written from another atom)."""
+    mol = Chem.MolFromSmiles(structure)
+    for atom in range(mol.GetNumAtoms()):
+        spelled = Chem.MolToSmiles(mol, rootedAtAtom=atom, canonical=False)
+        if spelled != structure:
+            return spelled
+    raise AssertionError(f"no other spelling of {structure}")
+
+
+def test_a_merged_ligand_stays_existing_through_the_run_and_a_second_call_on_mock(
+    run: tuple[str, str],
+    base: DeepOriginClient,
+    registered_protein: Protein,
+    unregistered_pocket: Any,
+    mock_faults: MockFaults,
+) -> None:
+    """A ligand the registration merged into stays the project's: ranked, never renamed, and not owned by the run on a second call."""
+    workflow = docking_workflow(
+        run, base, registered_protein, unregistered_pocket, final_size=RUN_BUDGET
+    )
+    candidates = workflow.plan().candidates
+    structure = candidates.loc[2, "structure_key"]
+    spelling = another_spelling(structure)
+    mock_faults.canonicalizer_mismatch = {spelling}
+    owner = run_client(DeepOriginClient.from_local()._session, run[1])
+    seeded = create_rows(owner, [spelling], name="theirs")["data"][0]
+
+    final = workflow.run(max_cost=CAP)
+
+    row = final[final["ligand_id"] == seeded["id"]]
+    assert row["registration"].item() == "existing" and row["rank"].notna().all()
+    merged = run_client(*run).entities.get_ligand(seeded["id"])
+    assert merged["version"] == 2, "the merge wrote once, the annotation not at all"
+    assert LIGAND_TAG_RUN_NAME not in merged["tags"]
+    assert merged["name"] != "theirs" and not merged["name"].startswith(
+        workflow.run_name
+    )
+    again = docking_workflow(
+        run, base, registered_protein, unregistered_pocket, final_size=RUN_BUDGET
+    )
+
+    second = again.run(max_cost=CAP)
+
+    row = second[second["ligand_id"] == seeded["id"]]
+    assert row["registration"].item() == "existing"
+    assert run_client(*run).entities.get_ligand(seeded["id"])["version"] == 2
+    mine = second[second["registration"] == "created"]
+    assert len(mine) == len(second) - 1
+    assert_run_invariant(again)
