@@ -57,6 +57,8 @@ RUN_ID = "0f6d1c2e-3b4a-4c5d-8e9f-a1b2c3d4e5f6"
 PROJECT_ID = "project-1"
 TOOL = {"key": "deeporigin.constrained-docking", "version": "3"}
 BASE_TIME = pd.Timestamp("2026-01-01T10:00:00Z")
+_WAIT = 30.0
+"""Generous seconds that a test waits for an event it has arranged; it is a bound, never a delay."""
 REJECTION = {
     "code": "SubmissionFailed",
     "message": "the tool rejected the inputs",
@@ -1152,6 +1154,58 @@ def test_a_cancel_that_fails_does_not_hide_the_cap_error() -> None:
     assert set(platform.statuses().values()) == {"Quoted"}, (
         "the quotes were left parked"
     )
+
+
+def test_a_quote_created_by_a_worker_still_in_flight_when_the_call_stops_is_cancelled() -> (
+    None
+):
+    """A create that lands after another worker's error ends the call is waited for, and its quote is cancelled."""
+    platform = FakePlatform()
+    platform.create_script[:] = ["restriction", "ok"]
+
+    def lands_after_the_first_create_failed() -> None:
+        deadline = time.monotonic() + _WAIT
+        while not platform.of("create") and time.monotonic() < deadline:
+            time.sleep(0.005)
+        time.sleep(0.1)
+
+    platform.create_hooks[:] = [None, lands_after_the_first_create_failed]
+
+    with pytest.raises(PlatformRestrictionError):
+        run_dock(platform, candidates_of(8), settings=DockingSettings(shard_size=4))
+
+    assert platform.of("confirm") == []
+    assert len(platform.of("create")) == 2, "the second create landed"
+    assert set(platform.statuses().values()) == {"Cancelled"}
+
+
+def test_a_quote_that_cannot_be_cancelled_at_a_stop_is_named_in_the_error() -> None:
+    """The text of the error says which quote stays parked, so nobody has to look for it."""
+    platform = FakePlatform()
+
+    def refuse(execution_id: str) -> None:
+        raise DeepOriginException(message="cannot cancel", http_status=500)
+
+    platform.executions.cancel = refuse  # type: ignore[method-assign]
+
+    error = raises_approval(platform, candidates_of(4), max_cost=1.0)
+
+    (execution,) = platform.statuses()
+    assert "still parked" in error.user_message
+    assert execution in error.user_message
+    assert execution in str(error.args[0])
+
+
+def test_quotes_kept_on_request_are_not_reported_as_left_over() -> None:
+    """Quotes that the caller asked to keep are not an anomaly the error text needs to name."""
+    platform = FakePlatform()
+
+    error = raises_approval(
+        platform, candidates_of(4), max_cost=1.0, cancel_quoted_on_stop=False
+    )
+
+    assert "still parked" not in error.user_message
+    assert set(platform.statuses().values()) == {"Quoted"}
 
 
 def test_a_shard_that_reads_as_quoted_after_its_confirm_is_an_error() -> None:

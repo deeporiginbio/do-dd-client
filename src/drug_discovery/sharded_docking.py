@@ -1934,8 +1934,12 @@ class _Driver:
         try:
             leaves = self._quote_all(shards)
             self._confirm_and_wait(round_no, leaves)
-        except Exception:
-            self._cancel_parked(_leaves(shards))
+        except Exception as error:
+            self._stop.set()
+            self._pool.shutdown(wait=True, cancel_futures=True)
+            left = self._cancel_parked(_leaves(shards))
+            if left:
+                _name_parked(error, left)
             raise
         self._read_round(round_no, ligand_ids, leaves)
         logger.info(
@@ -2612,7 +2616,7 @@ class _Driver:
         logger.debug("dock: cancelled quote %s", execution_id)
         return True
 
-    def _cancel_parked(self, shards: list[_Shard]) -> None:
+    def _cancel_parked(self, shards: list[_Shard]) -> list[str]:
         """Cancel the quotes of the shards that were never confirmed.
 
         Does nothing when the caller asked for the quotes to be kept. A shard
@@ -2621,13 +2625,21 @@ class _Driver:
 
         Args:
             shards: The shards of the round.
+
+        Returns:
+            The ids of the quotes that the platform did not let go, so that the
+            error of the stop can name them.
         """
         if not self._ctx.cancel_quoted_on_stop:
-            return
+            return []
+        left: list[str] = []
         for shard in shards:
             if shard.status == _QUOTED and shard.execution_id and not shard.hold:
                 if self._cancel_id(shard.execution_id):
                     shard.status = _CANCELLED
+                else:
+                    left.append(shard.execution_id)
+        return left
 
     # confirming in waves
 
@@ -3442,6 +3454,27 @@ def _verdicts(driver: _Driver, rows: pd.DataFrame) -> _Verdicts:
         unretried=frozenset(driver.unretried),
         exec_round=_execution_rounds(rows),
     )
+
+
+def _name_parked(error: Exception, execution_ids: list[str]) -> None:
+    """Say in the error of a stop which quotes could not be cancelled.
+
+    A quote costs nothing, but one that stays parked is not wanted by anyone, so
+    the text that the caller sees names it.
+
+    Args:
+        error: The error the call is stopping with.
+        execution_ids: The ids of the quotes that are still parked.
+    """
+    text = (
+        "These quotes could not be cancelled and are still parked, at no cost: "
+        + ", ".join(execution_ids)
+        + "."
+    )
+    logger.warning("dock: %s", text)
+    if isinstance(error, DeepOriginException):
+        error.body = f"{error.body} {text}".strip()
+        error.args = (error.body,)
 
 
 def _partial_outcome(error: ApprovalError, outcome: DockOutcome) -> ApprovalError:
