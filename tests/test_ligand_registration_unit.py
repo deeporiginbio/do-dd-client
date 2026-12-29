@@ -1027,6 +1027,73 @@ def test_single_row_conflict_after_the_batch_is_looked_up_and_not_counted_overwr
     assert row_of(outcome, candidates.loc[1, "candidate_id"])["registration"] == CREATED
 
 
+def test_one_row_conflict_is_looked_up_and_the_row_is_not_sent_again() -> None:
+    """A refused one-row request has nothing to split: sending it again is the same request."""
+    fake = FakeEntities()
+    fake.fault = lambda rows: Fault(http_error(409))
+
+    outcome = register(fake, one_candidate(), max_unresolved_fraction=1.0)
+
+    assert [len(call) for call in fake.creates] == [1]
+    assert outcome.table.loc[0, "registration"] == UNRESOLVED
+    assert "fallbacks:0" in outcome.stages[0].notes
+    assert_stage_invariant(outcome)
+
+
+def test_one_row_conflict_binds_a_ligand_made_meanwhile_and_does_not_overwrite_it(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """When another writer wins the race, its ligand is bound and its name is kept."""
+    fake = FakeEntities()
+    rivals: list[dict[str, Any]] = []
+
+    def fault(rows: list[dict[str, Any]]) -> Fault | None:
+        if not rivals:
+            rivals.append(fake.add(ETHANOL, session=OTHER_SESSION))
+            return Fault(http_error(409))  # the request is refused, nothing is written
+        return None
+
+    fake.fault = fault
+
+    with caplog.at_level(logging.WARNING, logger=LOGGER_NAME):
+        outcome = register(fake, one_candidate())
+
+    (rival,) = rivals
+    assert len(fake.creates) == 1
+    assert outcome.table.loc[0, "ligand_id"] == rival["id"]
+    assert outcome.table.loc[0, "registration"] == EXISTING
+    assert outcome.n_overwritten == 0
+    assert (rival["name"], rival["version"]) == ("user ligand", 1)
+    assert not any("existing ligands" in r.getMessage() for r in caplog.records)
+
+
+def test_conflict_on_a_row_re_sent_alone_after_a_timeout_is_looked_up() -> None:
+    """The one-row rule also holds for the halves of a timed-out request."""
+    fake = FakeEntities()
+    candidates = make_candidates(2)
+    first_key = candidates.loc[0, "structure_key"]
+    refused: list[dict[str, Any]] = []
+
+    def fault(rows: list[dict[str, Any]]) -> Fault | None:
+        if len(rows) > 1:
+            return Fault(httpx.ReadTimeout("timed out"))  # nothing lands
+        if rows[0]["smiles"] == first_key and not refused:
+            refused.append(fake.add(first_key, session=OTHER_SESSION))
+            return Fault(http_error(409))
+        return None
+
+    fake.fault = fault
+
+    outcome = register(fake, candidates)
+
+    assert [len(call) for call in fake.creates] == [2, 1, 1]
+    row = row_of(outcome, candidates.loc[0, "candidate_id"])
+    assert (row["ligand_id"], row["registration"]) == (refused[0]["id"], EXISTING)
+    assert row_of(outcome, candidates.loc[1, "candidate_id"])["registration"] == CREATED
+    assert outcome.n_overwritten == 0
+    assert refused[0]["version"] == 1
+
+
 def test_registration_timeout_resends_only_missing_rows_in_halves() -> None:
     """After a timeout the rows that landed are looked up and only the rest is re-sent."""
     fake = FakeEntities()

@@ -469,10 +469,10 @@ class _Registrar:
     def send(self, rows: list[dict[str, Any]], depth: int = 0) -> None:
         """Send rows and bind what comes back, by the error policy of the module.
 
-        A 409 sends the rows one at a time. A timeout looks up what landed and
-        sends only what did not, in halves, to a bounded depth. A platform
-        restriction is logged and re-raised as it is. Any other error
-        propagates.
+        A 409 sends the rows one at a time; a single row is looked up instead.
+        A timeout looks up what landed and sends only what did not, in halves,
+        to a bounded depth. A platform restriction is logged and re-raised as
+        it is. Any other error propagates.
         """
         try:
             response = self._post(rows)
@@ -486,9 +486,26 @@ class _Registrar:
             self._reconcile(rows, response)
             return
         if kind == _CONFLICT:
-            self._send_singly(rows)
+            self._on_conflict(rows)
         else:
             self._recover(rows, depth)
+
+    def _on_conflict(self, rows: list[dict[str, Any]]) -> None:
+        """Handle a request the platform refused because a structure exists.
+
+        A batch is sent again one row at a time. A single row has nothing to
+        split, and sending it again would be the same request, which merges
+        into the ligand that now exists and overwrites its name and tags. So
+        the row's structure is looked up and bound instead.
+        """
+        if len(rows) > 1:
+            self._send_singly(rows)
+            return
+        logger.warning(
+            "a one-row registration request was refused because its structure "
+            "already exists; looking it up instead of sending it again"
+        )
+        self._bind_lookup(rows, sent=False)
 
     def _reconcile(self, rows: list[dict[str, Any]], response: Any) -> None:
         """Match the records of an answer to the rows, by name then by structure.
