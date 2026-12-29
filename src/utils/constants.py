@@ -737,9 +737,6 @@ CANDIDATE_REASON_BELOW_BUDGET = "below_budget"
 CANDIDATE_REASON_DOCK_PREFLIGHT_REJECTED = "dock_preflight_rejected"
 """Reason: the docking tool's input checks reject the ligand."""
 
-CANDIDATE_REASON_DB_UNPARSABLE = "db_unparsable"
-"""Reason: the platform database could not read the structure."""
-
 CANDIDATE_REASON_REGISTRATION_UNRESOLVED = "registration_unresolved"
 """Reason: no platform ligand could be matched to the candidate."""
 
@@ -751,12 +748,6 @@ CANDIDATE_REASON_COST_CAP = "cost_cap"
 
 CANDIDATE_REASON_EXECUTION_FAILED = "execution_failed"
 """Reason: the execution that should have produced the row failed."""
-
-CANDIDATE_REASON_EMPTY_RESULT = "empty_result"
-"""Reason: the execution finished but returned no rows."""
-
-CANDIDATE_REASON_SHARD_SPLIT = "shard_split"
-"""Reason: a docking batch was split in two because it was too large."""
 
 CANDIDATE_REASON_INGESTION_PENDING = "ingestion_pending"
 """Reason: the results of the execution have not been ingested yet."""
@@ -776,13 +767,10 @@ CANDIDATE_REASONS: tuple[str, ...] = (
     CANDIDATE_REASON_FIXED_CORE_LOST,
     CANDIDATE_REASON_BELOW_BUDGET,
     CANDIDATE_REASON_DOCK_PREFLIGHT_REJECTED,
-    CANDIDATE_REASON_DB_UNPARSABLE,
     CANDIDATE_REASON_REGISTRATION_UNRESOLVED,
     CANDIDATE_REASON_NO_POSE,
     CANDIDATE_REASON_COST_CAP,
     CANDIDATE_REASON_EXECUTION_FAILED,
-    CANDIDATE_REASON_EMPTY_RESULT,
-    CANDIDATE_REASON_SHARD_SPLIT,
     CANDIDATE_REASON_INGESTION_PENDING,
     CANDIDATE_REASON_UPDATE_FAILED,
     CANDIDATE_REASON_ANNOTATE_SKIPPED_EXISTING,
@@ -887,6 +875,20 @@ LIGAND_TAG_RANK = "cw_rank"
 
 LIGAND_REGISTRATION_MAX_CHUNK_SIZE = 1000
 """Largest number of ligands one registration request may carry."""
+
+LIGAND_REGISTRATION_FIRST_CHUNK_ROWS = 1
+"""Rows in the first create request of a registration that stops on a merge.
+
+A look-up that cannot see the project's ligands cannot be told from an empty
+project, so the first create is the first chance to see a merge. It carries
+this many rows, so such a look-up puts at most this many ligands at risk.
+"""
+
+LIGAND_REGISTRATION_UNRESOLVED_TOLERATED = 2
+"""Candidates that may stay unresolved without the share limit stopping the call.
+
+A limit of ``0`` allows none.
+"""
 
 LIGAND_LOOKUP_BATCH_SIZE = 500
 """Number of structures looked up per search request when finding ligands."""
