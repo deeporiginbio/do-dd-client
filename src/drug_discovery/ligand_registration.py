@@ -1003,6 +1003,18 @@ def _outcome(candidates: pd.DataFrame, registrar: _Registrar) -> RegistrationOut
     )
 
 
+def _unresolved_of(stage: StageCount) -> str:
+    """Say how many of the candidates have no ligand.
+
+    Args:
+        stage: The registration stage count.
+
+    Returns:
+        The count as text, such as ``"3 of 40 candidates"``.
+    """
+    return f"{stage.n_failed} of {stage.n_in} candidates"
+
+
 def _unresolved_error(outcome: RegistrationOutcome, limit: float) -> RegistrationError:
     """Build the error that stops a run whose unresolved fraction is too high."""
     stage = outcome.stages[0]
@@ -1017,7 +1029,7 @@ def _unresolved_error(outcome: RegistrationOutcome, limit: float) -> Registratio
         else ""
     )
     return RegistrationError(
-        f"{stage.n_failed} of {stage.n_in} candidates "
+        f"{_unresolved_of(stage)} "
         f"({stage.n_failed / stage.n_in:.1%}) have no platform ligand, above the "
         f"limit of {limit:.1%}; {stage.n_out} have one. First unresolved "
         f"candidate ids: {listed}{more}.",
@@ -1068,8 +1080,7 @@ def _merge_error(
     """
     stage = outcome.stages[0]
     left = (
-        f"{stage.n_failed} of {stage.n_in} candidates have no ligand yet and no "
-        "request was sent for them"
+        f"{_unresolved_of(stage)} have no ligand yet and no request was sent for them"
         if stage.n_failed
         else "every candidate has a ligand"
     )
@@ -1109,7 +1120,7 @@ def _blind_error(
         f"{ligand_id}, which this call created in chunk {number}. A look-up that "
         "cannot see what was just written cannot see the ligands the project "
         "already had, so registration stopped to avoid overwriting their names "
-        f"and tags; {stage.n_failed} of {stage.n_in} candidates have no ligand "
+        f"and tags; {_unresolved_of(stage)} have no ligand "
         "yet and no request was sent for them.",
         registered=stage.n_out,
         unresolved=stage.n_failed,
