@@ -413,7 +413,6 @@ _FIELDS_OF_THE_OTHER_METHOD: dict[str, tuple[str, ...]] = {
         "pose_score",
         "binding_energy",
         "best_pose",
-        "panel_version",
         "effort",
         "file_path",
         "receptor_file_path",

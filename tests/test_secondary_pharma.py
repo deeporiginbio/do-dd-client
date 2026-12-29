@@ -1597,7 +1597,6 @@ def test_secondary_pharma_fetch_results_ligand_ml_reads_indexed_rows(
         "pose_score",
         "binding_energy",
         "best_pose",
-        "panel_version",
         "file_path",
         "receptor_file_path",
         "structure_sha256",

@@ -795,6 +795,8 @@ def _synthesize_secondary_pharma_ligand_ml_row(
         "gene_name": gene_name,
         "ligand_smiles": smiles,
         "type": "Enzyme (kinase)",
+        "panel_version": MOCK_SECONDARY_PHARMA_PANEL_VERSION,
+        "model_version": "mock-model-1",
         "p_active": round(_stable_unit_float(seed, "active"), 6)
         if is_classification
         else None,
