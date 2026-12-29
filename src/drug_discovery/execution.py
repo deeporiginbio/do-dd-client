@@ -412,6 +412,8 @@ class Execution:
         Raises:
             ValueError: If there is no platform execution id or status is not
                 ``"Quoted"``.
+            DeepOriginException: If the run has no project, or a project other
+                than the client's.
         """
         if self._id is None:
             raise ValueError(
@@ -423,7 +425,17 @@ class Execution:
             raise ValueError(
                 f"Cannot confirm: execution is in {status!r} state, not 'Quoted'."
             )
-        refuse_cross_project(self.client, self._run_project())
+        project_id = self._run_project()
+        if not project_id:
+            raise DeepOriginException(
+                title="Cannot confirm",
+                message=(
+                    "This run has no project, so it cannot be checked against "
+                    "the client's project."
+                ),
+                fix="Build a new job in the project you want to run in.",
+            )
+        refuse_cross_project(self.client, project_id)
         try:
             dto = self.client.executions.confirm(  # ty:ignore[unresolved-attribute]
                 self._id,

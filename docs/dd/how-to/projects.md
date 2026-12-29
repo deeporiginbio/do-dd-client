@@ -32,7 +32,8 @@ Writing and running never cross projects on their own:
 - Syncing, uploading, updating or registering an object, and running a tool on
   it, raise if the object belongs to a project other than the client's. With no
   project selected they raise for any object that already has a project.
-- Confirming a run raises unless the client is on the run's project.
+- Confirming a run raises unless the client is on the run's project. A run with
+  no project cannot be confirmed.
 - `duplicate()` keeps a job in its project. To run elsewhere, build a new job
   from inputs in that project.
 - Cancelling a run is always allowed.

@@ -142,6 +142,15 @@ def test_another_projects_run_can_be_cancelled_but_not_confirmed(home) -> None:
     job.cancel()
 
 
+def test_a_run_with_no_project_is_not_confirmed(home) -> None:
+    job = _quoted(home)
+    job._dto = {k: v for k, v in job.dto.items() if k != "projectId"}
+
+    with pytest.raises(DeepOriginException, match="has no project"):
+        job.confirm()
+    job.cancel()
+
+
 def test_confirm_only_checks_the_runs_project(home, other) -> None:
     job = _quoted(home)
     job._ligands = [_synced(other)]

@@ -389,6 +389,7 @@ def test_execution_retains_rejected_identity_and_state(stage, full_dto):
     job = Job(client=client)
     if stage != "create":
         job._id = "exec-1"
+        job._dto = {"projectId": "project"}
         job.status = "Quoted"
     job._estimate = 12
     job._cost = 8
@@ -455,9 +456,10 @@ def rejected_abfe():
     from deeporigin.drug_discovery.abfe import ABFE
 
     job = object.__new__(ABFE)
-    client = MagicMock()
+    client = MagicMock(project_id="project")
     Execution.__init__(job, client=client)
     job._id = "exec-1"
+    job._dto = {"projectId": "project"}
     client.executions.get.return_value = {
         **DTO,
         "tool": {"key": ABFE.tool_key, "version": "1"},
@@ -522,6 +524,7 @@ def test_rejection_does_not_adopt_foreign_or_malformed_tool_metadata(tool):
     job = Job(client=client)
     previous = {
         "executionId": "original",
+        "projectId": "project",
         "status": "Quoted",
         "tool": {"key": job.tool_key, "version": "1"},
     }
