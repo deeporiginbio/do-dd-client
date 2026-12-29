@@ -622,6 +622,8 @@ def test_probe_price_quotes_the_registered_hit_and_never_confirms_it(
 
     assert plan.estimate_basis == "probe quote"
     assert plan.estimated_cost == pytest.approx(0.5 * len(plan.candidates))
+    assert workflow._price.per_ligand == pytest.approx(0.5)
+    assert workflow._price.basis == "probe quote"
     probes = [
         dto
         for dto in stored(run)

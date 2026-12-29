@@ -2126,6 +2126,33 @@ def test_plan_estimate_uses_caller_unit_price_and_labels_it(
     assert plan.estimate_basis == "caller unit price"
 
 
+def test_plan_remembers_the_price_it_was_given_for_the_check_before_registering(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The price of one candidate that a plan was given is kept, with where it came from, and a plan without a price does not forget it."""
+    workflow = make_workflow()
+    scripted_steps(monkeypatch, [outcome_of(search_step("MCS"), pool("O", 6))], [])
+    assert workflow._price.per_ligand is None
+    assert workflow._price.basis == "unavailable"
+
+    workflow.plan(unit_price=0.25)
+
+    assert workflow._price.per_ligand == 0.25
+    assert workflow._price.basis == "caller unit price"
+
+    plan = workflow.plan()
+
+    assert plan.estimated_cost is None
+    assert plan.estimate_basis == "unavailable"
+    assert workflow._price.per_ligand == 0.25
+    assert workflow._price.basis == "caller unit price"
+
+    workflow.plan(unit_price=0.5)
+
+    assert workflow._price.per_ligand == 0.5
+    assert workflow._price.basis == "caller unit price"
+
+
 def test_free_steps_must_be_visible_in_the_listing_before_anything_is_paid(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2273,6 +2300,29 @@ def test_plan_probe_quotes_cancels_and_never_confirms(
     assert plan.estimate_basis == "probe quote"
     assert len(docking.kwargs["ligands"]) == 1
     assert docking.kwargs["client"] is workflow._client
+
+
+def test_plan_remembers_the_quote_of_the_probe_for_the_check_before_registering(
+    monkeypatch: pytest.MonkeyPatch, probe: type[FakeDocking]
+) -> None:
+    """The quote that a probe read is kept as the price of one candidate, labelled as a probe quote, and a plan without a price keeps it."""
+    workflow = probed_workflow(monkeypatch)
+    assert workflow._price.per_ligand is None
+
+    workflow.plan(probe_price=True)
+
+    assert workflow._price.per_ligand == 0.4
+    assert workflow._price.basis == "probe quote"
+
+    workflow.plan()
+
+    assert workflow._price.per_ligand == 0.4
+    assert workflow._price.basis == "probe quote"
+
+    workflow.plan(unit_price=0.1)
+
+    assert workflow._price.per_ligand == 0.1
+    assert workflow._price.basis == "caller unit price"
 
 
 def test_probe_name_is_not_one_of_the_runs_executions(
