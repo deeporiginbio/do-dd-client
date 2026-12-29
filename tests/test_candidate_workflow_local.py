@@ -507,6 +507,31 @@ def test_cancel_of_a_run_with_nothing_to_cancel_changes_nothing(
     assert status.state == "finished"
 
 
+def test_probe_price_with_a_pose_that_is_not_on_the_platform_creates_nothing(
+    run: tuple[str, str],
+    base: DeepOriginClient,
+    registered_protein: Protein,
+    unregistered_pocket,
+) -> None:
+    """The refusal comes before any request: no import, no search, no quote is created for the run."""
+    hit, pose = reference_pair()
+    pose.remote_path = None
+    workflow = workflow_for(
+        run,
+        base,
+        protein=registered_protein,
+        pocket=unregistered_pocket,
+        reference_ligand=hit,
+        reference_pose=pose,
+    )
+    held = {dto["executionId"] for dto in stored(run)}
+
+    with pytest.raises(ValueError, match="reference pose"):
+        workflow.plan(probe_price=True)
+
+    assert {dto["executionId"] for dto in stored(run)} == held
+
+
 def test_probe_price_quotes_the_registered_hit_and_never_confirms_it(
     run: tuple[str, str],
     base: DeepOriginClient,

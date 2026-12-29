@@ -2027,6 +2027,39 @@ def test_plan_probe_requires_a_registered_hit(
     assert calls == []
 
 
+@pytest.mark.parametrize(
+    ("inputs", "named"),
+    [
+        ({"protein": SimpleNamespace(id=None)}, "protein"),
+        ({"protein": SimpleNamespace(id="")}, "protein"),
+        ({"reference_pose": SimpleNamespace(remote_path=None)}, "reference pose"),
+        ({"reference_pose": SimpleNamespace()}, "reference pose"),
+    ],
+)
+def test_plan_probe_refuses_inputs_that_are_not_on_the_platform_before_any_request(
+    monkeypatch: pytest.MonkeyPatch, inputs: dict[str, Any], named: str
+) -> None:
+    """A plan uploads and registers nothing: a probe whose protein or pose would have to be sent is refused first."""
+    hit = hit_ligand()
+    hit.id = "hit-ligand-1"
+    calls = scripted_steps(monkeypatch, [], [])
+    monkeypatch.setattr(
+        candidate_workflow,
+        "_sync_inputs",
+        lambda *args: pytest.fail("nothing may be uploaded or registered by a plan"),
+    )
+    on_platform = {
+        "protein": SimpleNamespace(id="protein-1"),
+        "reference_pose": SimpleNamespace(remote_path="poses/hit.sdf"),
+    }
+    workflow = make_workflow(reference_ligand=hit, **{**on_platform, **inputs})
+
+    with pytest.raises(ValueError, match=f"{named}.* on the platform"):
+        workflow.plan(probe_price=True)
+
+    assert calls == []
+
+
 def test_plan_estimate_uses_caller_unit_price_and_labels_it(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2163,6 +2196,7 @@ def probed_workflow(
     """Build a workflow with a registered hit whose free steps are scripted."""
     hit = hit_ligand()
     hit.id = "hit-ligand-1"
+    kwargs.setdefault("reference_pose", SimpleNamespace(remote_path="poses/hit.sdf"))
     workflow = make_workflow(reference_ligand=hit, **kwargs)
     scripted_steps(monkeypatch, [outcome_of(search_step("MCS"), pool("O", 5))], [])
     return workflow

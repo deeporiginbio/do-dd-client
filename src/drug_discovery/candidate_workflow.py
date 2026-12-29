@@ -1784,21 +1784,25 @@ class CandidateWorkflow:
         A price estimate is given only when asked for: with ``unit_price`` (a price
         for docking one candidate, which you supply) or with ``probe_price=True``,
         which asks the platform to quote docking the hit alone, reads the price and
-        cancels the quote without confirming it.
+        cancels the quote without confirming it. A plan uploads and registers
+        nothing, so for ``probe_price=True`` the hit, the protein and the reference
+        pose must already be on the platform; the plan refuses before any request
+        if one is not.
 
         Args:
             unit_price: The price of docking one candidate, a finite number above
                 zero, to multiply by the number of candidates.
             probe_price: Quote docking the registered hit to read a price. The
-                hit must have an id.
+                hit must have an id, the protein an id and the reference pose a
+                file on the platform.
 
         Returns:
             The plan.
 
         Raises:
             ValueError: If both price sources are given, ``unit_price`` is not a
-                finite number above zero, or ``probe_price`` is set and the hit
-                has no id.
+                finite number above zero, or ``probe_price`` is set and the hit,
+                the protein or the reference pose is not on the platform.
             TokenExpiryError: If the access token is too close to its expiry.
             StageError: If a search or enumeration failed for good or did not
                 finish in time, or no candidate is left.
@@ -1806,17 +1810,7 @@ class CandidateWorkflow:
             RunMismatchError: If a step of this run id exists with other inputs.
             PlatformRestrictionError: If the platform refuses a request.
         """
-        price = (
-            None
-            if unit_price is None
-            else _finite_number("unit_price", unit_price, positive=True)
-        )
-        if price is not None and probe_price:
-            raise ValueError("give unit_price or probe_price, not both")
-        if probe_price and not getattr(self._reference_ligand, "id", None):
-            raise ValueError(
-                "probe_price needs a registered hit: reference_ligand.id is not set"
-            )
+        price = self._checked_price_request(unit_price, probe_price)
         self._guard.check(self._guard.min_start_seconds)
         free = self._free_state()
         estimate, basis, notes = self._estimate(
@@ -1838,6 +1832,59 @@ class CandidateWorkflow:
             estimate_basis=basis,
             warnings=free.warnings + tuple(notes),
         )
+
+    def _checked_price_request(
+        self, unit_price: float | None, probe_price: bool
+    ) -> float | None:
+        """Check how the plan is asked to price the candidates, before any request.
+
+        Args:
+            unit_price: The caller's price of one candidate, or ``None``.
+            probe_price: Whether the price is to be read from a quote.
+
+        Returns:
+            The unit price as a number, or ``None``.
+
+        Raises:
+            ValueError: If both sources are given, the price is not a finite number
+                above zero, or a probe is asked for and the hit, the protein or the
+                reference pose is not on the platform yet. A plan uploads and
+                registers nothing, so a probe cannot send them.
+        """
+        price = (
+            None
+            if unit_price is None
+            else _finite_number("unit_price", unit_price, positive=True)
+        )
+        if price is not None and probe_price:
+            raise ValueError("give unit_price or probe_price, not both")
+        if probe_price:
+            self._require_probe_inputs_on_platform()
+        return price
+
+    def _require_probe_inputs_on_platform(self) -> None:
+        """Check that the price probe has nothing to upload or register.
+
+        Raises:
+            ValueError: If the hit has no id, the protein has no id, or the
+                reference pose has no file on the platform.
+        """
+        if not getattr(self._reference_ligand, "id", None):
+            raise ValueError(
+                "probe_price needs a registered hit: reference_ligand.id is not set"
+            )
+        if not getattr(self._protein, "id", None):
+            raise ValueError(
+                "probe_price needs the protein to be on the platform already "
+                "(protein.id is not set): a plan uploads and registers nothing. "
+                "Sync the protein first, or give unit_price."
+            )
+        if getattr(self._reference_pose, "remote_path", None) is None:
+            raise ValueError(
+                "probe_price needs the reference pose to be on the platform already "
+                "(reference_pose.remote_path is not set): a plan uploads and "
+                "registers nothing. Sync the pose first, or give unit_price."
+            )
 
     def _free_state(self) -> _FreeState:
         """Return the free steps' results, running them the first time.
