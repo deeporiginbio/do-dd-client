@@ -569,4 +569,7 @@ def test_mock_refuses_to_confirm_an_execution_that_is_not_quoted(
         client.executions.confirm(execution_id, retry=False)
 
     assert info.value.http_status == 409
+    assert info.value.response_data == {"detail": "the execution is not quoted"}, (
+        "the refusal says it in plain words, with no platform error-code name"
+    )
     assert client.executions.get(execution_id)["status"] == "Completed"

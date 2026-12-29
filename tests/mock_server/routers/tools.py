@@ -4350,10 +4350,11 @@ def create_tools_router(
         """Apply the confirm rules that are particular to constrained docking.
 
         Like the platform, a confirm acts only on an execution that is still
-        ``Quoted``: it compares the status and swaps it in one step, so a second
-        confirm of the same execution is refused. The faults
-        ``docking_confirm_status_once`` and ``docking_confirm_noop_once`` come
-        first.
+        ``Quoted``, so a second confirm of the same execution is refused. The
+        mock reads the status and then changes it without a lock, so two
+        confirms that arrive at the very same moment could both pass. The
+        faults ``docking_confirm_status_once`` and
+        ``docking_confirm_noop_once`` come first.
 
         Args:
             execution: The stored execution being confirmed.
@@ -4377,7 +4378,7 @@ def create_tools_router(
         if execution.get("status") != "Quoted":
             raise HTTPException(
                 status_code=_HTTP_CONFLICT,
-                detail="ToolExecutionNotAllowed: the execution is not quoted",
+                detail="the execution is not quoted",
             )
         return None
 

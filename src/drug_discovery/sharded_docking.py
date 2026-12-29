@@ -171,17 +171,24 @@ _SCORE_DTYPES: dict[str, str] = {
 """Columns of the frame :func:`read_scores` returns, with their pandas dtypes."""
 
 _STEP = "step"
+_STATUS = "status"
 _QUOTE = "quote"
-_LEDGER_COLUMNS = (_STEP, "status", _QUOTE, "started_known", "started_at")
+_EFFORT = "effort"
+_CONSTRAINT_ENERGY = "constraint_energy"
+_MCS_SMARTS = "mcs_smarts"
+_MCS_SMILES = "mcs_smiles"
+_HTTP_STATUS = "http_status"
+_DTO_STATUS_REASON = "statusReason"
+_LEDGER_COLUMNS = (_STEP, _STATUS, _QUOTE, "started_known", "started_at")
 _INTEGER_SETTINGS: tuple[tuple[str, int, int | None, bool], ...] = (
-    ("effort", 1, 5, True),
+    (_EFFORT, 1, 5, True),
     ("batch_size", 1, None, True),
     ("shard_size", MIN_SHARD_SIZE, None, False),
     ("max_parallel_shards", 1, None, False),
     ("max_gap_rounds", 0, None, False),
 )
 """Integer settings: name, smallest value, largest value, and whether ``None`` is allowed."""
-_TEXT_SETTINGS = ("tool_version", "mcs_smarts", "mcs_smiles")
+_TEXT_SETTINGS = (_TOOL_VERSION, _MCS_SMARTS, _MCS_SMILES)
 
 
 def _require_integer(
@@ -306,7 +313,7 @@ class DockingSettings:
             checked = _require_integer(name, value, minimum=minimum, maximum=maximum)
             object.__setattr__(self, name, checked)
         if self.constraint_energy is not None:
-            _require_number("constraint_energy", self.constraint_energy)
+            _require_number(_CONSTRAINT_ENERGY, self.constraint_energy)
         _require_number(
             "shard_timeout_seconds", self.shard_timeout_seconds, positive=True
         )
@@ -697,7 +704,7 @@ def _is_refused_filter(error: DeepOriginException) -> bool:
     """
     if isinstance(error, PlatformRestrictionError):
         return False
-    return getattr(error, "http_status", None) in _REFUSED_FILTER_STATUSES
+    return getattr(error, _HTTP_STATUS, None) in _REFUSED_FILTER_STATUSES
 
 
 class _PoseReader:
@@ -779,7 +786,7 @@ class _PoseReader:
                     "the result search refused the 'in' operator on %s (HTTP %s): "
                     "reading one execution at a time",
                     _COMPUTE_JOB_ID,
-                    getattr(error, "http_status", None),
+                    getattr(error, _HTTP_STATUS, None),
                 )
         records: list[Mapping[str, Any]] = []
         for execution_id in self._executions:
@@ -940,7 +947,6 @@ def read_scores(
 
 _NAME = "name"
 _EXECUTION_ID = "execution_id"
-_STATUS = "status"
 _INDEX = "index"
 _STATUS_REASON = "status_reason"
 _STARTED_AT = "started_at"
@@ -959,6 +965,18 @@ _DEAD_STATUSES = frozenset(
 """Statuses of an execution that is never the live one of its name."""
 _FINISHED_STATUSES = frozenset(TERMINAL_STATES) - {_QUOTED}
 """Statuses after which an execution has nothing more to do (a quote is not one)."""
+
+_DEFAULTED_SETTINGS = (_EFFORT, _CONSTRAINT_ENERGY, _TOOL_VERSION)
+"""Settings that a name records as the tool class's default when they are left unset."""
+_PASSED_SETTINGS = (
+    _EFFORT,
+    _CONSTRAINT_ENERGY,
+    "batch_size",
+    _TOOL_VERSION,
+    _MCS_SMARTS,
+    _MCS_SMILES,
+)
+"""Settings handed to the docking object when they are set."""
 
 _WAIT_SLICE_SECONDS = 60.0
 _COLLECT_SLICE_SECONDS = 0.2
@@ -1116,10 +1134,7 @@ def _tool_defaults() -> dict[str, Any]:
         would use them, so that a name records what an execution really ran with.
     """
     parameters = inspect.signature(ConstrainedDocking.__init__).parameters
-    return {
-        name: parameters[name].default
-        for name in ("effort", "constraint_energy", "tool_version")
-    }
+    return {name: parameters[name].default for name in _DEFAULTED_SETTINGS}
 
 
 def _fixed_params(
@@ -1151,8 +1166,8 @@ def _fixed_params(
         "pocket": {"center": center, "box": box},
         "reference_ligand": reference_ligand.id,
         **chosen,
-        "mcs_smarts": settings.mcs_smarts,
-        "mcs_smiles": settings.mcs_smiles,
+        _MCS_SMARTS: settings.mcs_smarts,
+        _MCS_SMILES: settings.mcs_smiles,
     }
 
 
@@ -1475,7 +1490,7 @@ def _status_of(dto: Any) -> str | None:
     Returns:
         Its ``status``, or ``None`` when there is none.
     """
-    status = dto.get("status") if isinstance(dto, Mapping) else None
+    status = dto.get(_STATUS) if isinstance(dto, Mapping) else None
     return status if isinstance(status, str) else None
 
 
@@ -1555,7 +1570,7 @@ def _rejection_error(shard: _Shard, dto: Mapping[str, Any]) -> StageError:
         The error to raise, which names the execution, the checks that failed and
         the platform's message.
     """
-    reason = dto.get("statusReason")
+    reason = dto.get(_DTO_STATUS_REASON)
     checks = ", ".join(sorted(set(rejection_check_names(reason)))) or "unknown"
     return StageError(
         f"The docking tool rejected {shard.label} before quoting it, so nothing was "
@@ -1849,14 +1864,7 @@ class _Driver:
         settings = self._ctx.settings
         chosen = {
             name: getattr(settings, name)
-            for name in (
-                "effort",
-                "constraint_energy",
-                "batch_size",
-                "tool_version",
-                "mcs_smarts",
-                "mcs_smiles",
-            )
+            for name in _PASSED_SETTINGS
             if getattr(settings, name) is not None
         }
         return self._ctx.docking_factory(
@@ -1981,7 +1989,7 @@ class _Driver:
         """
         dto = self._client.executions.get(shard.execution_id)
         shard.status = _status_of(dto)
-        shard.status_reason = dto.get("statusReason")
+        shard.status_reason = dto.get(_DTO_STATUS_REASON)
         if shard.status == _QUOTED:
             shard.quote = _quote_of_dto(dto)
             return
@@ -2238,7 +2246,7 @@ class _Driver:
             The status, or ``None`` when the answer shows none.
         """
         dto = self._client.executions.get(shard.execution_id)
-        shard.status_reason = dto.get("statusReason")
+        shard.status_reason = dto.get(_DTO_STATUS_REASON)
         return _status_of(dto)
 
     def _confirmed_status(self, shard: _Shard) -> tuple[str, bool]:
@@ -2361,7 +2369,7 @@ class _Driver:
                 fix="Call again with the same run id: the execution is adopted.",
             ) from None
         shard.status = _status_of(dto)
-        shard.status_reason = dto.get("statusReason")
+        shard.status_reason = dto.get(_DTO_STATUS_REASON)
         shard.started = bool(dto.get("startedAt"))
         logger.debug("dock: %s finished as %s", shard.label, shard.status)
         if shard.status == _QUOTED:
@@ -2497,7 +2505,7 @@ def _too_large(error: Exception, count: int) -> bool:
         ``True`` for an HTTP 413, and for a timeout when the shard holds more
         than 100 ligands (a request that takes that long is too large).
     """
-    status = getattr(error, "http_status", None)
+    status = getattr(error, _HTTP_STATUS, None)
     if status == _HTTP_TOO_LARGE:
         return True
     timed_out = (

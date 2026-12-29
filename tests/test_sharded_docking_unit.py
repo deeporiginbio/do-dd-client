@@ -9,10 +9,13 @@ long: waits answer at once and the polling intervals are tiny.
 from __future__ import annotations
 
 import _thread
+import ast
+from collections import Counter
 from collections.abc import Callable, Iterator
 import copy
 from dataclasses import dataclass, field
 import itertools
+from pathlib import Path
 import signal
 import threading
 import time
@@ -23,6 +26,7 @@ import httpx
 import pandas as pd
 import pytest
 
+from deeporigin.drug_discovery import sharded_docking
 from deeporigin.drug_discovery.run_identity import (
     EXECUTION_STEP_DOCK,
     RunMismatchError,
@@ -2560,3 +2564,21 @@ def test_the_mock_faults_for_sharded_docking_default_to_nothing_and_reset_to_it(
     mock_faults.reset()
 
     assert mock_faults == MockFaults()
+
+
+def test_the_module_names_a_text_it_repeats_once() -> None:
+    """A text of five characters or more that the code uses three times is a constant, not a repeated literal."""
+    tree = ast.parse(Path(sharded_docking.__file__).read_text())
+    docstrings = {
+        id(node.value) for node in ast.walk(tree) if isinstance(node, ast.Expr)
+    }
+    counts = Counter(
+        node.value
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Constant)
+        and isinstance(node.value, str)
+        and id(node) not in docstrings
+        and len(node.value) >= 5
+    )
+
+    assert {text: n for text, n in counts.items() if n >= 3} == {}
