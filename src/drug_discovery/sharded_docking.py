@@ -1008,6 +1008,10 @@ _SCORE_FIELDS = (
 )
 """Result column of the candidate table, and the column of the score frame that fills it."""
 
+_DETAIL_NOT_RETRIED = (
+    "no pose came back for this ligand, and it was not docked again because the "
+    "spending cap was reached: raise max_cost and call again to dock it again"
+)
 _DETAIL_BY_REASON = {
     CANDIDATE_REASON_NO_POSE: "no pose came back for this ligand after every round",
     CANDIDATE_REASON_COST_CAP: "not docked: it would have taken the run over the spending cap",
@@ -1033,7 +1037,9 @@ class DockOutcome:
             the status it came with, or ``pending``.
         dropped: The candidates that ended ``failed``, ``skipped`` or ``pending``
             with a reason, with the columns ``smiles``, ``source``, ``stage``,
-            ``reason`` and ``detail`` (all of ``object`` dtype).
+            ``reason`` and ``detail`` (all of ``object`` dtype). The detail of a
+            ``failed`` candidate says so when the spending cap ended the rounds
+            before it was docked again.
         stages: One :class:`~deeporigin.drug_discovery.candidate_pool.StageCount`
             for the docking stage. Its rows in are the candidates that have a
             ligand id; ``n_failed`` counts those without a pose after every round
@@ -1633,6 +1639,7 @@ class _Driver:
         self.unread: set[str] = set()
         self.capped: set[str] = set()
         self.refused: set[str] = set()
+        self.unretried: set[str] = set()
         self.n_rounds = 0
         self.n_shards = 0
         self.n_splits = 0
@@ -1724,7 +1731,9 @@ class _Driver:
 
         Returns:
             The ligands that still have no score once the rounds are over and
-            that were not skipped or left pending.
+            that were not skipped or left pending. If the cap was reached before
+            the last round, the ligands that a further round would have docked
+            again are also kept in ``unretried``.
         """
         pending = list(ligand_ids)
         for round_no in range(self._ctx.settings.max_gap_rounds + 1):
@@ -1740,6 +1749,8 @@ class _Driver:
                 and ligand not in self.capped
             ]
             if self._cap_reached:
+                if round_no < self._ctx.settings.max_gap_rounds:
+                    self.unretried = set(pending)
                 break
         return pending
 
@@ -2675,6 +2686,7 @@ class _Verdicts:
     scores: dict[str, dict[str, Any]]
     skipped: frozenset[str]
     pending: frozenset[str]
+    unretried: frozenset[str]
     exec_round: dict[str, int]
 
 
@@ -2788,12 +2800,33 @@ def _column_or_none(frame: pd.DataFrame, *names: str) -> list[Any]:
     return [None] * len(frame)
 
 
-def _dropped_frame(candidates: pd.DataFrame, table: pd.DataFrame) -> pd.DataFrame:
+def _detail_of(reason: str, ligand_id: Any, unretried: frozenset[str]) -> str:
+    """Say in words why a candidate ended without a score.
+
+    Args:
+        reason: The ``dock_reason`` of the candidate.
+        ligand_id: The candidate's ligand id.
+        unretried: The ligands that no further round docked again because the
+            cap was reached.
+
+    Returns:
+        The text for the ``detail`` column.
+    """
+    if reason == CANDIDATE_REASON_NO_POSE and ligand_id in unretried:
+        return _DETAIL_NOT_RETRIED
+    return _DETAIL_BY_REASON[reason]
+
+
+def _dropped_frame(
+    candidates: pd.DataFrame, table: pd.DataFrame, unretried: frozenset[str]
+) -> pd.DataFrame:
     """List the candidates that were docked and ended without a score.
 
     Args:
         candidates: The candidates that were passed in.
         table: The candidates with their docking columns.
+        unretried: The ligands that no further round docked again because the
+            cap was reached.
 
     Returns:
         One row per candidate that has a ligand id and a reason (``failed``,
@@ -2804,6 +2837,7 @@ def _dropped_frame(candidates: pd.DataFrame, table: pd.DataFrame) -> pd.DataFram
     mask = has_id & table[CANDIDATE_DOCK_REASON_COLUMN].notna()
     rows = table[mask]
     who = _column_or_none(rows, _CANDIDATE_ID, _LIGAND_ID)
+    ligands = rows[_LIGAND_ID].tolist()
     reasons = rows[CANDIDATE_DOCK_REASON_COLUMN].tolist()
     return pd.DataFrame(
         {
@@ -2812,8 +2846,8 @@ def _dropped_frame(candidates: pd.DataFrame, table: pd.DataFrame) -> pd.DataFram
             "stage": _DOCK_STAGE,
             "reason": reasons,
             _DETAIL: [
-                f"{identity}: {_DETAIL_BY_REASON[reason]}"
-                for identity, reason in zip(who, reasons, strict=True)
+                f"{identity}: {_detail_of(reason, ligand, unretried)}"
+                for identity, reason, ligand in zip(who, reasons, ligands, strict=True)
             ],
         },
         columns=list(_DROPPED_COLUMNS),
@@ -2953,7 +2987,7 @@ def _build_outcome(
         table[name] = columns[name]
     return DockOutcome(
         table=table,
-        dropped=_dropped_frame(candidates, table),
+        dropped=_dropped_frame(candidates, table, verdicts.unretried),
         stages=(_stage_count(candidates, table, tally),),
         committed_cost=committed,
         executions=_executions_frame(rows),
@@ -3001,12 +3035,14 @@ def _verdicts(driver: _Driver, rows: pd.DataFrame) -> _Verdicts:
 
     Returns:
         The scores, the ligands skipped for the cap, the ligands whose result is
-        not readable yet, and the round of every execution.
+        not readable yet, the ligands that were left without a pose because the
+        cap ended the rounds, and the round of every execution.
     """
     return _Verdicts(
         scores=driver.scores,
         skipped=frozenset(driver.capped | driver.refused),
         pending=frozenset(driver.unread),
+        unretried=frozenset(driver.unretried),
         exec_round=_execution_rounds(rows),
     )
 

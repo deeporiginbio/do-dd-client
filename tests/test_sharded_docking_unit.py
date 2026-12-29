@@ -2730,6 +2730,49 @@ def test_a_started_cancelled_shard_is_read_on_resume_and_not_created_again() -> 
     assert statuses_of(outcome) == ["scored"] * 4
 
 
+def test_a_ligand_not_docked_again_because_the_cap_was_reached_says_so() -> None:
+    """A ligand without a pose whose gap round never ran is not reported as docked again after every round."""
+    platform = FakePlatform()
+    platform.verdict = verdict_for(**{"r0-s0": Verdict(scored=["L000", "L001"])})
+    # another call spends 4 before the first wave: the first shard of 3 fits the cap
+    # of 9 and the next two do not, so the round ends with the cap reached
+    spend = platform.on_list(
+        spend_elsewhere(platform, 4.0), when=platform.quoted(3), nth=2
+    )
+
+    outcome = run_dock(platform, candidates_of(9), max_cost=9.0)
+
+    assert spend.fired
+    row = outcome.dropped.iloc[0]
+    assert (
+        outcome.table.loc[2, "dock_reason"] == "no_pose" and row["reason"] == "no_pose"
+    )
+    assert row["detail"].startswith(outcome.table.loc[2, "candidate_id"])
+    assert "not docked again" in row["detail"] and "cap" in row["detail"]
+    assert "every round" not in row["detail"]
+    skipped = outcome.dropped[outcome.dropped["reason"] == "cost_cap"]
+    assert len(skipped) == 6
+    assert_stage_adds_up(outcome)
+
+
+def test_a_ligand_without_a_pose_after_the_last_round_says_every_round_was_tried() -> (
+    None
+):
+    """When no further round was allowed anyway, a cap that was reached does not change what the table says."""
+    platform = FakePlatform()
+    platform.verdict = verdict_for(**{"r0-s0": Verdict(scored=["L000", "L001"])})
+    platform.on_list(spend_elsewhere(platform, 4.0), when=platform.quoted(3), nth=2)
+
+    outcome = run_dock(
+        platform,
+        candidates_of(9),
+        max_cost=9.0,
+        settings=DockingSettings(shard_size=4, max_gap_rounds=0),
+    )
+
+    assert "after every round" in outcome.dropped.iloc[0]["detail"]
+
+
 def test_dropped_rows_say_what_was_dropped_and_why() -> None:
     """The dropped table has one row per unscored candidate: structure, source, stage, reason and detail."""
     platform = FakePlatform()
