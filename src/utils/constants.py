@@ -694,3 +694,155 @@ at 20,000 atoms, over a minute at 80,000), so the atom limit alone, which can on
 checked after parsing, would let one oversized string stall a whole pool. Ten
 characters per allowed atom leaves ample room for explicit hydrogens, charges, ring
 digits and branches."""
+
+CANDIDATE_SITE_SEARCH_LABEL = "search"
+"""Value of the ``site`` column for a candidate that no enumeration produced.
+
+Enumerated candidates carry the label of the position they were grown from
+(``s1``, ``s2``, ...); a candidate that only a library search returned carries
+this one, so the coverage share of a batch counts the search hits as one group."""
+
+CANDIDATE_NOTATION_MARKER = " |"
+"""Start of a SMILES extension block, such as the one that records enhanced stereo.
+
+A normalized structure that contains it cannot be read by every consumer, and
+removing the block would change what the stereo annotation means."""
+
+CANDIDATE_PROPERTY_REASON_PREFIX = "property:"
+"""Prefix of the reason recorded for a candidate that fell outside a property window.
+
+The window follows the prefix, for example ``property:molecular_weight <= 500``."""
+
+CANDIDATE_REASON_DUPLICATE = "duplicate"
+"""Reason: the row was merged into a surviving row of the same structure."""
+
+CANDIDATE_REASON_UNPARSABLE_STRUCTURE = "unparsable_structure"
+"""Reason: the structure is missing, cannot be parsed or is too large."""
+
+CANDIDATE_REASON_UNSUPPORTED_NOTATION = "unsupported_notation"
+"""Reason: the normalized structure carries a SMILES extension block."""
+
+CANDIDATE_REASON_EXCLUDED_KNOWN = "excluded_known"
+"""Reason: the structure is the reference structure or one the caller excluded."""
+
+CANDIDATE_REASON_MISSING_PROPERTY = "missing_property"
+"""Reason: a filtered property has no value for the row."""
+
+CANDIDATE_REASON_FIXED_CORE_LOST = "fixed_core_lost"
+"""Reason: the structure does not contain the core that had to be kept."""
+
+CANDIDATE_REASON_BELOW_BUDGET = "below_budget"
+"""Reason: the row passed every filter but was not chosen within the budget."""
+
+CANDIDATE_REASON_DOCK_PREFLIGHT_REJECTED = "dock_preflight_rejected"
+"""Reason: the docking tool's input checks reject the ligand."""
+
+CANDIDATE_REASON_DB_UNPARSABLE = "db_unparsable"
+"""Reason: the platform database could not read the structure."""
+
+CANDIDATE_REASON_REGISTRATION_UNRESOLVED = "registration_unresolved"
+"""Reason: no platform ligand could be matched to the candidate."""
+
+CANDIDATE_REASON_NO_POSE = "no_pose"
+"""Reason: docking produced no scored pose for the ligand."""
+
+CANDIDATE_REASON_COST_CAP = "cost_cap"
+"""Reason: the work was not started because it would exceed the cost cap."""
+
+CANDIDATE_REASON_EXECUTION_FAILED = "execution_failed"
+"""Reason: the execution that should have produced the row failed."""
+
+CANDIDATE_REASON_EMPTY_RESULT = "empty_result"
+"""Reason: the execution finished but returned no rows."""
+
+CANDIDATE_REASON_SHARD_SPLIT = "shard_split"
+"""Reason: a docking batch was split in two because it was too large."""
+
+CANDIDATE_REASON_INGESTION_PENDING = "ingestion_pending"
+"""Reason: the results of the execution have not been ingested yet."""
+
+CANDIDATE_REASON_UPDATE_FAILED = "update_failed"
+"""Reason: updating the platform record of the ligand failed."""
+
+CANDIDATE_REASON_ANNOTATE_SKIPPED_EXISTING = "annotate_skipped_existing"
+"""Reason: the ligand existed before the run, so it was not annotated."""
+
+CANDIDATE_REASONS: tuple[str, ...] = (
+    CANDIDATE_REASON_DUPLICATE,
+    CANDIDATE_REASON_UNPARSABLE_STRUCTURE,
+    CANDIDATE_REASON_UNSUPPORTED_NOTATION,
+    CANDIDATE_REASON_EXCLUDED_KNOWN,
+    CANDIDATE_REASON_MISSING_PROPERTY,
+    CANDIDATE_REASON_FIXED_CORE_LOST,
+    CANDIDATE_REASON_BELOW_BUDGET,
+    CANDIDATE_REASON_DOCK_PREFLIGHT_REJECTED,
+    CANDIDATE_REASON_DB_UNPARSABLE,
+    CANDIDATE_REASON_REGISTRATION_UNRESOLVED,
+    CANDIDATE_REASON_NO_POSE,
+    CANDIDATE_REASON_COST_CAP,
+    CANDIDATE_REASON_EXECUTION_FAILED,
+    CANDIDATE_REASON_EMPTY_RESULT,
+    CANDIDATE_REASON_SHARD_SPLIT,
+    CANDIDATE_REASON_INGESTION_PENDING,
+    CANDIDATE_REASON_UPDATE_FAILED,
+    CANDIDATE_REASON_ANNOTATE_SKIPPED_EXISTING,
+)
+"""Every reason code a candidate stage can record, as a fixed vocabulary.
+
+A property window adds one more family of codes that is not listed because the
+window is part of the code: :data:`CANDIDATE_PROPERTY_REASON_PREFIX` followed by
+the window. Only the first eight codes are written when candidates are
+assembled; the others belong to the later steps."""
+
+CANDIDATE_STAGES: tuple[str, ...] = (
+    "decompose",
+    "search",
+    "enumerate",
+    "assemble",
+    "prescreen",
+    "register",
+    "dock",
+    "rank",
+    "annotate",
+)
+"""Stages of a candidate run, in the order they happen, for stage counts."""
+
+CANDIDATE_TABLE_DTYPES = MappingProxyType(
+    {
+        "candidate_id": "object",
+        "smiles": "object",
+        CANDIDATE_STRUCTURE_KEY_COLUMN: "object",
+        "source": "object",
+        CANDIDATE_SOURCES_COLUMN: "object",
+        CANDIDATE_DUPLICATE_COUNT_COLUMN: "int64",
+        "origin": "object",
+        "library": "object",
+        "search_mode": "object",
+        "site": "object",
+        "parent_smiles": "object",
+        "parent_ligand_id": "object",
+        "source_row_id": "Int64",
+        "replace_ix": "object",
+        "similarity": "float64",
+        "source_score": "float64",
+        "score_is_lower_bound": "boolean",
+        "molecular_weight": "float64",
+        "logp": "float64",
+        "tpsa": "float64",
+        "hbond_donor_count": "float64",
+        "hbond_acceptor_count": "float64",
+        "rotatable_bond_count": "float64",
+        "heavy_atoms": "Int64",
+        CANDIDATE_SELECTED_BY_COLUMN: "object",
+        "dock_order": "int64",
+    }
+)
+"""Columns of a candidate table that assembling fills, with their pandas dtypes (read-only).
+
+The order is the column order of the table. ``object`` columns hold text (a
+missing value is ``None`` or NaN), ``float64`` columns use NaN for a missing value,
+and ``Int64`` and ``boolean`` are the nullable pandas types (a missing value is
+``<NA>``). ``sources`` holds a list of source labels per row. Property counts are
+floats so that a missing value can be represented until it is completed.
+Columns added by later steps (platform ids, docking results, ranks) are not
+listed."""
