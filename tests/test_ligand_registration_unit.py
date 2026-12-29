@@ -557,6 +557,30 @@ def test_database_skipped_row_is_reported_not_retried() -> None:
     assert_stage_invariant(outcome)
 
 
+@pytest.mark.parametrize("shuffle", [False, True], ids=["sorted", "reversed"])
+def test_dropped_rows_pair_each_structure_with_its_own_source_and_candidate(
+    shuffle: bool,
+) -> None:
+    """With several unresolved rows, each dropped row is made from one input row."""
+    fake = FakeEntities()
+    candidates = make_candidates(6, shuffle=shuffle)
+    candidates["source"] = [f"source-{i}" for i in range(6)]
+    lost = candidates.iloc[[1, 3, 4]].to_dict("records")
+    fake.skip = {row["structure_key"] for row in lost}
+
+    outcome = register(fake, candidates, max_unresolved_fraction=0.5)
+
+    dropped = outcome.dropped.to_dict("records")
+    assert [row["smiles"] for row in dropped] == [row["structure_key"] for row in lost]
+    for row, source in zip(dropped, lost, strict=True):
+        assert row["source"] == source["source"]
+        assert source["candidate_id"] in row["detail"]
+        for other in lost:
+            if other is not source:
+                assert other["candidate_id"] not in row["detail"]
+    assert_stage_invariant(outcome)
+
+
 def test_unechoed_rows_are_recovered_by_second_lookup() -> None:
     """A row that landed but was not echoed is found by the look-up that follows."""
     fake = FakeEntities()
@@ -1550,6 +1574,35 @@ def test_error_in_the_single_row_fallback_propagates_after_every_row_was_tried()
 
     assert info.value is error
     assert len(fake.creates) == 1 + 4
+
+
+class MeetingEntities(FakeEntities):
+    """A fake whose one-row creates wait for each other, so they must overlap."""
+
+    def __init__(self, parties: int) -> None:
+        """Make the fake; ``parties`` one-row requests must be in flight together."""
+        super().__init__()
+        self.meeting = threading.Barrier(parties, timeout=5)
+
+    def batch_create_ligands(
+        self, *, rows: list[dict[str, Any]], retry: bool = True
+    ) -> dict[str, Any]:
+        """Hold a one-row request until the other parties have arrived."""
+        if len(rows) == 1:
+            self.meeting.wait()
+        return super().batch_create_ligands(rows=rows, retry=retry)
+
+
+def test_single_row_fallback_sends_up_to_max_workers_rows_at_once() -> None:
+    """With two workers, two one-row requests are in flight at the same time."""
+    fake = MeetingEntities(parties=2)
+    fake.fault = lambda rows: Fault(http_error(409)) if len(rows) > 1 else None
+
+    outcome = register(fake, make_candidates(2), max_workers=2)
+
+    assert not fake.meeting.broken
+    assert [len(call) for call in fake.creates] == [2, 1, 1]
+    assert set(outcome.table["registration"]) == {CREATED}
 
 
 def test_nothing_sleeps(monkeypatch: pytest.MonkeyPatch) -> None:
