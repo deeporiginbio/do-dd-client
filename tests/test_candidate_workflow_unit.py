@@ -63,6 +63,7 @@ from deeporigin.exceptions import (
     TokenExpiryError,
 )
 from deeporigin.platform import DeepOriginClient
+from deeporigin.utils.constants import DOCKING_SUPPORTED_ELEMENTS
 from tests.test_run_identity_unit import (
     CANCELLED,
     COMPLETED,
@@ -2007,6 +2008,28 @@ def test_plan_skips_the_screen_when_asked(monkeypatch: pytest.MonkeyPatch) -> No
     assert BORON in plan.candidates["smiles"].tolist()
 
 
+def test_plan_screens_with_the_elements_of_the_docking_settings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An element the settings add is let through the screen, and the default list still removes it."""
+    elements = sorted(DOCKING_SUPPORTED_ELEMENTS | {"B"})
+    wider = make_workflow(docking=DockingSettings(allowed_elements=elements))
+    scripted_steps(
+        monkeypatch,
+        [outcome_of(search_step("MCS"), [*pool("O", 4), BORON])],
+        [],
+    )
+    assert BORON in wider.plan().candidates["smiles"].tolist()
+
+    default = make_workflow()
+    scripted_steps(
+        monkeypatch,
+        [outcome_of(search_step("MCS"), [*pool("O", 4), BORON])],
+        [],
+    )
+    assert BORON not in default.plan().candidates["smiles"].tolist()
+
+
 def test_plan_stops_when_the_screen_leaves_nothing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -3081,7 +3104,12 @@ def test_status_notes_what_the_totals_do_not_show() -> None:
 
     assert any("more than one live execution" in note for note in notes)
     assert any("cannot be cancelled" in note for note in notes)
-    assert any("only the free steps have run" in note for note in notes)
+    listing_note = next(note for note in notes if "no docking execution" in note)
+    assert listing_note.startswith("the listing shows no docking execution")
+    assert "exists" not in listing_note and "have run" not in listing_note, (
+        "a listing that shows nothing is not proof that nothing exists"
+    )
+    assert "lags or hides" in listing_note
 
 
 def test_status_says_when_the_token_has_no_readable_expiry() -> None:

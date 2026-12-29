@@ -1469,7 +1469,11 @@ def _execution_notes(rows: pd.DataFrame) -> list[str]:
             "cancelled: they finish by themselves"
         )
     if not (rows[_COL_STEP] == EXECUTION_STEP_DOCK).any():
-        notes.append("no docking execution exists yet: only the free steps have run")
+        notes.append(
+            "the listing shows no docking execution, only the free steps: that is "
+            "what the platform listed, and a listing that lags or hides executions "
+            "looks the same as a run that has not docked yet"
+        )
     return notes
 
 
@@ -1972,7 +1976,9 @@ class CandidateWorkflow:
             logger.warning("%s", filtered)
         if self._docking.prescreen:
             logger.info("starting prescreen: %d candidate(s)", len(candidates))
-            screened = screen_for_docking(candidates)
+            screened = screen_for_docking(
+                candidates, allowed_elements=self._docking.allowed_elements
+            )
             self._record(screened.stages[0])
             dropped = _join_dropped(dropped, screened.dropped)
             candidates = screened.candidates
@@ -2317,7 +2323,9 @@ class CandidateWorkflow:
         """Read what the platform shows about the run. Nothing is created.
 
         The state, the committed and the quoted cost are derived from the
-        executions of the run on the platform. With ``deep=True`` the docking
+        executions of the run as the platform lists them, which is taken at face
+        value: a listing that hides executions shows less than the run holds, and
+        a note says when only free steps are listed. With ``deep=True`` the docking
         scores of the candidates this instance has registered are read as well, to
         fill ``has_gaps`` and ``free_docked``; an instance that has registered no
         candidates leaves them unknown and says so in the notes.
@@ -2434,6 +2442,9 @@ class CandidateWorkflow:
         the notes. An execution that is already confirmed and running is
         cancelled too, but what it has already used may still be charged.
 
+        It acts on the executions the platform lists for the run: one that the
+        listing does not show is not cancelled.
+
         Returns:
             The status after cancelling, with a note for every execution that
             could not be cancelled.
@@ -2497,7 +2508,8 @@ class CandidateWorkflow:
 
         This is the way back to a run id that was not written down: the
         executions of every run carry its name, so they are grouped by the run
-        they belong to.
+        they belong to. The runs are those that the platform's listing shows; an
+        execution it leaves out is not counted.
 
         Args:
             client: The platform client. Defaults to ``DeepOriginClient()``.
