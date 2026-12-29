@@ -2962,7 +2962,9 @@ def test_a_ligand_without_a_pose_after_the_last_round_says_every_round_was_tried
     """When no further round was allowed anyway, a cap that was reached does not change what the table says."""
     platform = FakePlatform()
     platform.verdict = verdict_for(**{"r0-s0": Verdict(scored=["L000", "L001"])})
-    platform.on_list(spend_elsewhere(platform, 4.0), when=platform.quoted(3), nth=2)
+    spend = platform.on_list(
+        spend_elsewhere(platform, 4.0), when=platform.quoted(3), nth=2
+    )
 
     outcome = run_dock(
         platform,
@@ -2971,6 +2973,7 @@ def test_a_ligand_without_a_pose_after_the_last_round_says_every_round_was_tried
         settings=DockingSettings(shard_size=4, max_gap_rounds=0),
     )
 
+    assert spend.fired
     assert "after every round" in outcome.dropped.iloc[0]["detail"]
 
 
@@ -3012,12 +3015,14 @@ def case_cap_stop_midway() -> DockOutcome:
     """The cap runs out between waves."""
     platform = FakePlatform()
     name = execution_name(RUN_ID, EXECUTION_STEP_DOCK, "r0-s9", {"other": 1})
-    platform.on_list(
+    spend = platform.on_list(
         lambda: platform.store(name, ["X"], status="Running", quote=4.0, started=True),
         when=platform.quoted(3),
         nth=2,
     )
-    return run_dock(platform, candidates_of(9), max_cost=9.0)
+    outcome = run_dock(platform, candidates_of(9), max_cost=9.0)
+    assert spend.fired
+    return outcome
 
 
 def case_approval_error() -> DockOutcome:

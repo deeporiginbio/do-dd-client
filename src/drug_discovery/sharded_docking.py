@@ -3142,11 +3142,14 @@ def dock_in_shards(
             included. A finite number above zero.
         settings: Docking settings. Defaults to :class:`DockingSettings`.
         token_check: Called before every create and confirm and between wait
-            slices; it should raise to stop the call.
+            slices; it should raise to stop the call. Creates and wait slices
+            run in worker threads, so the check may be called from several
+            threads at once.
         ledger: The cost ledger, whose cap must equal ``max_cost``. A new one is
             derived from the platform when not given.
         cancel_quoted_on_stop: Whether quotes that are parked when the call
-            stops on the cap or on an error are cancelled.
+            stops on the cap or on an error are cancelled. A quote whose confirm
+            was sent is left alone, because it may be running.
         on_ingestion_timeout: ``"stop"`` raises when ingestion does not finish.
             ``"read_partial"`` reads what is visible and marks the other
             candidates ``pending``.
