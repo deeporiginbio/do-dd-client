@@ -2998,8 +2998,9 @@ class _Driver:
                 cap=cap,
                 stage=_DOCK_STAGE,
                 fix=(
-                    "Raise max_cost, or dock fewer candidates, and call again with the "
-                    "same run id: the quotes are made again at no cost."
+                    "Raise max_cost and call again with the same run id: the quotes "
+                    "are made again at no cost. Docking other candidates changes the "
+                    "shards that this run id already names, so it needs a new run id."
                 ),
             )
 
