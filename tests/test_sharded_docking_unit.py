@@ -1934,6 +1934,34 @@ def test_create_transport_timeout_of_a_large_shard_is_split() -> None:
     assert statuses_of(outcome) == ["scored"] * 104
 
 
+def test_a_create_timeout_at_exactly_one_hundred_ligands_is_an_error_not_a_split() -> (
+    None
+):
+    """A shard of 100 ligands is not above the limit: a timeout that did not land stops the call, naming the shard."""
+    platform = FakePlatform()
+    platform.create_script[:] = ["timeout_504"]
+
+    with pytest.raises(StageError) as info:
+        run_dock(platform, candidates_of(100), settings=DockingSettings(shard_size=100))
+
+    assert ":r0-s0:" in info.value.user_message
+    assert len(platform.of("create")) == 1, "nothing was created in its place"
+    assert platform.of("confirm") == []
+
+
+def test_a_create_timeout_at_one_hundred_and_one_ligands_is_split() -> None:
+    """One ligand more and the same timeout is read as a request that was too large."""
+    platform = FakePlatform()
+    platform.create_script[:] = ["timeout_504"]
+
+    outcome = run_dock(
+        platform, candidates_of(101), settings=DockingSettings(shard_size=101)
+    )
+
+    assert sorted(len(c.ligands) for c in platform.of("create")) == [50, 51, 101]
+    assert statuses_of(outcome) == ["scored"] * 101
+
+
 @pytest.mark.parametrize("action", ["timeout_504", "timeout_lost", "server_error"])
 def test_create_failure_of_a_small_shard_that_did_not_land_is_an_error(
     action: str,
