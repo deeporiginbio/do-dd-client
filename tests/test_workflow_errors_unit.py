@@ -10,6 +10,7 @@ from deeporigin.exceptions import (
     RegistrationError,
     RunMismatchError,
     StageError,
+    TokenExpiryError,
     WorkflowError,
 )
 
@@ -143,4 +144,36 @@ def test_approval_error_keeps_its_amounts_outcome_stage_and_fix() -> None:
     assert error.footer == "raise the cap"
     assert "raise the cap" in str(error)
     with pytest.raises(WorkflowError, match="over the cap"):
+        raise error
+
+
+def test_token_expiry_error_defaults_leave_the_numbers_unknown() -> None:
+    """A token expiry error is a workflow error that needs only a message."""
+    error = TokenExpiryError("the token is about to expire")
+
+    assert isinstance(error, WorkflowError)
+    assert isinstance(error, DeepOriginException)
+    assert error.seconds_left is None
+    assert error.required == 0.0
+    assert error.stage is None
+    assert error.footer is None
+    assert error.level == "warning"
+    assert error.user_message == "the token is about to expire"
+
+
+def test_token_expiry_error_keeps_the_numbers_stage_and_fix() -> None:
+    """The seconds left, the seconds required, the stage and the fix are kept as given."""
+    error = TokenExpiryError(
+        "too close to expiry",
+        seconds_left=120.5,
+        required=7200.0,
+        stage="search",
+        fix="build a new client",
+    )
+
+    assert (error.seconds_left, error.required) == (120.5, 7200.0)
+    assert error.stage == "search"
+    assert error.footer == "build a new client"
+    assert "build a new client" in str(error)
+    with pytest.raises(WorkflowError, match="too close"):
         raise error
