@@ -20,6 +20,15 @@ did not come back one more look-up, and report every row that still has no
 ligand instead of docking it. All state is on the platform: calling again with
 the same inputs finds what an earlier call created and sends nothing for it.
 
+One exception: two candidates whose structures the platform treats as one
+molecule, although they are written differently, end up with one ligand: the
+one the project already had, or, when both are new, the second is merged into
+the ligand of the first. In the second case a later call may send the second
+candidate once more, because its own spelling matches neither the stored text
+nor the canonical form of the ligand. Such candidates are counted (``shared`` in
+the stage notes) and logged, and the ``ligand_id`` column of the outcome is not
+unique when there are any.
+
 **Who owns a ligand.** A ligand is owned by the run, and its candidate is marked
 ``created``, when the run made it: a create call of this run answered with
 ``version == 1``, or a look-up found it carrying the run's session and either
@@ -127,7 +136,9 @@ class RegistrationOutcome:
             for an unresolved row) and ``registration`` (object; ``created``
             when the run owns the ligand, ``existing`` when the project had it
             or an existing ligand was merged into, ``unresolved`` when no ligand
-            could be matched).
+            could be matched). Candidates whose structures the platform treats
+            as one molecule share a ligand id, so ``ligand_id`` is not
+            guaranteed to be unique; the stage notes count them (``shared``).
         dropped: The unresolved rows, with the columns ``smiles``, ``source``,
             ``stage``, ``reason`` and ``detail`` (all of ``object`` dtype).
             These rows must not be docked.
@@ -726,6 +737,11 @@ def _check_run(client: DeepOriginClient, project_id: str, run_id: str) -> None:
         )
 
 
+def _count_shared(table: pd.DataFrame) -> int:
+    """Count the candidates whose ligand is already the ligand of an earlier row."""
+    return int(table[_LIGAND_ID].dropna().duplicated().sum())
+
+
 def _stage_count(total: int, unresolved: int, notes: tuple[str, ...]) -> StageCount:
     """Build the registration stage count; unresolved rows are failed rows."""
     return StageCount(
@@ -774,11 +790,21 @@ def _outcome(candidates: pd.DataFrame, registrar: _Registrar) -> RegistrationOut
         columns=list(_DROPPED_COLUMNS),
     ).astype(object)
     counts = table[_REGISTRATION].value_counts()
+    shared = _count_shared(table)
+    if shared:
+        logger.warning(
+            "%d candidates share a ligand with an earlier candidate: the "
+            "platform treats their structures as one molecule, so ligand_id is "
+            "not unique in the table, and calling again may send one of them "
+            "once more",
+            shared,
+        )
     notes = (
         f"created:{counts.get(CANDIDATE_REGISTRATION_CREATED, 0)}",
         f"existing:{counts.get(CANDIDATE_REGISTRATION_EXISTING, 0)}",
         f"adopted:{registrar.n_adopted}",
         f"overwritten:{registrar.n_overwritten}",
+        f"shared:{shared}",
         f"chunks:{registrar.n_chunks}",
         f"fallbacks:{registrar.n_fallbacks}",
         f"timeouts:{registrar.n_timeouts}",
@@ -853,7 +879,8 @@ def register_ligands(
     as it is. Any other error propagates. Nothing is sent twice blindly, because
     the client's own retries are switched off for these requests, and nothing
     sleeps. Calling again with the same inputs finds what was created and sends
-    nothing for it.
+    nothing for it, except for a candidate that shares its ligand with another
+    candidate (see the module description).
 
     Args:
         client: The run's client. Its session must be ``run_id``.

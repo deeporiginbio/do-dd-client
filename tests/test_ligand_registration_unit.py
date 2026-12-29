@@ -945,6 +945,67 @@ def test_foreign_ligand_found_after_a_request_that_never_landed_is_no_overwrite(
     assert not any("existing ligands" in r.getMessage() for r in caplog.records)
 
 
+def test_two_spellings_that_merge_into_one_ligand_are_reported_as_shared(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Candidates the platform treats as one molecule share a ligand, and the outcome says so."""
+    fake = FakeEntities()
+    fake.identity_of = {ETHANOL: "ethanol", ETHANOL_OTHER_SPELLING: "ethanol"}
+    candidates = pd.DataFrame(
+        {
+            "candidate_id": ["abcdefgh-000000", "abcdefgh-000001"],
+            "structure_key": [ETHANOL, ETHANOL_OTHER_SPELLING],
+            "source": ["search:ecfp4"] * 2,
+        }
+    )
+
+    with caplog.at_level(logging.WARNING, logger=LOGGER_NAME):
+        outcome = register(fake, candidates, chunk_size=1)
+
+    first, second = outcome.table["ligand_id"]
+    assert first == second  # the table does not promise one ligand per candidate
+    assert outcome.table["registration"].tolist() == [CREATED, EXISTING]
+    assert outcome.n_overwritten == 1
+    assert "shared:1" in outcome.stages[0].notes
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert any("1 candidates share a ligand" in message for message in warnings)
+
+
+def test_candidates_adopted_onto_one_existing_ligand_are_reported_as_shared(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Two keys found on one ligand, by stored text and by canonical form, are shared."""
+    fake = FakeEntities()
+    fake.add(ETHANOL_OTHER_SPELLING, canonical=ETHANOL)
+    candidates = pd.DataFrame(
+        {
+            "candidate_id": ["abcdefgh-000000", "abcdefgh-000001"],
+            "structure_key": [ETHANOL, ETHANOL_OTHER_SPELLING],
+            "source": ["search:ecfp4"] * 2,
+        }
+    )
+
+    with caplog.at_level(logging.WARNING, logger=LOGGER_NAME):
+        outcome = register(fake, candidates)
+
+    assert fake.creates == []
+    assert outcome.table["ligand_id"].nunique() == 1
+    assert set(outcome.table["registration"]) == {EXISTING}
+    assert "shared:1" in outcome.stages[0].notes
+    assert any("share a ligand" in r.getMessage() for r in caplog.records)
+
+
+def test_distinct_ligands_are_not_reported_as_shared(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """With one ligand per candidate there is no shared note and no warning."""
+    with caplog.at_level(logging.WARNING, logger=LOGGER_NAME):
+        outcome = register(FakeEntities(), make_candidates(4))
+
+    assert "shared:0" in outcome.stages[0].notes
+    assert not any("share a ligand" in r.getMessage() for r in caplog.records)
+
+
 # -- error policy ---------------------------------------------------------------------------
 
 
@@ -1592,6 +1653,7 @@ def test_stage_invariant_holds() -> None:
     assert counts == {CREATED: 9, EXISTING: 1, UNRESOLVED: 2}
     notes = outcome.stages[0].notes
     assert {"created:9", "existing:1", "adopted:2", "overwritten:0"} <= set(notes)
+    assert "shared:0" in notes  # two unresolved rows have no ligand to share
     assert set(outcome.dropped["smiles"]) == set(
         candidates.loc[[5, 6], "structure_key"]
     )
