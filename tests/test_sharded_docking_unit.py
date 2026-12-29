@@ -2781,6 +2781,163 @@ def test_a_finished_run_called_again_with_another_reference_pose_is_refused() ->
     )
 
 
+def counts(platform: FakePlatform) -> tuple[int, int]:
+    """Return how many creates and confirms the fake platform has recorded."""
+    return len(platform.of("create")), len(platform.of("confirm"))
+
+
+def paid_parts_run() -> tuple[FakePlatform, DockOutcome]:
+    """Dock 24 ligands in shards of 8 on a platform that refuses a create above 4 ligands.
+
+    Every shard is split in two parts of 4, so six executions are paid for.
+    """
+    platform = FakePlatform(max_create_ligands=4)
+    outcome = run_dock(
+        platform,
+        candidates_of(24),
+        settings=DockingSettings(shard_size=8),
+        max_cost=100.0,
+    )
+    assert counts(platform) == (9, 6)
+    return platform, outcome
+
+
+def test_a_smaller_shard_size_after_a_split_adopts_the_parts_and_pays_nothing_twice() -> (
+    None
+):
+    """Shards of 4 are the parts the first call made: they are adopted, not made and paid again."""
+    platform, first = paid_parts_run()
+
+    again = run_dock(
+        platform,
+        candidates_of(24),
+        settings=DockingSettings(shard_size=4),
+        max_cost=100.0,
+    )
+
+    assert counts(platform) == (9, 6), "no create and no confirm"
+    assert again.committed_cost == pytest.approx(24.0)
+    assert statuses_of(again) == ["scored"] * 24
+    assert list(again.table["pose_score"]) == list(first.table["pose_score"])
+    assert set(platform.statuses().values()) == {"Completed"}
+
+
+def test_a_shard_size_that_matches_no_part_of_a_split_is_refused_before_any_create() -> (
+    None
+):
+    """Shards of 6 would dock ligands that the parts of 4 paid for, so nothing is created."""
+    platform, _ = paid_parts_run()
+
+    with pytest.raises(RunMismatchError, match="paid docking execution") as caught:
+        run_dock(
+            platform,
+            candidates_of(24),
+            settings=DockingSettings(shard_size=6),
+            max_cost=100.0,
+        )
+
+    assert counts(platform) == (9, 6)
+    message = str(caught.value)
+    assert "r0-s0-0" in message and "up to 6 ligands" in message
+    assert "Nothing was created or confirmed" in message
+    assert caught.value.step == "dock"
+
+
+def test_a_larger_shard_size_after_a_split_is_refused_before_any_create() -> None:
+    """A shard of 32 would have halves of 16 at the positions of the parts of 8."""
+    platform = FakePlatform(max_create_ligands=8)
+    run_dock(
+        platform,
+        candidates_of(32),
+        settings=DockingSettings(shard_size=16),
+        max_cost=100.0,
+    )
+    before = counts(platform)
+
+    with pytest.raises(RunMismatchError):
+        run_dock(
+            platform,
+            candidates_of(32),
+            settings=DockingSettings(shard_size=32),
+            max_cost=100.0,
+        )
+
+    assert counts(platform) == before
+
+
+def test_paid_executions_that_the_candidates_no_longer_reach_do_not_stop_a_call_with_nothing_to_create() -> (
+    None
+):
+    """A shorter candidate list that keeps the first shards the same adopts them and creates nothing."""
+    platform = FakePlatform()
+    run_dock(
+        platform,
+        candidates_of(24),
+        settings=DockingSettings(shard_size=8),
+        max_cost=100.0,
+    )
+    before = counts(platform)
+
+    outcome = run_dock(
+        platform,
+        candidates_of(16),
+        settings=DockingSettings(shard_size=8),
+        max_cost=100.0,
+    )
+
+    assert counts(platform) == before
+    assert statuses_of(outcome) == ["scored"] * 16
+
+
+def halved_run() -> tuple[FakePlatform, DockOutcome]:
+    """Dock 8 ligands in one shard that fails with no pose, then again in halves that work."""
+    platform = FakePlatform()
+    platform.verdict = lambda dto, ids: (
+        Verdict("Failed", scored=[], reason=FAILURE) if len(ids) == 8 else Verdict()
+    )
+    outcome = run_dock(
+        platform,
+        candidates_of(8),
+        settings=DockingSettings(shard_size=8),
+        max_cost=100.0,
+    )
+    assert counts(platform) == (3, 3)
+    return platform, outcome
+
+
+def test_a_shard_size_that_changes_the_halves_of_a_failed_shard_is_refused() -> None:
+    """Halving depends on the shard size, so another size would make other second tries."""
+    platform, _ = halved_run()
+
+    with pytest.raises(RunMismatchError):
+        run_dock(
+            platform,
+            candidates_of(8),
+            settings=DockingSettings(shard_size=16),
+            max_cost=100.0,
+        )
+
+    assert counts(platform) == (3, 3)
+
+
+def test_another_shard_size_that_halves_the_failed_shard_the_same_way_pays_nothing_twice() -> (
+    None
+):
+    """A size whose half still gives shards of 4 reproduces the second try, which is adopted."""
+    platform, first = halved_run()
+
+    again = run_dock(
+        platform,
+        candidates_of(8),
+        settings=DockingSettings(shard_size=12),
+        max_cost=100.0,
+    )
+
+    assert counts(platform) == (3, 3)
+    assert statuses_of(again) == ["scored"] * 8
+    assert again.committed_cost == pytest.approx(first.committed_cost)
+
+
 def test_resume_of_a_finished_run_with_a_lower_cap_reads_it_and_spends_nothing() -> (
     None
 ):

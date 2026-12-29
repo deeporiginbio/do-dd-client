@@ -75,6 +75,7 @@ from deeporigin.exceptions import (
     ApprovalError,
     DeepOriginException,
     PlatformRestrictionError,
+    RunMismatchError,
     StageError,
 )
 from deeporigin.platform.constants import TERMINAL_STATES
@@ -989,6 +990,8 @@ _INDEX = "index"
 _STATUS_REASON = "status_reason"
 _STARTED_AT = "started_at"
 _STARTED_KNOWN = "started_known"
+_HASH = "hash"
+_LAYOUT_NAMES_LISTED = 5
 
 _QUOTED = "Quoted"
 _FAILED = "Failed"
@@ -1997,6 +2000,7 @@ class _Driver:
         """
         rows = self._list()
         self._ledger.rederive(rows)
+        self._require_known_layout(shards, rows)
         self._collect(
             [self._pool.submit(self._prepare, shard, rows) for shard in shards]
         )
@@ -2028,8 +2032,150 @@ class _Driver:
             self._adopt_parts(shard, row, rows)
         elif row is not None:
             self._take(shard, row)
+        elif (moved := self._find_moved(shard, rows)) is not None:
+            logger.info(
+                "dock: %s is for the same ligands as %s, which an earlier shard "
+                "layout made; adopting it",
+                shard.name,
+                moved[_NAME],
+            )
+            self._take(shard, moved)
         else:
             self._create(shard)
+
+    def _find_moved(self, shard: _Shard, rows: pd.DataFrame) -> pd.Series | None:
+        """Find an execution of exactly this shard's ligands that another layout made.
+
+        The hash in a name holds the ligands, the round and the inputs every shard
+        shares, but not the shard's position or the shard size. So an execution
+        with this hash at another position was made for the same ligands, for
+        instance a part of a larger shard that an earlier call had to split.
+
+        Args:
+            shard: The shard, with its name and hash set.
+            rows: The run's executions.
+
+        Returns:
+            The oldest such execution that may be adopted, or ``None``.
+        """
+        docking = _docking_rows(rows)
+        same = docking[docking[_HASH] == shard.digest]
+        found = [
+            row
+            for index in same[_INDEX].drop_duplicates()
+            if (
+                row := select_execution(
+                    same,
+                    step=EXECUTION_STEP_DOCK,
+                    index=index,
+                    hash=shard.digest,
+                    adopt_failed=True,
+                )
+            )
+            is not None
+        ]
+        if not found:
+            return None
+        return order_executions(pd.DataFrame(found)).iloc[0]
+
+    def _layout_hashes(self, shard: _Shard) -> set[str]:
+        """Return the hashes of a shard and of every part it could be split into.
+
+        Args:
+            shard: A planned shard or one of its parts.
+
+        Returns:
+            The hash of the shard, and of its two halves, and so on while a part
+            is large enough to be split again.
+        """
+        self._identify(shard)
+        hashes = {shard.digest}
+        if len(shard.ligand_ids) >= 2 * MIN_SHARD_SIZE:
+            for part in self._parts(shard):
+                hashes |= self._layout_hashes(part)
+        return hashes
+
+    def _needs_create(self, shard: _Shard, rows: pd.DataFrame) -> bool:
+        """Tell whether preparing a shard would create an execution, without doing it.
+
+        Mirrors the choices of :meth:`_prepare`.
+
+        Args:
+            shard: The shard.
+            rows: The run's executions.
+
+        Returns:
+            ``True`` if a create would be sent for the shard or for one of its parts.
+
+        Raises:
+            RunMismatchError: If the shard's position or one of its parts' exists
+                in the run under other inputs.
+        """
+        self._identify(shard)
+        row = self._find(shard, rows)
+        if row is not None and row[_STATUS] != _QUOTED:
+            return False
+        if self._has_parts(shard, rows):
+            return any(self._needs_create(part, rows) for part in self._parts(shard))
+        if row is not None:
+            return False
+        return self._find_moved(shard, rows) is None
+
+    def _require_known_layout(self, shards: list[_Shard], rows: pd.DataFrame) -> None:
+        """Refuse a shard layout that would dock again what another layout paid for.
+
+        Executions are named by position and by the hash of their ligands. A call
+        with another shard size can plan shards at positions that do not exist yet
+        (an earlier call may have split its shards into parts), so the names alone
+        would not tell that the ligands were docked already. If the round holds a
+        paid execution that no shard of this call's plan, or part of one, accounts
+        for, and this call would create an execution, nothing is created.
+
+        Args:
+            shards: The planned shards of the round.
+            rows: The run's executions.
+
+        Raises:
+            RunMismatchError: If the round has paid executions that this layout
+                does not contain and would create one of its own.
+        """
+        if rows.empty or not shards:
+            return
+        round_no = shards[0].round
+        planned: set[str] = set()
+        for shard in shards:
+            planned |= self._layout_hashes(shard)
+        unknown = [
+            row
+            for _, row in _docking_rows(rows).iterrows()
+            if _round_of(row[_INDEX]) == round_no
+            and counts_toward_cost(row)
+            and row[_HASH] not in planned
+        ]
+        if not unknown or not any(self._needs_create(s, rows) for s in shards):
+            return
+        names = [str(row[_NAME]) for row in unknown]
+        listed = ", ".join(names[:_LAYOUT_NAMES_LISTED])
+        more = (
+            f" and {len(names) - _LAYOUT_NAMES_LISTED} more"
+            if len(names) > _LAYOUT_NAMES_LISTED
+            else ""
+        )
+        raise RunMismatchError(
+            f"Round {round_no} of run {self._ctx.run_id} already has {len(names)} "
+            f"paid docking execution(s) that the shards of this call do not "
+            f"contain: {listed}{more}. This call plans shards of up to "
+            f"{self._ctx.settings.shard_size} ligands, and the ligands of those "
+            "executions may be docked again in a shard that does not exist yet. "
+            "Nothing was created or confirmed.",
+            step=EXECUTION_STEP_DOCK,
+            index=str(unknown[0][_INDEX]),
+            fix=(
+                "Call again with the shard_size and the candidates of the first "
+                "call: its executions are then adopted and nothing is paid twice. "
+                "Or use a new run id."
+            ),
+        )
 
     def _identify(self, shard: _Shard) -> None:
         """Give a shard its name and the hash of its inputs.

@@ -19,7 +19,7 @@ from deeporigin.drug_discovery.sharded_docking import (
     DockOutcome,
     dock_in_shards,
 )
-from deeporigin.exceptions import DeepOriginException, StageError
+from deeporigin.exceptions import DeepOriginException, RunMismatchError, StageError
 from deeporigin.platform import DeepOriginClient
 from deeporigin.platform.executions import Executions
 from tests.ligand_registration_helpers import (
@@ -649,6 +649,73 @@ def test_mock_recall_after_a_split_adopts_the_parts_and_creates_nothing(
     assert [dto["executionId"] for dto in docking_executions(client, run)] == executions
     assert again.committed_cost == pytest.approx(first.committed_cost)
     pd.testing.assert_frame_equal(first.table, again.table)
+
+
+def test_mock_resume_with_a_smaller_shard_size_after_a_split_pays_nothing_twice(
+    client, registered_protein, unregistered_pocket, run, mock_faults: MockFaults
+) -> None:
+    """Shards of 4 are the parts that 413 made of shards of 8: they are adopted, not docked again."""
+    mock_faults.docking_create_413_above = 4
+    candidates = candidates_of(24)
+    first = dock_with(
+        client,
+        registered_protein,
+        unregistered_pocket,
+        run,
+        candidates,
+        settings=DockingSettings(shard_size=8),
+        max_cost=24 * _QUOTE_PER_LIGAND,
+    )
+    executions = [dto["executionId"] for dto in docking_executions(client, run)]
+    assert len(executions) == 6
+    committed = first.committed_cost
+    assert committed == pytest.approx(24 * _QUOTE_PER_LIGAND)
+
+    again = dock_with(
+        client,
+        registered_protein,
+        unregistered_pocket,
+        run,
+        candidates,
+        settings=DockingSettings(shard_size=4),
+        max_cost=24 * _QUOTE_PER_LIGAND,
+    )
+
+    assert [dto["executionId"] for dto in docking_executions(client, run)] == executions
+    assert again.committed_cost == pytest.approx(committed)
+    assert list(again.table["pose_score"]) == list(first.table["pose_score"])
+    assert (again.table["dock_status"] == "scored").all()
+
+
+def test_mock_resume_with_a_shard_size_that_matches_no_part_is_refused_before_any_create(
+    client, registered_protein, unregistered_pocket, run, mock_faults: MockFaults
+) -> None:
+    """Shards of 6 would dock ligands that parts of 4 paid for: refused, nothing created."""
+    mock_faults.docking_create_413_above = 4
+    candidates = candidates_of(24)
+    dock_with(
+        client,
+        registered_protein,
+        unregistered_pocket,
+        run,
+        candidates,
+        settings=DockingSettings(shard_size=8),
+        max_cost=24 * _QUOTE_PER_LIGAND,
+    )
+    executions = [dto["executionId"] for dto in docking_executions(client, run)]
+
+    with pytest.raises(RunMismatchError, match="paid docking execution"):
+        dock_with(
+            client,
+            registered_protein,
+            unregistered_pocket,
+            run,
+            candidates,
+            settings=DockingSettings(shard_size=6),
+            max_cost=1000.0,
+        )
+
+    assert [dto["executionId"] for dto in docking_executions(client, run)] == executions
 
 
 def hide_docking_rows(monkeypatch: pytest.MonkeyPatch) -> None:
