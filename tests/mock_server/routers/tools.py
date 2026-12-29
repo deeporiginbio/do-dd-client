@@ -795,6 +795,95 @@ def _raise_docking_create_too_large(body: dict[str, Any]) -> None:
         )
 
 
+_PREFLIGHT_REJECTION_CODE = "SubmissionFailed"
+_PREFLIGHT_UNPROCESSABLE = 422
+_PREFLIGHT_LIGAND_CHECK = "ligand_pdbqt_unsupported_elements"
+_PREFLIGHT_LIGAND_DETAIL = "Ligand contains unsupported element for PDBQT docking."
+_PREFLIGHT_POCKET_CHECK = "input_entity_resolution"
+_PREFLIGHT_POCKET_DETAIL = "Failed to resolve pocket: it is not available."
+
+
+def _preflight_problem(check_name: str, detail: str) -> dict[str, Any]:
+    """Build one problem of a create-time rejection, in the shape the tool reports.
+
+    Args:
+        check_name: The stable name of the check that failed.
+        detail: The message of the problem.
+
+    Returns:
+        A problem with ``type``, ``title`` (the check name with spaces and
+        title case), ``status``, ``detail`` and ``check_name``.
+    """
+    return {
+        "type": "about:blank",
+        "title": check_name.replace("_", " ").title(),
+        "status": _PREFLIGHT_UNPROCESSABLE,
+        "detail": detail,
+        "check_name": check_name,
+    }
+
+
+def _docking_preflight_problems(body: dict[str, Any]) -> list[dict[str, Any]]:
+    """List the problems the tool's input checks report for a docking create (fault).
+
+    Args:
+        body: The create request's body.
+
+    Returns:
+        One problem for each ligand of the request that is listed in
+        ``docking_preflight_reject_ligands`` (by id or by SMILES), and one about
+        the pocket when ``docking_preflight_reject_pocket`` is set. Like the
+        tool's own message for an unsupported element, the ligand's problem does
+        not name the ligand. Empty when no fault applies.
+    """
+    problems: list[dict[str, Any]] = []
+    if MOCK_FAULTS.docking_preflight_reject_pocket:
+        problems.append(
+            _preflight_problem(_PREFLIGHT_POCKET_CHECK, _PREFLIGHT_POCKET_DETAIL)
+        )
+    listed = MOCK_FAULTS.docking_preflight_reject_ligands
+    for row in (body.get("inputs") or {}).get("ligands") or []:
+        if isinstance(row, dict) and (
+            row.get("id") in listed or row.get("smiles") in listed
+        ):
+            problems.append(
+                _preflight_problem(_PREFLIGHT_LIGAND_CHECK, _PREFLIGHT_LIGAND_DETAIL)
+            )
+    return problems
+
+
+def _reject_docking_create(
+    stored: dict[str, Any], result: dict[str, Any], body: dict[str, Any]
+) -> bool:
+    """Turn a stored docking create into a rejection by the tool's input checks (fault).
+
+    Like the platform, the execution is stored ``Failed`` before it is quoted
+    (it has no quotation), with a status reason that carries the problems, and
+    the create still answers with it as an ordinary response.
+
+    Args:
+        stored: The execution as stored; changed in place.
+        result: The create response; changed in place.
+        body: The create request's body.
+
+    Returns:
+        Whether the create was rejected.
+    """
+    problems = _docking_preflight_problems(body)
+    if not problems:
+        return False
+    reason = {
+        "code": _PREFLIGHT_REJECTION_CODE,
+        "message": " ".join(problem["detail"] for problem in problems),
+        "detail": problems,
+    }
+    for execution in (stored, result):
+        execution["status"] = "Failed"
+        execution["statusReason"] = copy.deepcopy(reason)
+        execution["quotationResult"] = None
+    return True
+
+
 def _is_async_docking_create(tool_key: str, body: dict[str, Any]) -> bool:
     """Say whether a create request is an asynchronous constrained docking run.
 
@@ -4984,7 +5073,11 @@ def create_tools_router(
         if stored is not None:
             stored.update(identity)
         result.update(identity)
-        if is_docking_create and stored is not None:
+        if (
+            is_docking_create
+            and stored is not None
+            and not _reject_docking_create(stored, result, body)
+        ):
             _apply_docking_create_faults(result["executionId"])
         return result
 

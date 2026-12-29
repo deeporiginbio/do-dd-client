@@ -8,10 +8,14 @@ import pandas as pd
 import pytest
 
 from deeporigin.drug_discovery import BRD_DATA_DIR, Ligand, Protein
+from deeporigin.drug_discovery.constrained_docking import ConstrainedDocking
 from deeporigin.drug_discovery.run_identity import (
     EXECUTION_STEP_DOCK,
+    execution_name,
+    is_create_rejection,
     list_run_executions,
     parse_execution_name,
+    rejection_check_names,
 )
 from deeporigin.drug_discovery.sharded_docking import (
     CostLedger,
@@ -19,6 +23,7 @@ from deeporigin.drug_discovery.sharded_docking import (
     DockOutcome,
     dock_in_shards,
 )
+from deeporigin.drug_discovery.structures.ligand import LigandSet
 from deeporigin.exceptions import DeepOriginException, StageError
 from deeporigin.platform import DeepOriginClient
 from tests.ligand_registration_helpers import (
@@ -648,3 +653,105 @@ def test_mock_recall_after_a_split_adopts_the_parts_and_creates_nothing(
     assert [dto["executionId"] for dto in docking_executions(client, run)] == executions
     assert again.committed_cost == pytest.approx(first.committed_cost)
     pd.testing.assert_frame_equal(first.table, again.table)
+
+
+def docking_object(
+    client: DeepOriginClient,
+    protein,
+    pocket,
+    candidates: pd.DataFrame,
+    name: str,
+) -> ConstrainedDocking:
+    """Return an unstarted docking object for the candidates, as the shards of a run are made."""
+    reference_ligand, reference_pose = reference_pair()
+    ligands = []
+    for ligand_id, structure in zip(
+        candidates["ligand_id"], candidates["structure_key"], strict=True
+    ):
+        ligand = Ligand.from_smiles(structure)
+        ligand.id = ligand_id
+        ligands.append(ligand)
+    return ConstrainedDocking(
+        protein=protein,
+        pocket=pocket,
+        reference_ligand=reference_ligand,
+        reference_pose=reference_pose,
+        ligands=LigandSet(ligands=ligands),
+        client=client,
+        name=name,
+    )
+
+
+def test_mock_rejected_create_is_stored_failed_without_a_quote(
+    client, registered_protein, unregistered_pocket, run, mock_faults: MockFaults
+) -> None:
+    """A create the tool's input checks reject is stored Failed before any quote, and answered as a normal create."""
+    candidates = candidates_of(4)
+    bad_id = candidates.loc[2, "ligand_id"]
+    mock_faults.docking_preflight_reject_ligands = {bad_id}
+    name = execution_name(run[0], EXECUTION_STEP_DOCK, "r0-s0", {"ligands": "x"})
+    docking = docking_object(
+        client, registered_protein, unregistered_pocket, candidates, name
+    )
+
+    docking.start(quote=True)
+
+    stored = client.executions.get(docking.id)
+    assert stored["status"] == "Failed"
+    assert stored["approveAmount"] == -1
+    assert not stored.get("quotationResult"), "it was never quoted"
+    reason = stored["statusReason"]
+    assert is_create_rejection(reason)
+    assert reason["code"] == "SubmissionFailed"
+    assert rejection_check_names(reason) == ["ligand_pdbqt_unsupported_elements"]
+    problem = reason["detail"][0]
+    assert set(problem) == {"type", "title", "status", "detail", "check_name"}
+    assert problem["title"] == "Ligand Pdbqt Unsupported Elements"
+    assert problem["status"] == 422
+    assert bad_id not in problem["detail"], "the message does not name the ligand"
+    assert reason["message"] == problem["detail"]
+    rows = list_run_executions(client, run_id=run[0], project_id=run[1])
+    assert CostLedger.from_executions(rows, 10.0).committed == 0.0
+
+
+def test_mock_rejection_follows_the_listed_ligands_and_the_smiles_too(
+    client, registered_protein, unregistered_pocket, run, mock_faults: MockFaults
+) -> None:
+    """Only a create that includes a listed ligand (by id or by SMILES) is rejected; the others are quoted."""
+    candidates = candidates_of(4)
+    mock_faults.docking_preflight_reject_ligands = {candidates.loc[3, "structure_key"]}
+    clean = candidates.iloc[:3]
+    docked = docking_object(
+        client, registered_protein, unregistered_pocket, clean, "clean-three"
+    )
+    rejected = docking_object(
+        client, registered_protein, unregistered_pocket, candidates, "all-four"
+    )
+
+    docked.start(quote=True)
+    rejected.start(quote=True)
+
+    assert client.executions.get(docked.id)["status"] == "Quoted"
+    assert client.executions.get(rejected.id)["status"] == "Failed"
+    mock_faults.reset()
+    again = docking_object(
+        client, registered_protein, unregistered_pocket, candidates, "all-four-again"
+    )
+    again.start(quote=True)
+    assert client.executions.get(again.id)["status"] == "Quoted", "faults reset"
+
+
+def test_mock_pocket_rejection_names_a_check_that_is_not_about_a_ligand(
+    client, registered_protein, unregistered_pocket, run, mock_faults: MockFaults
+) -> None:
+    """The second variant rejects every create with a pocket problem that splitting cannot help."""
+    mock_faults.docking_preflight_reject_pocket = True
+    docking = docking_object(
+        client, registered_protein, unregistered_pocket, candidates_of(4), "any-four"
+    )
+
+    docking.start(quote=True)
+
+    reason = client.executions.get(docking.id)["statusReason"]
+    assert rejection_check_names(reason) == ["input_entity_resolution"]
+    assert reason["detail"][0]["detail"].startswith("Failed to resolve pocket")
