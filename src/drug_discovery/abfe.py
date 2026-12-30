@@ -911,10 +911,9 @@ class ABFE(Execution, AsyncExecutableMixin, NotebookWatchMixin):
         """Construct an ABFE instance from an existing platform execution ID.
 
         Fetches the execution record via the API and delegates to :meth:`from_dto`.
-        When the execution DTO includes ``projectId``, :attr:`client.project_id`
-        is updated to match so result and file lookups use the same scope as the
-        run (set ``client.project_id = None`` before calling when the notebook
-        project should not filter results).
+        A client with no project selected takes the run's. A client on another
+        project raises; pass ``client.for_project(...)`` to open the run without
+        switching.
 
         Args:
             id: Platform execution ID.

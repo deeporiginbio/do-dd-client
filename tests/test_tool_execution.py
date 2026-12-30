@@ -259,7 +259,7 @@ def test_tool_execution_from_definition() -> None:
 
 def test_tool_execution_from_dto() -> None:
     """from_dto rehydrates inputs from an execution DTO."""
-    client = MagicMock()
+    client = MagicMock(project_id=None)
     client.tools.get.return_value = SAMPLE_DEF
     dto = {
         "executionId": "exec-1",

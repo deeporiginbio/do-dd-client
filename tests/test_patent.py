@@ -172,6 +172,7 @@ def test_patent_get_results_falls_back_to_job_outputs(client: DeepOriginClient) 
     patent._id = "exec-done"
     patent.status = "Completed"
     patent._dto = {
+        "projectId": client.project_id,
         "jobOutputs": {
             "do_patent_molecules": [
                 {

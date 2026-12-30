@@ -19,7 +19,9 @@ Construct a client using the no-arg constructor or one of three factory methods:
 from __future__ import annotations
 
 import json
+import logging
 import os
+import threading
 import time
 from typing import (
     TYPE_CHECKING,
@@ -208,7 +210,8 @@ class _DeepOriginMeta(type):
                 omitted in that case.
             token: Authentication token.
             org_key: Organization key.
-            project_id: Data platform project id.
+            project_id: Data platform project id. Passing one binds the client to
+                that project and makes it part of the cache key.
             _app: Internal app identifier; part of the cache key.
             _session: Internal session identifier; part of the cache key.
             _visibility: Internal default activity-history visibility stamped
@@ -220,6 +223,8 @@ class _DeepOriginMeta(type):
         Returns:
             A ``DeepOriginClient`` instance (cached or newly created).
         """
+        project_id = (project_id or "").strip() or None
+
         # ---- no-arg priority chain ----
         if base_url is None and token is None and org_key is None:
             env_token = os.environ.get(ENV_VARIABLES["access_token"])
@@ -243,9 +248,7 @@ class _DeepOriginMeta(type):
                     )
                 else:
                     instance = cls.from_disk(cfg["env"], _visibility=_visibility)
-            if project_id is not None:
-                instance.project_id = project_id
-            return instance
+            return instance.for_project(project_id) if project_id else instance
 
         # ---- singleton cache lookup ----
         if base_url is None:
@@ -256,10 +259,17 @@ class _DeepOriginMeta(type):
                 )
             base_url = _base_url_for_token(token)
         normalized_base_url = base_url.rstrip("/") + "/"
-        # project_id is intentionally excluded from the cache key: it is a
-        # mutable field updated by projects.load() and must not create duplicate
-        # singletons.
-        key = (normalized_base_url, token, org_key, _app, _session, _visibility)
+        # The last element is the project the client is bound to, never the one
+        # currently selected: unbound clients keep None across projects.load().
+        key = (
+            normalized_base_url,
+            token,
+            org_key,
+            _app,
+            _session,
+            _visibility,
+            project_id,
+        )
 
         if key in cls._instances:
             return cls._instances[key]
@@ -307,18 +317,28 @@ class DeepOriginClient(metaclass=_DeepOriginMeta):
     """Minimal synchronous API client with built-in singleton cache.
 
     ``base_url`` and ``token`` are fixed after construction (though ``token``
-    may be reassigned via the ``token`` setter). ``org_key`` and ``project_id``
-    may be updated on the instance; use :func:`deeporigin.config.set_org` to
+    may be reassigned via the ``token`` setter). ``org_key`` may be updated on
+    the instance; use :func:`deeporigin.config.set_org` to
     persist a default organization. Other mutable attributes (``tag``,
     ``record``, ``max_retries``, etc.) can also be changed after construction.
 
+    Project scope:
+
+    - A client built with ``project_id`` (constructor, :meth:`from_headers` or
+      :meth:`for_project`) is bound to it and never changes project.
+    - A client built without one holds the currently selected project. With none
+      selected, a restored run, an assignment or ``DO_PROJECT_ID`` selects one,
+      and it is logged. After that only :func:`deeporigin.projects.load` or
+      :func:`deeporigin.projects.create` switch it; any other attempt raises.
+
     The singleton cache keys on
-    ``(base_url, token, org_key, _app, _session, _visibility)``.
+    ``(base_url, token, org_key, _app, _session, _visibility, project_id)``,
+    where ``project_id`` is ``None`` for unbound clients.
     Calling the constructor multiple times with the same resolved values returns
-    the same cached instance and reuses the underlying connection pool.
-    Changing ``org_key`` or ``project_id`` on an instance does not change the
-    cache key — use :func:`deeporigin.projects.load` for project selection
-    workflows that coordinate with the projects API.
+    the same cached instance and reuses the underlying connection pool. The
+    exception is ``project_id`` with no credentials, which returns a new
+    :meth:`for_project` client each time.
+    Changing ``org_key`` or the selected project does not change the cache key.
 
     Examples:
         # No-arg: prefers OS env vars, falls back to ~/.deeporigin/
@@ -347,13 +367,16 @@ class DeepOriginClient(metaclass=_DeepOriginMeta):
     projects: Projects | None
 
     # Singleton registry — managed by _DeepOriginMeta.__call__.
-    # Key: (base_url, token, org_key, _app, _session, _visibility)
-    # project_id is NOT part of the key because it is mutable (updated by
-    # projects.load()) — including it would create duplicate singletons.
+    # Key: (base_url, token, org_key, _app, _session, _visibility, bound project)
     _instances: Dict[
-        Tuple[str, str | None, str | None, str, str | None, str | None],
+        Tuple[str, str | None, str | None, str, str | None, str | None, str | None],
         "DeepOriginClient",
     ] = {}
+
+    # Set on clients made by for_project(): they share the parent's connection
+    # and token.
+    _parent: "DeepOriginClient | None" = None
+    _bound: bool = False
 
     def __new__(cls, **_kwargs: Any) -> "DeepOriginClient":
         """Allocate a bare instance.
@@ -469,6 +492,44 @@ class DeepOriginClient(metaclass=_DeepOriginMeta):
         self._org_key = org_key
         self._project_id = project_id
 
+        self._bound = project_id is not None
+        # Makes the check and the change of a selected project one step.
+        self._project_lock = threading.RLock()
+        self._init_namespaces()
+
+        self.max_retries = max_retries
+        self.retryable_status_codes = HTTP_RETRYABLE_STATUS_CODES
+        self.retry_backoff_factor = retry_backoff_factor
+        self.max_retry_delay = max_retry_delay
+        self.record = record
+        self.tag = tag
+        self.billing_tag = billing_tag
+        self._app = _app
+        self._session = str(uuid.uuid4()) if _session is None else _session
+        # Client-level default activity-history visibility, stamped by
+        # `executions.create` the way `tag` / `billing_tag` are: an internal
+        # automation sets it once instead of threading it through every run,
+        # which also covers the paths that call `executions.create` directly
+        # rather than via `Execution._create_execution`.
+        # Validated at the seam that sends it, so client.py keeps no runtime
+        # dependency on platform.constants (see the TYPE_CHECKING import).
+        self._visibility = _visibility
+
+        self._client = httpx.Client(
+            base_url=self._base_url,
+            headers={"Accept": "application/json"},
+            timeout=timeout,
+        )
+
+        if token is None:
+            self._token = None
+        else:
+            self.token = token
+
+        self._finalizer = weakref.finalize(self, self._client.close)
+
+    def _init_namespaces(self) -> None:
+        """Create the API namespaces (``results``, ``executions``, ...)."""
         _client = cast(
             Any, self
         )  # ``self`` is ``Self``; wrappers expect ``DeepOriginClient``
@@ -544,36 +605,52 @@ class DeepOriginClient(metaclass=_DeepOriginMeta):
         except ImportError:
             self.projects = None
 
-        self.max_retries = max_retries
-        self.retryable_status_codes = HTTP_RETRYABLE_STATUS_CODES
-        self.retry_backoff_factor = retry_backoff_factor
-        self.max_retry_delay = max_retry_delay
-        self.record = record
-        self.tag = tag
-        self.billing_tag = billing_tag
-        self._app = _app
-        self._session = str(uuid.uuid4()) if _session is None else _session
-        # Client-level default activity-history visibility, stamped by
-        # `executions.create` the way `tag` / `billing_tag` are: an internal
-        # automation sets it once instead of threading it through every run,
-        # which also covers the paths that call `executions.create` directly
-        # rather than via `Execution._create_execution`.
-        # Validated at the seam that sends it, so client.py keeps no runtime
-        # dependency on platform.constants (see the TYPE_CHECKING import).
-        self._visibility = _visibility
+    def for_project(self, project_id: str) -> "DeepOriginClient":
+        """Return a client bound to *project_id*, leaving this one untouched.
 
-        self._client = httpx.Client(
-            base_url=self._base_url,
-            headers={"Accept": "application/json"},
-            timeout=timeout,
+        Use it to read or run in another project without switching::
+
+            run = ProteinPrep.from_id(run_id, client=client.for_project(other_id))
+
+        The returned client shares this one's connection and token, is not cached,
+        and never changes project. Other settings (``org_key``, ``tag``,
+        ``billing_tag``, retries) are copied as they are now.
+
+        Args:
+            project_id: Data platform project id.
+
+        Returns:
+            A new ``DeepOriginClient`` bound to the project.
+
+        Raises:
+            ValueError: If ``project_id`` is empty.
+        """
+        project_id = (project_id or "").strip()
+        if not project_id:
+            raise ValueError("for_project requires a project_id.")
+        return self._view(project_id)
+
+    def _view(self, project_id: str | None) -> "DeepOriginClient":
+        """Return an uncached client fixed to *project_id*.
+
+        With ``None`` its reads are not filtered by project and it cannot submit
+        anything. Used to read a run that has no project.
+        """
+        scoped = object.__new__(type(self))
+        scoped.__dict__.update(
+            (k, v)
+            for k, v in self.__dict__.items()
+            if k not in ("_finalizer", "_cache_key")
         )
+        scoped._parent = self._parent or self
+        scoped._project_id = project_id
+        scoped._bound = True
+        scoped._init_namespaces()
+        return scoped
 
-        if token is None:
-            self._token = None
-        else:
-            self.token = token
-
-        self._finalizer = weakref.finalize(self, self._client.close)
+    def __deepcopy__(self, memo: dict) -> "DeepOriginClient":
+        """Clients hold a live connection, so copies share them."""
+        return self
 
     # -------- Core properties --------
 
@@ -632,14 +709,73 @@ class DeepOriginClient(metaclass=_DeepOriginMeta):
 
     @project_id.setter
     def project_id(self, value: str | None) -> None:
-        """Set the active project id.
+        """Select a project on a client that has none.
 
-        Use :func:`deeporigin.projects.load` instead of setting this directly.
+        Use :func:`deeporigin.projects.load` to switch from one project to
+        another.
 
         Args:
-            value: Project id string, or ``None`` to deselect.
+            value: Project id string.
+
+        Raises:
+            DeepOriginException: If another project is already selected.
         """
-        self._project_id = value
+        if value == self._project_id:
+            return
+        with self._project_lock:
+            if value == self._project_id:
+                return
+            if self._project_id is not None:
+                self._refuse_project(value)
+            self._switch_project(value)
+
+    def _refuse_project(self, value: str | None) -> None:
+        """Raise because this client may not move to *value*.
+
+        Args:
+            value: The project id that was asked for.
+
+        Raises:
+            DeepOriginException: Always.
+        """
+        state = "is bound to" if self._bound else "is on"
+        target = "no project" if value is None else repr(value)
+        if value is None:
+            fix = "Use a client that has no project selected."
+        else:
+            fix = (
+                f"To work in {value!r} without switching, pass "
+                f"client=client.for_project({value!r})."
+            )
+            if not self._bound:
+                fix += f" To switch, call projects.load({value!r})."
+        raise DeepOriginException(
+            title="Project scope conflict",
+            message=(
+                f"This client {state} project {self._project_id!r} and will not "
+                f"change to {target}."
+            ),
+            fix=fix,
+        )
+
+    def _switch_project(self, value: str | None) -> None:
+        """Change the selected project, on an explicit request.
+
+        Args:
+            value: Project id string.
+
+        Raises:
+            DeepOriginException: If this client is bound to another project.
+        """
+        with self._project_lock:
+            if value == self._project_id:
+                return
+            if self._bound:
+                self._refuse_project(value)
+            logging.getLogger(__name__).warning(
+                "Project changed from %s to %s", self._project_id or "none", value
+            )
+            self._project_id = value
 
     @property
     def token(self) -> str | None:
@@ -648,7 +784,7 @@ class DeepOriginClient(metaclass=_DeepOriginMeta):
         Returns:
             The authentication token string, or ``None`` if unset.
         """
-        return self._token
+        return self._parent.token if self._parent else self._token
 
     @token.setter
     def token(self, value: str | None) -> None:
@@ -657,6 +793,9 @@ class DeepOriginClient(metaclass=_DeepOriginMeta):
         Args:
             value: The new authentication token, or ``None`` to clear bearer auth.
         """
+        if self._parent:
+            self._parent.token = value
+            return
         self._token = value
         if hasattr(self, "_client"):
             if value is None:
@@ -691,8 +830,8 @@ class DeepOriginClient(metaclass=_DeepOriginMeta):
 
         name = "Unknown"
         try:
-            if self._token is not None:
-                decoded_token = auth.decode_access_token(self._token)
+            if self.token is not None:
+                decoded_token = auth.decode_access_token(self.token)
                 name = decoded_token.get("name", "Unknown")
         except Exception:
             pass
@@ -792,7 +931,8 @@ class DeepOriginClient(metaclass=_DeepOriginMeta):
         Required variables: ``DO_AUTH_TOKEN``, ``DO_ORG_KEY``.
         ``DO_BASE_URL`` is optional if ``DO_AUTH_TOKEN`` is set — the API URL is
         inferred from the token issuer when ``DO_BASE_URL`` is unset.
-        Optional variable: ``DO_PROJECT_ID``.
+        Optional variable: ``DO_PROJECT_ID``, which selects the starting project
+        without binding the client to it.
 
         Args:
             timeout: Request timeout in seconds.
@@ -830,11 +970,10 @@ class DeepOriginClient(metaclass=_DeepOriginMeta):
 
         project_id = project_id_raw.strip() if project_id_raw else None
 
-        return cls(
+        client = cls(
             base_url=base_url,
             token=token,
             org_key=org_key,
-            project_id=project_id,
             timeout=timeout,
             max_retries=max_retries,
             retry_backoff_factor=retry_backoff_factor,
@@ -844,6 +983,10 @@ class DeepOriginClient(metaclass=_DeepOriginMeta):
             _session=_session,
             _visibility=_visibility,
         )
+        with client._project_lock:
+            if client.project_id is None and project_id:
+                client.project_id = project_id
+        return client
 
     @classmethod
     def from_disk(
@@ -997,6 +1140,9 @@ class DeepOriginClient(metaclass=_DeepOriginMeta):
         """Check if the token is expired."""
         from deeporigin import auth
 
+        if self._parent:
+            self._parent.check_token()
+            return
         if self._token is None:
             raise DeepOriginException(
                 title="Authentication Required",
@@ -1420,6 +1566,8 @@ class DeepOriginClient(metaclass=_DeepOriginMeta):
         After calling ``close()``, this instance should not be used for
         further requests.
         """
+        if self._parent:  # the connection belongs to the parent
+            return
         try:
             self._client.close()
         finally:

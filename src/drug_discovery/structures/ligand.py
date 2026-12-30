@@ -23,11 +23,12 @@ from deeporigin.drug_discovery.constants import LIGANDS_DIR, SUPPORTED_ATOM_SYMB
 from deeporigin.drug_discovery.validation import validate_fragments
 from deeporigin.exceptions import DeepOriginException
 from deeporigin.platform.client import DeepOriginClient
+from deeporigin.platform.project_scope import require_same_project
 from deeporigin.utils.constants import number
 from deeporigin.utils.env import _ensure_do_folder
 from deeporigin.viz.molstar_html import render_ligand_html
 
-from .entity import Entity
+from .entity import Entity, keeps_client
 from .repr_display import (
     REPR_INNER_INDENT,
     fetch_project_display_name,
@@ -523,6 +524,7 @@ class Ligand(Entity):
         return ligands[0]
 
     @classmethod
+    @keeps_client
     def from_remote_file(
         cls,
         remote_path: str,
@@ -563,6 +565,7 @@ class Ligand(Entity):
             remove_hydrogens=remove_hydrogens,
         )
         ligand.remote_path = remote_path
+        ligand.project_id = client.project_id
         return ligand
 
     def _reload_mol_from_local_sdf_if_applicable(
@@ -617,7 +620,8 @@ class Ligand(Entity):
 
         Args:
             lazy: Passed through to ``files.download``.
-            client: DeepOrigin client; if ``None``, uses ``DeepOriginClient()``.
+            client: DeepOrigin client. If None, uses the client the object was loaded through if
+                it is bound to a project, else ``DeepOriginClient()``.
             sanitize: Passed to :meth:`from_sdf` when rehydrating from SDF.
             remove_hydrogens: Passed to :meth:`from_sdf` when rehydrating from SDF.
 
@@ -635,6 +639,7 @@ class Ligand(Entity):
         return out
 
     @classmethod
+    @keeps_client
     def _from_platform_record(
         cls,
         data: dict[str, Any],
@@ -716,6 +721,7 @@ class Ligand(Entity):
         return ligand
 
     @classmethod
+    @keeps_client
     def from_id(
         cls,
         id: str,
@@ -1339,9 +1345,14 @@ class Ligand(Entity):
         Note:
             If the ligand was created from a SMILES string without an SDF file,
             only the SMILES will be used (no file upload will occur).
+
+        Raises:
+            DeepOriginException: If the ligand belongs to another project than the
+                client's.
         """
         if client is None:
             client = DeepOriginClient()
+        require_same_project(client, self)
 
         mol_file: str | None = None
         if self.local_path is not None:
@@ -1371,6 +1382,7 @@ class Ligand(Entity):
 
         if "data" in result and "id" in result["data"]:
             self.id = result["data"]["id"]
+            self.project_id = proj_id
 
     def sync(
         self,
@@ -1424,7 +1436,7 @@ class Ligand(Entity):
         )
 
         if client is None:
-            client = DeepOriginClient()
+            client = self._client or DeepOriginClient()
 
         return load_poses_from_result_explorer(
             None,
@@ -1457,6 +1469,8 @@ class Ligand(Entity):
             None. Refreshes ``self.remote_path`` from the platform response.
 
         Raises:
+            DeepOriginException: If the ligand belongs to another project than the
+                client's.
             ValueError: If ``self.id`` is unset or no file path can be resolved.
         """
         if self.id is None:
@@ -1467,6 +1481,7 @@ class Ligand(Entity):
 
         if client is None:
             client = DeepOriginClient()
+        require_same_project(client, self)
 
         if remote_path is not None:
             path = remote_path
@@ -2725,7 +2740,8 @@ class LigandSet:
         have ``local_path`` set are left unchanged.
 
         Args:
-            client: DeepOrigin client. If ``None``, uses ``DeepOriginClient()``.
+            client: DeepOrigin client. If None, uses the client the object was loaded through if
+                it is bound to a project, else ``DeepOriginClient()``.
             lazy: Passed to ``download_many``; when ``True``, existing cache files are
                 reused.
             max_workers: Maximum concurrent downloads for ``download_many``.
@@ -2746,7 +2762,10 @@ class LigandSet:
         if not pending:
             return
         if client is None:
-            client = DeepOriginClient()
+            client = (
+                next((x._client for x in self.ligands if x._client), None)
+                or DeepOriginClient()
+            )
         remotes = list(
             dict.fromkeys(rp for rp in (lg.remote_path for lg in pending) if rp)
         )
@@ -2817,6 +2836,10 @@ class LigandSet:
         Args:
             client: DeepOrigin client. If None, uses ``DeepOriginClient()``.
             max_workers: Maximum concurrent uploads (passed to ``upload_many``).
+
+        Raises:
+            DeepOriginException: If the set belongs to another project than the
+                client's.
         """
 
         to_upload = [lig for lig in self.ligands if lig.local_path is not None]
@@ -2824,6 +2847,7 @@ class LigandSet:
             return
         if client is None:
             client = DeepOriginClient()
+        require_same_project(client, self.ligands)
         files: dict[str, str] = {}
         for lig in to_upload:
             stashed_remote_path = lig.remote_path
@@ -2903,6 +2927,7 @@ class LigandSet:
 
         if client is None:
             client = DeepOriginClient()
+        require_same_project(client, self.ligands)
 
         from deeporigin.drug_discovery.import_dataset_sync import (
             MAX_SERVED_FILE_LIGAND_RECORDS,
@@ -3090,6 +3115,7 @@ class LigandSet:
         return cls(ligands=[Ligand.from_smiles(s) for s in smiles])
 
     @classmethod
+    @keeps_client
     def from_ids(
         cls,
         ids: list[str],

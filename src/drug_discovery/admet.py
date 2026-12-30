@@ -602,6 +602,7 @@ class Admet(
     def _ensure_ligands_file_uploaded(self) -> str:
         """Upload ligands JSON to UFA once and return the remote path."""
 
+        self._require_own_project()
         if self._remote_ligands_file is None:
             self._remote_ligands_file = upload_ligand_list(
                 ligand_payloads(self._ligands),
@@ -668,6 +669,7 @@ class Admet(
             raise ValueError(
                 "tool_key and tool_version are required for execution create"
             )
+        self._require_own_project()
         return self.client.executions.create(  # ty:ignore[unresolved-attribute]
             tool_key=resolved_key,
             tool_version=resolved_version,
@@ -926,7 +928,7 @@ class Admet(
         ligand_list = normalize_ligands(ligands)
         if not ligand_list:
             raise ValueError("Admet.fetch_results requires at least one ligand.")
-        resolved = resolve_client(client)
+        resolved = resolve_client(client, ligand_list)
         if properties is not None:
             definition = resolved.tools.get(  # ty:ignore[unresolved-attribute]
                 tool_key=cls.tool_key,

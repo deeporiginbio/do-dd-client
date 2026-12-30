@@ -191,12 +191,13 @@ def test_uniprot_discovery_from_dto_restores_accession(
     assert len(restored.candidates) == 2
 
 
-def test_import_proteins_requires_project(client: DeepOriginClient) -> None:
+def test_import_proteins_requires_project(
+    client: DeepOriginClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Discovery and import fail closed when ``client.project_id`` is unset."""
-    client.project_id = None
-    assert client.project_id is None
+    monkeypatch.setattr(client, "_project_id", None)
     job = UniprotDiscovery(uniprot_accession="P00533", client=client)
-    with pytest.raises(DeepOriginException, match="client.project_id"):
+    with pytest.raises(DeepOriginException, match="projects.load"):
         job.run()
 
 

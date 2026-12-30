@@ -5,16 +5,89 @@ The Entity class provides methods to manage file uploads, such as protein struct
 """
 
 from abc import ABC, abstractmethod
+import copy
 from dataclasses import dataclass, field
+import functools
 from pathlib import Path
 from typing import Any, ClassVar, Literal, Optional
 
 from deeporigin.exceptions import DeepOriginException
 from deeporigin.platform.client import DeepOriginClient
+from deeporigin.platform.project_scope import require_same_project
+
+
+def remember_client(result: Any, client: Any) -> Any:
+    """Make *result* default to *client* when that client is bound to a project.
+
+    Without this, its methods would fall back to the shared client, which may be
+    on another project.
+
+    Args:
+        result: One object, or an iterable of them.
+        client: The client it was loaded with, if any.
+
+    Returns:
+        *result*.
+    """
+    if getattr(client, "_bound", False) is True:
+        for item in result if hasattr(result, "__iter__") else [result]:
+            item._client = client
+    return result
+
+
+def keeps_client(load):
+    """Apply :func:`remember_client` to a loader taking a ``client`` keyword."""
+
+    @functools.wraps(load)
+    def wrapper(cls, *args: Any, **kwargs: Any) -> Any:
+        return remember_client(load(cls, *args, **kwargs), kwargs.get("client"))
+
+    return wrapper
+
+
+class KeepsClient:
+    """Holds the bound client an object was loaded with, for later reads."""
+
+    # Used for later reads; writes never default to it.
+    _client: ClassVar[Any] = None
+
+    def __getstate__(self) -> dict[str, Any]:
+        """Drop the client, which holds a live connection, when pickling."""
+        return {k: v for k, v in self.__dict__.items() if k != "_client"}
+
+    def __copy__(self) -> Any:
+        """Shallow copy that keeps the client."""
+        clone = object.__new__(type(self))
+        clone.__dict__.update(self.__dict__)
+        return clone
+
+    def __deepcopy__(self, memo: dict) -> Any:
+        """Deep copy that keeps the client (which copies as itself)."""
+        clone = object.__new__(type(self))
+        memo[id(self)] = clone
+        clone.__dict__.update(copy.deepcopy(self.__dict__, memo))
+        return clone
+
+
+def inherit_scope(child: Any, parent: Any) -> Any:
+    """Give an object derived from *parent* the same project and client.
+
+    Args:
+        child: The derived object.
+        parent: The object it came from.
+
+    Returns:
+        *child*.
+    """
+    if parent.project_id is not None:
+        child.project_id = parent.project_id
+    if parent._client is not None:
+        child._client = parent._client
+    return child
 
 
 @dataclass
-class Entity(ABC):
+class Entity(KeepsClient, ABC):
     """
     Represents an entity with file upload capabilities to a remote server.
 
@@ -30,6 +103,11 @@ class Entity(ABC):
     ``tags`` is optional data-platform metadata (jsonb object on the row).
     When set, :meth:`sync` / :meth:`register` include it on create. Provenance
     ``app`` / ``session`` are merged from the client automatically on writes.
+
+    Reads (``download``, ``refresh``, result lookups) on an object loaded through
+    a project-bound client default to that client. Writes (``sync``, ``upload``,
+    ``update``, ``register``) never do: they use ``DeepOriginClient()`` unless
+    you pass ``client``, and refuse an object from another project.
 
     Attributes:
         id: Data platform row id when synced or loaded; ``None`` before first sync.
@@ -179,7 +257,8 @@ class Entity(ABC):
         No-ops if ``local_path`` is already set.
 
         Args:
-            client: DeepOriginClient instance. If None, uses DeepOriginClient().
+            client: DeepOriginClient instance. If None, uses the client the object was loaded through if
+                it is bound to a project, else ``DeepOriginClient()``.
 
         Returns:
             The local file path.
@@ -192,7 +271,7 @@ class Entity(ABC):
         if self.remote_path is None:
             raise ValueError("No local_path or remote_path available")
         if client is None:
-            client = DeepOriginClient()
+            client = self._client or DeepOriginClient()
         self.local_path = client.files.download(
             remote_path=self.remote_path,
             lazy=lazy,
@@ -218,6 +297,10 @@ class Entity(ABC):
             remote_path: Custom remote path to upload to. When provided, sets
                 :attr:`remote_path` before uploading. If :attr:`remote_path` is
                 still unset, it is set to the default hash-based path.
+
+        Raises:
+            DeepOriginException: If the object belongs to another project than the
+                client's.
         """
 
         stashed_remote_path = self.remote_path
@@ -229,6 +312,7 @@ class Entity(ABC):
 
         if client is None:
             client = DeepOriginClient()
+        require_same_project(client, self)
 
         if remote_path is not None:
             self.remote_path = remote_path

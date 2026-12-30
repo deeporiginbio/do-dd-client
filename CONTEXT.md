@@ -40,8 +40,16 @@ structure files); conflating with ``Molprops`` (``herg`` vs
 **Project scope**:
 The project a client is working in. Listing a tool's executions (`list()`,
 `from_last_run()`) is limited to it; with no project set nothing is filtered.
-Lookups by an id are never filtered.
+Restoring a run from another project raises, and so does any write or run on
+another project's data. Cancelling a run is always allowed.
 _Avoid_: org-wide listing as the default for tool executions
+
+**Selected project** / **bound client**:
+A client built without a project holds the *selected* one. With none selected, a
+restore, an assignment or `DO_PROJECT_ID` makes the first selection; after that
+only `projects.load` / `projects.create` change it. A client built with a project
+(`project_id=`, `from_headers`, `for_project`) is *bound* to it for good.
+_Avoid_: assigning `client.project_id` to move between projects
 
 **Panel**:
 The fixed set of off-target proteins (UniProt accessions) a Secondary

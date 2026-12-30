@@ -58,7 +58,8 @@ client = DeepOriginClient.from_env_variables()
 
 Reads `DO_AUTH_TOKEN`, `DO_ORG_KEY`, and optionally `DO_PROJECT_ID`. `DO_BASE_URL`
 is optional when `DO_AUTH_TOKEN` is set (the URL is inferred from the token).
-Raises `ValueError` immediately if `DO_AUTH_TOKEN` or `DO_ORG_KEY` is missing.
+`DO_PROJECT_ID` only pre-selects a project on a client that has none; it never
+replaces a selection. Raises `ValueError` immediately if `DO_AUTH_TOKEN` or `DO_ORG_KEY` is missing.
 
 ```bash
 export DO_AUTH_TOKEN="my-secret-token"
@@ -92,12 +93,13 @@ tools = client.tools.list()
 
 `base_url` is fixed after construction. `org_key` may be reassigned on the
 client (e.g. `client.org_key = "my-org"`) or persisted via `config.set_org`.
-`token` and `project_id` are mutable via setters:
+`token` has a setter, and `project_id` can be set once:
 
 - `client.base_url` — API base URL (read-only after construction)
 - `client.token` — authentication token; the setter also refreshes the `Authorization` header
 - `client.org_key` — organization key (mutable; does not persist unless you use `config.set_org`)
-- `client.project_id` — data platform project id (may be `None`; updated by `projects.load()`)
+- `client.project_id` — data platform project id (may be `None`). Assigning it works only when no project is selected; `projects.load()` switches. A client built with a project never changes
+- `client.for_project(project_id)` — a client bound to another project, sharing this one's connection and token
 
 The `env` property is computed from `base_url` and returns one of `"prod"`, `"staging"`, `"dev"`, `"local"`.
 

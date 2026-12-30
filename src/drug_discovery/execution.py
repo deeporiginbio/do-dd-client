@@ -25,9 +25,10 @@ automatic confirmation is performed.
 from __future__ import annotations
 
 import builtins
-from contextvars import ContextVar
 import copy
 from datetime import datetime, timezone
+import functools
+import inspect
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Self
 import warnings
 
@@ -40,9 +41,11 @@ from deeporigin.platform.constants import (
 from deeporigin.platform.errors import raise_for_platform_restriction
 from deeporigin.platform.executions import quotation_total
 from deeporigin.platform.project_scope import (
-    adopt_client_project_from_execution_dto,
-    execution_project_scope,
+    adopt_scope,
+    assign_project,
+    refuse_cross_project,
     require_client_project_id,
+    require_same_project,
 )
 from deeporigin.utils.constants import (
     EXECUTION_LIST_ORDER_CREATED_DESC,
@@ -60,11 +63,6 @@ if TYPE_CHECKING:
 QuoteMode = Literal["sync", "async"]
 
 __all__ = ["Execution", "QuoteMode"]
-
-_ADOPT_CLIENT_PROJECT_AFTER_FROM_DTO: ContextVar[bool] = ContextVar(
-    "adopt_client_project_after_from_dto",
-    default=True,
-)
 
 
 def _default_execution_payload(
@@ -109,6 +107,112 @@ def _optional_float(value: Any) -> float | None:
     return float(value)
 
 
+def _reading_client(
+    client: DeepOriginClient, project_id: str | None
+) -> DeepOriginClient:
+    """Return the client that reads what belongs to *project_id*.
+
+    A client filters results by its selected project, which would hide those of
+    a run from another project, or of a run with none.
+    """
+    if client.project_id is None or client.project_id == project_id:
+        return client
+    return client._view(project_id)
+
+
+def _stamps_run_project(getter: Any) -> Any:
+    """Wrap a result getter: what a run returns belongs to the run's project.
+
+    The client may have switched since the run, so its selection is not used.
+    """
+
+    @functools.wraps(getter)
+    def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
+        # `self` may be a plain argument: some getters are also called on the class.
+        inputs = list(getattr(self, "__dict__", {}).values())
+        target = self
+        dto = getattr(self, "_dto", None)
+        if dto is not None:
+            reader = _reading_client(self.client, dto.get("projectId") or None)
+            if reader is not self.client:
+                target = copy.copy(self)
+                target.client = reader
+        result = getter(target, *args, **kwargs)
+        if target is not self:
+            vars(self).update(
+                (name, value)
+                for name, value in vars(target).items()
+                if name != "client"
+            )
+        project_id = self._run_project()
+        if project_id:
+            assign_project(result, project_id, keep=inputs)
+        return result
+
+    wrapper._stamps_project = True
+    return wrapper
+
+
+def _restoring_client(
+    client: DeepOriginClient, project_id: str | None
+) -> DeepOriginClient:
+    """Return the client to restore a run of *project_id* with.
+
+    Refuses a run from another project than the one *client* has selected.
+    """
+    if client.project_id is None:
+        return client.for_project(project_id) if project_id else client
+    if project_id is None:
+        return client._view(None)
+    if client.project_id != project_id:
+        client._refuse_project(project_id)
+    return client
+
+
+def _restores_project(from_dto: Any) -> Any:
+    """Wrap ``from_dto``: select the run's project only if the restore succeeds.
+
+    A client with no project restores through a throwaway client bound to the
+    run's project, and a run with no project restores through one that does not
+    filter by project. On success, the objects the run holds take its project.
+    """
+    func = from_dto.__func__
+
+    @functools.wraps(func)
+    def wrapper(
+        cls: type, dto: dict[str, Any], *, client: DeepOriginClient | None = None
+    ) -> Any:
+        if client is None:
+            from deeporigin.platform.client import DeepOriginClient
+
+            client = DeepOriginClient()
+        project_id = str(dto.get("projectId") or "").strip() or None
+        reader = _restoring_client(client, project_id)
+        instance = func(cls, dto, client=reader)
+        if reader is not client:
+            if client.project_id is None:
+                client.project_id = project_id
+            instance.client = client
+        # Inputs of a run with no project must not take the selected one.
+        # What the run loaded keeps reading through the run's own project.
+        adopt_scope(list(vars(instance).values()), client if project_id else reader)
+        return instance
+
+    return wrapper
+
+
+def _guard_class(cls: type) -> None:
+    """Apply the project rules to *cls*: its ``from_dto`` and result getters."""
+    if "from_dto" in cls.__dict__:
+        cls.from_dto = classmethod(_restores_project(cls.__dict__["from_dto"]))
+    # Includes getters inherited from mixins, which are not Execution subclasses.
+    for name in dir(cls):
+        method = inspect.getattr_static(cls, name)
+        if name.startswith("get_") and inspect.isfunction(method):
+            if not getattr(method, "_stamps_project", False):
+                setattr(cls, name, _stamps_run_project(method))
+
+
 class Execution:
     """Base class for all execution types in the jobs-centric API.
 
@@ -149,6 +253,13 @@ class Execution:
     """
 
     tool_key: str = ""
+    # Set by duplicate(), whose copy keeps inputs from that project.
+    _source_project: str | None = None
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        """Give every ``from_dto`` override the same project handling."""
+        super().__init_subclass__(**kwargs)
+        _guard_class(cls)
 
     USER_LOG_COLUMNS: ClassVar[list[str]] = [
         "log_level",
@@ -185,6 +296,7 @@ class Execution:
                 "tool_key and tool_version are required for execution create"
             )
         require_client_project_id(self.client)
+        self._require_own_project()
         try:
             return self.client.executions.create(  # ty:ignore[unresolved-attribute]
                 tool_key=resolved_key,
@@ -195,11 +307,29 @@ class Execution:
             self._retain_rejected_execution(exc)
             raise
 
+    def _run_project(self) -> str | None:
+        """Project this run, or the run it was duplicated from, belongs to."""
+        dto = getattr(self, "_dto", None) or {}
+        return dto.get("projectId") or self._source_project
+
+    def _require_own_project(self) -> None:
+        """Refuse to act when this run or its inputs belong to another project.
+
+        Raises:
+            DeepOriginException: If they do.
+        """
+        refuse_cross_project(self.client, self._run_project())
+        require_same_project(
+            self.client, [v for k, v in vars(self).items() if k != "client"]
+        )
+
     def _retain_rejected_execution(self, error: PlatformRestrictionError) -> None:
         """Keep lifecycle evidence when a create, confirm, or wait returns a rejected DTO."""
         dto = error.response_data
         if not isinstance(dto, dict) or not dto.get("executionId"):
             return
+        # The rejection may carry no project of its own.
+        self._source_project = self._run_project()
         tool = dto.get("tool")
         if (
             isinstance(tool, dict)
@@ -333,6 +463,8 @@ class Execution:
         Raises:
             ValueError: If there is no platform execution id or status is not
                 ``"Quoted"``.
+            DeepOriginException: If the run has no project, or a project other
+                than the client's.
         """
         if self._id is None:
             raise ValueError(
@@ -344,6 +476,17 @@ class Execution:
             raise ValueError(
                 f"Cannot confirm: execution is in {status!r} state, not 'Quoted'."
             )
+        project_id = self._run_project()
+        if not project_id:
+            raise DeepOriginException(
+                title="Cannot confirm",
+                message=(
+                    "This run has no project, so it cannot be checked against "
+                    "the client's project."
+                ),
+                fix="Build a new job in the project you want to run in.",
+            )
+        refuse_cross_project(self.client, project_id)
         try:
             dto = self.client.executions.confirm(  # ty:ignore[unresolved-attribute]
                 self._id,
@@ -391,8 +534,13 @@ class Execution:
 
         Returns:
             A new instance sharing the same domain-specific configuration.
+
+        Raises:
+            DeepOriginException: If the new instance's client is not on this
+                job's project. A job is never duplicated into another project.
         """
         new = copy.copy(self)
+        new._source_project = self._run_project()
         if hasattr(new, "_id"):
             new._id = None
         new._estimate = None
@@ -402,6 +550,16 @@ class Execution:
                 delattr(new, attr)
         if client is not None:
             new.client = client
+        source = new._source_project
+        if source and new.client.project_id != source:
+            raise DeepOriginException(
+                title="Cross-project action refused",
+                message=(
+                    f"A job from project {source!r} cannot be duplicated into "
+                    f"{new.client.project_id or 'none'!r}."
+                ),
+                fix="Build a new job from inputs in the project you want to run in.",
+            )
         return new
 
     @staticmethod
@@ -596,7 +754,9 @@ class Execution:
         if timeout is None:
             timeout = SYNC_RUN_INGESTION_TIMEOUT_SECONDS
         try:
-            row = executions_client.wait_for_ingestion(exec_id, timeout=timeout)
+            row = executions_client.wait_for_ingestion(
+                exec_id, project_id=self._run_project() or None, timeout=timeout
+            )
         except TimeoutError:
             warnings.warn(
                 f"Data platform did not finish ingesting results for execution "
@@ -684,6 +844,8 @@ class Execution:
             A partially-hydrated instance with common fields populated.
 
         Raises:
+            DeepOriginException: If the run belongs to another project than the
+                client's.
             NotImplementedError: If ``cls`` has no ``tool_key`` (bare
                 :class:`Execution`).
             ValueError: If the DTO ``tool.key`` does not match ``cls.tool_key``.
@@ -697,37 +859,14 @@ class Execution:
 
             client = DeepOriginClient()
 
-        with execution_project_scope(client, dto):
-            instance = object.__new__(cls)
-            instance.client = client
-            instance.update_from_dto(dto)
+        instance = object.__new__(cls)
+        instance.client = client
+        instance.update_from_dto(dto)
 
-            post_init = getattr(instance, "_init_after_from_dto", None)
-            if post_init is not None:
-                post_init()
-
-        if _ADOPT_CLIENT_PROJECT_AFTER_FROM_DTO.get():
-            adopt_client_project_from_execution_dto(client, dto)
+        post_init = getattr(instance, "_init_after_from_dto", None)
+        if post_init is not None:
+            post_init()
         return instance
-
-    @classmethod
-    def _from_dto_controlling_adopt(
-        cls,
-        dto: dict[str, Any],
-        *,
-        client: DeepOriginClient,
-        adopt_client_project: bool = True,
-    ) -> Self:
-        """``from_dto()`` with optional suppression of client project adoption.
-
-        Used by :meth:`list` so listing executions does not rewrite
-        ``client.project_id`` from each DTO.
-        """
-        token = _ADOPT_CLIENT_PROJECT_AFTER_FROM_DTO.set(adopt_client_project)
-        try:
-            return cls.from_dto(dto, client=client)
-        finally:
-            _ADOPT_CLIENT_PROJECT_AFTER_FROM_DTO.reset(token)
 
     @classmethod
     def from_id(cls, id: str, *, client: DeepOriginClient | None = None) -> Self:
@@ -745,6 +884,8 @@ class Execution:
             A partially-hydrated instance with common fields populated.
 
         Raises:
+            DeepOriginException: If the run belongs to another project than the
+                client's.
             NotImplementedError: If ``cls`` has no ``tool_key`` (bare
                 :class:`Execution`).
         """
@@ -848,14 +989,14 @@ class Execution:
 
         instances = []
         for dto in all_dtos:
-            with execution_project_scope(client, dto):
-                instances.append(
-                    cls._from_dto_controlling_adopt(
-                        dto,
-                        client=client,
-                        adopt_client_project=False,
-                    )
-                )
+            # Restored through a bound client so that listing selects nothing.
+            project_id = dto.get("projectId")
+            if project_id and client.project_id is None:
+                instance = cls.from_dto(dto, client=client.for_project(project_id))
+                instance.client = client
+            else:
+                instance = cls.from_dto(dto, client=client)
+            instances.append(instance)
 
         if status is not None:
             instances = [i for i in instances if i.status in status]
@@ -976,3 +1117,6 @@ class Execution:
         if self.cost is not None:
             parts.append(f"cost=${self.cost:.2f}")
         return f"<{' '.join(parts)}>"
+
+
+_guard_class(Execution)

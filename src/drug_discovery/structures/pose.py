@@ -14,7 +14,11 @@ import numpy as np
 import pandas as pd
 from rdkit import Chem
 
-from deeporigin.drug_discovery.structures.entity import Entity
+from deeporigin.drug_discovery.structures.entity import (
+    Entity,
+    inherit_scope,
+    keeps_client,
+)
 from deeporigin.drug_discovery.structures.ligand import (
     Ligand,
     LigandSet,
@@ -28,6 +32,7 @@ from deeporigin.drug_discovery.structures.repr_display import (
 from deeporigin.exceptions import DeepOriginException
 from deeporigin.platform.client import DeepOriginClient
 from deeporigin.platform.constants import is_success_status, normalize_platform_status
+from deeporigin.platform.project_scope import require_same_project
 from deeporigin.utils.constants import POSE_REGISTRATION_RESULT_LANE
 
 PoseOrigin = Literal["cocrystal", "docked", "registered", "manual"]
@@ -432,6 +437,7 @@ class Pose(Entity):
         )
 
     @classmethod
+    @keeps_client
     def from_json(
         cls,
         data: list[dict[str, Any]],
@@ -544,6 +550,7 @@ class Pose(Entity):
         )
 
     @classmethod
+    @keeps_client
     def from_id(
         cls,
         id: str,
@@ -578,6 +585,8 @@ class Pose(Entity):
         record = records[0]
         data = dict(record.get("data") or {})
         data["id"] = record.get("id")
+        if record.get("project_id"):
+            data.setdefault("project_id", record["project_id"])
         if record.get("compute_job_id") is not None:
             data.setdefault("compute_job_id", record.get("compute_job_id"))
         if "file_path" in data and "remote_path" not in data:
@@ -585,6 +594,7 @@ class Pose(Entity):
         return cls.from_json([data], client=client)[0]
 
     @classmethod
+    @keeps_client
     def from_sdf(
         cls,
         path: str | Path,
@@ -715,7 +725,7 @@ class Pose(Entity):
 
         lig = _ligand_from_pose_structure(self)
         _copy_pose_metadata_onto_ligand(self, lig)
-        return lig
+        return inherit_scope(lig, self)
 
     def draw(self):
         """Draw this pose's 3D structure using RDKit (same as :meth:`Ligand.draw`)."""
@@ -1255,6 +1265,7 @@ class PoseSet:
         return self.set_protein_id(str(protein_id).strip())
 
     @classmethod
+    @keeps_client
     def from_json(
         cls,
         data: list[dict[str, Any]],
@@ -1320,6 +1331,7 @@ class PoseSet:
         return cls(poses=poses)
 
     @classmethod
+    @keeps_client
     def from_result(
         cls,
         *,
@@ -1444,7 +1456,10 @@ class PoseSet:
         if not pending:
             return
         if client is None:
-            client = DeepOriginClient()
+            client = (
+                next((x._client for x in self.poses if x._client), None)
+                or DeepOriginClient()
+            )
         remotes = list(
             dict.fromkeys(rp for rp in (p.remote_path for p in pending) if rp)
         )
@@ -1729,7 +1744,8 @@ class PoseSet:
         → ingestion → ID resolution). Pass ``show_progress=False`` to disable.
 
         Raises:
-            DeepOriginException: If a pose has no ``protein_id``, the import
+            DeepOriginException: If the set belongs to another project than the
+                client's, a pose has no ``protein_id``, the import
                 run did not succeed (the message carries the run's reason), or
                 the platform stored fewer poses than were sent (the message
                 names the missing records).
@@ -1756,6 +1772,7 @@ class PoseSet:
 
         if client is None:
             client = DeepOriginClient()
+        require_same_project(client, self.poses)
 
         from deeporigin.drug_discovery.import_dataset_sync import (
             execution_status_reason,

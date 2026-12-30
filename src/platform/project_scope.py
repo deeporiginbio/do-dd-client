@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
 from typing import Any, Iterator
 
 from deeporigin.exceptions import DeepOriginException
@@ -33,8 +32,9 @@ def require_client_project_id(
         raise DeepOriginException(
             title="Project required",
             message=(
-                "Set client.project_id (constructor, DO_PROJECT_ID, or the "
-                "project_id property) before running tools or syncing entities."
+                "Select a project with projects.load(...), or pass "
+                "client=client.for_project(...), before running tools or "
+                "syncing entities."
             ),
         )
     resolved = str(client_proj).strip()
@@ -81,44 +81,96 @@ def stamp_execution_project_id(
     payload["projectId"] = resolved
 
 
-@contextmanager
-def execution_project_scope(
-    client: DeepOriginClient,
-    dto: dict[str, Any],
-) -> Iterator[None]:
-    """Temporarily align ``client.project_id`` with an execution DTO.
-
-    Tool executions may omit ``projectId`` (org-wide runs) or use a different
-    project than the notebook's current ``projects.load()`` selection. Entity
-    lookups during :meth:`~deeporigin.drug_discovery.execution.Execution.from_dto`
-    should use the execution's scope, not the caller's session project.
-
-    When ``projectId`` is absent from *dto*, the client's project is left unchanged.
-    """
-    if "projectId" not in dto:
-        yield
+def _scoped_objects(value: Any) -> Iterator[Any]:
+    """Yield every object with a project scope held in *value*, at any depth."""
+    if isinstance(value, dict):
+        value = list(value.values())
+    if isinstance(value, (list, tuple, set)):
+        for item in value:
+            yield from _scoped_objects(item)
         return
-    saved = client.project_id
-    raw = dto.get("projectId")
-    client.project_id = str(raw).strip() if raw else None
-    try:
-        yield
-    finally:
-        client.project_id = saved
-
-
-def adopt_client_project_from_execution_dto(
-    client: DeepOriginClient,
-    dto: dict[str, Any],
-) -> None:
-    """Set ``client.project_id`` from an execution DTO after :meth:`from_dto`.
-
-    Rehydration uses :func:`execution_project_scope` only while inputs are
-    parsed; follow-up ``results.get`` / entity calls need the execution's
-    project (or explicit org-wide ``None``) on the client. When ``projectId``
-    is absent from *dto*, the client's project is left unchanged.
-    """
-    if "projectId" not in dto:
+    members = getattr(value, "ligands", None) or getattr(value, "poses", None)
+    if isinstance(members, list):  # LigandSet, PoseSet
+        yield from _scoped_objects(members)
         return
-    raw = dto.get("projectId")
-    client.project_id = str(raw).strip() if raw else None
+    if hasattr(value, "_client") and not isinstance(value, DeepOriginClient):
+        yield value
+
+
+def _object_project_id(obj: Any) -> str | None:
+    """The project an object belongs to, from its row or the client that loaded it."""
+    project_id = getattr(obj, "project_id", None)
+    if not project_id and getattr(obj._client, "_bound", False) is True:
+        project_id = obj._client.project_id
+    return str(project_id).strip() if project_id else None
+
+
+def refuse_cross_project(client: DeepOriginClient, project_id: str | None) -> None:
+    """Refuse a write or a run on something that belongs to another project.
+
+    Args:
+        client: The client that would perform the action.
+        project_id: Project of the thing acted on; ``None`` when it has none.
+
+    Raises:
+        DeepOriginException: If it is not the client's project.
+    """
+    if not project_id or project_id == client.project_id:
+        return
+    current = client.project_id or "none"
+    raise DeepOriginException(
+        title="Cross-project action refused",
+        message=(
+            f"This would act on data from project {project_id!r} with a client "
+            f"on project {current!r}."
+        ),
+        fix=(
+            f"Switch with projects.load({project_id!r}), or pass "
+            f"client=client.for_project({project_id!r}) for this one task."
+        ),
+    )
+
+
+def require_same_project(client: DeepOriginClient, *values: Any) -> None:
+    """Refuse to write or run with objects from another project.
+
+    Args:
+        client: The client that would perform the action.
+        *values: Entities, sets of them, or containers holding them.
+
+    Raises:
+        DeepOriginException: If any object belongs to another project.
+    """
+    for obj in _scoped_objects(list(values)):
+        refuse_cross_project(client, _object_project_id(obj))
+
+
+def assign_project(value: Any, project_id: str, *, keep: Any = ()) -> None:
+    """Record that the objects in *value* belong to *project_id*.
+
+    Args:
+        value: Objects, possibly nested in containers.
+        project_id: Their project.
+        keep: Objects, possibly nested, whose project is left as it is.
+    """
+    kept = {id(obj) for obj in _scoped_objects(keep)}
+    for obj in _scoped_objects(value):
+        if id(obj) not in kept and hasattr(obj, "project_id"):
+            obj.project_id = project_id
+
+
+def adopt_scope(value: Any, client: DeepOriginClient) -> None:
+    """Record the project of the objects a restored run holds.
+
+    Each takes the run's project if it has none, and keeps *client* for reads
+    when that client is bound.
+
+    Args:
+        value: The restored objects, possibly nested in containers.
+        client: The client the run was restored with.
+    """
+    for obj in _scoped_objects(value):
+        if getattr(obj, "project_id", "") is None and client.project_id:
+            obj.project_id = client.project_id
+        if getattr(client, "_bound", False) is True:
+            obj._client = client

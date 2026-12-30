@@ -457,8 +457,8 @@ def _fetch_dataframe_for_ligands(
         DataFrame of matching rows (possibly empty / partial).
     """
 
-    resolved = resolve_client(client)
     ligand_list = _normalize_ligands(ligands)
+    resolved = resolve_client(client, ligand_list)
     rows = _rows_for_ligand_ids(
         resolved,
         ligand_ids=platform_ligand_ids(ligand_list),
@@ -608,6 +608,7 @@ class Metabolism(
         does not re-upload.
         """
 
+        self._require_own_project()
         if self._remote_ligands_file is None:
             self._remote_ligands_file = upload_ligand_list(
                 ligand_payloads(self._ligands),
@@ -678,6 +679,7 @@ class Metabolism(
             raise ValueError(
                 "tool_key and tool_version are required for execution create"
             )
+        self._require_own_project()
         return self.client.executions.create(  # ty:ignore[unresolved-attribute]
             tool_key=resolved_key,
             tool_version=resolved_version,

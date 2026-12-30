@@ -811,8 +811,8 @@ def test_abfe_prepare_trajectory_topology_removes_retained_water(
     assert "CONECT    3    1" not in text
 
 
-def test_abfe_from_id_adopts_execution_project_id(client: DeepOriginClient) -> None:
-    """from_id leaves client.project_id aligned with the execution DTO."""
+def test_abfe_from_dto_refuses_to_switch_project(client: DeepOriginClient) -> None:
+    """A run from another project needs a client bound to that project."""
     abfe_tool_key = TOOL_KEYS_AND_VERSIONS["abfe"]["tool_key"]
     fake_dto = {
         "executionId": "exec-adopt-proj",
@@ -831,10 +831,14 @@ def test_abfe_from_id_adopts_execution_project_id(client: DeepOriginClient) -> N
             "solvation": {"steps": 1, "repeats": 1, "n_windows": 2},
         },
     }
-    client.project_id = "proj-notebook"
-    abfe = ABFE.from_dto(fake_dto, client=client)
-    assert abfe.id == "exec-adopt-proj"
-    assert client.project_id == "proj-from-exec"
+    selected = client.project_id
+    with pytest.raises(DeepOriginException, match="will not change"):
+        ABFE.from_dto(fake_dto, client=client)
+
+    abfe = ABFE.from_dto(fake_dto, client=client.for_project("proj-from-exec"))
+
+    assert abfe.client.project_id == "proj-from-exec"
+    assert client.project_id == selected
 
 
 def test_abfe_from_id_hydrates_from_fetched_dto(

@@ -294,6 +294,7 @@ class Patent(Execution, AsyncExecutableMixin, NotebookWatchMixin):
             raise ValueError(msg)
 
         remote_path = f"{_PATENT_UPLOAD_PREFIX}{uuid.uuid4().hex}/{self._pdf_path.name}"
+        self._require_own_project()
         assert self.client.files is not None
         self.client.files.upload(self._pdf_path, remote_path)
         self._remote_pdf_path = remote_path

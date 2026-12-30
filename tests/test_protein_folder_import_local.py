@@ -315,7 +315,7 @@ def test_failed_import_raises_with_the_platform_reason(client, tmp_path):
 @pytest.fixture
 def no_sse(client, monkeypatch):
     """Work in the mock project whose SSE stream is refused, polling fast."""
-    monkeypatch.setattr(client, "project_id", MOCK_SSE_DISABLED_PROJECT_ID)
+    monkeypatch.setattr(client, "_project_id", MOCK_SSE_DISABLED_PROJECT_ID)
     monkeypatch.setattr(
         "deeporigin.platform.executions.DATA_PLATFORM_INGESTION_POLL_SECONDS", 0.01
     )

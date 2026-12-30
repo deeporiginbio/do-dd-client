@@ -168,10 +168,10 @@ def test_load_not_found_lv1(client: DeepOriginClient) -> None:
         projects.load("zzzz-nonexistent-project-99999")
 
 
-def test_create_load_false_lv1(client: DeepOriginClient) -> None:
+def test_create_load_false_lv1(client: DeepOriginClient, monkeypatch) -> None:
     """projects.create(..., load=False) returns an id without selecting the project."""
 
-    client.project_id = None
+    monkeypatch.setattr(client, "_project_id", None)
     pid = projects.create(
         integration_project_name(client.env), load=False, client=client
     )

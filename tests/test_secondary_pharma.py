@@ -1159,11 +1159,12 @@ def test_secondary_pharma_backfill_keeps_api_supplied_ligand_ids(
 
 def test_secondary_pharma_list_and_from_last_run_are_scoped_to_the_client_project(
     client: DeepOriginClient,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """``list()`` and ``from_last_run()`` return only this project's runs, newest first.
 
     Runs real ligand-ml executions through the local mock server under two
-    projects (``client.project_id`` is mutable) and lists them back, covering
+    projects (one bound client each) and lists them back, covering
     ``Execution.list()``'s project scoping through a real tool subclass.
     """
     _assert_tool_available(client)
@@ -1171,9 +1172,10 @@ def test_secondary_pharma_list_and_from_last_run_are_scoped_to_the_client_projec
     project_b = f"scope-b-{uuid.uuid4().hex}"
 
     def run_in(project_id: str) -> str:
-        client.project_id = project_id
         job = SecondaryPharmacology(
-            ligands=[Ligand.from_smiles("CCO")], method="ligand-ml", client=client
+            ligands=[Ligand.from_smiles("CCO")],
+            method="ligand-ml",
+            client=client.for_project(project_id),
         )
         job.run()
         assert job.id is not None
@@ -1185,19 +1187,19 @@ def test_secondary_pharma_list_and_from_last_run_are_scoped_to_the_client_projec
         run_in(project_b),
     )
 
-    client.project_id = project_a
-    listed = SecondaryPharmacology.list(client=client)
+    in_a = client.for_project(project_a)
+    listed = SecondaryPharmacology.list(client=in_a)
     assert [job.id for job in listed] == [second_in_a, first_in_a]
     assert all(job.method == "ligand-ml" for job in listed)
     # The newest run overall is in the other project; this project's newest wins.
-    assert SecondaryPharmacology.from_last_run(client=client).id == second_in_a
+    assert SecondaryPharmacology.from_last_run(client=in_a).id == second_in_a
 
-    client.project_id = project_b
-    assert [job.id for job in SecondaryPharmacology.list(client=client)] == [only_in_b]
-    assert SecondaryPharmacology.from_last_run(client=client).id == only_in_b
+    in_b = client.for_project(project_b)
+    assert [job.id for job in SecondaryPharmacology.list(client=in_b)] == [only_in_b]
+    assert SecondaryPharmacology.from_last_run(client=in_b).id == only_in_b
 
     # With no project set there is nothing to scope to, so everything is listed.
-    client.project_id = None
+    monkeypatch.setattr(client, "_project_id", None)
     everything = {job.id for job in SecondaryPharmacology.list(client=client)}
     assert {first_in_a, second_in_a, only_in_b} <= everything
     assert SecondaryPharmacology.from_last_run(client=client).id == only_in_b
@@ -2154,9 +2156,9 @@ def test_secondary_pharma_stored_rows_are_read_again_after_a_project_switch(
             job._stored_rows(members)
             job._stored_rows(members)
             assert spy.call_count == 0, "same project: served from the cache"
-            client.project_id = "another-project"
+            client._switch_project("another-project")
             job._stored_rows(members)
         finally:
-            client.project_id = original
+            client._switch_project(original)
 
     assert spy.call_count == 1

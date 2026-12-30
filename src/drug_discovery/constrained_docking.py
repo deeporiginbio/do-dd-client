@@ -707,8 +707,7 @@ class ConstrainedDocking(
             sync=False,
         )
         execution_dto = self._create_execution(data=payload)
-        self._id = execution_dto.get("executionId")
-        self.status = execution_dto.get("status")
+        self.update_from_dto(execution_dto)
 
     @classmethod
     def from_dto(

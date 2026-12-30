@@ -18,10 +18,11 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal, Optional, Self
 import numpy as np
 
 from deeporigin.drug_discovery.constants import POCKETS_BASE_DIR
-from deeporigin.drug_discovery.structures.entity import Entity
+from deeporigin.drug_discovery.structures.entity import Entity, keeps_client
 from deeporigin.drug_discovery.structures.ligand import Ligand
 from deeporigin.exceptions import DeepOriginException
 from deeporigin.platform.client import DeepOriginClient
+from deeporigin.platform.project_scope import require_same_project
 
 PocketOrigin = Literal["novel", "define-by-selection", "from-crystal-ligand"]
 
@@ -265,11 +266,16 @@ class Pocket(Entity):
             lazy: If True, skip when the pocket already has a platform ``id``.
             client: DeepOrigin client. If None, uses ``DeepOriginClient()``.
             remote_path: Optional explicit destination path on the file server.
+
+        Raises:
+            DeepOriginException: If the pocket belongs to another project than the
+                client's.
         """
         if lazy and self.id is not None:
             return
         if client is None:
             client = DeepOriginClient()
+        require_same_project(client, self)
         self.upload(client=client, remote_path=remote_path)
 
     @classmethod
@@ -324,6 +330,7 @@ class Pocket(Entity):
         return pocket
 
     @classmethod
+    @keeps_client
     def from_remote_file(
         cls,
         remote_path: str,
@@ -359,6 +366,7 @@ class Pocket(Entity):
         local_file_path = client.files.download(remote_path=remote_path, lazy=lazy)
         pocket = cls.from_pdb_file(local_file_path, name=name, **kwargs)
         pocket.remote_path = remote_path
+        pocket.project_id = client.project_id
         return pocket
 
     def _fmt(self, value: float | int | None, unit: str = "") -> str:
@@ -1115,6 +1123,8 @@ class Pocket(Entity):
         pocket_data = dict(record["data"])
         pocket_data["id"] = record["id"]
         pocket_data["remote_path"] = pocket_data.pop("file_path")
+        if record.get("project_id"):
+            pocket_data.setdefault("project_id", record["project_id"])
 
         return cls.from_json([pocket_data], client=client)[0]
 
@@ -1172,6 +1182,8 @@ class Pocket(Entity):
             pocket_data = dict(record["data"])
             pocket_data["id"] = record["id"]
             pocket_data["remote_path"] = pocket_data.pop("file_path")
+            if record.get("project_id"):
+                pocket_data.setdefault("project_id", record["project_id"])
             pockets_data.append(pocket_data)
 
         return cls.from_json(pockets_data, client=client)

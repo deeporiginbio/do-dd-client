@@ -509,7 +509,14 @@ class Results:
         if select is None:
             # note -- compute_job_id is the same as executionId in the rest of the system
             # IMPORTANT! execution_id is not the same as executionId in the rest of the system
-            select = ["id", "tool_key", "tool_version", "data", "compute_job_id"]
+            select = [
+                "id",
+                "tool_key",
+                "tool_version",
+                "data",
+                "compute_job_id",
+                "project_id",
+            ]
 
         resolved_page_size = _resolve_request_page_size(
             limit=limit,

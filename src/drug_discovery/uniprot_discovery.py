@@ -37,6 +37,7 @@ from deeporigin.drug_discovery.structures.protein import Protein
 from deeporigin.exceptions import DeepOriginException
 from deeporigin.platform.client import DeepOriginClient
 from deeporigin.platform.constants import TOOL_KEYS_AND_VERSIONS, is_success_status
+from deeporigin.platform.project_scope import refuse_cross_project
 from deeporigin.utils.constants import QUOTE_APPROVE_AMOUNT
 
 UniprotDiscoveryGrade = Literal["A", "B", "C", "D"]
@@ -557,6 +558,7 @@ class UniprotDiscovery(Execution, SyncExecutableMixin):
             DeepOriginException: If project is missing, candidates are empty,
                 selection is invalid, or sync fails.
         """
+        refuse_cross_project(self.client, self._run_project())
         resolved_project = self._resolve_project_id(project_id=project_id)
         candidates = self._ensure_candidates()
         selected = self._select_pdb_ids(candidates, pdb_ids=pdb_ids)

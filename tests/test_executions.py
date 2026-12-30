@@ -163,11 +163,13 @@ def test_wait_for_result_ingestion_waits_on_data_platform() -> None:
     client.executions.wait_for_ingestion.return_value = {"status": "Completed"}
     job: Any = _TestToolExecution(client=client)
     job._id = "exec-99"
+    job._dto = {"projectId": "proj-of-the-run"}
 
     job._wait_for_result_ingestion()
 
     client.executions.wait_for_ingestion.assert_called_once_with(
         "exec-99",
+        project_id="proj-of-the-run",
         timeout=SYNC_RUN_INGESTION_TIMEOUT_SECONDS,
     )
 
@@ -295,9 +297,9 @@ def test_execution_list_orders_newest_first_and_scopes_by_project() -> None:
 
 
 def test_execution_list_does_not_mutate_client_project_id() -> None:
-    """``list()`` must not adopt the last execution's project on the shared client."""
+    """``list()`` with no project selected must not select any run's project."""
     client = MagicMock()
-    client.project_id = "proj-notebook"
+    client.project_id = None
     client.executions.list.return_value = {
         "data": [
             {
@@ -317,7 +319,7 @@ def test_execution_list_does_not_mutate_client_project_id() -> None:
 
     results = _TestToolExecution.list(client=client)
 
-    assert client.project_id == "proj-notebook"
+    assert client.project_id is None
     assert {r.id for r in results} == {"exec-a", "exec-b"}
 
 

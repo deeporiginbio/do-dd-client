@@ -230,7 +230,7 @@ def test_from_json_protein_id_not_in_props_lv0():
 
 def test_from_json_project_id_from_client_lv0(client: DeepOriginClient):
     """project_id on the client is copied onto each Pocket when JSON omits it."""
-    client.project_id = "proj-from-client"
+    client = client.for_project("proj-from-client")
 
     pocket = Pocket.from_json([{"file_path": str(_BRD_PDB)}], client=client)[0]
 
@@ -240,7 +240,7 @@ def test_from_json_project_id_from_client_lv0(client: DeepOriginClient):
 
 def test_from_json_entry_project_id_overrides_client_lv0(client: DeepOriginClient):
     """Explicit project_id in JSON wins over the client default."""
-    client.project_id = "client-proj"
+    client = client.for_project("client-proj")
 
     pocket = Pocket.from_json(
         [{"file_path": str(_BRD_PDB), "project_id": "entry-proj"}],

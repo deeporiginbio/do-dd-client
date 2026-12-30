@@ -379,8 +379,7 @@ class Docking(Execution, SyncExecutableMixin, AsyncExecutableMixin, NotebookWatc
         )
 
         execution_dto = self._create_execution(data=payload)
-        self._id = execution_dto.get("executionId")
-        self.status = execution_dto.get("status")
+        self.update_from_dto(execution_dto)
 
     def _ensure_platform_inputs(self) -> None:
         """Sync protein and ligands to the data platform.
@@ -422,6 +421,7 @@ class Docking(Execution, SyncExecutableMixin, AsyncExecutableMixin, NotebookWatc
         Returns:
             A tuple of (params, metadata).
         """
+        self._require_own_project()
         to_dock = self.ligands if ligand_set is None else ligand_set
         ligands = list(to_dock)
         pocket_center, box_size = self._resolve_docking_box_geometry()

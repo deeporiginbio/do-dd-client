@@ -34,7 +34,7 @@ def _reset_deeporigin_client_cache() -> None:
     """Drop cached clients so each test gets a fresh client.
 
     :class:`~deeporigin.platform.client.DeepOriginClient` is a singleton; the
-    cache key omits ``project_id`` because it is mutable (see
+    cache key omits a selected ``project_id`` (see
     :func:`deeporigin.projects.load`). Without a reset, a test could see another
     test's ``project_id`` or other client state until
     :meth:`~deeporigin.platform.client.DeepOriginClient.close_all` runs.

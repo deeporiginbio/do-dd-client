@@ -37,9 +37,10 @@ from deeporigin.platform.constants import (
     is_success_status,
     normalize_platform_status,
 )
+from deeporigin.platform.project_scope import require_same_project
 from deeporigin.utils.env import _ensure_do_folder
 
-from .entity import Entity
+from .entity import Entity, inherit_scope, keeps_client
 from .ligand import Ligand, LigandSet
 from .pocket import Pocket
 from .pose import Pose, PoseSet
@@ -151,6 +152,7 @@ class Protein(Entity):
         return cls.from_pdb_id(pdb_id)
 
     @classmethod
+    @keeps_client
     def from_uniprot(
         cls,
         uniprot_accession: str,
@@ -190,6 +192,7 @@ class Protein(Entity):
         return proteins[0]
 
     @classmethod
+    @keeps_client
     def _from_platform_record(
         cls,
         data: dict[str, Any],
@@ -247,6 +250,7 @@ class Protein(Entity):
         return protein
 
     @classmethod
+    @keeps_client
     def from_id(
         cls,
         id: str,
@@ -363,7 +367,8 @@ class Protein(Entity):
         path with :meth:`from_file` when :attr:`structure` is still ``None``.
 
         Args:
-            client: DeepOriginClient instance. If None, uses the default client.
+            client: DeepOriginClient instance. If None, uses the client the object was loaded through if
+                it is bound to a project, else ``DeepOriginClient()``.
 
         Returns:
             Local file path returned by the files client, or an existing on-disk
@@ -513,6 +518,7 @@ class Protein(Entity):
             ) from e
 
     @classmethod
+    @keeps_client
     def from_remote_file(
         cls,
         remote_path: str,
@@ -552,6 +558,7 @@ class Protein(Entity):
             validate=validate,
         )
         protein.remote_path = remote_path
+        protein.project_id = client.project_id
         return protein
 
     @staticmethod
@@ -1142,7 +1149,7 @@ class Protein(Entity):
         # Now remove the ligand from the protein structure
         self._remove_ligand_from_structure(ligand_atom_serials, ligand_resnames)
 
-        return Ligand.from_rdkit_mol(mol)
+        return inherit_scope(Ligand.from_rdkit_mol(mol), self)
 
     def _remove_ligand_from_structure(
         self, ligand_atom_serials: set[int], ligand_resnames: set[str]
@@ -1326,7 +1333,7 @@ class Protein(Entity):
             pdb_file = PDBFile()
             pdb_file.set_structure(new_structure)
             pdb_file.write(str(new_file_path))
-            return Protein.from_file(str(new_file_path))
+            return inherit_scope(Protein.from_file(str(new_file_path)), self)
         except Exception as e:
             raise RuntimeError(
                 f"Failed to create new Protein with modified structure: {str(e)}"
@@ -1417,7 +1424,8 @@ class Protein(Entity):
         bytes.
 
         Args:
-            client: Optional API client. Defaults to ``DeepOriginClient()``.
+            client: Optional API client. If None, uses the client the object was loaded through if
+                it is bound to a project, else ``DeepOriginClient()``.
 
         Returns:
             Self, for chaining.
@@ -1430,7 +1438,7 @@ class Protein(Entity):
                 "Cannot refresh a protein without a platform id; call sync() first."
             )
         if client is None:
-            client = DeepOriginClient()
+            client = self._client or DeepOriginClient()
 
         data = client.entities.get_protein(id=self.id)
         if data.get("protein_name"):
@@ -1488,6 +1496,7 @@ class Protein(Entity):
             )
         if client is None:
             client = DeepOriginClient()
+        require_same_project(client, self)
 
         from deeporigin.platform.project_scope import require_client_project_id
 
@@ -1987,9 +1996,14 @@ class Protein(Entity):
                 :attr:`remote_path` before uploading. If still unset, stages
                 under ``imports/staging/`` (canonical content-hash placement is
                 owned by import-dataset ``register_protein``).
+
+        Raises:
+            DeepOriginException: If the protein belongs to another project than the
+                client's.
         """
         if client is None:
             client = DeepOriginClient()
+        require_same_project(client, self)
 
         if remote_path is not None:
             self.remote_path = remote_path
@@ -2060,6 +2074,7 @@ class Protein(Entity):
         if lazy and self.id is not None:
             if client is None:
                 client = DeepOriginClient()
+            require_same_project(client, self)
             client_proj = client.project_id
             if client_proj is not None and str(client_proj).strip():
                 from deeporigin.platform.project_scope import require_client_project_id
@@ -2071,6 +2086,7 @@ class Protein(Entity):
 
         if client is None:
             client = DeepOriginClient()
+        require_same_project(client, self)
 
         from deeporigin.platform.project_scope import require_client_project_id
 
@@ -2161,6 +2177,8 @@ class Protein(Entity):
             None. Refreshes ``self.remote_path`` from the platform response.
 
         Raises:
+            DeepOriginException: If the protein belongs to another project than the
+                client's.
             ValueError: If ``self.id`` is unset or no file path can be resolved.
         """
         if self.id is None:
@@ -2170,6 +2188,7 @@ class Protein(Entity):
 
         if client is None:
             client = DeepOriginClient()
+        require_same_project(client, self)
 
         if remote_path is not None:
             path = remote_path

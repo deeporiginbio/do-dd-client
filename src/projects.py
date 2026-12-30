@@ -8,7 +8,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from pathlib import Path
 import tempfile
-from typing import Any, List
+from typing import Any
 
 from beartype import beartype
 
@@ -139,6 +139,10 @@ def create(
 
     Returns:
         The project id (canonical id string from the data platform).
+
+    Raises:
+        DeepOriginException: If the project cannot be created, or ``load`` is
+            true and ``client`` is bound to another project.
     """
 
     if client is None:
@@ -154,6 +158,15 @@ def create(
         row = rows[0]
         pid = row.get("id") or row.get("canonical_id")
     else:
+        if load and client._bound:
+            raise DeepOriginException(
+                title="Project scope conflict",
+                message=(
+                    f"This client is bound to project {client.project_id!r} and "
+                    "cannot switch to a new one."
+                ),
+                fix="Pass load=False, or use a client with no project.",
+            )
         result = client.projects.create(name=name, description=description)
         data = result.get("data") or {}
         pid = data.get("id") or data.get("canonical_id")
@@ -171,7 +184,7 @@ def create(
             level="danger",
         )
     if load:
-        client.project_id = str(pid)
+        client._switch_project(str(pid))
 
     return str(pid)
 
@@ -187,27 +200,27 @@ def load(identifier: str, *, client: DeepOriginClient | None = None) -> None:
         client: Platform client to use. Defaults to ``DeepOriginClient()``.
 
     Raises:
-        DeepOriginException: If no matching project exists.
+        DeepOriginException: If no matching project exists, or ``client`` is
+            bound to another project.
     """
 
     if client is None:
         client = DeepOriginClient()
 
-    raw = client.projects.list()
-    rows: List[dict[str, Any]] = raw.get("data") or []
     ident = identifier.strip()
-    for row in rows:
-        rid = str(row.get("id", ""))
-        if rid == ident:
-            client.project_id = rid
+    # One exact query per column: a plain listing stops at 100 projects.
+    for column in ("id", "name", "slug"):
+        try:
+            found = client.projects.search(filter_dict={column: ident}, limit=1)
+        except DeepOriginException as error:
+            # The platform rejects an ``id`` filter that is not shaped like an ID.
+            if column != "id" or error.http_status != 400:
+                raise
+            continue
+        rows = found.get("data")
+        if rows:
+            client._switch_project(str(rows[0]["id"]))
             return
-        if str(row.get("name", "")) == ident:
-            client.project_id = str(row["id"])
-            return
-        if str(row.get("slug", "")) == ident:
-            client.project_id = str(row["id"])
-            return
-
     raise DeepOriginException(
         title="Project not found",
         message=f"No project matches {identifier!r}.",
