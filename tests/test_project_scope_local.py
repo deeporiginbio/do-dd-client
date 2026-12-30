@@ -313,3 +313,12 @@ def test_a_lookup_uses_the_ligands_own_client(home, other) -> None:
     assert resolve_client(None, [ligand]) is other
     assert resolve_client(home, [ligand]) is home
     assert resolve_client(None, [ligand, _new_ligand()]).project_id != other.project_id
+
+
+def test_a_project_loads_by_name(home) -> None:
+    name = f"load-{uuid.uuid4().hex}"
+    pid = projects.create(name, load=False, client=home)
+
+    projects.load(name, client=home)
+
+    assert home.project_id == pid

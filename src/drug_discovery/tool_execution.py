@@ -11,7 +11,6 @@ from deeporigin.drug_discovery.notebook_watch_mixin import NotebookWatchMixin
 from deeporigin.drug_discovery.structures.ligand import Ligand, LigandSet
 from deeporigin.drug_discovery.structures.protein import Protein
 from deeporigin.platform.client import DeepOriginClient
-from deeporigin.platform.project_scope import claim_execution_project
 
 _KNOWN_MODELS: dict[str, str] = {
     "Protein": "protein",
@@ -249,7 +248,6 @@ class ToolExecution(Execution, AsyncExecutableMixin, NotebookWatchMixin):
             client = DeepOriginClient()
         if client.tools is None:
             raise RuntimeError("DeepOriginClient has no tools API")
-        claim_execution_project(client, dto)
         tool_info = dto["tool"]
         definition = client.tools.get(
             tool_key=tool_info["key"],

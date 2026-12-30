@@ -81,27 +81,6 @@ def stamp_execution_project_id(
     payload["projectId"] = resolved
 
 
-def claim_execution_project(
-    client: DeepOriginClient,
-    dto: dict[str, Any],
-) -> None:
-    """Check *client* can restore an execution, before loading anything for it.
-
-    A client with no project selected takes the execution's. A client on another
-    project raises. A DTO without a ``projectId`` changes nothing.
-
-    Args:
-        client: Client the execution is being restored with.
-        dto: Execution payload.
-
-    Raises:
-        DeepOriginException: If the client is on another project.
-    """
-    project_id = str(dto.get("projectId") or "").strip()
-    if project_id:
-        client.project_id = project_id
-
-
 def _scoped_objects(value: Any) -> Iterator[Any]:
     """Yield every object with a project scope held in *value*, at any depth."""
     if isinstance(value, dict):

@@ -6,10 +6,11 @@ from collections.abc import Callable
 import copy
 from datetime import datetime, timezone
 import hashlib
+import re
 from typing import Any
 import uuid
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, HTTPException, Request
 from rdkit import Chem
 
 MOCK_CANONICAL_PROTEIN_ID = "brd"
@@ -1052,6 +1053,13 @@ def create_data_platform_router(
         cursor = body.get("cursor")
         offset = int(cursor) if cursor else body.get("offset", 0)
         store = _entity_stores.get(entity, {})
+
+        project_id = filter_dict.get("id")
+        if isinstance(project_id, dict):
+            project_id = project_id.get("eq")
+        if entity == "projects" and isinstance(project_id, str):
+            if not re.fullmatch(r"[0-9A-Z]+", project_id):
+                raise HTTPException(status_code=400, detail="filter.id is invalid")
 
         if entity == "proteins" and "file_path" in filter_dict:
             raw_path = filter_dict["file_path"]

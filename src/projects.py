@@ -210,7 +210,14 @@ def load(identifier: str, *, client: DeepOriginClient | None = None) -> None:
     ident = identifier.strip()
     # One exact query per column: a plain listing stops at 100 projects.
     for column in ("id", "name", "slug"):
-        rows = client.projects.search(filter_dict={column: ident}, limit=1).get("data")
+        try:
+            found = client.projects.search(filter_dict={column: ident}, limit=1)
+        except DeepOriginException:
+            # The platform rejects an ``id`` filter that is not shaped like an ID.
+            if column != "id":
+                raise
+            continue
+        rows = found.get("data")
         if rows:
             client._switch_project(str(rows[0]["id"]))
             return

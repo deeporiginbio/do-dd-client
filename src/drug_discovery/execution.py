@@ -43,7 +43,6 @@ from deeporigin.platform.executions import quotation_total
 from deeporigin.platform.project_scope import (
     adopt_scope,
     assign_project,
-    claim_execution_project,
     refuse_cross_project,
     require_client_project_id,
     require_same_project,
@@ -173,10 +172,13 @@ def _restores_project(from_dto: Any) -> Any:
             client = DeepOriginClient()
         project_id = str(dto.get("projectId") or "").strip() or None
         reader = client
-        if client.project_id is None and project_id:
-            reader = client.for_project(project_id)
-        elif client.project_id is not None and project_id is None:
+        if client.project_id is None:
+            if project_id:
+                reader = client.for_project(project_id)
+        elif project_id is None:
             reader = client._view(None)
+        elif client.project_id != project_id:
+            client._refuse_project(project_id)
         instance = func(cls, dto, client=reader)
         if reader is not client:
             if client.project_id is None:
@@ -846,7 +848,6 @@ class Execution:
 
             client = DeepOriginClient()
 
-        claim_execution_project(client, dto)
         instance = object.__new__(cls)
         instance.client = client
         instance.update_from_dto(dto)
