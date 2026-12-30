@@ -3711,6 +3711,28 @@ def _ranking_order(rows: pd.DataFrame) -> pd.Index:
     return ordered.index[~ordered[_COL_LIGAND_ID].duplicated(keep="first")]
 
 
+def _listed_apart(table: pd.DataFrame) -> pd.Series:
+    """Say which candidates are listed apart from the ranking.
+
+    A candidate is listed apart when it is scored, was docked without the
+    constraint and has no rank. One that has no rank only because another
+    candidate with the same ligand took it is not: that ligand is ranked.
+
+    Args:
+        table: A candidate table with ``rank``.
+
+    Returns:
+        A boolean series.
+    """
+    ranked_ligands = table.loc[table[_COL_RANK].notna(), _COL_LIGAND_ID]
+    return (
+        _scored_mask(table)
+        & _free_docked_mask(table)
+        & table[_COL_RANK].isna()
+        & ~table[_COL_LIGAND_ID].isin(ranked_ligands)
+    )
+
+
 def _rank_table(
     table: pd.DataFrame, *, final_size: int, free_docked: str, allow_mixed: bool
 ) -> tuple[pd.DataFrame, StageCount]:
@@ -3750,7 +3772,7 @@ def _rank_table(
     out[_COL_RANK] = ranks
     out[_COL_FINAL] = (ranks <= final_size).fillna(False).astype(_DTYPE_BOOL)
     notes = [f"ranked:{len(order)}", f"final:{int(out[_COL_FINAL].sum())}"]
-    apart = int((scored & free & ranks.isna()).sum())
+    apart = int(_listed_apart(out).sum())
     if apart:
         notes.append(f"listed_apart:{apart}")
     shared = int(counts.sum()) - len(order)
@@ -3770,12 +3792,11 @@ def _ranked_view(table: pd.DataFrame) -> pd.DataFrame:
 
     Returns:
         A copy of the ranked candidates, followed by the scored candidates that
-        were docked without the constraint and not ranked (one per ligand).
+        were docked without the constraint and not ranked (one per ligand, and
+        none whose ligand is ranked).
     """
     ranked = table[table[_COL_RANK].notna()].sort_values(_COL_RANK)
-    apart = table[
-        _scored_mask(table) & _free_docked_mask(table) & table[_COL_RANK].isna()
-    ]
+    apart = table[_listed_apart(table)]
     apart = apart.loc[_ranking_order(apart)] if not apart.empty else apart
     parts = [part for part in (ranked, apart) if not part.empty]
     if not parts:
