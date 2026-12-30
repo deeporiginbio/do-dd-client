@@ -94,6 +94,7 @@ __all__ = [
     "search_hits_to_candidates",
 ]
 
+_GOT = ", got "
 logger = logging.getLogger(__name__)
 
 # Column names used more than once in this module.
@@ -718,7 +719,7 @@ def _core_query(core: str, core_format: str) -> Chem.Mol:
     """
     if core_format not in _CORE_FORMATS:
         raise ValueError(
-            f"core_format must be one of {_CORE_FORMATS}, got {core_format!r}."
+            f"core_format must be one of {_CORE_FORMATS}{_GOT}{core_format!r}."
         )
     _require_text(core, "core")
     reduced = _core_without_attachments(_parse_core(core, core_format))
@@ -1070,8 +1071,8 @@ def checked_core(
     """
     if core_scope not in (_SCOPE_ENUMERATION, _SCOPE_ALL):
         raise ValueError(
-            f"fixed_core_scope must be {_SCOPE_ENUMERATION!r} or {_SCOPE_ALL!r}, "
-            f"got {core_scope!r}."
+            f"fixed_core_scope must be {_SCOPE_ENUMERATION!r} or {_SCOPE_ALL!r}"
+            f"{_GOT}{core_scope!r}."
         )
     return None if core is None else _core_query(core, core_format)
 
@@ -1112,7 +1113,7 @@ def _checked_seed(seed: object) -> int:
     if isinstance(seed, bool) or not isinstance(seed, int | np.integer):
         raise ValueError(f"seed must be a whole number, got {seed!r}.")
     if not 0 <= seed <= CANDIDATE_MAX_SEED:
-        raise ValueError(f"seed must be from 0 to {CANDIDATE_MAX_SEED}, got {seed}.")
+        raise ValueError(f"seed must be from 0 to {CANDIDATE_MAX_SEED}{_GOT}{seed}.")
     return int(seed)
 
 
