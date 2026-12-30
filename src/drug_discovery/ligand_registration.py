@@ -437,6 +437,7 @@ class _Registrar:
         self.n_foreign_merges = 0
         self.merge_stopped_after = 0
         self.blind_after: tuple[int, str] | None = None
+        self.n_unsent = 0
         self.lookup_proven = False
         self._ligand_ids: set[str] = set()
         self.n_chunks = 0
@@ -844,11 +845,13 @@ class _Registrar:
                 )
             if stop_on_merge and self.n_foreign_merges > foreign:
                 self.merge_stopped_after = number
+                self.n_unsent = _rows_after(chunks, number)
                 return
             if small_first and number == 1 and len(chunks) > 1:
                 missing = self._check_first_write(chunk[0])
                 if missing is not None:
                     self.blind_after = (number, missing)
+                    self.n_unsent = _rows_after(chunks, number)
                     return
 
 
@@ -1008,6 +1011,40 @@ def _outcome(candidates: pd.DataFrame, registrar: _Registrar) -> RegistrationOut
     )
 
 
+def _rows_after(chunks: list[list[dict[str, Any]]], number: int) -> int:
+    """Count the rows of the chunks that come after the first ``number`` of them.
+
+    Args:
+        chunks: The chunks of one registration, in the order they are sent.
+        number: How many chunks were sent.
+
+    Returns:
+        The number of rows that were never sent.
+    """
+    return sum(len(chunk) for chunk in chunks[number:])
+
+
+def _left_of(stage: StageCount, unsent: int) -> str:
+    """Say how many candidates have no ligand at a stop and how many were never sent.
+
+    Args:
+        stage: The registration stage count.
+        unsent: How many candidates were in chunks that were never sent.
+
+    Returns:
+        A clause such as ``"3 of 40 candidates have no ligand yet and no request
+        was sent for them"``.
+    """
+    if not stage.n_failed:
+        return "every candidate has a ligand"
+    left = f"{_unresolved_of(stage)} have no ligand yet"
+    if unsent == stage.n_failed:
+        return f"{left} and no request was sent for them"
+    if unsent == 0:
+        return f"{left}, although a request was sent for each"
+    return f"{left}, and no request was sent for {unsent} of them"
+
+
 def _unresolved_of(stage: StageCount) -> str:
     """Say how many of the candidates have no ligand.
 
@@ -1084,11 +1121,7 @@ def _merge_error(
         The error, carrying the partial outcome.
     """
     stage = outcome.stages[0]
-    left = (
-        f"{_unresolved_of(stage)} have no ligand yet and no request was sent for them"
-        if stage.n_failed
-        else "every candidate has a ligand"
-    )
+    left = _left_of(stage, registrar.n_unsent)
     return RegistrationError(
         f"{registrar.n_foreign_merges} existing ligand(s) of the project were "
         "merged into by a create request, so their names and tags were "
@@ -1096,7 +1129,7 @@ def _merge_error(
         f"{registrar.merge_stopped_after}; {left}.",
         registered=stage.n_out,
         unresolved=stage.n_failed,
-        remaining=stage.n_failed,
+        remaining=registrar.n_unsent,
         outcome=outcome,
         fix=(
             "Find out why the look-up did not find these structures before "
@@ -1125,11 +1158,10 @@ def _blind_error(
         f"{ligand_id}, which this call created in chunk {number}. A look-up that "
         "cannot see what was just written cannot see the ligands the project "
         "already had, so registration stopped to avoid overwriting their names "
-        f"and tags; {_unresolved_of(stage)} have no ligand "
-        "yet and no request was sent for them.",
+        f"and tags; {_left_of(stage, registrar.n_unsent)}.",
         registered=stage.n_out,
         unresolved=stage.n_failed,
-        remaining=stage.n_failed,
+        remaining=registrar.n_unsent,
         outcome=outcome,
         fix=_LOOKUP_FIX,
     )

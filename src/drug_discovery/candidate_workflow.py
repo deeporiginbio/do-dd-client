@@ -41,7 +41,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent import futures
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import datetime
 import logging
 import math
@@ -1728,7 +1728,7 @@ class CandidateWorkflow:
     """
 
     def __init__(
-        self,
+        self,  # NOSONAR every setting of a run is a keyword argument
         *,
         protein: Protein,
         pocket: Pocket,
@@ -2130,7 +2130,7 @@ class CandidateWorkflow:
             self._record(_steps_stage(_STAGE_ENUMERATE, enumerations, "capped"))
         else:
             self._record(StageCount(_STAGE_ENUMERATE, 0, 0, 0, 0, 0, {}, ("disabled",)))
-        _raise_for_failures(searches + enumerations, self._stages)
+        _raise_for_failures(searches + enumerations)
         warnings.extend(self._free_step_warnings(enumerations))
         assembled = self._assemble(searches, enumerations)
         candidates, dropped = assembled.candidates, assembled.dropped
@@ -3101,12 +3101,19 @@ class CandidateWorkflow:
         """
         return self._status_from(self._list(), deep=deep)
 
-    def _status_from(self, rows: pd.DataFrame, *, deep: bool) -> WorkflowStatus:
+    def _status_from(
+        self,
+        rows: pd.DataFrame,
+        *,
+        deep: bool,
+        extra_notes: Sequence[str] = (),
+    ) -> WorkflowStatus:
         """Derive a status from a listing of the run's executions.
 
         Args:
             rows: The run's executions.
             deep: Whether to read the docking results too.
+            extra_notes: Remarks to put after the others.
 
         Returns:
             The status.
@@ -3126,6 +3133,7 @@ class CandidateWorkflow:
             notes.append(
                 "the access token has no readable expiry, so the token check is off"
             )
+        notes.extend(extra_notes)
         return WorkflowStatus(
             run_id=self._run_id,
             state=state,
@@ -3224,8 +3232,7 @@ class CandidateWorkflow:
             note = self._cancel_row(row)
             if note is not None:
                 notes.append(note)
-        status = self._status_from(self._list(), deep=False)
-        return replace(status, notes=status.notes + tuple(notes))
+        return self._status_from(self._list(), deep=False, extra_notes=notes)
 
     def _cancel_row(self, row: pd.Series) -> str | None:
         """Cancel one execution of the run, or say why it was not.
@@ -3445,14 +3452,11 @@ def _steps_stage(
     )
 
 
-def _raise_for_failures(
-    outcomes: Sequence[_StepOutcome], stages: Sequence[StageCount]
-) -> None:
+def _raise_for_failures(outcomes: Sequence[_StepOutcome]) -> None:
     """Stop when a search or enumeration failed for good.
 
     Args:
         outcomes: The outcomes of every free step.
-        stages: The stage counts so far, which the error carries.
 
     Raises:
         StageError: Naming each failed step with its execution ids and reasons.

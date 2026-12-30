@@ -204,8 +204,8 @@ def _first_failure(
     Returns:
         The name of the first failed check, or ``None`` when it passes.
     """
-    text = structure.strip() if isinstance(structure, str) else ""
-    if not text or not text.isascii():
+    text = structure if isinstance(structure, str) else ""
+    if not text.strip() or not text.isascii():
         return _ASCII_PARSE
     mol = _parse(text)
     if mol is None:
