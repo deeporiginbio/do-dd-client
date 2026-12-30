@@ -392,7 +392,7 @@ def _drop_explicit_hydrogens(core: Chem.Mol) -> Chem.Mol:
 @beartype
 def _core_without_attachments(
     core: Chem.Mol,
-) -> tuple[Chem.Mol, frozenset[int]] | None:
+) -> tuple[Chem.Mol, dict[int, int]] | None:
     """Return the core with its attachment-point dummy atoms removed.
 
     Used only to count how many places a core matches in a molecule: a
@@ -404,8 +404,8 @@ def _core_without_attachments(
 
     Returns:
         None if nothing is left once attachment atoms are removed. Otherwise
-        the core without attachment atoms, and the indices, in that reduced
-        core, of the atoms that carried an attachment point.
+        the core without attachment atoms, and how many attachment points each
+        atom of that reduced core carried (atoms with none are left out).
     """
     attachment_atoms = {
         atom.GetIdx() for atom in core.GetAtoms() if _is_attachment_atom(atom)
@@ -413,25 +413,46 @@ def _core_without_attachments(
     kept = [i for i in range(core.GetNumAtoms()) if i not in attachment_atoms]
     if not kept:
         return None
-    new_index = {old: new for new, old in enumerate(kept)}
-    attached = frozenset(
-        new_index[i]
-        for i in kept
-        if any(
-            n.GetIdx() in attachment_atoms
-            for n in core.GetAtomWithIdx(i).GetNeighbors()
+    attachments = {}
+    for new_index, old_index in enumerate(kept):
+        count = sum(
+            1
+            for n in core.GetAtomWithIdx(old_index).GetNeighbors()
+            if n.GetIdx() in attachment_atoms
         )
-    )
+        if count:
+            attachments[new_index] = count
     editable = Chem.RWMol(core)
     for idx in sorted(attachment_atoms, reverse=True):
         editable.RemoveAtom(idx)
-    return editable.GetMol(), attached
+    return editable.GetMol(), attachments
+
+
+@beartype
+def _n_substituents(mol: Chem.Mol, idx: int, matched: frozenset[int]) -> int:
+    """Count the substituents an atom of a match carries outside that match.
+
+    Args:
+        mol: Molecule being searched.
+        idx: Index of the matched atom in `mol`.
+        matched: Indices of every atom of the match.
+
+    Returns:
+        Number of neighbours outside the match that are not hydrogen. RDKit
+        ignores explicit hydrogens (such as deuterium) next to the core, so
+        they are not substituents here either.
+    """
+    return sum(
+        1
+        for n in mol.GetAtomWithIdx(idx).GetNeighbors()
+        if n.GetIdx() not in matched and n.GetAtomicNum() != 1
+    )
 
 
 @beartype
 def _count_core_matches(
     mol: Chem.Mol,
-    core_query: tuple[Chem.Mol, frozenset[int]],
+    core_query: tuple[Chem.Mol, dict[int, int]],
     *,
     only_match_at_rgroups: bool,
 ) -> int:
@@ -439,21 +460,22 @@ def _count_core_matches(
 
     Matches that differ only by a symmetry of the core (for example the two
     ways to map a benzene core onto a benzene ring) cover the same atoms and
-    count once. With `only_match_at_rgroups`, a match counts only if every
-    atom of the molecule bonded to the matched atoms from outside the match
-    sits on an atom of the core that carries an attachment point, which is the
-    rule RDKit applies when it decomposes.
+    count once. With `only_match_at_rgroups`, a match counts only if no atom
+    of the core carries more substituents than it has attachment points, which
+    approximates the rule RDKit applies when it decomposes: one attachment
+    point is room for one substituent, and an atom with none takes no
+    substituent at all.
 
     Args:
         mol: Molecule to search.
-        core_query: Core with attachment atoms removed, and the indices of the
-            atoms in it that carried an attachment point.
+        core_query: Core with attachment atoms removed, and how many
+            attachment points each of its atoms carried.
         only_match_at_rgroups: Apply the strict-attachment rule.
 
     Returns:
         Number of distinct matched atom sets.
     """
-    query, attached = core_query
+    query, attachments = core_query
     if not only_match_at_rgroups:
         return len(mol.GetSubstructMatches(query, uniquify=True, maxMatches=100000))
     valid: set[frozenset[int]] = set()
@@ -461,12 +483,9 @@ def _count_core_matches(
         matched = frozenset(match)
         if matched in valid:
             continue
-        # RDKit ignores explicit hydrogens (such as deuterium) next to the core
         if all(
-            n.GetIdx() in matched or n.GetAtomicNum() == 1
+            _n_substituents(mol, idx, matched) <= attachments.get(position, 0)
             for position, idx in enumerate(match)
-            if position not in attached
-            for n in mol.GetAtomWithIdx(idx).GetNeighbors()
         ):
             valid.add(matched)
     return len(valid)
@@ -609,7 +628,8 @@ def decompose_rgroups(
       concerns one structure (RDKit failed on it, or the core could not be
       located in it); an `error` row for a failure of the whole set keeps the
       count. With `only_match_at_rgroups=True` only matches that put
-      substituents solely at the attachment points are counted.
+      substituents at the attachment points, at most one per point, are
+      counted.
     - `R1`, `R2`, ...: the R-groups as SMILES with the attachment point kept,
       for example `C[*:1]`. A hydrogen is reported as `[H][*:1]`. Cells are
       missing for rows that failed, and for positions that do not exist in the
@@ -1000,7 +1020,7 @@ def _add_structures(
     unique_smiles: Sequence[str],
     *,
     decomposer: _Decomposer,
-    core_query: tuple[Chem.Mol, frozenset[int]],
+    core_query: tuple[Chem.Mol, dict[int, int]],
     only_match_at_rgroups: bool,
 ) -> tuple[dict[str, dict], dict[str, int]]:
     """Offer each structure to the RDKit decomposer, in the given order.
@@ -1008,8 +1028,8 @@ def _add_structures(
     Args:
         unique_smiles: Distinct canonical SMILES, in the order to present them.
         decomposer: RDKit decomposer built for the core.
-        core_query: Core with attachment atoms removed, and the atoms in it
-            that carried an attachment point, for counting matches.
+        core_query: Core with attachment atoms removed, and how many
+            attachment points each of its atoms carried, for counting matches.
         only_match_at_rgroups: Whether substituents are only allowed at
             attachment points.
 
@@ -1120,7 +1140,7 @@ def _decompose_unique(
     unique_smiles: Sequence[str],
     *,
     decomposer: _Decomposer,
-    core_query: tuple[Chem.Mol, frozenset[int]],
+    core_query: tuple[Chem.Mol, dict[int, int]],
     only_match_at_rgroups: bool,
     allow_multiple_matches: bool,
 ) -> dict[str, dict]:
@@ -1129,8 +1149,8 @@ def _decompose_unique(
     Args:
         unique_smiles: Distinct canonical SMILES, in the order to present them.
         decomposer: RDKit decomposer built for the core.
-        core_query: Core with attachment atoms removed, and the atoms in it
-            that carried an attachment point, for counting matches.
+        core_query: Core with attachment atoms removed, and how many
+            attachment points each of its atoms carried, for counting matches.
         only_match_at_rgroups: Whether substituents are only allowed at
             attachment points.
         allow_multiple_matches: Whether multiple distinct matches are `ok`.

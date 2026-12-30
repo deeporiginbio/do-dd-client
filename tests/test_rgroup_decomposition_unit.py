@@ -460,6 +460,47 @@ def test_strict_mode_counts_only_matches_that_respect_the_attachment_points():
     assert loose.iloc[0]["rgroup_n_core_matches"] == 2
 
 
+def test_strict_mode_counts_an_attachment_point_as_room_for_one_substituent():
+    # the first ring carries two substituents on the atom the core labels, so
+    # it cannot be the core in strict mode (RDKit refuses it too); only the
+    # second ring can, and the row is not ambiguous
+    molecule = "CC1(CC2CCCCC2)CCCCC1"
+    out = decompose_rgroups(
+        _frame([molecule]), core="C1CCCCC1[*:1]", only_match_at_rgroups=True
+    )
+    assert out.loc[0, "rgroup_status"] == "ok"
+    assert out.loc[0, "rgroup_n_core_matches"] == 1
+    # the loose mode still sees both rings
+    loose = decompose_rgroups(_frame([molecule]), core="C1CCCCC1[*:1]")
+    assert loose.loc[0, "rgroup_status"] == "ambiguous"
+    assert loose.loc[0, "rgroup_n_core_matches"] == 2
+    # one attachment point too few is no match at all, two are room enough and
+    # both rings count again
+    none_fit = decompose_rgroups(
+        _frame(["CC1(C)CCCCC1"]), core="C1CCCCC1[*:1]", only_match_at_rgroups=True
+    )
+    assert none_fit.loc[0, "rgroup_status"] == "no_core_match"
+    both_fit = decompose_rgroups(
+        _frame([molecule]),
+        core="[*:1]C1([*:2])CCCCC1",
+        only_match_at_rgroups=True,
+    )
+    assert both_fit.loc[0, "rgroup_status"] == "ambiguous"
+    assert both_fit.loc[0, "rgroup_n_core_matches"] == 2
+
+
+def test_strict_mode_count_agrees_with_what_rdkit_accepts():
+    # the count must not call a row ambiguous over a match RDKit itself refuses
+    rows = ["CC1(CC2CCCCC2)CCCCC1", "CC1(C)CCC(CC2CCCCC2)CC1", "CC1CCC(C)CC1"]
+    out = decompose_rgroups(
+        _frame(rows), core="C1CCCCC1[*:1]", only_match_at_rgroups=True
+    )
+    # in each of the first two rows only the plain ring can be the core, and
+    # the ring carrying two substituents on one atom is no match for either
+    assert list(out["rgroup_status"]) == ["ok", "ok", "no_core_match"]
+    assert list(out["rgroup_n_core_matches"]) == [1, 1, 0]
+
+
 def test_strict_mode_still_flags_genuinely_ambiguous_structures():
     out = decompose_rgroups(
         _frame(["c1ccccc1-c1ccccc1"]),
@@ -1556,9 +1597,11 @@ def test_count_of_core_matches_in_both_modes():
 
 @pytest.mark.parametrize("strict", [False, True])
 def test_core_match_count_is_not_capped_at_one_thousand(strict):
-    # RDKit stops at 1000 matches unless told otherwise
+    # RDKit stops at 1000 matches unless told otherwise. The core carries two
+    # attachment points so that in strict mode an atom in the middle of the
+    # chain, which has two neighbours, is a match as well.
     core = rgd_module._core_without_attachments(
-        rgd_module._parse_core("C[*:1]", "smarts")
+        rgd_module._parse_core("[*:1]C[*:2]", "smarts")
     )
     for n_atoms in (1000, 1001, 3000):
         chain = Chem.MolFromSmiles("C" * n_atoms)
@@ -1566,6 +1609,19 @@ def test_core_match_count_is_not_capped_at_one_thousand(strict):
             rgd_module._count_core_matches(chain, core, only_match_at_rgroups=strict)
             == n_atoms
         )
+
+
+def test_strict_mode_count_of_a_chain_is_limited_by_the_attachment_points():
+    # one attachment point is room for one substituent, so only the two ends
+    # of the chain are matches; without the rule every atom would count
+    core = rgd_module._core_without_attachments(
+        rgd_module._parse_core("C[*:1]", "smarts")
+    )
+    chain = Chem.MolFromSmiles("C" * 1001)
+    assert rgd_module._count_core_matches(chain, core, only_match_at_rgroups=True) == 2
+    assert (
+        rgd_module._count_core_matches(chain, core, only_match_at_rgroups=False) == 1001
+    )
 
 
 def _ladder_smiles(rungs: int) -> str:
