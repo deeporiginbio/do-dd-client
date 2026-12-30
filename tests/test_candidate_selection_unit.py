@@ -641,7 +641,7 @@ def test_bad_shares_are_rejected_on_an_empty_pool() -> None:
 
 @pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
 def test_allocation_rejects_non_finite_shares(value) -> None:
-    """NaN and infinity used to surface as an unrelated integer-conversion error."""
+    """NaN and infinity are named errors, not an integer-conversion error."""
     with pytest.raises(ValueError, match="shares must be finite"):
         allocate_budget(5, {"score": value, "diversity": 1.0})
 
@@ -1228,6 +1228,7 @@ def test_coverage_visits_the_best_group_first_whatever_its_name_or_structure() -
         df, 1, score_column="score", group_column="grp", shares={"coverage": 1.0}
     )
     assert out["grp"].tolist() == ["z"]
+    assert out[SELECTED_BY_COLUMN].tolist() == ["coverage"]
 
 
 def test_coverage_with_lower_is_better_visits_the_lowest_first() -> None:
@@ -2116,6 +2117,9 @@ def test_warnings_point_at_the_line_that_made_the_call() -> None:
     """
     excluded = _pool(["CCO", "not a smiles"], score=[1.0, 2.0])
     mixed = _pool(["CCO", "CCN"], score=[1.0, "x"])
+    unscored = _pool(["CCO", "CCN"], score=[None, None])
+    carried = _pool(["CCO", "CCN"])
+    carried[STRUCTURE_KEY_COLUMN] = ["LIG-1", "LIG-2"]
     calls = [
         lambda: deduplicate(excluded),
         lambda: select_batch(excluded, 1),
@@ -2123,6 +2127,10 @@ def test_warnings_point_at_the_line_that_made_the_call() -> None:
         lambda: deduplicate(mixed, score_column="score"),
         lambda: select_batch(mixed, 1, score_column="score"),
         lambda: pick_diverse(mixed, 1, score_column="score"),
+        lambda: deduplicate(unscored, score_column="score"),
+        lambda: select_batch(unscored, 1, score_column="score"),
+        lambda: pick_diverse(unscored, 1, score_column="score"),
+        lambda: deduplicate(carried),
     ]
     for call in calls:
         assert _warning_site(call) == (__file__, call.__code__.co_firstlineno)
@@ -2424,7 +2432,7 @@ def test_a_property_filter_cannot_be_changed_after_it_is_made() -> None:
 
 
 def test_shares_whose_sum_overflows_are_a_named_error() -> None:
-    """1e308 + 1e308 is infinite; this used to surface as a NaN conversion error."""
+    """1e308 + 1e308 is infinite, and the error says so rather than naming NaN."""
     huge = {"score": 1e308, "diversity": 1e308}
     with pytest.raises(ValueError, match="shares must be finite.*sum overflows"):
         allocate_budget(100, huge)
@@ -2608,8 +2616,8 @@ def test_merge_says_so_when_given_one_frame_instead_of_a_list_of_them(single) ->
             {"column": "mw", "maximum": np.array([1, 2])},
             r"PropertyFilter\.maximum on 'mw' must be a number or None, got ndarray",
         ),
-        # Only int, float and numpy numbers are accepted, as annotated. Other
-        # number types were once let through by accident and are now refused.
+        # Only int, float and numpy numbers are accepted, as annotated; every
+        # other number type is refused.
         (
             {"column": "mw", "maximum": Decimal("500")},
             r"PropertyFilter\.maximum on 'mw' must be a number or None, got Decimal",
@@ -2631,7 +2639,7 @@ def test_merge_says_so_when_given_one_frame_instead_of_a_list_of_them(single) ->
 def test_a_property_window_with_a_bad_argument_is_refused_when_it_is_made(
     kwargs, message
 ) -> None:
-    """These used to build, then fail inside filter_by_properties naming no filter."""
+    """Each is refused where it is written, not later inside filter_by_properties."""
     with pytest.raises(TypeError, match=message):
         PropertyFilter(**kwargs)
 
@@ -2812,7 +2820,7 @@ def test_null_members_of_a_carried_sources_list_record_nothing() -> None:
 def test_a_carried_source_that_is_not_a_name_is_an_error_not_a_lost_source(
     carried,
 ) -> None:
-    """Ids carried in place of names used to vanish and leave empty provenance."""
+    """Ids carried in place of names are an error, not empty provenance."""
     pool = _pool(["CCO"])
     pool[SOURCES_COLUMN] = pd.Series([carried], dtype=object)
     with pytest.raises(TypeError, match="holds .* values rather than source names"):
@@ -3437,3 +3445,30 @@ def test_a_key_column_of_nulls_is_not_a_key_that_was_overwritten() -> None:
         warnings.simplefilter("always")
         deduplicate(pool)
     assert caught == []
+
+
+# -- the exact shape of what comes back ---------------------------------------
+
+
+def test_deduplicate_returns_exactly_the_columns_it_promises() -> None:
+    """The caller's columns and the three this step adds, in that order.
+
+    Nothing else: a leaked index column from resetting the index, or a helper
+    column of this module's own, would travel into every later step and into
+    whatever the caller writes the pool out as.
+    """
+    pool = _pool(["CCO", "OCC", "CCN"], score=[1.0, 2.0, 3.0], source=["a", "b", "c"])
+    out = deduplicate(pool, score_column="score")
+    assert list(out.columns) == [
+        "smiles",
+        "score",
+        "source",
+        STRUCTURE_KEY_COLUMN,
+        DUPLICATE_COUNT_COLUMN,
+        SOURCES_COLUMN,
+    ]
+    assert out.index.tolist() == [0, 1]
+    # Running it again adds nothing further, whatever the index was.
+    assert list(deduplicate(out.set_index("smiles", drop=False)).columns) == list(
+        out.columns
+    )
