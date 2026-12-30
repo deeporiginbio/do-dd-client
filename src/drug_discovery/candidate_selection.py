@@ -1435,6 +1435,13 @@ def pick_diverse(
     return df.iloc[positions].copy()
 
 
+def _morgan_generator(
+    radius: int = CANDIDATE_MORGAN_RADIUS, n_bits: int = CANDIDATE_MORGAN_BITS
+) -> Any:
+    """Return the fingerprint generator structural diversity is measured with."""
+    return rdFingerprintGenerator.GetMorganGenerator(radius=radius, fpSize=n_bits)
+
+
 def _diverse_positions(
     df: pd.DataFrame,
     count: int,
@@ -1446,56 +1453,86 @@ def _diverse_positions(
     radius: int,
     n_bits: int,
 ) -> tuple[list[int], int]:
-    """Return the sorted row positions MaxMin picks, and how many rows were ineligible."""
-    if count == 0 or df.empty:
+    """Return the sorted row positions MaxMin picks, and how many rows were ineligible.
+
+    The rows are parsed even when nothing is asked for, so a caller probing a
+    pool with a count of zero still learns how many of its rows have no usable
+    structure; fingerprints are only built when there is something to pick.
+    """
+    if df.empty:
         return [], 0
 
-    generator = rdFingerprintGenerator.GetMorganGenerator(radius=radius, fpSize=n_bits)
+    generator = _morgan_generator(radius, n_bits) if count else None
     smiles_values = df[smiles_column].to_numpy(dtype=object)
     with rdBase.BlockLogs():
         positions, fingerprints, unparsed = _parse_in_structure_order(
             smiles_values, generator
         )
-
-    if not fingerprints:
+    if count == 0 or not positions:
         return [], len(unparsed)
-    if count >= len(fingerprints):
-        return sorted(positions), len(unparsed)
 
-    first_picks = _anchor(
-        df, positions, score_column, higher_is_better=higher_is_better
-    )
+    structures = dict(zip(positions, fingerprints, strict=True))
+    scores = _scores_of(df.iloc[positions], score_column)
+    anchor = _best_scoring_key(scores, positions, higher_is_better=higher_is_better)
+    picked = _pick_spread(structures, positions, count, anchor=anchor, seed=seed)
+    return sorted(picked), len(unparsed)
+
+
+def _pick_spread(
+    structures: Mapping[int, Any],
+    candidates: Sequence[int],
+    count: int,
+    *,
+    already: Sequence[int] = (),
+    anchor: int | None = None,
+    seed: int,
+) -> list[int]:
+    """Return the ``count`` keys MaxMin spreads furthest apart, extending ``already``.
+
+    ``structures`` holds one fingerprint per usable row, keyed however the
+    caller keys its rows and in the order ties are broken by. ``already`` names
+    rows an earlier pass of the same batch took: the picker is given them as
+    its first picks, so what it takes now extends that pass instead of starting
+    again and landing on structures the batch already holds. MaxMin is greedy,
+    so two passes together take what one pass of their combined size would.
+    """
+    if count >= len(candidates):
+        return list(candidates)
+    taken = list(already)
+    fingerprints = [structures[key] for key in taken + list(candidates)]
+    first_picks = list(range(len(taken)))
+    if anchor is not None:
+        first_picks.append(len(taken) + list(candidates).index(anchor))
     picked = rdSimDivPickers.MaxMinPicker().LazyBitVectorPick(
         fingerprints,
         len(fingerprints),
-        count,
+        len(taken) + count,
         firstPicks=first_picks,
         seed=seed,
     )
-    return sorted(positions[int(index)] for index in picked), len(unparsed)
+    offset = len(taken)
+    return [candidates[int(index) - offset] for index in picked if int(index) >= offset]
 
 
-def _anchor(
-    df: pd.DataFrame,
-    positions: Sequence[int],
-    score_column: str | None,
-    *,
-    higher_is_better: bool,
-) -> list[int]:
-    """Return the index, within ``positions``, of the best-scoring row, or none.
-
-    The result is a list because that is what the picker's ``firstPicks`` takes.
-    Among equal scores the first in structure order wins.
-    """
+def _scores_of(df: pd.DataFrame, score_column: str | None) -> np.ndarray:
+    """Return the rows' scores as floats, with anything unreadable as NaN."""
     if score_column is None:
-        return []
-    scores = pd.to_numeric(df[score_column], errors="coerce").to_numpy(dtype="float64")[
-        list(positions)
-    ]
-    if np.isnan(scores).all():
-        return []
+        return np.empty(0, dtype="float64")
+    return pd.to_numeric(df[score_column], errors="coerce").to_numpy(dtype="float64")
+
+
+def _best_scoring_key(
+    scores: np.ndarray, keys: Sequence[int], *, higher_is_better: bool
+) -> int | None:
+    """Return the key of the best-scoring row, or ``None`` if none has a score.
+
+    ``scores`` and ``keys`` are in the same order, so among equal scores the
+    first in structure order wins.
+    """
+    if scores.size == 0 or np.isnan(scores).all():
+        return None
     best = np.nanargmax(scores) if higher_is_better else np.nanargmin(scores)
-    return [int(best)]
+    return int(keys[int(best)])
 
 
 @beartype
@@ -1626,10 +1663,14 @@ def select_batch(
     # caller's own index is restored from `df` at the end.
     work = df.reset_index(drop=True)
 
-    # Fixed processing order, so ties and picks do not depend on row order.
+    # Fixed processing order, so ties and picks do not depend on row order. The
+    # pool is parsed once here and every diversity pass reads what came out,
+    # rather than parsing the rows still in play over again.
+    splitting = 0 < budget < len(work)
     with rdBase.BlockLogs():
-        parsable, _, unparsed = _parse_in_structure_order(
-            work[smiles_column].to_numpy(dtype=object)
+        parsable, fingerprints, unparsed = _parse_in_structure_order(
+            work[smiles_column].to_numpy(dtype=object),
+            _morgan_generator() if splitting else None,
         )
     if drop_unparsable:
         _warn_excluded(
@@ -1652,7 +1693,7 @@ def select_batch(
             score_column=score_column,
             higher_is_better=higher_is_better,
             group_column=group_column,
-            smiles_column=smiles_column,
+            structures=dict(zip(parsable, fingerprints, strict=True)),
             seed=seed,
         )
 
@@ -1670,7 +1711,7 @@ class _Selection:
     score_column: str | None
     higher_is_better: bool
     group_column: str | None
-    smiles_column: str
+    structures: Mapping[int, Any]
     seed: int
     taken: dict[int, str] = field(default_factory=dict)
 
@@ -1683,14 +1724,7 @@ class _Selection:
                 self.remaining, quota, self.score_column, self.higher_is_better
             )
         elif strategy == "diversity":
-            labels = _pick_diverse_labels(
-                self.remaining,
-                quota,
-                smiles_column=self.smiles_column,
-                score_column=self.score_column,
-                higher_is_better=self.higher_is_better,
-                seed=self.seed,
-            )
+            labels = self._pick_diverse(quota)
         else:
             labels = _pick_for_coverage(
                 self.remaining,
@@ -1703,6 +1737,36 @@ class _Selection:
             self.taken[int(label)] = strategy
         self.remaining = self.remaining.drop(index=list(labels))
         return len(labels)
+
+    def _pick_diverse(self, quota: int) -> pd.Index:
+        """Return the labels of a diversity pass, extending any earlier one.
+
+        A share no other strategy can use reaches diversity a second time. The
+        rows the first pass took are handed to the picker as its starting
+        point, so the second pass spreads out from them instead of re-picking
+        structures the batch already holds.
+        """
+        eligible = set(self.remaining.index)
+        candidates = [key for key in self.structures if key in eligible]
+        if not candidates:
+            return pd.Index([])
+        already = [
+            label for label, strategy in self.taken.items() if strategy == "diversity"
+        ]
+        scores = _scores_of(self.remaining.loc[candidates], self.score_column)
+        anchor = _best_scoring_key(
+            scores, candidates, higher_is_better=self.higher_is_better
+        )
+        return pd.Index(
+            _pick_spread(
+                self.structures,
+                candidates,
+                quota,
+                already=already,
+                anchor=anchor,
+                seed=self.seed,
+            )
+        )
 
     def hand_on(self, carry: int) -> int:
         """Offer ``carry`` unfilled slots to each strategy in turn, until placed.
@@ -1729,7 +1793,7 @@ def _split_budget(
     score_column: str | None,
     higher_is_better: bool,
     group_column: str | None,
-    smiles_column: str,
+    structures: Mapping[int, Any],
     seed: int,
 ) -> dict[int, str]:
     """Run the strategies over ``pool`` and return ``{row label: strategy}``."""
@@ -1739,7 +1803,7 @@ def _split_budget(
         score_column=score_column,
         higher_is_better=higher_is_better,
         group_column=group_column,
-        smiles_column=smiles_column,
+        structures=structures,
         seed=seed,
     )
 
@@ -1760,29 +1824,6 @@ def _split_budget(
     for label in list(state.remaining.index)[:carry]:
         state.taken[int(label)] = "fill"
     return state.taken
-
-
-def _pick_diverse_labels(
-    df: pd.DataFrame,
-    count: int,
-    *,
-    smiles_column: str,
-    score_column: str | None,
-    higher_is_better: bool,
-    seed: int,
-) -> pd.Index:
-    """Return the labels of the rows :func:`pick_diverse` would pick."""
-    positions, _ = _diverse_positions(
-        df,
-        count,
-        smiles_column=smiles_column,
-        score_column=score_column,
-        higher_is_better=higher_is_better,
-        seed=seed,
-        radius=CANDIDATE_MORGAN_RADIUS,
-        n_bits=CANDIDATE_MORGAN_BITS,
-    )
-    return df.index[positions]
 
 
 def _pick_by_score(

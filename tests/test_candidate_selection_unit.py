@@ -16,6 +16,7 @@ import numpy as np
 import pandas as pd
 import pytest
 from rdkit import Chem
+from rdkit.Chem import rdFingerprintGenerator
 
 from deeporigin.drug_discovery import candidate_selection
 from deeporigin.drug_discovery.candidate_selection import (
@@ -3172,3 +3173,114 @@ def test_an_exclusive_bound_is_checked_like_an_inclusive_one(name: str) -> None:
         PropertyFilter("logp", **{name: "5"})
     with pytest.raises(ValueError, match=f"PropertyFilter.{name} on 'logp' is too"):
         PropertyFilter("logp", **{name: 10**400})
+
+
+# -- diversity across several passes of one batch ------------------------------
+
+
+def _twin_pool(scaffolds: int = 30) -> pd.DataFrame:
+    """Return a pool of enantiomer pairs: one fingerprint, two spellings each."""
+    heads = ["C", "CC", "CCC", "CCCC", "CC(C)", "CC(C)C", "c1ccccc1", "Cc1ccccc1"]
+    tails = ["N", "NC", "NCC", "O", "OC", "OCC", "S", "SC", "F", "Cl"]
+    smiles: list[str] = []
+    for head in heads:
+        for tail in tails:
+            core = head + "[C@{}H](O)C(=O)" + tail
+            smiles += [core.format(""), core.format("@")]
+            if len(smiles) == 2 * scaffolds:
+                return _pool(smiles)
+    raise AssertionError("not enough scaffolds")
+
+
+def _fingerprints(frame: pd.DataFrame) -> list[str]:
+    """Return the Morgan fingerprint of every row, as text."""
+    generator = rdFingerprintGenerator.GetMorganGenerator(radius=2, fpSize=2048)
+    return [
+        generator.GetFingerprint(Chem.MolFromSmiles(smiles)).ToBitString()
+        for smiles in frame["smiles"]
+    ]
+
+
+def test_a_batch_never_takes_two_copies_of_one_structure_twice_over() -> None:
+    """A share handed to diversity a second time must not undo the first pass.
+
+    Every scaffold is in the pool as both enantiomers, which share a
+    fingerprint, so a diversity pass that knows nothing of an earlier one
+    re-picks structures the batch already holds while untouched scaffolds
+    remain.
+    """
+    pool = _twin_pool()
+    batch = select_batch(pool, 20)
+    assert len(batch) == 20
+    assert len(set(_fingerprints(batch))) == 20
+    assert batch[SELECTED_BY_COLUMN].tolist() == ["diversity"] * 20
+
+
+def test_a_default_batch_of_only_diversity_matches_one_pick_of_the_same_size() -> None:
+    """With no score and no group every slot is diversity's, picked in one go."""
+    pool = _twin_pool()
+    batch = select_batch(pool, 20)
+    one_pass = pick_diverse(pool, 20)
+    assert batch["smiles"].tolist() == one_pass["smiles"].tolist()
+
+
+def test_a_second_diversity_pass_extends_the_first_one() -> None:
+    """A score share that runs out mid-way reaches diversity twice over.
+
+    Score takes the four rows that carry a score, hands six slots on to
+    diversity, and the ten coverage cannot use come back to diversity as a
+    second pass. The rows diversity takes must still all be different
+    structures.
+    """
+    pool = _twin_pool()
+    pool["score"] = [
+        float(position) if position < 4 else None for position in pool.index
+    ]
+    batch = select_batch(pool, 20, score_column="score")
+    labels = batch[SELECTED_BY_COLUMN].tolist()
+    assert labels.count("score") == 4
+    diverse = batch[batch[SELECTED_BY_COLUMN] == "diversity"]
+    assert len(diverse) == 16
+    assert len(set(_fingerprints(diverse))) == 16
+
+
+def test_a_pool_is_parsed_once_for_a_whole_batch(monkeypatch) -> None:
+    """Every diversity pass of one batch reads the structures parsed up front."""
+    pool = _twin_pool()
+    pool["score"] = [float(position) for position in pool.index]
+    pool["grp"] = ["a", "b"] * (len(pool) // 2)
+    calls = 0
+    original = candidate_selection._parse_eligible
+
+    def counted(value):
+        nonlocal calls
+        calls += 1
+        return original(value)
+
+    monkeypatch.setattr(candidate_selection, "_parse_eligible", counted)
+    for kwargs in ({}, {"score_column": "score", "group_column": "grp"}):
+        calls = 0
+        select_batch(pool, 20, **kwargs)
+        assert calls == len(pool)
+
+
+def test_pick_diverse_reports_unusable_rows_even_when_nothing_is_asked_for() -> None:
+    """A zero-count probe is how a caller checks a structure column; it must speak."""
+    pool = _pool(["CCO", "not a smiles"])
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        picked = pick_diverse(pool, 0)
+    assert picked.empty
+    assert len(caught) == 1
+    assert "1 of 2 rows have no usable structure" in str(caught[0].message)
+
+
+def test_an_empty_pool_has_nothing_to_report() -> None:
+    """A frame with no rows cannot have unusable ones, whatever is asked of it."""
+    empty = _pool([])
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        assert pick_diverse(empty, 0).empty
+        assert pick_diverse(empty, 3).empty
+        assert select_batch(empty, 3).empty
+    assert caught == []
