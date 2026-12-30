@@ -1391,8 +1391,12 @@ def _recompute_provenance(frame: pd.DataFrame) -> pd.DataFrame:
     """Set ``origin`` and ``site`` from every source a structure was seen in."""
     labels = frame[CANDIDATE_SOURCES_COLUMN]
     out = frame.copy()
-    out[_ORIGIN] = pd.Series([_origin_of(each) for each in labels], dtype=object)
-    out[_SITE] = pd.Series([_site_of(each) for each in labels], dtype=object)
+    out[_ORIGIN] = pd.Series(
+        [_origin_of(each) for each in labels], index=out.index, dtype=object
+    )
+    out[_SITE] = pd.Series(
+        [_site_of(each) for each in labels], index=out.index, dtype=object
+    )
     return out
 
 
@@ -1427,7 +1431,7 @@ def _add_similarity(
             Chem.MolFromSmiles(key) for key in frame[CANDIDATE_STRUCTURE_KEY_COLUMN]
         ]
     out = frame.copy()
-    out[_MOL] = pd.Series(mols, dtype=object)
+    out[_MOL] = pd.Series(mols, index=out.index, dtype=object)
     unreadable = np.array([mol is None for mol in mols], dtype=bool)
     out = ledger.drop(
         out, unreadable, CANDIDATE_REASON_UNPARSABLE_STRUCTURE, _KEY_UNREADABLE_DETAIL
