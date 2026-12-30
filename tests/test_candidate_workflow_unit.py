@@ -2774,7 +2774,7 @@ def test_probe_passes_the_docking_settings_that_were_set(
 def test_probe_that_reads_zero_gives_no_estimate_and_says_why(
     monkeypatch: pytest.MonkeyPatch, probe: type[FakeDocking]
 ) -> None:
-    """A quote of zero may be an included allowance: no estimate is made from it."""
+    """A probe quote of zero gives no estimate, and the basis says that the probe read 0."""
     probe.quote = 0.0
     workflow = probed_workflow(monkeypatch)
 

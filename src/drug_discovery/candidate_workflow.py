@@ -29,8 +29,11 @@ is the only memory.
 
 At the time of writing only constrained docking has a price: the library
 searches, the enumerations and the local checks are free. The workflow does not
-rely on that. It never confirms a search or an enumeration, and one that the
-platform has parked as a quote is cancelled and refused.
+rely on that. It never confirms a search or an enumeration itself, and one that
+the platform has parked as a quote is cancelled and refused. A search is created
+with an approve amount of 0. An enumeration is created without one, so a price
+on the enumerator would not be checked against the cap: the platform's own
+approval rules would apply. That was not checked against a live platform.
 """
 
 from __future__ import annotations
@@ -195,7 +198,7 @@ RANKING_BASIS = "pose_score (higher is better); no trained model is applied"
 
 _BASIS_CALLER = "caller unit price"
 _BASIS_PROBE = "probe quote"
-_BASIS_PROBE_ZERO = "probe quote read 0; an included allowance may apply"
+_BASIS_PROBE_ZERO = "probe quote read 0"
 _BASIS_UNAVAILABLE = "unavailable"
 
 _QUOTED = "Quoted"
@@ -531,9 +534,9 @@ class RunLimits:
     Attributes:
         ingestion_timeout_seconds: How long to wait for the platform to finish
             storing the results of a step that was read back.
-        max_free_step_attempts: How many times a search or an enumeration that
-            failed is created again. The count is read from the platform, so it
-            holds across a restart.
+        max_free_step_attempts: How many executions of a search or an
+            enumeration may fail before it stops: 2 means one re-create. The
+            count is read from the platform, so it holds across a restart.
         token_margin_seconds: A step is not started when the access token expires
             within this many seconds of the time it needs.
         min_token_seconds_at_start: The time the access token must still be valid
@@ -1719,7 +1722,9 @@ class CandidateWorkflow:
 
     At the time of writing only docking has a price; searches, enumerations and
     the local checks are free. A search or an enumeration that the platform parks
-    as a quote anyway is cancelled and refused, never confirmed.
+    as a quote anyway is cancelled and refused, never confirmed by the workflow.
+    An enumeration is created without an approve amount (see the module
+    docstring).
     """
 
     def __init__(
@@ -1754,7 +1759,9 @@ class CandidateWorkflow:
             protein: The target protein.
             pocket: The binding pocket.
             reference_ligand: The hit: a ligand with a SMILES string, ideally one
-                that is already registered (it has an id).
+                that is already registered (it has an id). Docking needs it to
+                have a structure file on the platform, as constrained docking
+                does; a ligand made from a SMILES string alone may have none.
             reference_pose: A 3D pose of the hit, as constrained docking expects.
             core: The part of the hit that every enumerated product keeps,
                 written as SMARTS (or SMILES, see ``core_format``) with attachment
@@ -2429,15 +2436,21 @@ class CandidateWorkflow:
         found by name and adopted, the ligands are found again by lookup and
         nothing is created twice, only the docking that has no result is created
         and quoted again, and a run that is fully docked spends nothing. Other
-        inputs raise :class:`~deeporigin.exceptions.RunMismatchError`. That
-        includes a setting that defines the pool (``budget``, ``seed``, the
-        shares, ``exclude``, the property filters or the fixed core) once the
-        run has docked: it is found before any ligand is registered. An interrupt
-        while registering, ranking or annotating stops with a message that names
-        the run id, like the free steps and docking do. Keep one live call per
-        run id. The candidate table, the dropped candidates and the
-        stage counts stay on the instance after every stage, also when a stage
-        raises.
+        inputs raise :class:`~deeporigin.exceptions.RunMismatchError`; the shard
+        size is the exception, because the shards that cover the same ligands are
+        adopted and the error is raised only when paid shards exist that the new
+        layout does not account for and the call would create something. A
+        setting that defines the pool (``budget``, ``seed``, the shares,
+        ``exclude``, the property filters or the fixed core) is checked once the
+        run has docked: it is found before any ligand is registered when more
+        candidates than the registration tolerates have no ligand in the
+        project. A smaller change is left to the docking step, which refuses the
+        shards the run does not hold, and any new ligands are then already
+        registered. An interrupt while registering, ranking or annotating stops
+        with a message that names the run id, like the free steps and docking do.
+        Keep one live call per run id. The candidate table, the dropped
+        candidates and the stage counts stay on the instance after every stage,
+        also when a stage raises.
 
         Args:
             max_cost: The most the run may commit to docking in total. A finite
@@ -3193,6 +3206,10 @@ class CandidateWorkflow:
         enumeration cannot be cancelled and finishes by itself: it is listed in
         the notes. An execution that is already confirmed and running is
         cancelled too, but what it has already used may still be charged.
+
+        It does not stop another call that is still working on the same run id:
+        that call may create the cancelled executions again. Interrupt that call
+        first, then cancel.
 
         It acts on the executions the platform lists for the run: one that the
         listing does not show is not cancelled.
