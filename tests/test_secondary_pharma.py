@@ -2361,6 +2361,31 @@ def test_a_tool_version_that_does_not_describe_its_panel_lists_names_only(
         Panel.families(tool_version=old, client=client)
 
 
+def test_panel_annotations_drop_what_is_malformed() -> None:
+    """One bad member entry is dropped; the others keep their family and methods."""
+    from deeporigin.drug_discovery.secondary_pharma import _panel_annotations
+
+    good = {"type": "Enzyme (kinase)", "methods": ["docking"]}
+    schema = {"x-panel-version": "v1", "x-panel-members": {_EGFR: good, _BRAF: None}}
+    definition = {"inputs": {"properties": {"uniprots": schema}}}
+    assert _panel_annotations(definition) == ({_EGFR: good}, "v1")
+    assert _panel_annotations(None) == ({}, None)
+    assert _panel_annotations({"inputs": []}) == ({}, None)
+
+
+def test_a_submitted_run_refuses_a_new_selection_before_reading_it(
+    client: DeepOriginClient,
+) -> None:
+    """A submitted run's members are fixed, whatever is assigned."""
+    job = SecondaryPharmacology(
+        ligands=[Ligand.from_smiles("CCO")], method="docking", client=client
+    )
+    job._id = "submitted"
+    nothing = Panel.get("EGFR", client=client) - Panel.get("EGFR", client=client)
+    with pytest.raises(AttributeError, match="execution id is already set"):
+        job.uniprots = nothing
+
+
 def test_a_malformed_panel_description_lists_names_only(
     client: DeepOriginClient,
 ) -> None:

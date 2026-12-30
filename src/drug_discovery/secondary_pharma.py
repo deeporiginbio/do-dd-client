@@ -856,6 +856,34 @@ def _secondary_pharma_default_name(
     return f"SecondaryPharma ({method}): {target} vs {panel}"
 
 
+def _panel_annotations(
+    definition: dict[str, Any] | None,
+) -> tuple[dict[str, dict[str, Any]], str | None]:
+    """Return what a tool definition says about its panel.
+
+    Args:
+        definition: Tool definition dict from ``client.tools.get``, or ``None``.
+
+    Returns:
+        Each member's family and methods by accession (``x-panel-members``), and
+        the panel version the definition scores (``x-panel-version``). Anything
+        missing or malformed is left out.
+    """
+    schema: Any = definition
+    for key in ("inputs", "properties", "uniprots"):
+        schema = schema.get(key) if isinstance(schema, dict) else None
+    if not isinstance(schema, dict):
+        return {}, None
+    described = schema.get("x-panel-members")
+    named = schema.get("x-panel-version")
+    return (
+        {k: v for k, v in described.items() if isinstance(v, dict)}
+        if isinstance(described, dict)
+        else {},
+        named if isinstance(named, str) and named else None,
+    )
+
+
 def _panel_members(
     client: DeepOriginClient, *, version: str | None, tool_version: str
 ) -> list[dict[str, Any]]:
@@ -893,19 +921,7 @@ def _panel_members(
         # A panel version's catalog lists its members without the definition.
         if version is None:
             raise
-    uniprots_schema: Any = definition
-    for key in ("inputs", "properties", "uniprots"):
-        uniprots_schema = (
-            uniprots_schema.get(key) if isinstance(uniprots_schema, dict) else None
-        )
-    if not isinstance(uniprots_schema, dict):
-        uniprots_schema = {}
-    described = uniprots_schema.get("x-panel-members")
-    if not isinstance(described, dict):
-        described = {}
-    named = uniprots_schema.get("x-panel-version")
-    if not isinstance(named, str) or not named:
-        named = None
+    described, named = _panel_annotations(definition)
 
     if version is None:
         members = _panel_from_definition(definition)
@@ -1426,11 +1442,11 @@ class SecondaryPharmacology(
     @uniprots.setter
     def uniprots(self, value: list[str] | PanelSelection | None) -> None:
         """Replace the draft accession list, or clear it with ``None``."""
-        value = _selected_uniprots(value)
         if getattr(self, "_id", None) is not None:
             raise AttributeError(
                 "cannot assign to 'uniprots': execution id is already set"
             )
+        value = _selected_uniprots(value)
         if value is None:
             self._uniprots = None
             return
