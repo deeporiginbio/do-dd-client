@@ -2301,6 +2301,7 @@ def _valid_sources() -> dict:
         ({"fixed_core": "c1ccc"}, "Could not parse"),
         ({"fixed_core": "[*:1]"}, "attachment"),
         ({"fixed_core": ACETAMIDE_CORE, "fixed_core_format": "inchi"}, "core_format"),
+        ({"fixed_core_format": "inchi"}, "core_format"),  # without a core as well
         ({"fixed_core_scope": "some"}, "fixed_core_scope"),
         ({"run_id": "short"}, "run_id"),
         ({"run_id": "under_score1"}, "run_id"),
@@ -2485,6 +2486,9 @@ def test_the_checks_that_the_workflow_reuses_are_public_and_refuse_what_they_sho
         candidate_pool.checked_filters(["not a window"])
     with pytest.raises(ValueError, match="fixed_core_scope"):
         candidate_pool.checked_core("C", "smarts", "nowhere")
+    with pytest.raises(ValueError, match="core_format"):
+        candidate_pool.checked_core(None, "inchi", "enumeration")
+    assert candidate_pool.checked_core(None, "smarts", "all") is None
     assert candidate_pool.checked_filters(None) is DEFAULT_PROPERTY_FILTERS
     assert candidate_pool.checked_exclude(None) == ()
 

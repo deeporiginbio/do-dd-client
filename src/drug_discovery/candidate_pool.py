@@ -718,6 +718,18 @@ def _parse_single_component(hit_smiles: str) -> Chem.Mol:
     return mol
 
 
+def _checked_core_format(core_format: str) -> None:
+    """Raise unless the core is written in one of the formats that can be read.
+
+    Raises:
+        ValueError: If the format is not one of them.
+    """
+    if core_format not in _CORE_FORMATS:
+        raise ValueError(
+            f"core_format must be one of {_CORE_FORMATS}{_GOT}{core_format!r}."
+        )
+
+
 def _core_query(core: str, core_format: str) -> Chem.Mol:
     """Check a core and remove its attachment points, leaving the atoms to match.
 
@@ -729,10 +741,7 @@ def _core_query(core: str, core_format: str) -> Chem.Mol:
         ValueError: If the format is unknown, the core cannot be parsed or
             used, or nothing is left once the attachment points are removed.
     """
-    if core_format not in _CORE_FORMATS:
-        raise ValueError(
-            f"core_format must be one of {_CORE_FORMATS}{_GOT}{core_format!r}."
-        )
+    _checked_core_format(core_format)
     _require_text(core, "core")
     reduced = _core_without_attachments(_checked_core(core, core_format))
     if reduced is None:
@@ -1047,7 +1056,8 @@ def assemble_candidates(
             such filter. It is one connected substructure: a core written as
             several disconnected fragments is refused, so one call locks one
             part. It is checked exactly as a decomposition checks a core.
-        fixed_core_format: ``"smarts"`` or ``"smiles"``.
+        fixed_core_format: ``"smarts"`` or ``"smiles"``. It is checked even
+            when there is no core, so a misspelling is reported.
         fixed_core_scope: ``"enumeration"``, the default, applies the core to
             rows whose ``origin`` is ``enumeration``, because a search hit is
             similar to the hit but is not built on the core; a library hit that
@@ -1109,13 +1119,17 @@ def checked_core(
         The core as a query molecule, or ``None`` when there is no core.
 
     Raises:
-        ValueError: If the scope is unknown or the core cannot be used.
+        ValueError: If the scope or the format is unknown, or the core cannot
+            be used. The scope and the format are checked whether or not there
+            is a core, so that a misspelled argument is reported rather than
+            quietly left aside.
     """
     if core_scope not in (_SCOPE_ENUMERATION, _SCOPE_ALL):
         raise ValueError(
             f"fixed_core_scope must be {_SCOPE_ENUMERATION!r} or {_SCOPE_ALL!r}"
             f"{_GOT}{core_scope!r}."
         )
+    _checked_core_format(core_format)
     return None if core is None else _core_query(core, core_format)
 
 
