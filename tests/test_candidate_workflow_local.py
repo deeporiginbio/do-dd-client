@@ -10,7 +10,13 @@ import pandas as pd
 import pytest
 from rdkit import Chem
 
-from deeporigin.drug_discovery import BRD_DATA_DIR, Ligand, Protein, candidate_workflow
+from deeporigin.drug_discovery import (
+    BRD_DATA_DIR,
+    Ligand,
+    Protein,
+    candidate_workflow,
+    sharded_docking,
+)
 from deeporigin.drug_discovery.candidate_workflow import (
     CandidateWorkflow,
     EnumerationSettings,
@@ -1155,6 +1161,48 @@ def test_run_with_changed_parameters_is_refused_on_mock(
     assert {dto["executionId"] for dto in stored(run)} == created
 
 
+def test_a_pool_changed_after_docking_is_refused_before_any_ligand_is_registered_on_mock(
+    run: tuple[str, str],
+    base: DeepOriginClient,
+    registered_protein: Protein,
+    unregistered_pocket: Any,
+) -> None:
+    """The run id used again with a bigger budget registers nothing and says which settings define the pool."""
+    first = docking_workflow(run, base, registered_protein, unregistered_pocket)
+    first.run(max_cost=CAP)
+    ligands = {item["id"] for item in project_ligands(run_client(*run))}
+    created = {dto["executionId"] for dto in stored(run)}
+    again = docking_workflow(
+        run, base, registered_protein, unregistered_pocket, budget=RUN_BUDGET + 8
+    )
+    assert set(again.plan().candidates["structure_key"]) != set(
+        first.candidates["structure_key"]
+    ), "the setting changes the pool"
+
+    with pytest.raises(RunMismatchError, match="budget") as raised:
+        again.run(max_cost=CAP)
+
+    assert raised.value.step == EXECUTION_STEP_DOCK
+    assert {item["id"] for item in project_ligands(run_client(*run))} == ligands
+    assert {dto["executionId"] for dto in stored(run)} == created
+
+
+def test_run_proceeds_on_the_mock_when_the_estimate_is_the_cap_up_to_float_noise(
+    run: tuple[str, str],
+    base: DeepOriginClient,
+    registered_protein: Protein,
+    unregistered_pocket: Any,
+) -> None:
+    """Twelve ligands at 0.2 each are priced 2.4000000000000004: a cap of 2.4 is enough, as for the docking gate."""
+    workflow = docking_workflow(run, base, registered_protein, unregistered_pocket)
+    assert len(workflow.plan().candidates) == RUN_BUDGET
+
+    final = workflow.run(max_cost=2.4, unit_price=_QUOTE_PER_LIGAND)
+
+    assert len(final) == FINAL_SIZE
+    assert workflow.status().committed_cost == pytest.approx(2.4)
+
+
 def test_run_again_on_a_new_instance_creates_and_spends_nothing_on_mock(
     run: tuple[str, str],
     base: DeepOriginClient,
@@ -1390,6 +1438,45 @@ def test_a_paid_run_called_again_under_a_blind_listing_is_not_docked_again_on_mo
     monkeypatch.undo()
     mock_faults.listing_hidden_name_parts = set()
     assert {dto["executionId"] for dto in paid_executions(run)} == paid
+
+
+def test_a_listing_that_hides_old_docking_only_from_the_docking_call_cannot_make_the_run_pay_twice_on_mock(
+    run: tuple[str, str],
+    base: DeepOriginClient,
+    registered_protein: Protein,
+    unregistered_pocket: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The workflow's own reads are healthy; the docking call's reads hide the shards that were paid.
+
+    The cost the workflow read from its listing is the floor of the docking
+    call, so the shards that look new are quoted against what was spent: they do
+    not fit under the cap, nothing is confirmed, and the spend does not change.
+    """
+    first = docking_workflow(run, base, registered_protein, unregistered_pocket)
+    first.run(max_cost=2.5)
+    paid = {dto["executionId"] for dto in paid_executions(run)}
+    spent = first.status().committed_cost
+    assert paid and spent == pytest.approx(len(first.candidates) * _QUOTE_PER_LIGAND)
+    real = sharded_docking.list_run_executions
+    reads: list[int] = []
+
+    def hide_the_paid_shards(*args: Any, **kwargs: Any) -> pd.DataFrame:
+        rows = real(*args, **kwargs)
+        reads.append(len(rows))
+        return rows[~rows["execution_id"].isin(paid)].reset_index(drop=True)
+
+    monkeypatch.setattr(sharded_docking, "list_run_executions", hide_the_paid_shards)
+    second = docking_workflow(run, base, registered_protein, unregistered_pocket)
+
+    with pytest.raises(ApprovalError) as raised:
+        second.run(max_cost=2.5)
+
+    monkeypatch.undo()
+    assert reads, "the docking call read the listing"
+    assert raised.value.committed == pytest.approx(spent)
+    assert {dto["executionId"] for dto in paid_executions(run)} == paid
+    assert second.status().committed_cost == pytest.approx(spent)
 
 
 def test_a_malformed_listing_answer_stops_a_resumed_run_before_any_step_on_mock(
