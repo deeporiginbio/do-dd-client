@@ -2512,8 +2512,10 @@ def test_secondary_pharma_pose_names_the_missing_pair(
     ligand = job.ligands[0]
     with pytest.raises(ValueError, match=f"{ligand.id}.*NOT-A-GENE"):
         job.pose(ligand, "NOT-A-GENE")
-    with pytest.raises(ValueError, match="No panel poses"):
+    with pytest.raises(ValueError, match="No panel poses") as by_smiles:
         job.pose(Ligand.from_smiles("CCCCN"), MOCK_SECONDARY_PHARMA_PANEL[0][1])
+    assert "as ligand" in str(by_smiles.value)
+    assert "ligand_id from" not in str(by_smiles.value), "pose() has no ligand_id"
 
 
 def test_secondary_pharma_pose_returns_every_pose_of_the_pair(

@@ -2541,7 +2541,9 @@ class SecondaryPharmacology(
             matches = pair_rows(self._rows_for_lookup(dto, refresh=True)[0])
         pair = f"{who_key}={who!r} and protein={protein!r}"
         if not matches:
-            hint = _panel_pose_lookup_hint(match_count=0, who_key=who_key)
+            hint = "Inspect get_results() for available pairs."
+            if who_key == "ligand_smiles":
+                hint += " Pass a ligand id from get_results() as ligand."
             raise ValueError(f"No panel poses for {pair}. {hint}")
         if len({row.get("ligand_id") for row in matches}) > 1:
             raise ValueError(
