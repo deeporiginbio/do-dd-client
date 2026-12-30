@@ -233,7 +233,11 @@ class LigandSearch(
                 (:data:`~deeporigin.utils.constants.LIGAND_SEARCH_LARGE_LIMIT_MIN_VERSION`);
                 an environment still on an older release refuses it. Applied
                 once, after hits from every library are merged and ranked
-                together. Booleans are rejected.
+                together. A limit in the tens of thousands takes proportionally
+                longer to run: submit it with :meth:`start` and collect it with
+                :meth:`~deeporigin.drug_discovery.execution.Execution.wait`
+                rather than relying on the default :meth:`run` timeout.
+                Booleans are rejected.
             tool_version: Platform tool version to run. Settable so callers can
                 pin or upgrade independently of the SDK release.
             client: Optional API client. Uses the default if not provided.

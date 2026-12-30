@@ -1873,3 +1873,12 @@ def test_the_limit_docs_name_the_tool_version_a_large_limit_needs() -> None:
     doc = LigandSearch.__init__.__doc__ or ""
 
     assert LIGAND_SEARCH_LARGE_LIMIT_MIN_VERSION in doc
+
+
+def test_the_limit_docs_point_a_large_search_at_the_asynchronous_route() -> None:
+    """The documented ceiling is what the tool accepts, not a promised runtime."""
+    doc = re.sub(r"\s+", " ", LigandSearch.__init__.__doc__ or "").replace("`", "")
+    section = doc[doc.index("limit:") : doc.index("tool_version:")]
+
+    assert "start" in section
+    assert "wait" in section

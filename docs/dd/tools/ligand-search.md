@@ -74,6 +74,11 @@ A `limit` above 1,000 needs ligand-search 3.1.0 or newer registered on the
 environment you run against; an environment still on an older release refuses
 it, and the SDK says so when that happens.
 
+The ceiling is what the tool accepts, not a promise about how long such a
+search takes. A limit in the tens of thousands takes proportionally longer and
+can outlast the default `run()` timeout, so submit a large search with
+`start()` and collect it with `wait()`.
+
 After results are read, `search.row_count` is the number of rows and
 `search.cap_hit` says whether the tool reported the list as cut short. A
 `cap_hit` of `False` does not prove the search was exhaustive, and a count
