@@ -82,6 +82,7 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 import math
 import operator
+import sys
 from types import MappingProxyType
 from typing import Any, Literal
 import warnings
@@ -906,6 +907,26 @@ def _structure_keys(values: Iterable[Any], **options: bool) -> list[str | None]:
     return keys
 
 
+def _caller_stacklevel() -> int:
+    """Return the warning stack level of the first frame outside this module.
+
+    A warning belongs on the line that called one of the functions here, so the
+    frames in between are counted rather than assumed. The runtime type checker
+    wraps every public function in a frame of its own, which it does not build
+    when the interpreter runs with assertions off, and a fixed level then names
+    the caller's caller or runs off the end of the stack. The wrapper runs with
+    this module's globals, so it is skipped along with the functions here.
+    """
+    frame: Any = sys._getframe(1)
+    level = 1
+    while frame is not None:
+        if frame.f_globals.get("__name__") != __name__:
+            return level
+        frame = frame.f_back
+        level += 1
+    return level
+
+
 def _warn_excluded(
     excluded: int, total: int, column: str, caller: str, what: str
 ) -> None:
@@ -922,7 +943,7 @@ def _warn_excluded(
             f"column {column!r} ({what}) and were excluded. Check that every "
             "source names its structure column the same way.",
             UserWarning,
-            stacklevel=4,
+            stacklevel=_caller_stacklevel(),
         )
 
 
@@ -2001,14 +2022,14 @@ def _check_score_column(
             f"{caller}: {unreadable} of {len(df)} values in score column "
             f"{score_column!r} are not numeric and are treated as having no score.",
             UserWarning,
-            stacklevel=4,
+            stacklevel=_caller_stacklevel(),
         )
     elif not present:
         warnings.warn(
             f"{caller}: no row has a value in score column {score_column!r}, so "
             "nothing can be ranked by score.",
             UserWarning,
-            stacklevel=4,
+            stacklevel=_caller_stacklevel(),
         )
 
 

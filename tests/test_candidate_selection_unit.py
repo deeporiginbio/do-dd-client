@@ -3337,3 +3337,69 @@ def test_the_source_name_in_an_error_is_the_one_written_to_the_column() -> None:
     """A source named in a message is named the same way in the frame."""
     with pytest.raises(KeyError, match=r"Source '7' has no column 'smiles'"):
         merge_candidates({7: pd.DataFrame({"SMILES": ["CCO"]})}, smiles_column="smiles")
+
+
+# -- a warning names the caller's line, with or without assertions ------------
+
+_WARNING_SITES = textwrap.dedent(
+    """
+    import sys
+    import warnings
+
+    import pandas as pd
+
+    from deeporigin.drug_discovery.candidate_selection import (
+        deduplicate, pick_diverse, select_batch,
+    )
+
+    excluded = pd.DataFrame({"smiles": ["CCO", "not a smiles"], "score": [1.0, 2.0]})
+    mixed = pd.DataFrame({"smiles": ["CCO", "CCN"], "score": [1.0, "x"]})
+    unscored = pd.DataFrame({"smiles": ["CCO", "CCN"], "score": [None, None]})
+    calls = [
+        lambda: deduplicate(excluded),
+        lambda: select_batch(excluded, 1),
+        lambda: pick_diverse(excluded, 1),
+        lambda: deduplicate(mixed, score_column="score"),
+        lambda: select_batch(mixed, 1, score_column="score"),
+        lambda: pick_diverse(mixed, 1, score_column="score"),
+        lambda: deduplicate(unscored, score_column="score"),
+        lambda: select_batch(unscored, 1, score_column="score"),
+        lambda: pick_diverse(unscored, 1, score_column="score"),
+    ]
+
+    wrong = []
+    for call in calls:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            call()
+        want = ("<string>", call.__code__.co_firstlineno)
+        got = (caught[0].filename, caught[0].lineno)
+        if got != want:
+            wrong.append((want, got, str(caught[0].message)[:60]))
+
+    if wrong:
+        print(wrong)
+    sys.exit(3 if wrong else 0)
+    """
+)
+
+
+@pytest.mark.parametrize("arguments", [[], ["-O"]])
+def test_a_warning_names_the_calling_line_with_assertions_off(arguments) -> None:
+    """The type checker's wrapper frame is absent under -O, so counting to it fails.
+
+    Every warning must name the line that made the call, whether or not that
+    wrapper is on the stack, so the level is counted rather than assumed. The
+    check runs in a child process because -O is an interpreter-wide switch.
+    """
+    result = subprocess.run(
+        [sys.executable, *arguments, "-c", _WARNING_SITES],
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
+    )
+    assert result.returncode == 0, (
+        f"warnings pointed at the wrong line with {arguments or 'no'} flags: "
+        f"{result.stdout[-700:]}{result.stderr[-300:]}"
+    )
