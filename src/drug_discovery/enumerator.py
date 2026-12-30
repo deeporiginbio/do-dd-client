@@ -149,11 +149,11 @@ class Enumerator(Execution, SyncExecutableMixin):
         radius: CReM environment radius (MMP modes).
         max_fragment_size: Maximum heavy atoms in the added/replacement fragment (MMP modes).
         target_count: Upper bound on the number of products returned, or ``None``
-            to use the tool's own default limit.
+            to use the tool's own default limit. A run can return fewer.
         seed: Sampling seed that makes the retained subset repeatable, or ``None``
-            to let the tool choose one.
-        cap_hit: Whether the last run hit the platform enumeration cap (MMP/REACTION),
-            or ``None`` before a run or for ``AVAILABLE_REACTIONS``.
+            to let the tool choose one per execution.
+        cap_hit: Whether the last run returned as many products as it asked for
+            (MMP/REACTION), or ``None`` before a run or for ``AVAILABLE_REACTIONS``.
     """
 
     tool_key: str = TOOL_KEYS_AND_VERSIONS["enumerator"]["tool_key"]
@@ -189,12 +189,18 @@ class Enumerator(Execution, SyncExecutableMixin):
             max_fragment_size: Maximum heavy atoms in the added/replacement fragment
                 for MMP modes (1-15). Defaults to 10.
             target_count: Upper bound on the number of products returned (1-10,000).
-                When more products are available the retained subset is an
+                It is a bound, not a promise: ``ANALOGUE`` and ``REACTION`` can
+                return fewer products while more are still reachable, and a short
+                result does not mean the parent was exhausted. When more products
+                are available than are returned, the retained subset is an
                 arbitrary sample. Not sent when ``None``, in which case the tool
                 applies its own default limit. Not used by ``AVAILABLE_REACTIONS``.
             seed: Seed (0-4,294,967,295) for the sampling that picks the retained
-                products, so the same inputs and seed return the same set. Not sent
-                when ``None``. Not used by ``AVAILABLE_REACTIONS``.
+                products, so the same inputs, seed, tool version and fragment
+                library return the same set. It changes nothing when the bound
+                does not force a choice, including a single-site ``REACTION`` run.
+                Not sent when ``None``, in which case the tool chooses a seed per
+                execution. Not used by ``AVAILABLE_REACTIONS``.
             tool_version: Platform tool version to run. Settable so callers can pin
                 or upgrade independently of the SDK release.
             client: Optional API client. Uses the default if not provided.
@@ -369,7 +375,10 @@ class Enumerator(Execution, SyncExecutableMixin):
 
     @property
     def target_count(self) -> int | None:
-        """Upper bound on the products returned, or ``None`` when not set (read-only)."""
+        """Upper bound on the products returned, or ``None`` when not set (read-only).
+
+        A run can return fewer products than this, with more still reachable.
+        """
         return self._target_count
 
     @property
@@ -379,9 +388,12 @@ class Enumerator(Execution, SyncExecutableMixin):
 
     @property
     def cap_hit(self) -> bool | None:
-        """Whether the last MMP/REACTION run hit the platform enumeration cap.
+        """Whether the last MMP/REACTION run returned as many products as it asked for.
 
-        ``None`` before :meth:`run`, or for ``AVAILABLE_REACTIONS`` (which has no cap).
+        ``True`` when the run reached its ``target_count``, ``False`` otherwise -
+        including a short run that left products behind, so ``False`` does not
+        mean the parent was enumerated exhaustively. ``None`` before :meth:`run`,
+        or for ``AVAILABLE_REACTIONS`` (which returns every site it finds).
         """
         return self._cap_hit
 
@@ -577,7 +589,10 @@ class Enumerator(Execution, SyncExecutableMixin):
         Rehydrates the parent ligand and mode-specific inputs from ``userInputs``
         (falling back to ``inputs`` for older payloads). ``target_count`` and
         ``seed`` are restored when the execution recorded them and stay ``None``
-        otherwise; the execution ``name`` is restored by the base class.
+        otherwise; the execution ``name`` is restored by the base class. The
+        record holds the inputs as the platform resolved them, so a run that set
+        neither can come back carrying the tool's own default ``target_count``,
+        which :meth:`run` then sends explicitly.
 
         Args:
             dto: Execution payload (same shape as ``client.executions.get``).
