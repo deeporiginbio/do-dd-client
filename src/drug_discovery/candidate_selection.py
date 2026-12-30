@@ -589,7 +589,10 @@ def merge_candidates(
     Args:
         frames: Either a mapping of source name to frame, in which case each
             row is labelled with its source, or any iterable of frames, in which
-            case no label is added unless the frames already carry one.
+            case no label is added unless the frames already carry one. A key
+            that is not a string is written as its text form, so the source
+            column holds names whatever the mapping is keyed on and the next
+            step is not handed a column of mixed types.
         source_column: Column to write the source name into. An existing column
             of that name in a source frame is kept as-is.
         smiles_column: When given, every source frame with rows must have a
@@ -617,7 +620,7 @@ def merge_candidates(
 
     parts = [source.copy() for source in sources]
     if isinstance(frames, Mapping):
-        for name, part in zip(frames, parts, strict=True):
+        for name, part in zip(names, parts, strict=True):
             if source_column not in part.columns:
                 part[source_column] = name
 

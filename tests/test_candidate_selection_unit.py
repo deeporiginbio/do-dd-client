@@ -3317,3 +3317,23 @@ def test_one_round_of_hand_on_leaves_nothing_a_second_round_could_take() -> None
     assert all(
         state.run(strategy, left) == 0 for strategy in CANDIDATE_SELECTION_STRATEGIES
     )
+
+
+# -- source names are names, whatever the mapping was keyed on ----------------
+
+
+@pytest.mark.parametrize(
+    "key, name",
+    [(1, "1"), (None, "None"), (("a", "b"), "('a', 'b')"), (2.5, "2.5")],
+)
+def test_a_source_key_that_is_not_a_string_is_written_as_one(key, name) -> None:
+    """The source column holds names, so the next step is not handed a surprise."""
+    merged = merge_candidates({key: _pool(["CCO"]), "other": _pool(["CCN"])})
+    assert merged["source"].tolist() == [name, "other"]
+    assert deduplicate(merged)[SOURCES_COLUMN].tolist() == [[name], ["other"]]
+
+
+def test_the_source_name_in_an_error_is_the_one_written_to_the_column() -> None:
+    """A source named in a message is named the same way in the frame."""
+    with pytest.raises(KeyError, match=r"Source '7' has no column 'smiles'"):
+        merge_candidates({7: pd.DataFrame({"SMILES": ["CCO"]})}, smiles_column="smiles")
