@@ -2129,6 +2129,10 @@ def test_a_blind_look_up_that_misses_the_first_write_stops_after_one_row() -> No
     error = caught.value
     assert "created in chunk 1" in str(error)
     assert (error.registered, error.unresolved, error.remaining) == (1, 3, 3)
+    assert (
+        "3 of 4 candidates have no ligand yet and no request was sent for them"
+        in str(error)
+    )
     assert isinstance(error.outcome, RegistrationOutcome)
     assert error.outcome.table["registration"].tolist() == [
         CREATED,
@@ -2229,6 +2233,10 @@ def test_a_merge_into_a_ligand_the_call_had_not_met_stops_after_its_chunk() -> N
     error = caught.value
     assert len(fake.creates) == 1
     assert (error.registered, error.unresolved, error.remaining) == (1, 3, 3)
+    assert (
+        "3 of 4 candidates have no ligand yet and no request was sent for them"
+        in str(error)
+    )
     assert isinstance(error.outcome, RegistrationOutcome)
     assert error.outcome.n_overwritten == 1
     assert error.outcome.table["registration"].tolist() == [
