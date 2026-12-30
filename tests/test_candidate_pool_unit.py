@@ -44,10 +44,12 @@ from deeporigin.utils.constants import (
     CANDIDATE_NOTATION_MARKER,
     CANDIDATE_PROPERTY_REASON_PREFIX,
     CANDIDATE_REASON_BELOW_BUDGET,
+    CANDIDATE_REASON_COST_CAP,
     CANDIDATE_REASON_DUPLICATE,
     CANDIDATE_REASON_EXCLUDED_KNOWN,
     CANDIDATE_REASON_FIXED_CORE_LOST,
     CANDIDATE_REASON_MISSING_PROPERTY,
+    CANDIDATE_REASON_NO_POSE,
     CANDIDATE_REASON_UNPARSABLE_STRUCTURE,
     CANDIDATE_REASON_UNSUPPORTED_NOTATION,
     CANDIDATE_REASONS,
@@ -772,6 +774,7 @@ def test_reason_and_stage_vocabulary_is_complete() -> None:
         "rank",
         "annotate",
     )
+    assert candidate_pool._STAGE_ASSEMBLE in CANDIDATE_STAGES
 
 
 def test_table_columns_and_dtypes_are_the_documented_ones_in_order() -> None:
@@ -2219,14 +2222,15 @@ def test_stage_counts_add_up_when_candidates_remain(case: str) -> None:
 
 def test_stage_count_rejects_inconsistent_counts() -> None:
     """The invariants are checked when a stage count is made."""
-    ok = StageCount("dock", 10, 6, 2, 1, 1, {"a": 2, "b": 2}, ("note",))
+    first, second = CANDIDATE_REASON_NO_POSE, CANDIDATE_REASON_COST_CAP
+    ok = StageCount("dock", 10, 6, 2, 1, 1, {first: 2, second: 2}, ("note",))
     assert ok.notes == ("note",)
     with pytest.raises(ValueError, match="10 rows in"):
-        StageCount("dock", 10, 6, 2, 1, 0, {"a": 3})
+        StageCount("dock", 10, 6, 2, 1, 0, {first: 3})
     with pytest.raises(ValueError, match="add up"):
-        StageCount("dock", 10, 6, 2, 1, 1, {"a": 1})
+        StageCount("dock", 10, 6, 2, 1, 1, {first: 1})
     with pytest.raises(ValueError, match="negative"):
-        StageCount("dock", 1, 2, 0, 0, -1, {"a": -1})
+        StageCount("dock", 1, 2, 0, 0, -1, {first: -1})
     with pytest.raises(ValueError, match="whole number"):
         StageCount("dock", 1.5, 1, 0, 0, 0, {})  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="whole number"):
@@ -2238,12 +2242,55 @@ def test_stage_count_rejects_inconsistent_counts() -> None:
         np.int64(1),
         0,
         0,
-        {"a": np.int64(1)},
+        {first: np.int64(1)},
         ["x"],  # type: ignore[arg-type]
     )
     assert type(coerced.n_in) is int
-    assert type(coerced.reasons["a"]) is int
+    assert type(coerced.reasons[first]) is int
     assert coerced.notes == ("x",)
+
+
+def test_stage_count_refuses_a_stage_or_a_reason_outside_the_vocabulary() -> None:
+    """A stage or a reason code that is not one of the documented words is refused.
+
+    The two tuples are what every step of a run reports against, and a reader
+    of the counts can only add up words it knows; a misspelling would otherwise
+    travel into the counts and the report as a reason of its own.
+    """
+    with pytest.raises(ValueError, match="stage"):
+        StageCount("docking", 1, 0, 1, 0, 0, {CANDIDATE_REASON_NO_POSE: 1})
+    with pytest.raises(ValueError, match="reason"):
+        StageCount("dock", 1, 0, 1, 0, 0, {"cost_capped": 1})
+    with pytest.raises(ValueError, match="reason"):
+        StageCount("dock", 1, 0, 1, 0, 0, {"logp <= 5": 1})
+
+    allowed = StageCount(
+        "dock",
+        2,
+        0,
+        2,
+        0,
+        0,
+        {
+            CANDIDATE_REASON_COST_CAP: 1,
+            f"{CANDIDATE_PROPERTY_REASON_PREFIX}logp <= 5": 1,
+        },
+    )
+
+    assert sum(allowed.reasons.values()) == 2
+    assert all(stage in CANDIDATE_STAGES for stage in (allowed.stage, "assemble"))
+
+
+def test_stage_count_reasons_cannot_be_changed_once_they_have_been_checked() -> None:
+    """The reasons are read-only, so the counts cannot stop adding up later."""
+    stage = StageCount("dock", 10, 8, 2, 0, 0, {CANDIDATE_REASON_NO_POSE: 2})
+
+    with pytest.raises(TypeError):
+        stage.reasons[CANDIDATE_REASON_COST_CAP] = 7  # type: ignore[index]
+
+    assert stage.reasons == {CANDIDATE_REASON_NO_POSE: 2}
+    assert dict(stage.reasons) == {CANDIDATE_REASON_NO_POSE: 2}
+    assert sum(stage.reasons.values()) == stage.n_dropped
 
 
 def test_reason_text_the_filter_writes_maps_to_reason_codes() -> None:

@@ -26,6 +26,7 @@ from functools import partial
 import logging
 import re
 import time
+from types import MappingProxyType
 from typing import Any
 import warnings
 
@@ -71,10 +72,12 @@ from deeporigin.utils.constants import (
     CANDIDATE_REASON_MISSING_PROPERTY,
     CANDIDATE_REASON_UNPARSABLE_STRUCTURE,
     CANDIDATE_REASON_UNSUPPORTED_NOTATION,
+    CANDIDATE_REASONS,
     CANDIDATE_SELECTED_BY_COLUMN,
     CANDIDATE_SELECTION_STRATEGIES,
     CANDIDATE_SITE_SEARCH_LABEL,
     CANDIDATE_SOURCES_COLUMN,
+    CANDIDATE_STAGES,
     CANDIDATE_STRUCTURE_KEY_COLUMN,
     CANDIDATE_TABLE_DTYPES,
 )
@@ -257,15 +260,23 @@ class StageCount:
     add up to the rows that were not kept; both are checked when the object is
     created.
 
+    The stage and the reason codes come from the fixed vocabularies
+    :data:`~deeporigin.utils.constants.CANDIDATE_STAGES` and
+    :data:`~deeporigin.utils.constants.CANDIDATE_REASONS` (a property window
+    adds its own code, written with the
+    :data:`~deeporigin.utils.constants.CANDIDATE_PROPERTY_REASON_PREFIX`
+    prefix), and a word outside them is refused: a reader of the counts can
+    only add up the codes it knows.
+
     Attributes:
-        stage: Name of the stage.
+        stage: Name of the stage, one of ``CANDIDATE_STAGES``.
         n_in: Rows (or units of work) that entered the stage.
         n_out: Rows that left it.
         n_dropped: Rows removed by a rule, each with a reason.
         n_failed: Rows that were tried and could not be done.
         n_skipped: Rows that were deliberately not attempted.
-        reasons: Reason code to number of rows. Sums to ``n_dropped + n_failed
-            + n_skipped``.
+        reasons: Reason code to number of rows, read-only once checked. Sums to
+            ``n_dropped + n_failed + n_skipped``.
         notes: Free-text remarks that are not row counts.
     """
 
@@ -275,24 +286,29 @@ class StageCount:
     n_dropped: int
     n_failed: int
     n_skipped: int
-    reasons: dict[str, int]
+    reasons: Mapping[str, int]
     notes: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
-        """Convert the counts to ``int`` and check that they add up.
+        """Convert the counts to ``int`` and check the words and the sums.
 
         Raises:
-            ValueError: If a count is not a whole number of at least 0, the
-                rows in do not equal the rows out plus the rows removed, or the
-                reasons do not add up to the rows removed.
+            ValueError: If the stage or a reason code is not one of the
+                documented words, a count is not a whole number of at least 0,
+                the rows in do not equal the rows out plus the rows removed, or
+                the reasons do not add up to the rows removed.
         """
+        if self.stage not in CANDIDATE_STAGES:
+            raise ValueError(
+                f"stage must be one of {list(CANDIDATE_STAGES)}{_GOT}{self.stage!r}."
+            )
         for name in ("n_in", "n_out", "n_dropped", "n_failed", "n_skipped"):
             object.__setattr__(self, name, _as_count(getattr(self, name), name))
         reasons = {
-            str(reason): _as_count(number, f"reasons[{reason!r}]")
+            _checked_reason(reason): _as_count(number, f"reasons[{reason!r}]")
             for reason, number in self.reasons.items()
         }
-        object.__setattr__(self, "reasons", reasons)
+        object.__setattr__(self, "reasons", MappingProxyType(reasons))
         object.__setattr__(self, "notes", tuple(self.notes))
 
         removed = self.n_dropped + self.n_failed + self.n_skipped
@@ -307,6 +323,22 @@ class StageCount:
                 f"stage {self.stage!r}: the reasons {reasons} add up to "
                 f"{sum(reasons.values())}, but {removed} rows were removed."
             )
+
+
+def _checked_reason(reason: object) -> str:
+    """Return a reason code of the vocabulary, or raise.
+
+    Raises:
+        ValueError: If it is neither one of the documented codes nor a property
+            window, which is written with the property prefix.
+    """
+    code = str(reason)
+    if code in CANDIDATE_REASONS or code.startswith(CANDIDATE_PROPERTY_REASON_PREFIX):
+        return code
+    raise ValueError(
+        f"reason must be one of {list(CANDIDATE_REASONS)} or start with "
+        f"{CANDIDATE_PROPERTY_REASON_PREFIX!r}{_GOT}{code!r}."
+    )
 
 
 def _as_count(value: object, name: str) -> int:
