@@ -2436,15 +2436,21 @@ class CandidateWorkflow:
         found by name and adopted, the ligands are found again by lookup and
         nothing is created twice, only the docking that has no result is created
         and quoted again, and a run that is fully docked spends nothing. Other
-        inputs raise :class:`~deeporigin.exceptions.RunMismatchError`. That
-        includes a setting that defines the pool (``budget``, ``seed``, the
-        shares, ``exclude``, the property filters or the fixed core) once the
-        run has docked: it is found before any ligand is registered. An interrupt
-        while registering, ranking or annotating stops with a message that names
-        the run id, like the free steps and docking do. Keep one live call per
-        run id. The candidate table, the dropped candidates and the
-        stage counts stay on the instance after every stage, also when a stage
-        raises.
+        inputs raise :class:`~deeporigin.exceptions.RunMismatchError`; the shard
+        size is the exception, because the shards that cover the same ligands are
+        adopted and the error is raised only when paid shards exist that the new
+        layout does not account for and the call would create something. A
+        setting that defines the pool (``budget``, ``seed``, the shares,
+        ``exclude``, the property filters or the fixed core) is checked once the
+        run has docked: it is found before any ligand is registered when more
+        candidates than the registration tolerates have no ligand in the
+        project. A smaller change is left to the docking step, which refuses the
+        shards the run does not hold, and any new ligands are then already
+        registered. An interrupt while registering, ranking or annotating stops
+        with a message that names the run id, like the free steps and docking do.
+        Keep one live call per run id. The candidate table, the dropped
+        candidates and the stage counts stay on the instance after every stage,
+        also when a stage raises.
 
         Args:
             max_cost: The most the run may commit to docking in total. A finite
