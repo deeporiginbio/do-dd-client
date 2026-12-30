@@ -130,6 +130,20 @@ def test_prescreen_passes_drug_like_molecules() -> None:
     assert result.stages[0].notes == ()
 
 
+def test_prescreen_checks_the_text_that_will_be_sent() -> None:
+    """The text is not stripped first: a space the tool would reject is rejected here too."""
+    plain = ["CC(=O)Nc1ccc(O)cc1", "C1CCNCC1"]
+    padded_ascii = [" CC(=O)Nc1ccc(O)cc1", "C1CCNCC1\n"]
+    padded_wide = ["CC(=O)Nc1ccc(O)cc1\u00a0", "\u3000C1CCNCC1"]
+
+    result = screen_for_docking(
+        frame_of([*plain, *padded_ascii, *padded_wide, "   ", ""])
+    )
+
+    assert result.candidates["structure_key"].tolist() == [*plain, *padded_ascii]
+    assert details_of(result) == [docking_prescreen._ASCII_PARSE] * 4
+
+
 def test_prescreen_accepts_elements_the_ligand_class_does_not_know() -> None:
     """Silicon and selenium are on the tool's list, so they pass: the list is the tool's, not the ligand class's."""
     structures = ["C[Si](C)(C)c1ccccc1", "C[Se]CC", "O=C(O)c1ccccc1[As]"]
