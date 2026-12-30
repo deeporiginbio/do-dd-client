@@ -163,11 +163,13 @@ def test_wait_for_result_ingestion_waits_on_data_platform() -> None:
     client.executions.wait_for_ingestion.return_value = {"status": "Completed"}
     job: Any = _TestToolExecution(client=client)
     job._id = "exec-99"
+    job._dto = {"projectId": "proj-of-the-run"}
 
     job._wait_for_result_ingestion()
 
     client.executions.wait_for_ingestion.assert_called_once_with(
         "exec-99",
+        project_id="proj-of-the-run",
         timeout=SYNC_RUN_INGESTION_TIMEOUT_SECONDS,
     )
 

@@ -754,7 +754,9 @@ class Execution:
         if timeout is None:
             timeout = SYNC_RUN_INGESTION_TIMEOUT_SECONDS
         try:
-            row = executions_client.wait_for_ingestion(exec_id, timeout=timeout)
+            row = executions_client.wait_for_ingestion(
+                exec_id, project_id=self._run_project() or None, timeout=timeout
+            )
         except TimeoutError:
             warnings.warn(
                 f"Data platform did not finish ingesting results for execution "

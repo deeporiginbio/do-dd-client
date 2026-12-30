@@ -2156,9 +2156,9 @@ def test_secondary_pharma_stored_rows_are_read_again_after_a_project_switch(
             job._stored_rows(members)
             job._stored_rows(members)
             assert spy.call_count == 0, "same project: served from the cache"
-            client.project_id = "another-project"
+            client._switch_project("another-project")
             job._stored_rows(members)
         finally:
-            client.project_id = original
+            client._switch_project(original)
 
     assert spy.call_count == 1
