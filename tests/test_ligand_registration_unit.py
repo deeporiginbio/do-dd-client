@@ -21,6 +21,7 @@ from deeporigin.drug_discovery.ligand_registration import (
     RegistrationOutcome,
     find_ligands,
     register_ligands,
+    too_many_unresolved,
 )
 from deeporigin.exceptions import (
     DeepOriginException,
@@ -727,6 +728,24 @@ def test_a_limit_of_zero_allows_no_unresolved_candidate() -> None:
 
     with pytest.raises(RegistrationError, match="have no platform ligand"):
         register(fake, candidates, max_unresolved_fraction=0.0)
+
+
+@pytest.mark.parametrize(
+    ("unresolved", "total", "limit", "stops"),
+    [
+        (0, 10, 0.0, False),
+        (1, 10, 0.0, True),
+        (2, 100, 0.001, False),
+        (3, 100, 0.001, True),
+        (3, 10, 0.5, False),
+        (6, 10, 0.5, True),
+    ],
+)
+def test_the_rule_that_stops_a_call_on_unresolved_candidates_is_public(
+    unresolved: int, total: int, limit: float, stops: bool
+) -> None:
+    """The rule the registration applies can be applied by the code that resumes a run, with the same answers."""
+    assert too_many_unresolved(unresolved, total, limit) is stops
 
 
 def test_registration_error_names_the_first_ten_unresolved_candidates() -> None:
