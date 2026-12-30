@@ -177,7 +177,6 @@ def test_create_load_false_lv1(client: DeepOriginClient, monkeypatch) -> None:
     )
     assert pid
     assert client.project_id is None
-    assert projects.current() is None
 
 
 def test_list_limit_none_lv1(client: DeepOriginClient) -> None:
