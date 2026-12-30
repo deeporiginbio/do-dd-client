@@ -645,7 +645,8 @@ class LigandSearch(
                     ),
                 ) from error
 
-        self._raise_unless_completed(dto)
+        # get_results() checks the same payload for a successful completion
+        # before it reads anything, so there is no second check here.
         return self.get_results(dto)
 
     @beartype
