@@ -64,7 +64,7 @@ import warnings
 from beartype import beartype
 import pandas as pd
 
-from deeporigin.drug_discovery.execution import Execution
+from deeporigin.drug_discovery.execution import Execution, IngestionOutcome
 from deeporigin.drug_discovery.execution_mixins import (
     AsyncExecutableMixin,
     SyncExecutableMixin,
@@ -102,6 +102,14 @@ from deeporigin.utils.constants import (
 )
 
 _Number = TypeVar("_Number", int, float)
+
+
+_MAX_STORED_SMILES_LENGTH = 10_000
+"""Longest stored query SMILES :meth:`LigandSearch.from_dto` hands to the parser.
+
+Well above any real molecule. A longer stored value is read as absent, because
+the parser is native code: a pathological string can end the interpreter rather
+than raise, which would take :meth:`LigandSearch.list` down with it."""
 
 
 _MAX_POLL_INTERVAL_SECONDS = 86_400
@@ -764,19 +772,12 @@ class LigandSearch(
         pointer = self._pointer_from_summary(
             job_outputs if isinstance(job_outputs, dict) else {}
         )
-        ingested = True
+        ingestion: IngestionOutcome = "confirmed"
         if pointer is None:
-            ingested = self._wait_for_result_ingestion()
+            ingestion = self._wait_for_result_ingestion()
             pointer = self._pointer_from_result_rows()
-        if pointer is None and not ingested:
-            raise DeepOriginException(
-                title="Ligand search results not ready",
-                message=(
-                    f"Ligand search execution {exec_id!r} completed, but data "
-                    "platform has not confirmed that its results are ingested yet. "
-                    "Call get_results() again in a moment."
-                ),
-            )
+        if pointer is None and ingestion != "confirmed":
+            raise self._ingestion_error(exec_id, ingestion)
         if pointer is None:
             raise DeepOriginException(
                 title="No ligand search results",
@@ -792,6 +793,38 @@ class LigandSearch(
         self._row_count = pointer["row_count"]
 
     @staticmethod
+    def _ingestion_error(
+        exec_id: str, ingestion: IngestionOutcome
+    ) -> DeepOriginException:
+        """Build the error for a run whose results never reached the data platform.
+
+        Args:
+            exec_id: Execution the results belong to.
+            ingestion: Why no results pointer could be read.
+
+        Returns:
+            An exception that says whether calling again can help.
+        """
+        if ingestion == "failed":
+            return DeepOriginException(
+                title="Ligand search results were not ingested",
+                message=(
+                    f"Ligand search execution {exec_id!r} completed, but data "
+                    "platform ingestion of its results ended without success, so "
+                    "its results cannot be read. Calling get_results() again "
+                    "will not change that; run the search again."
+                ),
+            )
+        return DeepOriginException(
+            title="Ligand search results not ready",
+            message=(
+                f"Ligand search execution {exec_id!r} completed, but data "
+                "platform has not confirmed that its results are ingested yet. "
+                "Call get_results() again in a moment."
+            ),
+        )
+
+    @staticmethod
     def _pointer_from_summary(source: dict[str, Any]) -> dict[str, Any] | None:
         """Normalize a results summary or result row into one pointer dict.
 
@@ -799,6 +832,11 @@ class LigandSearch(
         (``results_csv``, ``truncated``) and the result row a queued search
         publishes (``csv_file_path``, ``cap_hit``); both carry ``row_count``
         and ``search_mode``.
+
+        Every field is read defensively: this is server JSON, and a malformed
+        value must not raise an error the documented API does not name. A path
+        that is not a string names no results file, and a row count that is not
+        a number reads as absent.
 
         Args:
             source: Summary or result-row dict.
@@ -808,14 +846,21 @@ class LigandSearch(
             ``cap_hit``, or ``None`` when ``source`` names no results file.
         """
         csv_path = source.get("results_csv") or source.get("csv_file_path")
-        if not csv_path:
+        if not isinstance(csv_path, str) or not csv_path:
             return None
-        row_count = source.get("row_count")
+        truncated = source.get("truncated")
+        if truncated is None:
+            truncated = source.get("cap_hit", False)
+        stored_rows = source.get("row_count")
+        try:
+            row_count = None if stored_rows is None else int(stored_rows)
+        except (TypeError, ValueError, OverflowError):
+            row_count = None
         return {
-            "csv_file_path": str(csv_path),
+            "csv_file_path": csv_path,
             "search_mode": source.get("search_mode"),
-            "row_count": int(row_count) if row_count is not None else None,
-            "cap_hit": bool(source.get("truncated", source.get("cap_hit", False))),
+            "row_count": row_count,
+            "cap_hit": bool(truncated),
         }
 
     def _pointer_from_result_rows(self) -> dict[str, Any] | None:
@@ -932,6 +977,10 @@ class LigandSearch(
         if not isinstance(query_in, dict):
             query_in = {}
         smiles = query_in.get("smiles")
+        if smiles is not None and len(str(smiles)) > _MAX_STORED_SMILES_LENGTH:
+            # Far longer than any real molecule. The parser is native code, so
+            # a pathological string can fail in ways Python cannot catch.
+            smiles = None
         query: Ligand | None = None
         if smiles:
             try:
@@ -946,7 +995,7 @@ class LigandSearch(
         libraries = inputs.get("libraries")
         instance._query = query
         instance._libraries = (
-            list(libraries)
+            [str(name) for name in libraries]
             if isinstance(libraries, list) and libraries
             else list(LIGAND_SEARCH_DEFAULT_LIBRARIES)
         )

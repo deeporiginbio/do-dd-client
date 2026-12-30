@@ -13,6 +13,7 @@ import warnings
 import pandas as pd
 import pytest
 
+from deeporigin.drug_discovery import ligand_search
 from deeporigin.drug_discovery.ligand_search import LigandSearch
 from deeporigin.drug_discovery.structures.ligand import Ligand
 from deeporigin.exceptions import DeepOriginException, PlatformRestrictionError
@@ -1158,9 +1159,8 @@ def _queued_search(*, ingestion: object, rows: list[dict]) -> LigandSearch:
     [
         TimeoutError("slow"),
         DeepOriginException(title="Stream refused", message="gateway said no"),
-        {"status": "Failed"},
     ],
-    ids=["timeout", "wait-failed", "ingestion-failed"],
+    ids=["timeout", "wait-failed"],
 )
 def test_unconfirmed_ingestion_with_no_row_does_not_claim_nothing_was_published(
     ingestion: object,
@@ -1552,3 +1552,188 @@ def test_duplicate_does_not_share_the_sources_watch_task() -> None:
     search._watch_task = object()  # ty:ignore[invalid-assignment]
 
     assert search.duplicate()._watch_task is None
+
+
+# -- rehydrating a stored execution cannot raise on odd stored values ---------
+
+
+def test_from_dto_keeps_only_string_libraries() -> None:
+    """A stored library list of objects still rehydrates into usable strings."""
+    search = LigandSearch.from_dto(_dto(libraries=[{"id": "onepot"}]))
+
+    assert all(isinstance(name, str) for name in search.libraries)
+    assert search.sends_query_to_third_party is False
+
+
+@pytest.mark.parametrize(
+    "libraries",
+    [[{"id": "onepot"}], [["onepot"]], [1], [None]],
+    ids=["dict", "list", "int", "none"],
+)
+def test_a_search_rehydrated_with_odd_libraries_is_refused_on_rerun(
+    libraries: list,
+) -> None:
+    """Re-running such a record fails validation rather than raising TypeError."""
+    search = LigandSearch.from_dto(_dto(libraries=libraries))
+
+    assert search.sends_query_to_third_party is False
+    with pytest.raises(ValueError, match="Unknown libraries"):
+        search._make_payload()
+
+
+def test_from_dto_does_not_parse_an_absurdly_long_stored_smiles(monkeypatch) -> None:
+    """A stored SMILES far longer than any real molecule is read as absent.
+
+    It is never handed to the structure parser, which is native code and can
+    fail in ways Python cannot catch.
+    """
+
+    def never(*args, **kwargs):
+        raise AssertionError("the stored SMILES must not reach the parser")
+
+    monkeypatch.setattr(Ligand, "from_smiles", staticmethod(never))
+
+    search = LigandSearch.from_dto(_dto(query={"smiles": "C" * 100_000}))
+
+    assert search.query is None
+
+
+def test_from_dto_still_parses_a_stored_smiles_at_the_length_bound(
+    monkeypatch,
+) -> None:
+    """The bound is above any real molecule: a long but bounded SMILES is parsed."""
+    seen: list[str] = []
+    real = Ligand.from_smiles
+
+    def record(value: str) -> Ligand:
+        seen.append(value)
+        return real(_QUERY_SMILES)
+
+    monkeypatch.setattr(Ligand, "from_smiles", staticmethod(record))
+    smiles = "C" * ligand_search._MAX_STORED_SMILES_LENGTH
+
+    search = LigandSearch.from_dto(_dto(query={"smiles": smiles}))
+
+    assert seen == [smiles]
+    assert search.query is not None
+
+
+# -- a malformed results summary is read defensively --------------------------
+
+
+@pytest.mark.parametrize(
+    "row_count", ["oops", None, [], {}], ids=["text", "absent", "list", "dict"]
+)
+def test_a_row_count_that_is_not_a_number_is_read_as_absent(row_count: object) -> None:
+    """A row count the tool did not fill in correctly does not raise out of get_results."""
+    pointer = LigandSearch._pointer_from_summary(
+        {"results_csv": "a/b.csv", "row_count": row_count}
+    )
+
+    assert pointer is not None
+    assert pointer["row_count"] is None
+
+
+def test_a_row_count_sent_as_text_is_read_as_an_int() -> None:
+    """A numeric string is converted, so row_count is always an int or None."""
+    pointer = LigandSearch._pointer_from_summary(
+        {"results_csv": "a/b.csv", "row_count": "7"}
+    )
+
+    assert pointer["row_count"] == 7
+    assert type(pointer["row_count"]) is int
+
+
+@pytest.mark.parametrize(
+    "csv_path", [["a/b.csv"], {"path": "a/b.csv"}, 7], ids=["list", "dict", "int"]
+)
+def test_a_results_path_that_is_not_text_names_no_results_file(
+    csv_path: object,
+) -> None:
+    """A non-string path is no pointer at all, rather than its repr."""
+    assert LigandSearch._pointer_from_summary({"results_csv": csv_path}) is None
+
+
+def test_a_null_truncated_falls_through_to_cap_hit() -> None:
+    """An explicit null ``truncated`` must not mask the ``cap_hit`` beside it."""
+    pointer = LigandSearch._pointer_from_summary(
+        {"csv_file_path": "a/b.csv", "truncated": None, "cap_hit": True}
+    )
+
+    assert pointer["cap_hit"] is True
+
+
+def test_truncated_still_wins_when_it_is_set() -> None:
+    """The create-call summary field is still preferred when it carries a value."""
+    pointer = LigandSearch._pointer_from_summary(
+        {"results_csv": "a/b.csv", "truncated": True, "cap_hit": False}
+    )
+
+    assert pointer["cap_hit"] is True
+
+
+# -- an ingestion that ended without success is terminal, not retryable -------
+
+
+def test_a_failed_ingestion_is_not_reported_as_try_again_later() -> None:
+    """Retrying would return the same error forever, so do not invite it."""
+    search = _queued_search(ingestion={"status": "Failed"}, rows=[])
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        with pytest.raises(DeepOriginException) as caught:
+            search.get_results()
+
+    message = str(caught.value)
+    assert "again in a moment" not in message
+    assert "exec-1" in message
+    assert "ingest" in message
+
+
+def test_a_failed_ingestion_that_still_published_a_row_is_read() -> None:
+    """A row that is there is used, whatever the ingestion status said."""
+    search = _queued_search(
+        ingestion={"status": "Failed"}, rows=[{"data": _result_row()}]
+    )
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        df = search.get_results()
+
+    assert len(df) == 1
+
+
+# -- run() waits only when it has to ------------------------------------------
+
+
+def test_run_does_not_wait_when_the_create_already_finished() -> None:
+    """A search that returns in the create call costs no extra poll."""
+    client = _recording_client()
+
+    _search(client).run()
+
+    assert client.executions.wait_calls == []
+
+
+def test_run_falls_back_to_the_create_payload_when_the_wait_returns_nothing() -> None:
+    """A wait that reports no payload must not lose the one the create returned.
+
+    Without the fallback the run reports an attribute error on ``None`` instead
+    of saying which execution is still going.
+    """
+
+    class _EmptyWait(_RecordingExecutions):
+        """Executions double whose wait returns no payload at all."""
+
+        def wait(self, executions: str, *, poll_interval: float, timeout) -> list[dict]:
+            self.wait_calls.append({"poll_interval": poll_interval, "timeout": timeout})
+            return []
+
+    created = {**_completed_dto(), "status": "Running"}
+    client = _RecordingClient(_EmptyWait(created=created))
+
+    with pytest.raises(DeepOriginException, match="has not finished") as caught:
+        _search(client).run()
+
+    assert client.executions.wait_calls != []
+    assert "exec-1" in str(caught.value)
