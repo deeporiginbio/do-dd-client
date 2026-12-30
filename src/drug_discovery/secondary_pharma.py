@@ -60,7 +60,11 @@ from typing import Any, Literal, Self
 from beartype import beartype
 import pandas as pd
 
-from deeporigin.drug_discovery.execution import Execution, _execution_outputs_dict
+from deeporigin.drug_discovery.execution import (
+    Execution,
+    _execution_outputs_dict,
+    _stamps_run_project,
+)
 from deeporigin.drug_discovery.execution_mixins import (
     AsyncExecutableMixin,
     SyncExecutableMixin,
@@ -2465,6 +2469,7 @@ class SecondaryPharmacology(
             pose.props["receptor_local_path"] = receptors[key]
         return poses
 
+    @_stamps_run_project
     @beartype
     def pose(
         self,
@@ -2475,12 +2480,16 @@ class SecondaryPharmacology(
     ) -> PoseSet:
         """Return the docked poses for one ligand and panel target.
 
-        Docking only. Each pose is downloaded with the receptor it was docked into,
-        which is checked against its recorded checksum; the receptor's local path is
+        Docking only. Each pose is downloaded, and so is the receptor it was docked
+        into when the row records one (``receptor_file_path``). A receptor is checked
+        against the row's ``structure_sha256`` when it has one, and its local path is
         in ``pose.props["receptor_local_path"]``. ``pose.best_pose`` is the run's flag
         for the best pose, so ``[p for p in poses if p.best_pose]`` picks it.
-        Once the run has finished, its result rows are read on the first call and
-        reused by later ones.
+
+        Every result row of the run is read, but only the pair's files are
+        downloaded. Once the run has finished, the rows are read on the first call
+        and reused by later ones; a pair missing from reused rows triggers one fresh
+        read.
 
         Like the poses from :meth:`get_poses`, these are panel poses with no pose
         result id, so they can't be passed to ABFE or RBFE.
@@ -2500,8 +2509,9 @@ class SecondaryPharmacology(
                 ``self_test`` run, the pair has no pose, or the match is ambiguous
                 (several ligands share a SMILES, or ``protein`` names several
                 targets).
-            DeepOriginException: If a ``receptor_file_path`` is unsafe, digest
-                verification fails, or a download fails.
+            DeepOriginException: If a ``receptor_file_path`` is unsafe or digest
+                verification fails.
+            RuntimeError: If a download fails.
         """
         self._ensure_method("docking", alternative_call="get_results")
         if self._self_test:
@@ -2514,19 +2524,29 @@ class SecondaryPharmacology(
             if isinstance(ligand, str)
             else _ligand_match_key(ligand_id=None, ligand=ligand)
         )
-        matches = [
-            row
-            for row in self._rows_for_lookup(dto)
-            if row.get(who_key) == who
-            and protein in (row.get("uniprot_id"), row.get("gene_name"))
-        ]
+
+        def pair_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            return [
+                row
+                for row in rows
+                if row.get(who_key) == who
+                and protein in (row.get("uniprot_id"), row.get("gene_name"))
+            ]
+
+        rows, reused = self._rows_for_lookup(dto)
+        matches = pair_rows(rows)
+        if not matches and reused:
+            # Reused rows can predate the run's results reaching the index.
+            matches = pair_rows(self._rows_for_lookup(dto, refresh=True)[0])
         pair = f"{who_key}={who!r} and protein={protein!r}"
         if not matches:
             hint = _panel_pose_lookup_hint(match_count=0, who_key=who_key)
             raise ValueError(f"No panel poses for {pair}. {hint}")
         if len({row.get("ligand_id") for row in matches}) > 1:
-            hint = _panel_pose_lookup_hint(match_count=len(matches), who_key=who_key)
-            raise ValueError(f"{len(matches)} panel poses for {pair}. {hint}")
+            raise ValueError(
+                f"{len(matches)} panel poses for {pair}: several ligands share this "
+                "SMILES. Pass a ligand id from get_results() as ligand."
+            )
         targets = sorted({str(row.get("uniprot_id")) for row in matches})
         if len(targets) > 1:
             raise ValueError(
@@ -2535,23 +2555,33 @@ class SecondaryPharmacology(
             )
         return self._poses_with_receptors(matches, verify=True)
 
-    def _rows_for_lookup(self, dto: dict[str, Any] | None) -> list[dict[str, Any]]:
+    def _rows_for_lookup(
+        self, dto: dict[str, Any] | None, *, refresh: bool = False
+    ) -> tuple[list[dict[str, Any]], bool]:
         """Return result rows, reusing them once the run has finished.
 
-        A run still in progress is read every time, as is an explicit ``dto``.
+        A run still in progress is read every time, as is an explicit ``dto``. A
+        local status that isn't terminal is refreshed once first, so a run that has
+        finished is recognised without a separate ``sync()``. ``refresh`` skips the
+        reused rows and reads again.
+
+        Returns:
+            The rows, and whether they were reused rather than read just now.
         """
         exec_id = self._ensure_id()
-        if dto is None and self._lookup_rows is not None:
+        if dto is None and not refresh and self._lookup_rows is not None:
             cached_id, rows = self._lookup_rows
             if cached_id == exec_id:
-                return rows
+                return rows, True
+        if dto is None and self.status not in TERMINAL_STATES:
+            self.sync()
         # Read before loading: a run that finishes mid-load must not cache rows
         # that were read while it was still running.
         finished = dto is None and self.status in TERMINAL_STATES
         rows = self._load_rows(dto)
         if finished:
             self._lookup_rows = (exec_id, rows)
-        return rows
+        return rows, False
 
     def _panel_pose_row(
         self,

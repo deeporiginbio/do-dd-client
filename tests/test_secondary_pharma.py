@@ -2597,10 +2597,10 @@ def test_secondary_pharma_pose_rejects_receptor_digest_mismatch(
             job.pose(job.ligands[0], MOCK_SECONDARY_PHARMA_PANEL[0][0])
 
 
-def test_secondary_pharma_pose_does_not_cache_a_run_in_progress(
+def test_secondary_pharma_pose_refreshes_a_stale_status_before_caching(
     client: DeepOriginClient,
 ) -> None:
-    """Rows are reused only once the run has finished."""
+    """A local status that isn't terminal is refreshed, so the finished run is reused."""
     job = _completed_docking_job(client)
     ligand = job.ligands[0]
     gene = MOCK_SECONDARY_PHARMA_PANEL[0][1]
@@ -2610,12 +2610,54 @@ def test_secondary_pharma_pose_does_not_cache_a_run_in_progress(
     with _with_mutated_rows(lambda rows: reads.append(len(rows))):
         job.status = "Running"
         job.pose(ligand, gene)
-        job.pose(ligand, gene)
-        assert len(reads) == 2, "an unfinished run is read every time"
-        job.status = finished_status
+        assert job.status == finished_status
         job.pose(ligand, gene)
         job.pose(ligand, gene)
-        assert len(reads) == 3, "a finished run is read once, then reused"
+    assert len(reads) == 1
+
+
+def test_secondary_pharma_pose_rereads_once_when_reused_rows_miss_the_pair(
+    client: DeepOriginClient,
+) -> None:
+    """Rows cached before the results were fully indexed don't hide a pair for good."""
+    job = _completed_docking_job(client)
+    ligand = job.ligands[0]
+    (_acc_a, gene_a, _), (_acc_b, gene_b, _) = MOCK_SECONDARY_PHARMA_PANEL[:2]
+    # What an early read of a finished run can hold: one target's rows missing.
+    job._lookup_rows = (
+        job.id,
+        [row for row in job._load_rows() if row["gene_name"] != gene_b],
+    )
+    reads: list[int] = []
+
+    with _with_mutated_rows(lambda rows: reads.append(len(rows))):
+        assert len(job.pose(ligand, gene_a)) == 1
+        assert reads == [], "a pair found in reused rows costs no read"
+        assert len(job.pose(ligand, gene_b)) == 1
+        assert len(reads) == 1, "a miss on reused rows reads again"
+        job.pose(ligand, gene_b)
+        job.pose(ligand, gene_a)
+        assert len(reads) == 1, "the fresh rows replace the reused ones"
+        with pytest.raises(ValueError, match="No panel poses"):
+            job.pose(ligand, "NOT-A-GENE")
+    assert len(reads) == 2, "an unknown protein costs one extra read"
+
+
+def test_secondary_pharma_pose_results_belong_to_the_runs_project(
+    client: DeepOriginClient,
+) -> None:
+    """Like the ``get_*`` getters, ``pose()`` stamps what it returns with the run's project."""
+    job = _completed_docking_job(client)
+    project_id = job._run_project()
+    assert project_id
+
+    def _other_project(rows: list[dict]) -> None:
+        for row in rows:
+            row["project_id"] = "ANOTHER-PROJECT"
+
+    with _with_mutated_rows(_other_project):
+        poses = job.pose(job.ligands[0], MOCK_SECONDARY_PHARMA_PANEL[0][1])
+    assert {p.project_id for p in poses} == {project_id}
 
 
 def test_secondary_pharma_pose_refuses_a_protein_that_names_several_targets(
@@ -2637,7 +2679,7 @@ def test_secondary_pharma_pose_refuses_a_protein_that_names_several_targets(
         assert len(job.pose(ligand, "P00000")) == 1
 
 
-def test_secondary_pharma_pose_ambiguous_smiles_points_at_ligand_id(
+def test_secondary_pharma_pose_ambiguous_smiles_points_at_the_ligand_argument(
     client: DeepOriginClient,
 ) -> None:
     """Two ligands with one SMILES can't be told apart without an id."""
@@ -2650,7 +2692,9 @@ def test_secondary_pharma_pose_ambiguous_smiles_points_at_ligand_id(
         rows.append({**source, "ligand_id": "TWIN"})
 
     with _with_mutated_rows(_twin):
-        with pytest.raises(ValueError, match="Pass ligand_id from get_results"):
+        with pytest.raises(
+            ValueError, match="Pass a ligand id from get_results\\(\\) as ligand"
+        ):
             job.pose(Ligand.from_smiles(synced.smiles), gene)
         assert len(job.pose(synced.id, gene)) == 1
 
