@@ -3509,7 +3509,7 @@ def _partial_outcome(error: ApprovalError, outcome: DockOutcome) -> ApprovalErro
 
 
 def dock_in_shards(
-    client: Any,
+    client: Any,  # NOSONAR the settings of one call, all but this one by keyword
     *,
     protein: Any,
     pocket: Any,
