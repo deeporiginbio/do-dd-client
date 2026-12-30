@@ -24,6 +24,11 @@ Conventions:
   others is rejected, because RDKit would drop the substituent at an
   unlabelled one. R-group cells are SMILES that keep the attachment point,
   for example `C[*:1]`.
+- A degree constraint on a core atom (`[cD3]`) is matched on the heavy atoms
+  when the places the core occupies are counted, while RDKit adds the
+  hydrogens when it decomposes, so the two can disagree. A structure RDKit
+  accepted is then returned with the status `"error"` rather than with a
+  decomposition whose match count is unknown.
 - An attachment atom only marks a position. RDKit ignores any other
   constraint written on it (ring membership, degree, charge, hydrogen count,
   and so on, as in `[*;R0:1]` or `[*;+:1]`), so such a constraint does not
@@ -681,8 +686,9 @@ def decompose_rgroups(
     - `multiple_fragments`: the structure has more than one disconnected
       fragment (a salt or mixture). It is not decomposed, so that no fragment
       is silently discarded; strip salts before calling if that is intended.
-    - `parse_error`: the SMILES is missing, empty, not valid, contains
-      whitespace (a cell holds one structure; text after a space would
+    - `parse_error`: the cell is missing, empty, or not text at all (for
+      example a bytes column read from a binary file; the reason names the
+      type), or the SMILES is not valid, contains whitespace (a cell holds one structure; text after a space would
       otherwise be dropped silently), contains a character other than
       printable ASCII (RDKit would ignore some of them at the start or end of
       the cell, so the row would be decomposed as a different structure), is
@@ -843,6 +849,22 @@ def failed_rgroups(decomposition: pd.DataFrame) -> pd.DataFrame:
 
 
 @beartype
+def _unusable_cell_reason(value: object) -> str:
+    """Explain why a cell that is not a string cannot be read as a structure.
+
+    Args:
+        value: Cell value of the SMILES column.
+
+    Returns:
+        Human-readable reason, naming the type of the value unless the cell
+        holds no value at all.
+    """
+    if value is None or (pd.api.types.is_scalar(value) and pd.isna(value)):
+        return "SMILES is missing or empty"
+    return f"SMILES cell is not text ({type(value).__name__})"
+
+
+@beartype
 def _parse_cell(value: object) -> tuple[Chem.Mol | None, str | None]:
     """Parse one structure cell.
 
@@ -852,7 +874,9 @@ def _parse_cell(value: object) -> tuple[Chem.Mol | None, str | None]:
     Returns:
         The molecule and None, or None and the reason it cannot be used.
     """
-    text = value.strip() if isinstance(value, str) else ""
+    if not isinstance(value, str):
+        return None, _unusable_cell_reason(value)
+    text = value.strip()
     if not text:
         return None, "SMILES is missing or empty"
     if any(c.isspace() for c in text):
@@ -1195,7 +1219,9 @@ def _collect_results(
                 "error",
                 "RDKit accepted this structure but the core could not be "
                 "located in it to count matches; check how the attachment "
-                "points of the core are written (use [*:1], [*:2], ...)",
+                "points of the core are written (use [*:1], [*:2], ...), and "
+                "any degree constraint such as [cD3], which is matched here "
+                "on the heavy atoms and can therefore disagree with RDKit",
             )
             continue
         ambiguous = count > 1 and not allow_multiple_matches

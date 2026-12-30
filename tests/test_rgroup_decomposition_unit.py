@@ -1739,6 +1739,34 @@ def test_hydrogen_only_structures_write_nothing_to_stderr(cell, rdkit_logs_on, c
 # --- wording of reasons and messages ---------------------------------------------
 
 
+@pytest.mark.parametrize("cell", [b"Cc1ccccc1", 3, 1.5, ["C"], ("C",)])
+def test_cells_that_are_not_text_say_so_instead_of_empty(cell):
+    frame = pd.DataFrame({"smiles": [cell, "Cc1ccccc1"]}, dtype=object)
+    out = decompose_rgroups(frame, core=BENZENE_CORE)
+    assert list(out["rgroup_status"]) == ["parse_error", "ok"]
+    assert out.loc[0, "rgroup_reason"] == (
+        f"SMILES cell is not text ({type(cell).__name__})"
+    )
+
+
+@pytest.mark.parametrize("cell", [None, float("nan"), pd.NA, "", "   "])
+def test_cells_with_no_value_are_still_missing_or_empty(cell):
+    frame = pd.DataFrame({"smiles": [cell, "Cc1ccccc1"]}, dtype=object)
+    out = decompose_rgroups(frame, core=BENZENE_CORE)
+    assert list(out["rgroup_status"]) == ["parse_error", "ok"]
+    assert out.loc[0, "rgroup_reason"] == "SMILES is missing or empty"
+
+
+def test_degree_constraint_in_the_core_is_named_in_the_error_reason():
+    # the match count runs on the heavy atoms, RDKit decomposes with the
+    # hydrogens, so a D constraint can disagree; the row is an error, and the
+    # reason has to point at the constraint and not only at the attachment points
+    out = decompose_rgroups(_frame(["c1ccccc1", "Cc1ccccc1"]), core="[cD3]1ccccc1[*:1]")
+    assert list(out["rgroup_status"]) == ["error", "ok"]
+    assert "degree constraint" in out.loc[0, "rgroup_reason"]
+    assert "[cD3]" in out.loc[0, "rgroup_reason"]
+
+
 def test_reasons_say_what_is_wrong_with_the_cell():
     cells = pd.DataFrame(
         {"smiles": [None, float("nan"), "C.C.C", "bad!"]}, dtype=object
