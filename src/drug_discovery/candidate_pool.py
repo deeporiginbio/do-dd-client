@@ -854,7 +854,7 @@ class _Request:
     filters: tuple[PropertyFilter, ...]
     core_query: Chem.Mol | None
     core_scope: str
-    exclude: tuple[Any, ...]
+    exclude: tuple[str, ...]
 
 
 @dataclass
@@ -971,8 +971,7 @@ def assemble_candidates(
     5. ``similarity`` is the Tanimoto similarity of each ``structure_key`` to the
        hit's normalised structure (Morgan fingerprints), computed for every row.
     6. The hit and the structures in ``exclude`` are removed
-       (``excluded_known``). Entries of ``exclude`` that cannot be read are
-       ignored and noted.
+       (``excluded_known``), each matched on its normalised structure.
     7. Descriptors that a row lacks are computed with RDKit from its
        ``structure_key``; a value that is present is never overwritten.
     8. Property windows are applied. A row that fails one is removed under the
@@ -1017,7 +1016,9 @@ def assemble_candidates(
         fixed_core_scope: ``"enumeration"`` applies the core to rows whose
             ``origin`` is ``enumeration``, because a search hit is similar but not
             built on the core; ``"all"`` applies it to every row.
-        exclude: Structures never to propose, besides the hit itself.
+        exclude: Structures never to propose, besides the hit itself, as
+            SMILES strings. An entry that cannot be read is refused, because
+            ignoring it would leave the structure in the pool.
 
     Returns:
         The chosen candidates, the rows removed and listed, and the stage count.
@@ -1214,8 +1215,12 @@ def checked_filters(
     return filters
 
 
-def checked_exclude(exclude: Iterable[str] | None) -> tuple[Any, ...]:
-    """Return the structures to exclude as a tuple.
+def checked_exclude(exclude: Iterable[str] | None) -> tuple[str, ...]:
+    """Return the structures to exclude as a tuple, each one readable.
+
+    An entry that cannot be read is refused rather than skipped: skipping it
+    would leave the structure in the pool, so it would be registered and docked
+    although the caller asked never to propose it.
 
     Args:
         exclude: The structures to leave out, or ``None``.
@@ -1224,7 +1229,9 @@ def checked_exclude(exclude: Iterable[str] | None) -> tuple[Any, ...]:
         The structures, as a tuple.
 
     Raises:
-        ValueError: If ``exclude`` is a single string, which would be read letter by letter.
+        ValueError: If ``exclude`` is a single string, which would be read
+            letter by letter, or an entry is not a SMILES string that can be
+            read; the message gives its position.
     """
     if exclude is None:
         return ()
@@ -1232,7 +1239,15 @@ def checked_exclude(exclude: Iterable[str] | None) -> tuple[Any, ...]:
         raise ValueError(
             "exclude must be an iterable of SMILES strings, not one string."
         )
-    return tuple(exclude)
+    entries = tuple(exclude)
+    for position, entry in enumerate(entries):
+        if not isinstance(entry, str) or normalize_structure(entry) is None:
+            raise ValueError(
+                f"exclude[{position}] is not a structure that can be read, got "
+                f"{entry!r}. Every entry must be a SMILES string; pass the "
+                "structure of an object such as a ligand, not the object."
+            )
+    return entries
 
 
 # -- the steps -----------------------------------------------------------------
@@ -1444,20 +1459,14 @@ def _add_similarity(
     return out
 
 
-def _excluded_keys(request: _Request, ledger: _Ledger) -> set[str]:
-    """Return the normalised structures to exclude, noting the entries that cannot be read."""
+def _excluded_keys(request: _Request) -> set[str]:
+    """Return the normalised structures to exclude, the hit among them.
+
+    Every entry was read once when the arguments were checked, so none of them
+    can fail here.
+    """
     keys = {request.hit_key}
-    ignored = 0
-    for entry in request.exclude:
-        key = normalize_structure(entry) if isinstance(entry, str) else None
-        if key is None:
-            ignored += 1
-        else:
-            keys.add(key)
-    if ignored:
-        ledger.notes.append(
-            f"exclude: {ignored} entries could not be read and were ignored"
-        )
+    keys.update(normalize_structure(entry) for entry in request.exclude)
     return keys
 
 
@@ -1466,7 +1475,7 @@ def _drop_excluded(
 ) -> pd.DataFrame:
     """Remove the hit and the structures the caller excluded."""
     keys = frame[CANDIDATE_STRUCTURE_KEY_COLUMN]
-    flagged = keys.isin(_excluded_keys(request, ledger)).to_numpy()
+    flagged = keys.isin(_excluded_keys(request)).to_numpy()
     details = [_HIT_DETAIL if key == request.hit_key else "" for key in keys[flagged]]
     return ledger.drop(frame, flagged, CANDIDATE_REASON_EXCLUDED_KNOWN, details)
 

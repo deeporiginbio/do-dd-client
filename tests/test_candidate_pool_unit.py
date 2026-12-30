@@ -824,7 +824,7 @@ def test_hit_and_exclude_set_are_removed_with_reason() -> None:
         )
     }
 
-    result = _run(sources, exclude=[known, "not a structure", 5, _para("I")])
+    result = _run(sources, exclude=[known, _para("I")])
     stage = _stage(result)
 
     assert sorted(result.candidates["smiles"]) == sorted([_para("Br"), _para("F")])
@@ -835,7 +835,77 @@ def test_hit_and_exclude_set_are_removed_with_reason() -> None:
     listed = result.dropped
     assert set(listed["reason"]) == {CANDIDATE_REASON_EXCLUDED_KNOWN}
     assert sorted(listed["detail"]) == ["", "the hit"]
-    assert any("2 entries could not be read" in note for note in stage.notes)
+
+
+class _Structure:
+    """A structure object, as a caller might hold one, that is not a SMILES string."""
+
+    def __init__(self, smiles: str) -> None:
+        self.smiles = smiles
+
+
+@pytest.mark.parametrize(
+    ("entry", "shown"),
+    [
+        ("not a structure", "'not a structure'"),
+        ("c1ccccc", "'c1ccccc'"),
+        ("", "''"),
+        ("   ", "'   '"),
+        (5, "5"),
+        (None, "None"),
+    ],
+)
+def test_exclude_entry_that_cannot_be_read_is_refused_with_its_position(
+    entry: object, shown: str
+) -> None:
+    """An entry that is not a readable structure stops the run instead of being ignored.
+
+    An ignored entry would leave the structure in the pool, so it would be
+    registered and docked although the caller asked never to propose it.
+    """
+    sources = {ENUM_S1: _enum([_para("Cl"), _para("Br")])}
+
+    with pytest.raises(ValueError, match="exclude") as excinfo:
+        _run(sources, exclude=[_para("Cl"), entry])
+
+    assert "1" in str(excinfo.value)
+    assert shown in str(excinfo.value)
+
+
+def test_exclude_entry_that_is_a_structure_object_is_refused() -> None:
+    """An object carrying a structure is not a SMILES string, so it is refused."""
+    sources = {ENUM_S1: _enum([_para("Cl"), _para("Br")])}
+    victim = _para("Cl")
+
+    with pytest.raises(ValueError, match="exclude"):
+        _run(sources, exclude=[_Structure(victim)])
+    with pytest.raises(ValueError, match="exclude"):
+        candidate_pool.checked_exclude([_Structure(victim)])
+
+
+def test_exclude_is_checked_before_any_structure_is_read() -> None:
+    """The entries are checked with the other arguments, before the pool is touched."""
+    frame = _enum([_para("Cl")])
+    before = frame.copy()
+
+    with pytest.raises(ValueError, match="exclude"):
+        _run({ENUM_S1: frame}, exclude=["not a structure"])
+
+    pd.testing.assert_frame_equal(frame, before)
+
+
+@pytest.mark.parametrize(
+    "spelling",
+    ["Clc1ccc(NC(C)=O)cc1", "CC(=O)Nc1ccc(Cl)cc1.Cl", "CC(=O)Nc1ccc(Cl)cc1"],
+)
+def test_exclude_still_accepts_a_structure_written_another_way(spelling: str) -> None:
+    """Only unreadable entries are refused; another spelling of the same structure works."""
+    sources = {ENUM_S1: _enum([_para("Cl"), _para("Br")])}
+
+    result = _run(sources, exclude=[spelling])
+
+    assert result.candidates["smiles"].tolist() == [_para("Br")]
+    assert _stage(result).reasons == {CANDIDATE_REASON_EXCLUDED_KNOWN: 1}
 
 
 @pytest.mark.parametrize(
