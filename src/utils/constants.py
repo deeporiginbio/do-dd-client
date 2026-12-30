@@ -559,7 +559,13 @@ LIGAND_SEARCH_LIMIT_MAX = 100_000
 The limit is applied once, after hits from every selected library are merged and
 ranked together, so one library can fill it. A search that covers only
 :data:`LIGAND_SEARCH_CAPPED_LIBRARIES` is held to
-:data:`LIGAND_SEARCH_CAPPED_LIMIT_MAX` instead."""
+:data:`LIGAND_SEARCH_CAPPED_LIMIT_MAX` instead.
+
+This is the ceiling the tool's input schema accepts, not a promise about how
+long such a search takes. A limit in the tens of thousands takes proportionally
+longer to run and can outlast
+:data:`LIGAND_SEARCH_RUN_TIMEOUT_SECONDS`; submit one asynchronously and wait
+for it instead of relying on the default blocking timeout."""
 
 LIGAND_SEARCH_CAPPED_LIBRARIES: frozenset[str] = frozenset({"onepot"})
 """Libraries that cannot fill a ``limit`` above
@@ -571,6 +577,16 @@ this set; adding any other library lifts it to :data:`LIGAND_SEARCH_LIMIT_MAX`."
 LIGAND_SEARCH_CAPPED_LIMIT_MAX = 1000
 """Maximum ``limit`` for a search that covers only
 :data:`LIGAND_SEARCH_CAPPED_LIBRARIES`."""
+
+LIGAND_SEARCH_LARGE_LIMIT_MIN_VERSION = "3.1.0"
+"""Oldest ligand-search release that accepts a ``limit`` above
+:data:`LIGAND_SEARCH_CAPPED_LIMIT_MAX`.
+
+Older releases cap ``limit`` at :data:`LIGAND_SEARCH_CAPPED_LIMIT_MAX` in their
+input schema and refuse anything larger. The SDK cannot gate on this by itself:
+its pinned tool version is a bare major, which the platform resolves to the
+newest registered release of that major, so what a given environment accepts
+depends on what is registered there."""
 
 LIGAND_SEARCH_DEFAULT_LIMIT = 1000
 """Number of hits requested when the caller does not choose a ``limit``."""
@@ -655,10 +671,17 @@ Besides the strategy names, ``fill`` marks a row taken because every strategy ra
 dry while budget remained, and ``all`` marks a pool small enough to be taken whole."""
 
 CANDIDATE_STRUCTURE_KEY_COLUMN = "structure_key"
-"""Column holding the normalized structure a candidate was deduplicated on."""
+"""Column holding the normalized structure a candidate was deduplicated on.
+
+A frame built from ligand records carries a field of this name holding their
+identity on the platform. Deduplicating such a frame recomputes the column and
+warns that it did, since a later join on what it held would match nothing."""
 
 CANDIDATE_DUPLICATE_COUNT_COLUMN = "duplicate_count"
-"""Column counting how many pool rows collapsed into a deduplicated candidate."""
+"""Column holding how many pool rows a deduplicated candidate stands for.
+
+This is the size of its group, the surviving row included, so a candidate seen
+once holds 1 and never 0."""
 
 CANDIDATE_SOURCES_COLUMN = "sources"
 """Column listing every source a deduplicated candidate was seen in."""
@@ -675,13 +698,15 @@ CANDIDATE_MORGAN_BITS = 2048
 
 CANDIDATE_MAX_SEED = 2**31 - 1
 """Largest seed the diversity picker accepts. RDKit's MaxMin picker stores its seed
-in a signed 32-bit integer, so a larger one overflows and a negative one means
-'random'."""
+in a signed 32-bit integer: it refuses a larger one outright, raising an
+OverflowError from the conversion, and reads a negative one as 'random'."""
 
 CANDIDATE_MAX_ATOMS = 500
-"""Most atoms a structure may have to be normalized. RDKit's canonical SMILES
-writer recurses once per atom along a chain, and running out of stack kills the
-whole process in a way that cannot be caught. How long a chain it survives depends
+"""Most atoms a structure may have to be used at all. It is checked wherever a
+structure is parsed, so it gates diversity picking and batch selection as well as
+normalization. RDKit's canonical SMILES writer recurses once per atom along a
+chain, and running out of stack kills the whole process in a way that cannot be
+caught. How long a chain it survives depends
 on the stack: about 15,000 atoms on an 8 MiB stack, between 1,000 and 1,200 on the
 512 KiB that a secondary thread gets on macOS, and fewer than 1,000 on a 512 KiB
 stack on Linux. This is sized well inside the small stacks rather than the large
@@ -692,5 +717,7 @@ CANDIDATE_MAX_SMILES_CHARS = 10 * CANDIDATE_MAX_ATOMS
 parsed at all. RDKit's parse time grows quadratically with chain length (about 4 s
 at 20,000 atoms, over a minute at 80,000), so the atom limit alone, which can only be
 checked after parsing, would let one oversized string stall a whole pool. Ten
-characters per allowed atom leaves ample room for explicit hydrogens, charges, ring
-digits and branches."""
+characters per allowed atom covers the charges, ring digits and branches of an
+ordinary spelling. A deliberately verbose one does exceed it: writing every hydrogen
+explicitly takes about eleven characters per atom, so such a structure is refused for
+its length while still inside the atom cap."""
