@@ -398,3 +398,114 @@ def test_rehydrated_sampling_inputs_are_not_sent_for_available_reactions() -> No
 
     assert (restored.target_count, restored.seed) == (5, 1)
     assert set(_inputs(restored)) == {"ligand", "job_type"}
+
+
+# -- rehydration refuses what the constructor refuses --------------------------
+
+
+def _scaffold_dto(**sampling: Any) -> dict[str, Any]:
+    """Build a SCAFFOLD execution DTO carrying ``sampling`` as stored inputs."""
+    return _dto(
+        {
+            "ligand": {"smiles": _SMILES},
+            "job_type": "SCAFFOLD",
+            "replace_ix": [0],
+            **sampling,
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    ("argument", "stored", "restored"),
+    [
+        ("target_count", "250", 250),
+        ("seed", "0", 0),
+        ("target_count", 10000, 10000),
+        ("seed", 4294967295, 4294967295),
+    ],
+)
+def test_from_dto_restores_integers_and_numeric_strings(
+    argument: str, stored: Any, restored: int
+) -> None:
+    """A value stored as a string is a number too, and the range ends are accepted."""
+    assert getattr(
+        Enumerator.from_dto(_scaffold_dto(**{argument: stored})), argument
+    ) == (restored)
+
+
+@pytest.mark.parametrize(
+    ("argument", "stored"),
+    [
+        ("target_count", "abc"),
+        ("target_count", True),
+        ("target_count", False),
+        ("target_count", 3.9),
+        ("seed", "abc"),
+        ("seed", True),
+        ("seed", 2.5),
+        ("seed", [1]),
+    ],
+)
+def test_from_dto_refuses_a_stored_value_that_is_not_an_integer(
+    argument: str, stored: Any
+) -> None:
+    """A stored value the constructor would refuse does not slip in through rehydration."""
+    with pytest.raises(ValueError, match="Cannot rehydrate Enumerator: stored"):
+        Enumerator.from_dto(_scaffold_dto(**{argument: stored}))
+
+
+@pytest.mark.parametrize(
+    ("argument", "stored"),
+    [
+        ("target_count", 0),
+        ("target_count", ENUMERATOR_TARGET_COUNT_MAX + 1),
+        ("target_count", 1_000_000_000),
+        ("seed", -5),
+        ("seed", ENUMERATOR_SEED_MAX + 1),
+    ],
+)
+def test_from_dto_refuses_a_stored_value_outside_the_accepted_range(
+    argument: str, stored: int
+) -> None:
+    """An out-of-range stored value is refused rather than restored and re-sent."""
+    with pytest.raises(ValueError, match="outside the accepted range"):
+        Enumerator.from_dto(_scaffold_dto(**{argument: stored}))
+
+
+def test_rehydration_error_names_the_input_the_value_and_the_execution() -> None:
+    """The message says which input, which value and which execution, not just "int()"."""
+    with pytest.raises(ValueError) as excinfo:
+        Enumerator.from_dto(_scaffold_dto(seed="abc"))
+
+    message = str(excinfo.value)
+    assert "seed" in message
+    assert "'abc'" in message
+    assert "exec-1" in message
+
+
+def test_from_dto_keeps_the_range_ends_of_both_inputs() -> None:
+    """The boundary values themselves rehydrate: only what is past them is refused."""
+    restored = Enumerator.from_dto(
+        _scaffold_dto(
+            target_count=ENUMERATOR_TARGET_COUNT_MIN, seed=ENUMERATOR_SEED_MIN
+        )
+    )
+
+    assert restored.target_count == ENUMERATOR_TARGET_COUNT_MIN
+    assert restored.seed == ENUMERATOR_SEED_MIN
+
+
+def test_a_site_discovery_run_rehydrates_with_a_resolved_default() -> None:
+    """A recorded default on a job type that ignores it does not block rehydration."""
+    dto = _dto(
+        {
+            "ligand": {"smiles": _SMILES},
+            "job_type": "AVAILABLE_REACTIONS",
+            "target_count": 7500,
+        }
+    )
+
+    restored = Enumerator.from_dto(dto)
+
+    assert restored.target_count == 7500
+    assert set(_inputs(restored)) == {"ligand", "job_type"}

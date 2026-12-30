@@ -96,16 +96,50 @@ def _normalize_replace_ix(replace_ix: int | list[int] | None) -> list[int] | Non
     return list(replace_ix)
 
 
-def _optional_int(value: Any) -> int | None:
-    """Return ``value`` as an ``int``, keeping ``None`` as ``None``.
+def _restore_sampling_input(name: str, value: Any, execution_id: Any) -> int | None:
+    """Return a stored sampling input as a validated ``int``, keeping ``None`` as ``None``.
+
+    The constructor refuses a ``bool``, a non-integer and a value outside the
+    input's range; a stored record is held to the same rules, so a value the SDK
+    would not accept cannot return through rehydration and be sent again
+    verbatim. A value recorded as a string of digits is read as the number it
+    spells. The job-type rules are not applied here: a record may carry an input
+    the platform resolved for a mode that ignores it, and refusing to rehydrate
+    such an execution would help no one.
 
     Args:
-        value: A stored input value, or ``None`` when the input was not set.
+        name: Tool input name (``target_count`` or ``seed``), used in messages.
+        value: The stored value, or ``None`` when the input was not recorded.
+        execution_id: Id of the execution being rehydrated, named in messages.
 
     Returns:
         The integer value, or ``None`` when ``value`` is ``None``.
+
+    Raises:
+        ValueError: If the stored value is not an integer, is a ``bool``, or lies
+            outside the range the input accepts.
     """
-    return None if value is None else int(value)
+    if value is None:
+        return None
+    restored: Any = value
+    if isinstance(restored, str):
+        try:
+            restored = int(restored)
+        except ValueError:
+            restored = None
+    if isinstance(restored, bool) or not isinstance(restored, int):
+        raise ValueError(
+            f"Cannot rehydrate Enumerator: stored {name} {value!r} is not an "
+            f"integer (execution id {execution_id!r})."
+        )
+    minimum, maximum = _SAMPLING_RANGES[name]
+    if not (minimum <= restored <= maximum):
+        raise ValueError(
+            f"Cannot rehydrate Enumerator: stored {name} {value!r} is outside "
+            f"the accepted range {minimum} to {maximum} "
+            f"(execution id {execution_id!r})."
+        )
+    return restored
 
 
 def _check_int_range(name: str, value: int, *, minimum: int, maximum: int) -> None:
@@ -602,8 +636,9 @@ class Enumerator(Execution, SyncExecutableMixin):
             An ``Enumerator`` with ``id``, pricing fields, and domain inputs set.
 
         Raises:
-            ValueError: If the stored inputs are missing a ligand SMILES or carry
-                a missing/unknown ``job_type``.
+            ValueError: If the stored inputs are missing a ligand SMILES, carry a
+                missing/unknown ``job_type``, or record a ``target_count`` or
+                ``seed`` that is not an integer within its accepted range.
         """
         instance = super().from_dto(dto, client=client)
         inputs: dict[str, Any] = dto.get("userInputs") or dto.get("inputs") or {}
@@ -633,7 +668,9 @@ class Enumerator(Execution, SyncExecutableMixin):
         instance._max_fragment_size = int(
             inputs.get("max_fragment_size", _DEFAULT_MAX_FRAGMENT_SIZE)
         )
-        instance._target_count = _optional_int(inputs.get(_TARGET_COUNT))
-        instance._seed = _optional_int(inputs.get(_SEED))
+        instance._target_count = _restore_sampling_input(
+            _TARGET_COUNT, inputs.get(_TARGET_COUNT), instance.id
+        )
+        instance._seed = _restore_sampling_input(_SEED, inputs.get(_SEED), instance.id)
         instance._cap_hit = None
         return instance
