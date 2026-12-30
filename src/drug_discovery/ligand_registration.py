@@ -1032,8 +1032,8 @@ def _left_of(stage: StageCount, unsent: int) -> str:
         unsent: How many candidates were in chunks that were never sent.
 
     Returns:
-        A clause such as ``"3 of 40 candidates have no ligand yet and no request
-        was sent for them"``.
+        A clause for the error text, such as
+        ``"3 of 40 candidates have no ligand yet and no request was sent for them"``.
     """
     if not stage.n_failed:
         return "every candidate has a ligand"
