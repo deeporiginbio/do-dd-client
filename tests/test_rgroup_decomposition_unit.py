@@ -1729,6 +1729,26 @@ def test_structure_whose_canonical_smiles_cannot_be_read_back_is_an_error_row(
     assert capfd.readouterr().err == ""
 
 
+@pytest.mark.parametrize(
+    ("core", "core_format"),
+    [
+        ("c1ccccc1[*:1", "smarts"),
+        ("c1ccccc1[*:1", "smiles"),
+        ("nonsense!", "smarts"),
+        ("C1CC", "smiles"),
+    ],
+)
+def test_a_malformed_core_writes_nothing_to_stderr(
+    core, core_format, rdkit_logs_on, capfd
+):
+    # the ValueError says what is wrong; RDKit's own parse message must not be
+    # printed next to it
+    capfd.readouterr()
+    with pytest.raises(ValueError, match="Could not parse core"):
+        decompose_rgroups(_frame(["Cc1ccccc1"]), core=core, core_format=core_format)
+    assert capfd.readouterr().err == ""
+
+
 @pytest.mark.parametrize("cell", ["[H+]", "[H-]", "[HH]"])
 def test_hydrogen_only_structures_write_nothing_to_stderr(cell, rdkit_logs_on, capfd):
     capfd.readouterr()

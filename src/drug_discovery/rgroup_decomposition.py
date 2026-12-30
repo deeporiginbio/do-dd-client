@@ -14,7 +14,8 @@ a status and a reason, never silently dropped.
 Conventions:
 
 - Output has exactly one row per input row, in the input order, with the input
-  index and columns preserved.
+  index and columns preserved, unless `successes_only=True` is passed, which
+  keeps only the rows that decomposed.
 - R-group columns are named `R1`, `R2`, ... and follow the attachment-point
   labels of the core (the atom map numbers in `[*:1]`, between 1 and 99).
   Either label every attachment point of the core or none of them, and give
@@ -700,7 +701,8 @@ def decompose_rgroups(
     """Decompose structures into a core and R-groups.
 
     Every input row appears in the output, in the input order and with its
-    original index and columns, followed by these columns:
+    original index and columns, followed by these columns (unless
+    `successes_only=True`, which keeps only the rows whose status is `"ok"`):
 
     - `rgroup_status`: `"ok"`, `"ambiguous"`, `"no_core_match"`,
       `"multiple_fragments"`, `"parse_error"` or `"error"`.
@@ -831,8 +833,10 @@ def decompose_rgroups(
     Raises:
         NotImplementedError: If `core_source="mcs"`.
         ValueError: If `core` is missing or cannot be parsed, if
-            `smiles_column` is not in `structures` or appears on more than
-            one column (rename or drop the duplicates), if `structures`
+            `smiles_column` is not in `structures`, appears on more than
+            one column (rename or drop the duplicates), or matches several
+            columns that differ only in case (pass the exact name), if
+            `structures`
             already has a column that this function writes, if the core consists
             only of attachment points, if an attachment label is above 99, if
             attachment labels mix the `[1*]` and `[*:1]` styles, if only some
