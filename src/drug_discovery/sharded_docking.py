@@ -40,7 +40,10 @@ from deeporigin.exceptions import (
     PlatformRestrictionError,
     StageError,
 )
-from deeporigin.utils.constants import LIGAND_ID_QUERY_BATCH_SIZE
+from deeporigin.utils.constants import (
+    DOCKING_COST_TOLERANCE,
+    LIGAND_ID_QUERY_BATCH_SIZE,
+)
 
 if TYPE_CHECKING:
     from deeporigin.platform.client import DeepOriginClient
@@ -65,8 +68,6 @@ ligands, which is what a docking execution needs to be started normally.
 _RESULT_TYPE_POSE = "pose"
 _PAGE_SIZE = 1000
 _REFUSED_FILTER_STATUSES = frozenset((400, 422))
-_TOLERANCE = 1e-9
-"""Amounts closer than this are equal: rounding noise in a sum of prices must not decide a cap."""
 
 _LIGAND_ID = "ligand_id"
 _PROTEIN_ID = "protein_id"
@@ -431,7 +432,7 @@ class CostLedger:
         amount = _require_amount("amount", amount)
         with self._lock:
             total = self._committed + self._reserved + amount
-            if self._cap is not None and total > self._cap + _TOLERANCE:
+            if self._cap is not None and total > self._cap + DOCKING_COST_TOLERANCE:
                 return False
             self._reserved += amount
             return True
@@ -448,7 +449,7 @@ class CostLedger:
         amount = _require_amount("amount", amount)
         with self._lock:
             remainder = self._reserved - amount
-            self._reserved = remainder if remainder > _TOLERANCE else 0.0
+            self._reserved = remainder if remainder > DOCKING_COST_TOLERANCE else 0.0
 
     def confirm(self, amount: float) -> None:
         """Record a quote that the ledger's owner confirmed, after it was set aside.
@@ -469,7 +470,7 @@ class CostLedger:
         amount = _require_amount("amount", amount)
         with self._lock:
             remainder = self._reserved - amount
-            self._reserved = remainder if remainder > _TOLERANCE else 0.0
+            self._reserved = remainder if remainder > DOCKING_COST_TOLERANCE else 0.0
             self._committed += amount
             self._confirmed += amount
 

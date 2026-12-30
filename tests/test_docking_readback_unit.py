@@ -34,6 +34,7 @@ from deeporigin.exceptions import (
     PlatformRestrictionError,
     StageError,
 )
+from deeporigin.utils.constants import DOCKING_COST_TOLERANCE
 from tests.mock_server.faults import MockFaults
 
 PROTEIN = "protein-1"
@@ -1035,6 +1036,15 @@ def test_ledger_ignores_rounding_noise_at_the_cap() -> None:
     ledger.release(0.1)
     ledger.release(0.2)
     assert ledger.reserved == 0.0
+
+
+def test_the_cost_tolerance_covers_the_float_sum_of_twelve_prices() -> None:
+    """The shared tolerance is wider than the noise in a sum of decimal prices and far below any price."""
+    total = sum([0.2] * 12)
+
+    assert total != 2.4, "a float sum of decimal prices is not exact"
+    assert total - 2.4 <= DOCKING_COST_TOLERANCE
+    assert DOCKING_COST_TOLERANCE < 1e-6
 
 
 def test_ledger_remaining_can_be_negative_when_the_cap_is_lower_than_what_was_spent() -> (
