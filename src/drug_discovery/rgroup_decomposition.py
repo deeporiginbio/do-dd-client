@@ -383,6 +383,33 @@ def _check_attachment_labels(core: Chem.Mol) -> None:
 
 
 @beartype
+def _checked_core(core: str, core_format: CoreFormat) -> Chem.Mol:
+    """Parse a core and apply every check that must hold before it is matched.
+
+    Every caller that matches a user-supplied core, here or elsewhere in the
+    package, goes through this function, so that the same core string is
+    accepted or refused with the same message whatever uses it.
+
+    Args:
+        core: Core as SMARTS or SMILES, with attachment points written as
+            `[*:1]`, `[*:2]`, ...
+        core_format: How to read `core`, `"smarts"` or `"smiles"`.
+
+    Returns:
+        The parsed core, without the explicit hydrogens written in it and with
+        its attachment points still in place.
+
+    Raises:
+        ValueError: If the core cannot be parsed or used (see `_parse_core`,
+            `_check_attachment_atoms` and `_check_attachment_labels`).
+    """
+    core_mol = _parse_core(core, core_format)
+    _check_attachment_atoms(core_mol)
+    _check_attachment_labels(core_mol)
+    return core_mol
+
+
+@beartype
 def _drop_explicit_hydrogens(core: Chem.Mol) -> Chem.Mol:
     """Remove explicit hydrogen atoms (`[H]`, `[#1]`) from the core.
 
@@ -1373,9 +1400,7 @@ def _decompose_rows(
     Raises:
         ValueError: If the core cannot be used.
     """
-    core_mol = _parse_core(core, core_format)
-    _check_attachment_atoms(core_mol)
-    _check_attachment_labels(core_mol)
+    core_mol = _checked_core(core, core_format)
     core_query = _core_without_attachments(core_mol)
     if core_query is None:
         raise ValueError(

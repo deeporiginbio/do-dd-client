@@ -1070,6 +1070,74 @@ def test_fixed_core_scope_all() -> None:
     assert sorted(as_smiles.candidates["smiles"]) == sorted(plain.candidates["smiles"])
 
 
+@pytest.mark.parametrize(
+    ("core", "message"),
+    [
+        ("[N,O]c1ccc(cc1)NC(C)=O", "element constraint"),
+        ("[Cl,Br]c1ccc(cc1)NC(C)=O", "element constraint"),
+        ("[!#1]c1ccc(cc1)NC(C)=O", "element constraint"),
+        ("[*:5]c1ccc([*:5])cc1", "more than one atom of the core"),
+        ("[*:1]c1ccc([1*])cc1", "one style"),
+        ("[*:1]c1ccc(*)cc1", "Label every attachment point"),
+        ("c1ccc(cc1)NC(C)=O.OC", "disconnected fragments"),
+    ],
+)
+def test_fixed_core_is_refused_for_the_reasons_a_decomposition_refuses_it(
+    core: str, message: str
+) -> None:
+    """A core the decomposition refuses is refused on the fixed-core path too.
+
+    A terminal query atom with element alternatives is an attachment point to
+    RDKit, so leaving it in would drop the constraint and keep rows that do not
+    carry the element written.
+    """
+    sources = {ENUM_S1: _enum([_para("Cl"), "Cc1ccc(C)cc1"])}
+
+    with pytest.raises(ValueError, match=message):
+        _run(sources, fixed_core=core, fixed_core_scope="all")
+    with pytest.raises(ValueError, match=message):
+        candidate_pool.checked_core(core, "smarts", "all")
+
+
+def test_fixed_core_with_a_terminal_element_alternative_does_not_keep_other_elements() -> (
+    None
+):
+    """The refusal of a terminal alternative keeps rows without that element out of the pool."""
+    sources = {ENUM_S1: _enum([_para("Cl"), "Cc1ccc(C)cc1", "Oc1ccc(C)cc1"])}
+
+    with pytest.raises(ValueError, match="element constraint"):
+        _run(sources, fixed_core="[N,O]c1ccccc1", fixed_core_scope="all")
+
+
+@pytest.mark.parametrize(
+    "core",
+    [
+        "Nc1ccccc1",
+        "[OH]c1ccccc1",
+        "[#6]c1ccccc1",
+        "[c,n]1ccccc1",
+        "[*:1]c1ccc([*:2])cc1",
+        "[H]c1ccc(cc1)NC(C)=O",
+    ],
+)
+def test_fixed_core_still_accepts_the_cores_a_decomposition_accepts(core: str) -> None:
+    """The added checks refuse only what the decomposition refuses.
+
+    A terminal atom with one element, an inner query atom with alternatives,
+    labelled attachment points and an explicit hydrogen are all usable.
+    """
+    assert candidate_pool.checked_core(core, "smarts", "all") is not None
+
+
+def test_fixed_core_with_an_explicit_hydrogen_matches_a_substituted_position() -> None:
+    """An explicit hydrogen in the core is no constraint, as in a decomposition."""
+    sources = {ENUM_S1: _enum([_para("Cl"), _para("Br")])}
+
+    result = _run(sources, fixed_core="[H]c1ccc(cc1)NC(C)=O", fixed_core_scope="all")
+
+    assert sorted(result.candidates["smiles"]) == sorted([_para("Cl"), _para("Br")])
+
+
 def test_fixed_core_is_not_applied_to_a_structure_that_a_search_also_found() -> None:
     """A structure seen by a search counts as a search hit for the core, whichever row survived."""
     sources = {

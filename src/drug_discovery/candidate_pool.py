@@ -52,8 +52,8 @@ from deeporigin.drug_discovery.candidate_selection import (
 from deeporigin.drug_discovery.rgroup_decomposition import (
     REASON_COLUMN,
     STATUS_COLUMN,
+    _checked_core,
     _core_without_attachments,
-    _parse_core,
     decompose_rgroups,
 )
 from deeporigin.exceptions import StageError
@@ -710,18 +710,22 @@ def _parse_single_component(hit_smiles: str) -> Chem.Mol:
 
 
 def _core_query(core: str, core_format: str) -> Chem.Mol:
-    """Parse a core and remove its attachment points, leaving the atoms to match.
+    """Check a core and remove its attachment points, leaving the atoms to match.
+
+    The core goes through the same checks as a decomposition applies to it, so
+    that a core which cannot be decomposed with is refused here too instead of
+    being reduced to something that matches more than it says.
 
     Raises:
-        ValueError: If the format is unknown, the core cannot be parsed, or
-            nothing is left once the attachment points are removed.
+        ValueError: If the format is unknown, the core cannot be parsed or
+            used, or nothing is left once the attachment points are removed.
     """
     if core_format not in _CORE_FORMATS:
         raise ValueError(
             f"core_format must be one of {_CORE_FORMATS}{_GOT}{core_format!r}."
         )
     _require_text(core, "core")
-    reduced = _core_without_attachments(_parse_core(core, core_format))
+    reduced = _core_without_attachments(_checked_core(core, core_format))
     if reduced is None:
         raise ValueError(
             f"the core {core!r} has no atoms besides its attachment points"
