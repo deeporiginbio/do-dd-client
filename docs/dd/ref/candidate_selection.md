@@ -146,7 +146,10 @@ It favours outliers, so filter the pool for drug-likeness first.
   `deduplicate` applies the same rule to the source, `structure_key`,
   `duplicate_count` and `sources` columns, and a `source` column holding anything
   other than names or nulls is a `TypeError` rather than a lost record of where a
-  compound came from.
+  compound came from. `structure_key` is always recomputed: a pool that arrived
+  with a column of that name, such as one built from ligand records, is
+  overwritten with the normalized structure and a warning counts the rows whose
+  value changed, so rename the column first if you need to keep it.
 - **Repeatable.** The same pool and `seed` give the same batch, whatever the row
   order or index. `seed` must be between 0 and 2\*\*31 - 1. With a `score_column`
   the best-scoring compound is always the first diversity pick, so the seed then

@@ -769,7 +769,9 @@ def deduplicate(
     merge of an earlier result with new hits, sums the counts and unions the
     sources instead of resetting them. A row with no count stands for itself.
     The structure key is always recomputed. A column of your own named
-    ``structure_key`` is overwritten; the frame is otherwise left untouched.
+    ``structure_key`` is overwritten, with a :class:`UserWarning` counting the
+    rows whose value it was not already going to be; the frame is otherwise
+    left untouched.
 
     Rows with no usable structure are excluded with a :class:`UserWarning` that
     says how many, so a mistake such as a source whose structure column is
@@ -808,7 +810,8 @@ def deduplicate(
 
     Warns:
         UserWarning: If some ``score_column`` values are not numeric, or no row
-            has one, since the score then ranks nothing.
+            has one, since the score then ranks nothing. Also if an existing
+            ``structure_key`` column held anything but the structure key.
     """
     _require_columns(df, [smiles_column] + ([score_column] if score_column else []))
     # Columns that are read or written when present must be unambiguous too, or a
@@ -832,6 +835,7 @@ def deduplicate(
         canonical_tautomer=canonical_tautomer,
         require_carbon=require_carbon,
     )
+    _warn_key_overwritten(work, keys)
     work[CANDIDATE_STRUCTURE_KEY_COLUMN] = pd.Series(
         keys, index=work.index, dtype="object"
     )
@@ -886,6 +890,34 @@ def deduplicate(
         sorted(sources_by_group[group[position]]) for position in survivors
     ]
     return out.reset_index(drop=True)
+
+
+def _warn_key_overwritten(work: pd.DataFrame, keys: Sequence[str | None]) -> None:
+    """Warn when a structure key column held something else and is replaced.
+
+    The key is always recomputed, so a pool that was deduplicated before, or
+    one keyed on its own normalized structures, is rewritten with the same
+    values and nothing is said. A pool that arrived with a key of its own is a
+    different matter: a compound identifier read into a column of this name is
+    gone after this step, and a later join on it would match nothing.
+    """
+    if CANDIDATE_STRUCTURE_KEY_COLUMN not in work.columns:
+        return
+    existing = work[CANDIDATE_STRUCTURE_KEY_COLUMN]
+    replaced = sum(
+        1
+        for was, now in zip(existing, keys, strict=True)
+        if not pd.isna(was) and was != now
+    )
+    if replaced:
+        warnings.warn(
+            f"deduplicate: column {CANDIDATE_STRUCTURE_KEY_COLUMN!r} already held "
+            f"a value for {replaced} of {len(existing)} rows that is not the "
+            "normalized structure, and was overwritten with it. Rename that "
+            "column first to keep what it held.",
+            UserWarning,
+            stacklevel=_caller_stacklevel(),
+        )
 
 
 def _structure_keys(values: Iterable[Any], **options: bool) -> list[str | None]:

@@ -3403,3 +3403,37 @@ def test_a_warning_names_the_calling_line_with_assertions_off(arguments) -> None
         f"warnings pointed at the wrong line with {arguments or 'no'} flags: "
         f"{result.stdout[-700:]}{result.stderr[-300:]}"
     )
+
+
+# -- a structure key the caller brought along ---------------------------------
+
+
+def test_deduplicate_says_so_when_it_overwrites_a_key_column_of_its_own() -> None:
+    """A pool built elsewhere can carry a column of that name holding identifiers."""
+    pool = _pool(["CCO", "CCN"])
+    pool[STRUCTURE_KEY_COLUMN] = ["LIG-1", "LIG-2"]
+    with pytest.warns(UserWarning, match="already held a value for 2 of 2 rows"):
+        out = deduplicate(pool)
+    assert out[STRUCTURE_KEY_COLUMN].tolist() == ["CCO", "CCN"]
+
+
+def test_rewriting_the_same_structure_key_is_not_worth_a_warning() -> None:
+    """Deduplicating an earlier result recomputes the same keys; that is routine."""
+    once = deduplicate(_pool(["CCO", "CCN.Cl", "CCO"]))
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        twice = deduplicate(once)
+        # The normalized key is itself a structure, so reading it back is routine too.
+        deduplicate(once, smiles_column=STRUCTURE_KEY_COLUMN)
+    assert caught == []
+    assert twice[STRUCTURE_KEY_COLUMN].tolist() == once[STRUCTURE_KEY_COLUMN].tolist()
+
+
+def test_a_key_column_of_nulls_is_not_a_key_that_was_overwritten() -> None:
+    """Only a value that was there and changed is worth saying anything about."""
+    pool = _pool(["CCO", "CCN"])
+    pool[STRUCTURE_KEY_COLUMN] = [None, "CCN"]
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        deduplicate(pool)
+    assert caught == []

@@ -535,7 +535,11 @@ Besides the strategy names, ``fill`` marks a row taken because every strategy ra
 dry while budget remained, and ``all`` marks a pool small enough to be taken whole."""
 
 CANDIDATE_STRUCTURE_KEY_COLUMN = "structure_key"
-"""Column holding the normalized structure a candidate was deduplicated on."""
+"""Column holding the normalized structure a candidate was deduplicated on.
+
+A frame built from ligand records carries a field of this name holding their
+identity on the platform. Deduplicating such a frame recomputes the column and
+warns that it did, since a later join on what it held would match nothing."""
 
 CANDIDATE_DUPLICATE_COUNT_COLUMN = "duplicate_count"
 """Column counting how many pool rows collapsed into a deduplicated candidate."""
