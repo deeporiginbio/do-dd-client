@@ -1527,6 +1527,21 @@ def test_core_that_is_only_hydrogen_and_attachment_points_is_rejected(core):
         decompose_rgroups(_frame(["CCO"]), core=core)
 
 
+@pytest.mark.parametrize("core_format", ["smarts", "smiles"])
+def test_the_core_parser_itself_removes_explicit_hydrogens(core_format):
+    # every consumer of the parsed core, not only the decomposition, must see
+    # the core without its explicit hydrogens
+    core = rgd_module._parse_core("[H]c1ccccc1[*:1]", core_format)
+    assert all(atom.GetAtomicNum() != 1 for atom in core.GetAtoms())
+    query, _ = rgd_module._core_without_attachments(core)
+    assert Chem.MolFromSmiles("Cc1ccccc1").HasSubstructMatch(query)
+
+
+def test_the_core_parser_rejects_a_hydrogen_bonded_to_two_atoms():
+    with pytest.raises(ValueError, match="bonded to more than one atom"):
+        rgd_module._parse_core("c1ccccc1[H]c1ccccc1", "smarts")
+
+
 def test_explicit_hydrogens_are_removed_from_a_core_and_nothing_else():
     smarts = Chem.MolFromSmarts("[H]c1ccccc1[*:1]")
     stripped = rgd_module._drop_explicit_hydrogens(smarts)

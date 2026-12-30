@@ -28,7 +28,7 @@ Conventions:
   constraint written on it (ring membership, degree, charge, hydrogen count,
   and so on, as in `[*;R0:1]` or `[*;+:1]`), so such a constraint does not
   restrict which structures match. Explicit hydrogens in the core (`[H]` or
-  `[#1]`) are removed before matching, whichever `core_format` is used, so
+  `[#1]`) are removed as the core is parsed, whichever `core_format` is used, so
   they do not restrict either: an `[H]` written on a core atom does not
   require that atom to carry a hydrogen. An explicit hydrogen bonded to more
   than one atom is rejected. To restrict the substituents, filter the R-group
@@ -134,7 +134,7 @@ _MAX_ATTACHMENT_LABEL = 99
 # instead of being handed to RDKit
 _MAX_SMILES_CHARS = 5000
 _MAX_ATOMS = 500
-# explicit hydrogens written in a core, which are removed before matching, see
+# explicit hydrogens written in a core, which are removed as it is parsed, see
 # `_drop_explicit_hydrogens`
 _EXPLICIT_HYDROGEN_ATOM = re.compile(r"^\[(H|#1)\]$")
 _RGROUP_COLUMN = re.compile(r"^R(\d+)$")
@@ -197,12 +197,15 @@ def _parse_core(core: str, core_format: CoreFormat) -> Chem.Mol:
             cannot carry element alternatives, see `_check_attachment_atoms`.
 
     Returns:
-        The parsed core.
+        The parsed core, without the explicit hydrogens written in it (see
+        `_drop_explicit_hydrogens`), so that every caller sees the core that
+        is matched.
 
     Raises:
-        ValueError: If the core cannot be parsed, is empty, or contains
+        ValueError: If the core cannot be parsed, is empty, contains
             whitespace (RDKit would read only the text before the first space,
-            which can silently drop an attachment point).
+            which can silently drop an attachment point), or has an explicit
+            hydrogen bonded to more than one atom.
     """
     text = core.strip()
     if any(c.isspace() for c in text):
@@ -217,7 +220,7 @@ def _parse_core(core: str, core_format: CoreFormat) -> Chem.Mol:
             mol = Chem.MolFromSmiles(text)
     if mol is None or mol.GetNumAtoms() == 0:
         raise ValueError(f"Could not parse core {core!r} as {core_format.upper()}.")
-    return mol
+    return _drop_explicit_hydrogens(mol)
 
 
 @beartype
@@ -1264,7 +1267,7 @@ def _decompose_rows(
     Raises:
         ValueError: If the core cannot be used.
     """
-    core_mol = _drop_explicit_hydrogens(_parse_core(core, core_format))
+    core_mol = _parse_core(core, core_format)
     _check_attachment_atoms(core_mol)
     _check_attachment_labels(core_mol)
     core_query = _core_without_attachments(core_mol)
