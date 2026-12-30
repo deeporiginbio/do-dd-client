@@ -825,22 +825,16 @@ CANDIDATE_STAGES: tuple[str, ...] = (
 _TEXT_DTYPE = "object"
 _FLOAT_DTYPE = "float64"
 
-# The structure column and the descriptor columns of the table are the ones the
-# enumerator results already name; taking them from there defines each name once.
-_SMILES_COLUMN = ENUMERATOR_RESULTS_CSV_COLUMNS[1]
-(
-    _MOLECULAR_WEIGHT_COLUMN,
-    _DONOR_COUNT_COLUMN,
-    _ACCEPTOR_COUNT_COLUMN,
-    _LOGP_COLUMN,
-    _TPSA_COLUMN,
-    _ROTATABLE_COUNT_COLUMN,
-) = ENUMERATOR_RDKIT_DESCRIPTOR_COLUMNS
+# The structure column and the descriptor columns of the table carry the names
+# the tool results give them. They are spelled here rather than taken from the
+# result tuples by position: a name or an order that changes on the tool side
+# is then a failing test that names both spellings, not a module that cannot be
+# imported. A test checks that the two agree.
 
 CANDIDATE_TABLE_DTYPES = MappingProxyType(
     {
         "candidate_id": _TEXT_DTYPE,
-        _SMILES_COLUMN: _TEXT_DTYPE,
+        "smiles": _TEXT_DTYPE,
         CANDIDATE_STRUCTURE_KEY_COLUMN: _TEXT_DTYPE,
         "source": _TEXT_DTYPE,
         CANDIDATE_SOURCES_COLUMN: _TEXT_DTYPE,
@@ -856,12 +850,12 @@ CANDIDATE_TABLE_DTYPES = MappingProxyType(
         "similarity": _FLOAT_DTYPE,
         "source_score": _FLOAT_DTYPE,
         "score_is_lower_bound": "boolean",
-        _MOLECULAR_WEIGHT_COLUMN: _FLOAT_DTYPE,
-        _LOGP_COLUMN: _FLOAT_DTYPE,
-        _TPSA_COLUMN: _FLOAT_DTYPE,
-        _DONOR_COUNT_COLUMN: _FLOAT_DTYPE,
-        _ACCEPTOR_COUNT_COLUMN: _FLOAT_DTYPE,
-        _ROTATABLE_COUNT_COLUMN: _FLOAT_DTYPE,
+        "molecular_weight": _FLOAT_DTYPE,
+        "logp": _FLOAT_DTYPE,
+        "tpsa": _FLOAT_DTYPE,
+        "hbond_donor_count": _FLOAT_DTYPE,
+        "hbond_acceptor_count": _FLOAT_DTYPE,
+        "rotatable_bond_count": _FLOAT_DTYPE,
         "heavy_atoms": "Int64",
         CANDIDATE_SELECTED_BY_COLUMN: _TEXT_DTYPE,
         "dock_order": "int64",

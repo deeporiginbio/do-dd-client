@@ -406,6 +406,24 @@ def test_adapter_target_columns_are_columns_of_the_candidate_table() -> None:
     assert targets <= set(CANDIDATE_TABLE_DTYPES)
 
 
+def test_the_table_spells_the_structure_and_descriptor_names_the_tools_write() -> None:
+    """The table's structure and descriptor columns are the names the tools write.
+
+    The table spells its own names instead of unpacking the tool's column
+    tuples, so a name or an order that changes on the tool side fails here,
+    naming both spellings, rather than breaking the import of the constants.
+    """
+    descriptors = set(constants.ENUMERATOR_RDKIT_DESCRIPTOR_COLUMNS)
+    properties = {
+        column for column, dtype in CANDIDATE_TABLE_DTYPES.items() if dtype == "float64"
+    } - {"similarity", "source_score"}
+
+    assert properties == descriptors
+    assert "smiles" in constants.ENUMERATOR_RESULTS_CSV_COLUMNS
+    assert "smiles" in constants.LIGAND_SEARCH_RESULTS_CSV_COLUMNS
+    assert "smiles" in CANDIDATE_TABLE_DTYPES
+
+
 def test_search_adapter_renames_vendor_columns_and_dtypes() -> None:
     """Vendor columns take the common names and the table dtypes; extras are not carried."""
     results = _search_results()
