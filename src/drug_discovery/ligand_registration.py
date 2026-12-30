@@ -70,8 +70,10 @@ from deeporigin.utils.constants import (
     CANDIDATE_REGISTRATION_UNRESOLVED,
     CANDIDATE_STRUCTURE_KEY_COLUMN,
     LIGAND_LOOKUP_BATCH_SIZE,
+    LIGAND_REGISTRATION_FIRST_CHUNK_ROWS,
     LIGAND_REGISTRATION_MAX_CHUNK_SIZE,
     LIGAND_REGISTRATION_MAX_SPLIT_DEPTH,
+    LIGAND_REGISTRATION_UNRESOLVED_TOLERATED,
     LIGAND_TAG_RUN_NAME,
 )
 
@@ -82,6 +84,7 @@ __all__ = [
     "RegistrationOutcome",
     "find_ligands",
     "register_ligands",
+    "too_many_unresolved",
 ]
 
 logger = logging.getLogger(__name__)
@@ -433,6 +436,8 @@ class _Registrar:
         self.n_overwritten = 0
         self.n_foreign_merges = 0
         self.merge_stopped_after = 0
+        self.blind_after: tuple[int, str] | None = None
+        self.lookup_proven = False
         self._ligand_ids: set[str] = set()
         self.n_chunks = 0
         self.n_fallbacks = 0
@@ -544,6 +549,7 @@ class _Registrar:
                 does not find, or the platform's answers are not listings.
         """
         if self.n_adopted:
+            self.lookup_proven = True
             return
         answer = self.client.entities.search_ligands(
             filter_dict={_PROJECT_ID: self.project_id},
@@ -571,6 +577,26 @@ class _Registrar:
                 "names and tags, so nothing was written.",
                 fix=_LOOKUP_FIX,
             )
+        self.lookup_proven = True
+
+    def _check_first_write(self, row: dict[str, Any]) -> str | None:
+        """Look up the ligand a first create made, to see that the look-up sees writes.
+
+        Args:
+            row: The row of the first chunk.
+
+        Returns:
+            The ligand id the look-up did not find, or ``None`` when it was
+            found or the row has no ligand of its own to look for.
+
+        Raises:
+            RegistrationError: If the answer of the look-up is not a listing.
+        """
+        bound = self.bound.get(row[_NAME])
+        if bound is None or bound[1] != CANDIDATE_REGISTRATION_CREATED:
+            return None
+        found = find_ligands(self.client, [row[_SMILES]], project_id=self.project_id)
+        return bound[0] if found.empty else None
 
     # sending
 
@@ -737,6 +763,35 @@ class _Registrar:
         record = next((r for r in records or [] if isinstance(r, dict)), None)
         return record is not None and self._bind_echo(row, record)
 
+    @staticmethod
+    def _plan_chunks(
+        rows: list[dict[str, Any]], chunk_size: int, *, small_first: bool
+    ) -> list[list[dict[str, Any]]]:
+        """Split the rows into the chunks that are sent, in order.
+
+        Args:
+            rows: The rows to create.
+            chunk_size: Rows per request.
+            small_first: Whether the first chunk is only ``LIGAND_REGISTRATION_FIRST_CHUNK_ROWS``
+                row(s). A look-up that wrongly answers an empty list to every
+                query cannot be told from an empty project, so the first create
+                is the first chance to see a merge; it should put only that
+                many ligands at risk.
+
+        Returns:
+            The chunks.
+        """
+        if (
+            not rows
+            or not small_first
+            or chunk_size <= LIGAND_REGISTRATION_FIRST_CHUNK_ROWS
+        ):
+            return list(_batches(rows, chunk_size))
+        return [
+            rows[:LIGAND_REGISTRATION_FIRST_CHUNK_ROWS],
+            *_batches(rows[LIGAND_REGISTRATION_FIRST_CHUNK_ROWS:], chunk_size),
+        ]
+
     def register(
         self,
         rows: list[dict[str, Any]],
@@ -751,9 +806,12 @@ class _Registrar:
             chunk_size: Rows per request.
             stop_on_merge: Whether to send no further chunk once a chunk has
                 merged into a ligand this call had not met. The chunk number is
-                then kept in ``merge_stopped_after``.
+                then kept in ``merge_stopped_after``. The first chunk is then a
+                single row, so that a look-up that cannot see the project's
+                ligands costs at most one merge.
         """
-        chunks = list(_batches(rows, chunk_size))
+        small_first = stop_on_merge and not self.lookup_proven
+        chunks = self._plan_chunks(rows, chunk_size, small_first=small_first)
         for number, chunk in enumerate(chunks, start=1):
             started = time.perf_counter()
             overwritten = self.n_overwritten
@@ -787,6 +845,11 @@ class _Registrar:
             if stop_on_merge and self.n_foreign_merges > foreign:
                 self.merge_stopped_after = number
                 return
+            if small_first and number == 1 and len(chunks) > 1:
+                missing = self._check_first_write(chunk[0])
+                if missing is not None:
+                    self.blind_after = (number, missing)
+                    return
 
 
 # -- arguments and results ----------------------------------------------------
@@ -945,6 +1008,18 @@ def _outcome(candidates: pd.DataFrame, registrar: _Registrar) -> RegistrationOut
     )
 
 
+def _unresolved_of(stage: StageCount) -> str:
+    """Say how many of the candidates have no ligand.
+
+    Args:
+        stage: The registration stage count.
+
+    Returns:
+        The count as text, such as ``"3 of 40 candidates"``.
+    """
+    return f"{stage.n_failed} of {stage.n_in} candidates"
+
+
 def _unresolved_error(outcome: RegistrationOutcome, limit: float) -> RegistrationError:
     """Build the error that stops a run whose unresolved fraction is too high."""
     stage = outcome.stages[0]
@@ -959,7 +1034,7 @@ def _unresolved_error(outcome: RegistrationOutcome, limit: float) -> Registratio
         else ""
     )
     return RegistrationError(
-        f"{stage.n_failed} of {stage.n_in} candidates "
+        f"{_unresolved_of(stage)} "
         f"({stage.n_failed / stage.n_in:.1%}) have no platform ligand, above the "
         f"limit of {limit:.1%}; {stage.n_out} have one. First unresolved "
         f"candidate ids: {listed}{more}.",
@@ -976,6 +1051,26 @@ def _unresolved_error(outcome: RegistrationOutcome, limit: float) -> Registratio
     )
 
 
+def too_many_unresolved(unresolved: int, total: int, limit: float) -> bool:
+    """Tell whether the unresolved candidates stop the call.
+
+    Up to ``LIGAND_REGISTRATION_UNRESOLVED_TOLERATED`` unresolved candidates never stop it, so that
+    a small run is not stopped by one structure the database cannot parse; a
+    limit of ``0`` allows none.
+
+    Args:
+        unresolved: How many candidates have no ligand.
+        total: How many candidates there are.
+        limit: The largest share that may stay unresolved.
+
+    Returns:
+        ``True`` if the call must raise.
+    """
+    if unresolved / total <= limit:
+        return False
+    return limit == 0 or unresolved > LIGAND_REGISTRATION_UNRESOLVED_TOLERATED
+
+
 def _merge_error(
     outcome: RegistrationOutcome, registrar: _Registrar
 ) -> RegistrationError:
@@ -990,8 +1085,7 @@ def _merge_error(
     """
     stage = outcome.stages[0]
     left = (
-        f"{stage.n_failed} of {stage.n_in} candidates have no ligand yet and no "
-        "request was sent for them"
+        f"{_unresolved_of(stage)} have no ligand yet and no request was sent for them"
         if stage.n_failed
         else "every candidate has a ligand"
     )
@@ -1009,6 +1103,35 @@ def _merge_error(
             "calling again: the merged ligands are found now and are used as "
             "they are. Pass allow_merges=True to accept merges."
         ),
+    )
+
+
+def _blind_error(
+    outcome: RegistrationOutcome, registrar: _Registrar
+) -> RegistrationError:
+    """Build the error that stops a registration whose look-up cannot see its first write.
+
+    Args:
+        outcome: What the registration had produced when it stopped.
+        registrar: The registrar, for the chunk number and the ligand.
+
+    Returns:
+        The error, carrying the partial outcome.
+    """
+    stage = outcome.stages[0]
+    number, ligand_id = registrar.blind_after or (0, "")
+    return RegistrationError(
+        f"The look-up of project {registrar.project_id} did not find ligand "
+        f"{ligand_id}, which this call created in chunk {number}. A look-up that "
+        "cannot see what was just written cannot see the ligands the project "
+        "already had, so registration stopped to avoid overwriting their names "
+        f"and tags; {_unresolved_of(stage)} have no ligand "
+        "yet and no request was sent for them.",
+        registered=stage.n_out,
+        unresolved=stage.n_failed,
+        remaining=stage.n_failed,
+        outcome=outcome,
+        fix=_LOOKUP_FIX,
     )
 
 
@@ -1053,7 +1176,13 @@ def register_ligands(
     first write unless an adoption look-up has already found one. A chunk whose
     create merged into a ligand that this call had not met, whose name and tags
     were therefore overwritten, is the last chunk sent unless ``allow_merges``
-    is true: the call then raises, carrying the partial outcome.
+    is true: the call then raises, carrying the partial outcome. When the project
+    looked empty and merges are not allowed, the first chunk is a single row
+    (:data:`~deeporigin.utils.constants.LIGAND_REGISTRATION_FIRST_CHUNK_ROWS`),
+    because a look-up that wrongly answers an empty list to every query cannot be
+    told from an empty project. The ligand that row created is then looked up,
+    and the call stops if the look-up does not find it, so such a look-up costs
+    at most that one row.
 
     Args:
         client: The run's client. Its session must be ``run_id``.
@@ -1067,7 +1196,9 @@ def register_ligands(
             for no limit. More new ligands than that stop the call before the
             first write.
         max_unresolved_fraction: Largest share of the candidates that may stay
-            unresolved, 0 to 1. A larger share raises.
+            unresolved, 0 to 1. A larger share raises, except that up to
+            :data:`~deeporigin.utils.constants.LIGAND_REGISTRATION_UNRESOLVED_TOLERATED`
+            unresolved candidates never do (a value of 0 allows none).
         max_workers: Threads for the one-row fallback after a conflict.
         allow_merges: Whether a create that merges into an existing ligand lets
             the call go on with its next chunk. Merges are counted and reported
@@ -1085,7 +1216,9 @@ def register_ligands(
             look-up cannot find a ligand the project has (before the first write
             when the project has a ligand to ask for); if a chunk merged into an
             existing ligand and ``allow_merges`` is false (the exception carries
-            the partial outcome); or if the unresolved share is above
+            the partial outcome); if the look-up does not find the ligand the
+            first, single-row chunk created (the exception carries the partial
+            outcome); or if the unresolved share is above
             ``max_unresolved_fraction`` (after all writes; the exception carries
             the partial outcome).
         PlatformRestrictionError: If the platform refuses the registration under
@@ -1135,7 +1268,9 @@ def register_ligands(
     outcome = _outcome(candidates, registrar)
     if registrar.merge_stopped_after:
         raise _merge_error(outcome, registrar)
+    if registrar.blind_after:
+        raise _blind_error(outcome, registrar)
     unresolved = outcome.stages[0].n_failed
-    if unresolved / len(candidates) > max_unresolved_fraction:
+    if too_many_unresolved(unresolved, len(candidates), max_unresolved_fraction):
         raise _unresolved_error(outcome, max_unresolved_fraction)
     return outcome

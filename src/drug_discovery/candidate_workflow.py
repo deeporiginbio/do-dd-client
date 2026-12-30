@@ -35,8 +35,9 @@ platform has parked as a quote is cancelled and refused.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent import futures
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime
 import logging
@@ -54,12 +55,12 @@ from deeporigin import auth
 from deeporigin.drug_discovery.candidate_pool import (
     DEFAULT_PROPERTY_FILTERS,
     StageCount,
-    _checked_core,
-    _checked_exclude,
-    _checked_filters,
-    _checked_shares,
     assemble_candidates,
     attachment_sites,
+    checked_core,
+    checked_exclude,
+    checked_filters,
+    checked_shares,
     enumeration_to_candidates,
     search_hits_to_candidates,
 )
@@ -72,7 +73,9 @@ from deeporigin.drug_discovery.docking_prescreen import screen_for_docking
 from deeporigin.drug_discovery.enumerator import Enumerator
 from deeporigin.drug_discovery.ligand_registration import (
     RegistrationOutcome,
+    find_ligands,
     register_ligands,
+    too_many_unresolved,
 )
 from deeporigin.drug_discovery.ligand_search import LigandSearch
 from deeporigin.drug_discovery.run_identity import (
@@ -89,10 +92,10 @@ from deeporigin.drug_discovery.sharded_docking import (
     CostLedger,
     DockingSettings,
     DockOutcome,
-    _sync_inputs,
     dock_in_shards,
     plan_shards,
     read_scores,
+    sync_inputs,
 )
 from deeporigin.drug_discovery.structures.ligand import Ligand, LigandSet
 from deeporigin.drug_discovery.structures.pocket import Pocket
@@ -133,8 +136,10 @@ from deeporigin.utils.constants import (
     CANDIDATE_REGISTRATION_CREATED,
     CANDIDATE_REGISTRATION_UNRESOLVED,
     CANDIDATE_STAGES,
+    CANDIDATE_STRUCTURE_KEY_COLUMN,
     CANDIDATE_TABLE_DTYPES,
     DATA_PLATFORM_INGESTION_TIMEOUT_SECONDS,
+    DOCKING_COST_TOLERANCE,
     ENUMERATOR_MMP_JOB_TYPES,
     ENUMERATOR_RADIUS_MIN,
     LIGAND_REGISTRATION_MAX_CHUNK_SIZE,
@@ -179,6 +184,7 @@ logger = logging.getLogger(__name__)
     _STAGE_ANNOTATE,
 ) = CANDIDATE_STAGES
 
+_GOT = ", got "
 _STATE_NOT_STARTED = "not_started"
 _STATE_AWAITING_APPROVAL = "awaiting_approval"
 _STATE_RUNNING = "running"
@@ -313,7 +319,7 @@ def _plain_int(
             )
             if text is not None
         )
-        raise ValueError(f"{name} must be {bounds}, got {number}")
+        raise ValueError(f"{name} must be {bounds}{_GOT}{number}")
     return number
 
 
@@ -493,8 +499,8 @@ class EnumerationSettings:
             )
         if self.job_type not in ENUMERATOR_MMP_JOB_TYPES:
             raise ValueError(
-                f"enumeration.job_type must be one of {sorted(ENUMERATOR_MMP_JOB_TYPES)}, "
-                f"got {self.job_type!r}"
+                f"enumeration.job_type must be one of "
+                f"{sorted(ENUMERATOR_MMP_JOB_TYPES)}{_GOT}{self.job_type!r}"
             )
         for name in (_TARGET_COUNT, _SEED):
             object.__setattr__(
@@ -1155,8 +1161,8 @@ class _StepRunner:
             The outcome: the results, or the reasons it failed for good.
         """
         failures: list[str] = []
-        while slot.dto is not None:
-            dto = self._settle(slot)
+        while (found := slot.dto) is not None:
+            dto = self._settle(slot, found)
             if is_success_status(normalize_platform_status(dto.get(_COL_STATUS))):
                 return _StepOutcome(
                     slot.step,
@@ -1202,11 +1208,12 @@ class _StepRunner:
             f"({_reason_text(dto.get('statusReason'))})"
         )
 
-    def _settle(self, slot: _Slot) -> dict[str, Any]:
+    def _settle(self, slot: _Slot, dto: dict[str, Any]) -> dict[str, Any]:
         """Refuse a parked quote and wait for an execution to finish.
 
         Args:
             slot: The slot holding the execution.
+            dto: The execution the slot holds.
 
         Returns:
             The DTO of the execution in a terminal state.
@@ -1214,8 +1221,6 @@ class _StepRunner:
         Raises:
             ApprovalError: If the execution is parked as a quote.
         """
-        assert slot.dto is not None
-        dto = slot.dto
         self._refuse_quote(slot.step, dto)
         if dto.get(_COL_STATUS) not in TERMINAL_STATES:
             dto = self._wait(slot.step, str(dto[_EXECUTION_ID]))
@@ -1612,7 +1617,11 @@ def _execution_notes(rows: pd.DataFrame) -> list[str]:
             "cancelled: they finish by themselves"
         )
     if not (rows[_COL_STEP] == EXECUTION_STEP_DOCK).any():
-        notes.append("no docking execution exists yet: only the free steps have run")
+        notes.append(
+            "the listing shows no docking execution, only the free steps: that is "
+            "what the platform listed, and a listing that lags or hides executions "
+            "looks the same as a run that has not docked yet"
+        )
     return notes
 
 
@@ -1802,7 +1811,7 @@ class CandidateWorkflow:
         )
         self._seed = _plain_int(_SEED, seed, minimum=0, maximum=CANDIDATE_MAX_SEED)
         self._shares = None if shares is None else dict(shares)
-        _checked_shares(self._budget, self._shares)
+        checked_shares(self._budget, self._shares)
         self._search = _checked_settings("search settings", search, SearchSettings)
         self._enumeration = _checked_settings(
             "enumeration settings", enumeration, EnumerationSettings
@@ -1815,10 +1824,10 @@ class CandidateWorkflow:
         self._fixed_core_scope = _checked_choice(
             "fixed_core_scope", fixed_core_scope, _SCOPES
         )
-        self._property_filters = _checked_filters(property_filters)
-        self._exclude = _checked_exclude(exclude)
+        self._property_filters = checked_filters(property_filters)
+        self._exclude = checked_exclude(exclude)
         self._fixed_core = core if fixed_core is None else fixed_core
-        _checked_core(self._fixed_core, self._core_format, self._fixed_core_scope)
+        checked_core(self._fixed_core, self._core_format, self._fixed_core_scope)
         self._protein = protein
         self._pocket = pocket
         self._reference_ligand = reference_ligand
@@ -2125,7 +2134,9 @@ class CandidateWorkflow:
             logger.warning("%s", filtered)
         if self._docking.prescreen:
             logger.info("starting prescreen: %d candidate(s)", len(candidates))
-            screened = screen_for_docking(candidates)
+            screened = screen_for_docking(
+                candidates, allowed_elements=self._docking.allowed_elements
+            )
             self._record(screened.stages[0])
             dropped = _join_dropped(dropped, screened.dropped)
             candidates = screened.candidates
@@ -2380,8 +2391,8 @@ class CandidateWorkflow:
         confirmed and :class:`~deeporigin.exceptions.ApprovalError` is raised.
         Raising the cap and calling again quotes the work again.
 
-        Registering creates up to ``budget`` ligands in the project, and ligands
-        cannot be deleted from here. So, before the first one is written, the
+        Registering creates up to ``budget`` ligands in the project, and the
+        workflow has no step that removes them. So, before the first one is written, the
         estimated cost is compared with the cap when a price is known (the
         ``unit_price`` argument, else the price that an earlier :meth:`plan` on
         this instance read from its unit price or its probe quote): an estimate
@@ -2418,8 +2429,13 @@ class CandidateWorkflow:
         found by name and adopted, the ligands are found again by lookup and
         nothing is created twice, only the docking that has no result is created
         and quoted again, and a run that is fully docked spends nothing. Other
-        inputs raise :class:`~deeporigin.exceptions.RunMismatchError`. Keep one
-        live call per run id. The candidate table, the dropped candidates and the
+        inputs raise :class:`~deeporigin.exceptions.RunMismatchError`. That
+        includes a setting that defines the pool (``budget``, ``seed``, the
+        shares, ``exclude``, the property filters or the fixed core) once the
+        run has docked: it is found before any ligand is registered. An interrupt
+        while registering, ranking or annotating stops with a message that names
+        the run id, like the free steps and docking do. Keep one live call per
+        run id. The candidate table, the dropped candidates and the
         stage counts stay on the instance after every stage, also when a stage
         raises.
 
@@ -2446,7 +2462,9 @@ class CandidateWorkflow:
             StageError: If a step failed or was interrupted, the scores come from
                 several tool versions, or every scored candidate was docked
                 without the constraint.
-            RunMismatchError: If a step of this run id exists with other inputs.
+            RunMismatchError: If a step of this run id exists with other inputs,
+                or the run has docked and the candidates are not the ones it
+                docked.
             PlatformRestrictionError: If the platform refuses a request.
         """
         cap = _finite_number("max_cost", max_cost, positive=True)
@@ -2462,11 +2480,126 @@ class CandidateWorkflow:
         rows = self._list()
         self._require_free_steps_listed(rows)
         self._check_affordable(free.candidates, cap, price, rows)
-        registered = self._register(free.candidates)
+        with self._stopping(
+            _STAGE_REGISTER,
+            "registering the candidates",
+            "Ligands that were already created stay in the project.",
+            "the ligands are found and not created again.",
+        ):
+            self._require_same_pool(free.candidates, rows)
+            registered = self._register(free.candidates)
         self._dock(registered, cap, rows)
-        self._rank()
-        self._annotate()
+        with self._stopping(
+            _STAGE_RANK,
+            "ranking the candidates",
+            "This step writes nothing to the platform.",
+            "what was docked is found and nothing is docked again.",
+        ):
+            self._rank()
+        with self._stopping(
+            _STAGE_ANNOTATE,
+            "annotating the ligands of the final batch",
+            "Some of them may already be renamed and tagged.",
+            "the ranking is made again and the annotation is sent again.",
+        ):
+            self._annotate()
         return self._final_batch()
+
+    @contextmanager
+    def _stopping(
+        self, stage: str, activity: str, state: str, resume: str
+    ) -> Iterator[None]:
+        """Turn an interrupt during one step of a run into a stop that names the run id.
+
+        Args:
+            stage: The stage the step belongs to.
+            activity: What the step was doing, for the message.
+            state: What is known about the state the interrupt leaves.
+            resume: What calling again with the same run id does.
+
+        Yields:
+            Nothing: the step runs inside the block.
+
+        Raises:
+            StageError: If the block was interrupted; the message names the run
+                id and the fix says to call again with it.
+        """
+        try:
+            yield
+        except KeyboardInterrupt:
+            raise StageError(
+                f"Interrupted while {activity} for run {self._run_id}. {state}",
+                stage=stage,
+                fix=f"Call run() again with the same run id: {resume}",
+            ) from None
+
+    def _require_same_pool(self, candidates: pd.DataFrame, rows: pd.DataFrame) -> None:
+        """Refuse to register candidates that are not the ones a docked run was made of.
+
+        A run that already has a docking execution has registered all of its
+        candidates, and the docking shards name the ligands they hold. Candidates
+        that now have no ligand in the project mean that a setting that defines
+        the pool was changed since, and registering them would add ligands to the
+        project that this run id can never dock. Only a look-up is made. The rule
+        on unresolved candidates is the registration's own, so a candidate that
+        could never be matched (a structure the database cannot parse) does not
+        stop a resumed run, and a change that leaves only that many candidates
+        without a ligand is left to the docking step, which refuses shards other
+        than the ones the run holds.
+
+        Args:
+            candidates: The candidates this call would register.
+            rows: The run's executions at the start of the call.
+
+        Raises:
+            RunMismatchError: If the run has a docking execution and more of the
+                candidates than the registration tolerates have no ligand.
+        """
+        if rows.empty or not (rows[_COL_STEP] == EXECUTION_STEP_DOCK).any():
+            return
+        keys = set(candidates[CANDIDATE_STRUCTURE_KEY_COLUMN])
+        found = find_ligands(self._client, sorted(keys), project_id=self._project_id)
+        missing = len(keys - set(found[CANDIDATE_STRUCTURE_KEY_COLUMN]))
+        if not too_many_unresolved(
+            missing, len(candidates), self._limits.max_unresolved_fraction
+        ):
+            return
+        raise RunMismatchError(
+            f"The candidates of this call are not the ones run {self._run_id} "
+            f"docked: {missing} of {len(candidates)} have no ligand in project "
+            f"{self._project_id}, although the run already has docking "
+            "executions, so nothing was registered. A setting that defines the "
+            f"pool was changed since the run began: budget (now {self._budget}), "
+            f"seed (now {self._seed}), shares, exclude, the property filters or "
+            "the fixed core.",
+            step=EXECUTION_STEP_DOCK,
+            fix=(
+                "Call again with the settings of the first call, or start a new "
+                "run id for the new pool."
+            ),
+        )
+
+    def _candidate_table(self, stage: str) -> pd.DataFrame:
+        """Return the candidate table of this instance.
+
+        Args:
+            stage: The stage that needs it, for the error.
+
+        Returns:
+            The table.
+
+        Raises:
+            StageError: If no table has been built yet.
+        """
+        table = self._table
+        if table is None:
+            raise StageError(
+                "This instance has no candidate table yet: the free steps of "
+                "the run have not been carried out on it.",
+                stage=stage,
+                fix="Call run() or plan() first.",
+            )
+        return table
 
     def ranked(self) -> pd.DataFrame:
         """Return the candidates of the latest run that were ranked, best first.
@@ -2539,7 +2672,7 @@ class CandidateWorkflow:
             )
             return
         estimate = per_ligand * count
-        if estimate <= cap:
+        if estimate <= cap + DOCKING_COST_TOLERANCE:
             return
         raise ApprovalError(
             f"The estimated cost of docking {count} candidates is {estimate:g}, "
@@ -2552,8 +2685,11 @@ class CandidateWorkflow:
             cap=cap,
             stage=_STAGE_REGISTER,
             fix=(
-                f"Raise max_cost to at least {estimate:g}, or lower budget (now "
-                f"{self._budget}) to register and dock fewer candidates."
+                f"Raise max_cost to at least {estimate:g} and call again with the "
+                f"same run id, or lower budget (now {self._budget}) and call "
+                "again: nothing has been docked under this run id, so a smaller "
+                "pool is accepted. Once docking has started, a pool that changed "
+                "needs a new run id."
             ),
         )
 
@@ -2735,9 +2871,8 @@ class CandidateWorkflow:
             StageError: If the scores come from several tool versions, or every
                 scored candidate was docked without the constraint.
         """
-        assert self._table is not None
         ranked, stage = _rank_table(
-            self._table,
+            self._candidate_table(_STAGE_RANK),
             final_size=self._final_size,
             free_docked=self._limits.free_docked,
             allow_mixed=self._limits.allow_mixed_tool_versions,
@@ -2768,8 +2903,8 @@ class CandidateWorkflow:
         Raises:
             PlatformRestrictionError: If the platform refuses the update.
         """
-        assert self._table is not None
-        final = self._table[self._table[_COL_FINAL].fillna(False).astype(bool)]
+        table = self._candidate_table(_STAGE_ANNOTATE)
+        final = table[table[_COL_FINAL].fillna(False).astype(bool)]
         owned = final[final[_COL_REGISTRATION] == CANDIDATE_REGISTRATION_CREATED]
         skipped = len(final) - len(owned)
         if skipped:
@@ -2824,8 +2959,7 @@ class CandidateWorkflow:
         Returns:
             A copy of the candidates with ``final`` true, best first.
         """
-        assert self._table is not None
-        table = self._table
+        table = self._candidate_table(_STAGE_RANK)
         final = table[table[_COL_FINAL].fillna(False).astype(bool)]
         return final.sort_values(_COL_RANK).reset_index(drop=True)
 
@@ -2875,9 +3009,7 @@ class CandidateWorkflow:
             StageError: If the probe did not park as a quote.
         """
         client = self._client
-        _sync_inputs(
-            client, self._protein, self._reference_ligand, self._reference_pose
-        )
+        sync_inputs(client, self._protein, self._reference_ligand, self._reference_pose)
         settings = self._docking
         chosen = {
             name: getattr(settings, name)
@@ -2939,12 +3071,14 @@ class CandidateWorkflow:
         """Read what the platform shows about the run. Nothing is created.
 
         The state, the committed and the quoted cost are derived from the
-        executions of the run on the platform. ``has_gaps`` and ``free_docked``
-        are the ones the last :meth:`run` on this instance found, without a read
-        of the results (``None`` before one). With ``deep=True`` the docking
-        scores of the candidates this instance has registered are read as well
-        and replace them when they can be read; an instance that has registered
-        no candidates says so in the notes.
+        executions of the run as the platform lists them, which is taken at face
+        value: a listing that hides executions shows less than the run holds, and
+        a note says when only free steps are listed. ``has_gaps`` and
+        ``free_docked`` are the ones the last :meth:`run` on this instance found,
+        without a read of the results (``None`` before one). With ``deep=True``
+        the docking scores of the candidates this instance has registered are
+        read as well and replace them when they can be read; an instance that has
+        registered no candidates says so in the notes.
 
         Args:
             deep: Whether to read the docking results too (slower).
@@ -3060,6 +3194,9 @@ class CandidateWorkflow:
         the notes. An execution that is already confirmed and running is
         cancelled too, but what it has already used may still be charged.
 
+        It acts on the executions the platform lists for the run: one that the
+        listing does not show is not cancelled.
+
         Returns:
             The status after cancelling, with a note for every execution that
             could not be cancelled.
@@ -3123,7 +3260,8 @@ class CandidateWorkflow:
 
         This is the way back to a run id that was not written down: the
         executions of every run carry its name, so they are grouped by the run
-        they belong to.
+        they belong to. The runs are those that the platform's listing shows; an
+        execution it leaves out is not counted.
 
         Args:
             client: The platform client. Defaults to ``DeepOriginClient()``.
@@ -3168,7 +3306,7 @@ def _checked_settings(name: str, value: Any, cls: type) -> Any:
     if value is None:
         return cls()
     if not isinstance(value, cls):
-        raise ValueError(f"{name} must be a {cls.__name__}, got {type(value).__name__}")
+        raise ValueError(f"{name} must be a {cls.__name__}{_GOT}{type(value).__name__}")
     return value
 
 
@@ -3207,7 +3345,7 @@ def _checked_choice(name: str, value: Any, allowed: Sequence[str]) -> str:
         ValueError: If it is not one of them.
     """
     if value not in allowed:
-        raise ValueError(f"{name} must be one of {list(allowed)}, got {value!r}")
+        raise ValueError(f"{name} must be one of {list(allowed)}{_GOT}{value!r}")
     return value
 
 
@@ -3265,17 +3403,18 @@ def _steps_stage(
         notes for empty results, cut-short results and executions that were found
         instead of created.
     """
-    done = [outcome for outcome in outcomes if outcome.result is not None]
+    done = [
+        (outcome, outcome.result) for outcome in outcomes if outcome.result is not None
+    ]
     failed = len(outcomes) - len(done)
     notes = []
     adopted = sum(1 for outcome in outcomes if outcome.adopted)
     if adopted:
         notes.append(f"adopted:{adopted}")
-    for outcome in done:
-        assert outcome.result is not None
-        if outcome.result.frame.empty:
+    for outcome, result in done:
+        if result.frame.empty:
             notes.append(f"empty_result:{outcome.step.label}")
-        if outcome.result.cap_hit:
+        if result.cap_hit:
             notes.append(f"{cap_note}:{outcome.step.label}")
     return StageCount(
         stage,
@@ -3366,10 +3505,10 @@ def _rows_of(outcome: _StepOutcome) -> pd.DataFrame:
         outcome: The outcome of a step that completed.
 
     Returns:
-        Its results.
+        Its results; empty for a step that has none.
     """
-    assert outcome.result is not None
-    return outcome.result.frame
+    result = outcome.result
+    return result.frame if result is not None else pd.DataFrame()
 
 
 def _filtered_warning(stage: StageCount) -> str | None:
