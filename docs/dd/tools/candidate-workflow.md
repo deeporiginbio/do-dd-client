@@ -15,7 +15,8 @@ To run it you need:
 - a prepared [`Protein`](../ref/protein.md) and the [`Pocket`](../ref/pocket.md)
   to dock into, set up as for
   [constrained docking](docking.md#constrained-docking)
-- a reference ligand, the hit, and `reference_pose`, a 3D pose of the hit
+- a reference ligand, the hit, with a structure file on the platform as for
+  constrained docking, and `reference_pose`, a 3D pose of the hit
 - a `core`: the part of the hit to keep, as
   [SMARTS :octicons-link-external-16:](https://www.daylight.com/dayhtml/doc/theory/theory.smarts.html)
   (or SMILES, with `core_format="smiles"`). The groups of the hit outside the
@@ -45,11 +46,11 @@ print(str(uuid.uuid4()))  # run this once, then paste the printed value below
 ```
 
 ```{.python notest}
-from deeporigin.drug_discovery import CandidateWorkflow, Ligand
+from deeporigin.drug_discovery import CandidateWorkflow
 
-hit = Ligand.from_smiles("Cc1ccc(NC(=O)c2ccc(CN3CCN(C)CC3)cc2)cc1")
 protein = ...  # a prepared Protein, as in the constrained docking page
 pocket = ...  # its Pocket
+hit = ...  # the hit, as a Ligand with a structure file on the platform
 hit_pose = ...  # a 3D pose of the hit, as a Ligand
 
 workflow = CandidateWorkflow(
@@ -62,6 +63,13 @@ workflow = CandidateWorkflow(
     run_id="0b1f3c52-8d4e-4a6b-9c27-5e1a7d3f9b80",  # pasted once, kept in the cell
 )
 ```
+
+The hit needs a structure file on the platform, as it does for constrained
+docking (the [docking page](docking.md#constrained-docking) builds it with
+`Ligand.from_id(pocket.ligand_id)` when the pocket comes from a crystal
+ligand). A ligand made from a SMILES string alone may have none. The docking
+step refuses a reference ligand without one, and by then the candidates have
+been registered as ligands of the project.
 
 The id has 8 to 64 letters, digits and hyphens, and its first 8 characters are
 letters or digits (a `str(uuid.uuid4())` qualifies). It is required on purpose:
@@ -78,8 +86,11 @@ not match the hit, and so does a hit with no group outside the core.
 
 At the time of writing, only the docking step is quoted. The library searches,
 the enumerations and the local checks are free. The workflow does not rely on
-that: it never confirms a search or an enumeration, and one that the platform
-parks as a quote is cancelled and refused.
+that: it never confirms a search or an enumeration itself, and one that the
+platform parks as a quote is cancelled and refused. A search is created with an
+approve amount of 0. An enumeration is created without one, so a price on the
+enumerator would not be checked against `max_cost`; the platform's own approval
+rules would apply. That was not checked against a live platform.
 
 - **Every docking execution is quoted first**, a single ligand included. A quote
   costs nothing and nothing runs until the call confirms it.
@@ -89,8 +100,8 @@ parks as a quote is cancelled and refused.
   `ApprovalError`.
 - **`max_cost` is required and has no default.** It bounds the sum of the quotes
   the run confirms, for the run id as a whole, so a resumed run cannot spend it
-  twice. The SDK cannot read your invoice or the allowances of your account, so
-  it cannot check that your invoice will equal the quotes.
+  twice. The SDK compares the platform's quotes with `max_cost` and has no
+  other source for what a run will be charged.
 - **Nothing is registered or docked until you call `run(max_cost=...)`.**
   `plan()` runs the free steps only.
 - **An estimate can stop a run before it registers anything.** When you pass
@@ -128,8 +139,8 @@ The estimate is an estimate, and `estimate_basis` says where it comes from:
 `caller unit price` when you passed `unit_price=`, or `probe quote` when
 `probe_price=True` asked the platform to quote docking the hit alone and then
 cancelled that quote. A probe needs the hit, the protein and the reference pose
-to be on the platform already, and it can read zero when part of the work is
-included in your account, so take it as a guide. Without either source the
+to be on the platform already, and it can read zero, in which case there is no
+estimate and the basis is `probe quote read 0`. Without either source the
 estimate is `None` and the basis is `unavailable`.
 
 Read the stage table before you run. Every stage reports what went in and what
@@ -194,8 +205,11 @@ first:
 6. annotation of the ligands of the final batch that the run created.
 
 If the quotes come to more than what is left under the cap, `run()` raises
-`ApprovalError` before anything is confirmed. It carries `quoted`, `committed`
-and `cap`. Nothing was spent. To go on, raise `max_cost` and call `run()` again
+`ApprovalError` before anything of that round is confirmed. It carries
+`quoted`, `committed` and `cap`; `committed` is the total of the quotes the run
+has already confirmed, in this call or an earlier one, and it is zero only when
+nothing of the run has been confirmed yet. To go on, raise `max_cost` and call
+`run()` again
 with the same run id: the shards that already ran are found again, and the
 others are quoted again at no cost. Lowering `budget` or changing what is docked
 changes the shards that the run id already names, so once docking has started it
@@ -217,13 +231,22 @@ docking executions are found by name and adopted, the ligands are found again
 and nothing is created twice, and only docking that has no result is quoted
 again. A run that is fully docked spends nothing, also under a lower cap. If an
 input changed, the names no longer match and the call raises `RunMismatchError`.
-That includes the settings that define the pool (`budget`, `seed`, `shares`,
-`exclude`, the property filters and the fixed core): once the run has docked, a
-call whose candidates have no ligand in the project raises it before anything is
-registered, and the error lists those settings, because the platform keeps a
-hash of the inputs and not their values. Restore the input, or start a new run
-with a new run id (the ligands the first
-run registered are then found as ligands the project already has).
+The shard size is the exception: it is not part of the names. A call with another
+`shard_size` adopts the shards that cover the same ligands, and raises
+`RunMismatchError` when paid shards exist that the new layout does not account
+for and the call would create something.
+
+The settings that define the pool (`budget`, `seed`, `shares`, `exclude`, the
+property filters and the fixed core) are checked too. Once the run has docked, a
+call raises `RunMismatchError` before anything is registered when more of its
+candidates than the registration tolerates (more than two, and more than
+`max_unresolved_fraction` of all candidates; with a fraction of 0, any) have no
+ligand in the project, and the error lists those settings, because the platform
+keeps a hash of the inputs and not their values. A smaller change is not caught
+there: any new ligands are registered and the docking step then refuses the
+shards the run does not hold. Restore the
+input, or start a new run with a new run id (the ligands the first run
+registered are then found as ligands the project already has).
 
 **A lost run id.** `CandidateWorkflow.find_runs` is read-only and lists the runs
 of a project with their state and committed cost:
@@ -245,15 +268,18 @@ and the executions. `workflow.status(deep=True)` reads the docking results too
 and is slower. `workflow.cancel()` cancels every execution of the run that can
 still be cancelled, parked quotes included. An enumeration cannot be cancelled
 and finishes by itself, and an execution that was already confirmed may still be
-charged for what it used. These three calls take the platform's listing at face
+charged for what it used. `cancel()` does not stop a `run()` that is still going:
+that call reads a cancelled shard as a gap and may quote and confirm it again
+under the cap, so interrupt the call first and then cancel. These three calls
+take the platform's listing at face
 value: an execution that the listing does not show is not counted or cancelled,
 and when only free steps are listed a note says that the listing shows no
 docking execution, which is not the same as saying that none exists.
 
 **The access token.** The client reads its token once and never refreshes it.
-`plan()` and `run()` refuse to start when the token has less than two hours
-left, with a margin of 15 minutes (`RunLimits.min_token_seconds_at_start` and
-`token_margin_seconds`), and no new execution is created or confirmed once the
+`plan()` and `run()` refuse to start when the token has less than 8,100 seconds
+left by default: 7,200 (`RunLimits.min_token_seconds_at_start`) plus a margin of
+900 (`token_margin_seconds`). No new execution is created or confirmed once the
 token would expire within the margin. That raises `TokenExpiryError` early, not
 a platform error half way. Get a new token, build a new client and call again
 with the same run id: executions that were already created keep running and are
@@ -288,18 +314,22 @@ counted against the cap: the committed cost is never read lower than what this
 call confirmed. Wait a moment and call again with the same run id.
 
 **A look-up that cannot be trusted.** Registration looks up each candidate's
-structure before it creates a ligand, and a create that finds an existing
-ligand merges into it and overwrites its name and tags. An answer that is not a
-list of ligands stops the call with a `RegistrationError` before anything is
-written. Before the first create, one structure that the project is known to
-hold is looked up as a check, and a look-up that does not find it stops the call
-the same way. When no ligand has been found yet, the first request creates one
-ligand only (the first chunk is a single row), and that ligand is looked up
-before the next chunk is sent: a look-up that cannot see it stops the call with
-at most one ligand written. If a create merges into a ligand the call did not
-know about, registration stops after the chunk that did it, with the partial
-result, so one chunk is the most that can be affected. Find out why the look-up missed the
-structure before calling again: the merged ligand is found and used as it is.
+structure before it creates a ligand, because a create that finds an existing
+ligand is understood to merge into it and overwrite its name and tags (this was
+not checked on a live platform). An answer that is not a list of ligands stops
+the call with a `RegistrationError` before anything is written. Before the first
+create, one structure that the project is known to hold is looked up as a check,
+unless an earlier look-up already found a ligand, the project holds none or
+there is nothing to create, and a look-up that does not find it stops the call
+the same way. When no ligand has been found yet and merges are not allowed
+(`RunLimits.allow_ligand_merges` is false, the default), the first request
+creates one ligand only (the first chunk is a single row), and that ligand is
+looked up before the next chunk is sent: a look-up that cannot see it stops the
+call with at most one ligand written. If a create merges into a ligand the call
+did not know about, registration stops after the chunk that did it (unless
+merges are allowed), with the partial result, so one chunk is the most that can
+be affected. Find out why the look-up missed the structure before calling again:
+the merged ligand is found and used as it is.
 Set `RunLimits.allow_ligand_merges` to accept merges and go on.
 
 **One live call per run id.** The platform does not keep execution names
@@ -344,7 +374,9 @@ was spent.
 `run()` returns the final batch: a copy of the `final_size` best candidates,
 best first, with every column of the candidate table. `workflow.candidates` is
 the whole table at the latest stage, also after an error, and
-`workflow.ranked()` is every candidate that was ranked, best first.
+`workflow.ranked()` is every candidate that was ranked, best first, followed by
+the scored candidates that were listed apart (docked without the constraint) and
+are not ranked.
 
 | Column | Meaning |
 | --- | --- |
@@ -434,14 +466,14 @@ keyword-only and the defaults are shown.
 | `max_isolation_creates` | `400` | Executions that may be made to find rejected ligands, for each shard of a round |
 | `max_rejected_fraction` | `0.05` | Share of a round that may be rejected before the round stops; at least two rejected ligands never stop it, and 0 allows none |
 | `prescreen` | `True` | Screen candidates locally for the tool's input checks before registering |
-| `allowed_elements` | `None` | Element symbols the local screen lets through; `None` is the docking tool's own list |
+| `allowed_elements` | `None` | Element symbols the local screen lets through; `None` is the SDK's copy of the docking tool's list |
 
 ### `RunLimits`
 
 | Field | Default | What it does |
 | --- | --- | --- |
 | `ingestion_timeout_seconds` | `3600.0` | How long to wait for docking results to be stored |
-| `max_free_step_attempts` | `2` | Times a failed search or enumeration is created again |
+| `max_free_step_attempts` | `2` | Executions of a search or enumeration that may fail before it stops (2 means one re-create) |
 | `token_margin_seconds` | `900.0` | Safety margin of the token check |
 | `min_token_seconds_at_start` | `7200.0` | Time the token must still be valid for at the start |
 | `poll_interval_seconds` | `5.0` | Seconds between status checks |
@@ -619,17 +651,16 @@ first, confirm within a cap, read back by ligand), `read_scores` and
 - **The enumerator service handles one request at a time**, so sites are
   enumerated one after the other (`EnumerationSettings.max_parallel_sites`).
 - **Ligand registration creates project ligands for every candidate**, up to
-  `budget`. The SDK cannot read your account's limits or what remains of its
-  allowances. Check your project's ligand limit yourself and set
-  `RunLimits.ligand_headroom`: a run that would create more new ligands stops
-  before the first one is written.
+  `budget`. The SDK cannot read how many more ligands your project may take.
+  Check that yourself and set `RunLimits.ligand_headroom`: a run that would
+  create more new ligands stops before the first one is written.
 - **`budget` is an upper bound.** The local screen runs after the cut and can
   remove a few candidates, which leaves a hole in the budget instead of being
   replaced; the stage counts show it.
 - **Extension blocks.** Structures written with a SMILES extension block, for
   example enhanced stereo, are dropped and counted (`unsupported_notation`).
-- **What a quote means.** The SDK checks the quotes against `max_cost`. It
-  cannot check them against an invoice.
+- **What a quote means.** The SDK checks the platform's quotes against
+  `max_cost`. It has no other source for what a run will be charged.
 
 ## Third-party library
 
