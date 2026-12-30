@@ -84,6 +84,7 @@ __all__ = [
     "RegistrationOutcome",
     "find_ligands",
     "register_ligands",
+    "too_many_unresolved",
 ]
 
 logger = logging.getLogger(__name__)
@@ -1050,7 +1051,7 @@ def _unresolved_error(outcome: RegistrationOutcome, limit: float) -> Registratio
     )
 
 
-def _too_many_unresolved(unresolved: int, total: int, limit: float) -> bool:
+def too_many_unresolved(unresolved: int, total: int, limit: float) -> bool:
     """Tell whether the unresolved candidates stop the call.
 
     Up to ``LIGAND_REGISTRATION_UNRESOLVED_TOLERATED`` unresolved candidates never stop it, so that
@@ -1270,6 +1271,6 @@ def register_ligands(
     if registrar.blind_after:
         raise _blind_error(outcome, registrar)
     unresolved = outcome.stages[0].n_failed
-    if _too_many_unresolved(unresolved, len(candidates), max_unresolved_fraction):
+    if too_many_unresolved(unresolved, len(candidates), max_unresolved_fraction):
         raise _unresolved_error(outcome, max_unresolved_fraction)
     return outcome
