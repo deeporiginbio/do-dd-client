@@ -10,8 +10,8 @@ The steps are independent and usable alone:
 
 - :func:`merge_candidates` and :func:`deduplicate` combine results from several
   sources into one pool, keyed on a normalized structure.
-- :func:`filter_by_properties` applies numeric property windows, with an
-  explicit rule for compounds whose property is missing.
+- :func:`filter_by_properties` applies numeric property windows, inclusive or
+  strict, with an explicit rule for compounds whose property is missing.
 - :func:`select_batch` cuts a pool down to a fixed budget, splitting that budget
   between the best-scoring compounds, a structurally diverse spread, and
   coverage of the distinct groups present.
@@ -77,10 +77,12 @@ a source that disagrees named rather than silently excluded later.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import lru_cache
 import math
+import operator
+from types import MappingProxyType
 from typing import Any, Literal
 import warnings
 
@@ -122,18 +124,44 @@ _Int = int | np.integer
 _Real = float | int | np.number
 
 
+#: Each bound of a window: the comparison that fails a value, and whether it is
+#: the lower bound. ``minimum`` fails a value below it, ``exclusive_minimum``
+#: also a value equal to it, and so on for the upper bounds.
+_BOUNDS: Mapping[str, tuple[str, bool]] = MappingProxyType(
+    {
+        "minimum": ("lt", True),
+        "exclusive_minimum": ("le", True),
+        "maximum": ("gt", False),
+        "exclusive_maximum": ("ge", False),
+    }
+)
+
+
 @dataclass(frozen=True)
 class PropertyFilter:
-    """An inclusive numeric window on one property column.
+    """A numeric window on one property column.
 
-    At least one bound must be given. Both bounds are inclusive, so a filter
-    written from a published rule of thumb keeps the compounds that rule
-    describes rather than narrowly excluding its endpoints.
+    At least one bound must be given. ``minimum`` and ``maximum`` are inclusive,
+    so a window written from a published rule of thumb keeps the compounds that
+    rule describes rather than narrowly excluding its endpoints, and the two
+    together are a closed interval. Where a rule is written as a strict
+    comparison, give ``exclusive_minimum`` or ``exclusive_maximum`` instead: the
+    four fields cover ``>=``, ``>``, ``<=`` and ``<``, and one bound of each kind
+    may be combined, so ``minimum=0, exclusive_maximum=5`` is ``0 <= x < 5``.
+    One side cannot be given twice.
+
+    A bound is compared in the precision of the column it is applied to: on a
+    ``float32`` column a bound is rounded to the nearest value that column can
+    hold, since a finer one is not a boundary any of its values could fall on.
 
     Attributes:
         column: Name of the DataFrame column to test.
         minimum: Lowest acceptable value, or ``None`` for no lower bound.
         maximum: Highest acceptable value, or ``None`` for no upper bound.
+        exclusive_minimum: Value every compound must be strictly above, or
+            ``None`` for no lower bound.
+        exclusive_maximum: Value every compound must be strictly below, or
+            ``None`` for no upper bound.
 
     A bound is an ``int``, a ``float`` or a numpy number. Other number types
     (``decimal.Decimal``, ``fractions.Fraction``), a ``bool`` or numpy bool and
@@ -143,6 +171,8 @@ class PropertyFilter:
     column: str
     minimum: float | int | None = None
     maximum: float | int | None = None
+    exclusive_minimum: float | int | None = None
+    exclusive_maximum: float | int | None = None
 
     def __post_init__(self) -> None:
         """Reject a filter that would accept everything, nothing, or is undefined.
@@ -152,34 +182,69 @@ class PropertyFilter:
                 ``None`` nor an ``int``, ``float`` or numpy number (a string, a
                 ``bool``, a ``Decimal``, a ``Fraction``, an array and a
                 missing-value marker such as ``pd.NA`` are all refused).
-            ValueError: If both bounds are ``None``, a bound is NaN or a whole
-                number too large to compare as a float, or the window is
-                inverted.
+            ValueError: If every bound is ``None``, one side is given both
+                inclusive and exclusive, a bound is NaN or a whole number too
+                large to compare as a float, or the window accepts nothing.
         """
         if not isinstance(self.column, str):
             raise TypeError(
                 "PropertyFilter.column must be a column name (a string), got "
                 f"{type(self.column).__name__}: {self.column!r}."
             )
-        if self.minimum is None and self.maximum is None:
+        bounds = self._given_bounds()
+        if not bounds:
             raise ValueError(
                 f"PropertyFilter on {self.column!r} needs a minimum, a maximum, or both."
             )
-        for name, bound in (("minimum", self.minimum), ("maximum", self.maximum)):
-            if bound is not None and math.isnan(self._as_float(name, bound)):
+        for name, bound in bounds.items():
+            if math.isnan(self._as_float(name, bound)):
                 raise ValueError(
                     f"PropertyFilter on {self.column!r} has a NaN {name}; "
                     "every comparison with NaN is false, so it would keep everything."
                 )
-        if (
-            self.minimum is not None
-            and self.maximum is not None
-            and self.minimum > self.maximum
+        for inclusive, exclusive in (
+            ("minimum", "exclusive_minimum"),
+            ("maximum", "exclusive_maximum"),
         ):
+            if inclusive in bounds and exclusive in bounds:
+                raise ValueError(
+                    f"PropertyFilter on {self.column!r} has both {inclusive} and "
+                    f"{exclusive}; a bound is either inclusive or exclusive, not both."
+                )
+        self._require_a_window_with_room(bounds)
+
+    def _given_bounds(self) -> dict[str, Any]:
+        """Return the bounds that were given, lower ones first."""
+        given = ((name, getattr(self, name)) for name in _BOUNDS)
+        return {name: bound for name, bound in given if bound is not None}
+
+    def _require_a_window_with_room(self, bounds: Mapping[str, Any]) -> None:
+        """Raise if the lower bound is above the upper one, or no value fits between.
+
+        Raises:
+            ValueError: Naming the two bounds.
+        """
+        low = bounds.get("minimum", bounds.get("exclusive_minimum"))
+        high = bounds.get("maximum", bounds.get("exclusive_maximum"))
+        if low is None or high is None:
+            return
+        if low > high:
             raise ValueError(
-                f"PropertyFilter on {self.column!r} has minimum {self.minimum} "
-                f"above maximum {self.maximum}."
+                f"PropertyFilter on {self.column!r} has minimum {low} "
+                f"above maximum {high}."
             )
+        strict = "exclusive_minimum" in bounds or "exclusive_maximum" in bounds
+        if strict and low == high:
+            raise ValueError(
+                f"PropertyFilter on {self.column!r} is a window no value can fall "
+                f"in ({self.describe()}), since a bound of {low} is excluded."
+            )
+
+    def _comparisons(self) -> list[tuple[Any, str]]:
+        """Return each given bound with the comparison a value fails it by."""
+        return [
+            (bound, _BOUNDS[name][0]) for name, bound in self._given_bounds().items()
+        ]
 
     def _as_float(self, name: str, bound: Any) -> float:
         """Return ``bound`` as a float, or raise if it is not a usable number.
@@ -204,11 +269,16 @@ class PropertyFilter:
 
     def describe(self) -> str:
         """Return a short human-readable form of this window."""
-        if self.minimum is None:
-            return f"{self.column} <= {self.maximum}"
-        if self.maximum is None:
-            return f"{self.column} >= {self.minimum}"
-        return f"{self.minimum} <= {self.column} <= {self.maximum}"
+        low = self.minimum if self.minimum is not None else self.exclusive_minimum
+        high = self.maximum if self.maximum is not None else self.exclusive_maximum
+        above = ">" if self.exclusive_minimum is not None else ">="
+        below = "<" if self.exclusive_minimum is not None else "<="
+        under = "<" if self.exclusive_maximum is not None else "<="
+        if low is None:
+            return f"{self.column} {under} {high}"
+        if high is None:
+            return f"{self.column} {above} {low}"
+        return f"{low} {below} {self.column} {under} {high}"
 
 
 @lru_cache(maxsize=1)
@@ -1032,7 +1102,7 @@ def filter_by_properties(
 def _numeric_columns(
     df: pd.DataFrame, filters: Sequence[PropertyFilter]
 ) -> dict[str, np.ndarray]:
-    """Return each filtered column as floats, with nulls as NaN.
+    """Return each filtered column as an array, with nulls as NaN.
 
     Raises:
         TypeError: If a filtered column is not numeric.
@@ -1042,14 +1112,96 @@ def _numeric_columns(
         column = property_filter.column
         if column in numeric:
             continue
+        if _is_date_like(df[column]):
+            raise TypeError(
+                f"Column {column!r} is not numeric, so it cannot be filtered on."
+            )
         try:
             converted = pd.to_numeric(df[column], errors="raise")
         except (ValueError, TypeError) as error:
             raise TypeError(
                 f"Column {column!r} is not numeric, so it cannot be filtered on."
             ) from error
-        numeric[column] = converted.to_numpy(dtype="float64", na_value=np.nan)
+        numeric[column] = _column_values(converted)
     return numeric
+
+
+def _is_date_like(column: pd.Series) -> bool:
+    """Return whether a column holds timestamps or durations.
+
+    Both convert to whole numbers of nanoseconds without complaint, which would
+    let a date pass as a property value and turn a missing date into the
+    smallest whole number there is rather than into a missing value.
+    """
+    return bool(
+        pd.api.types.is_datetime64_any_dtype(column)
+        or pd.api.types.is_timedelta64_dtype(column)
+    )
+
+
+def _column_values(converted: pd.Series) -> np.ndarray:
+    """Return a numeric column as an array that keeps its own precision.
+
+    Widening every column to ``float64`` changes the numbers it holds: a
+    ``float32`` 4.2 becomes 4.199999809, just below a bound of 4.2 written as an
+    ordinary float, and a whole number above 2**53 cannot be held at all. The
+    column's own dtype is kept where it can carry the values and the
+    missing-value marker; anything else, a nullable extension dtype included,
+    falls back to ``float64``.
+    """
+    dtype = converted.dtype
+    if isinstance(dtype, np.dtype) and dtype.kind in "fiu":
+        return converted.to_numpy(dtype=dtype)
+    return converted.to_numpy(dtype="float64", na_value=np.nan)
+
+
+#: How a bound fails a value, and how it is rounded to compare with whole
+#: numbers: ``v < b`` is ``v < ceil(b)`` and ``v <= b`` is ``v <= floor(b)``,
+#: whatever ``b`` is, so a fractional bound on a column of counts is exact.
+_COMPARISONS: Mapping[str, tuple[Callable[..., Any], Callable[[float], int]]] = (
+    MappingProxyType(
+        {
+            "lt": (operator.lt, math.ceil),
+            "le": (operator.le, math.floor),
+            "gt": (operator.gt, math.floor),
+            "ge": (operator.ge, math.ceil),
+        }
+    )
+)
+
+
+def _outside_bound(values: np.ndarray, bound: Any, comparison: str) -> np.ndarray:
+    """Return which values fail one bound, compared in the column's own type."""
+    compare, round_to_whole = _COMPARISONS[comparison]
+    return compare(values, _comparable_bound(values, bound, round_to_whole))
+
+
+def _comparable_bound(
+    values: np.ndarray, bound: Any, round_to_whole: Callable[[float], int]
+) -> Any:
+    """Return ``bound`` expressed so it compares without widening the values.
+
+    Widening is what a plain comparison does, and it moves the boundary: a
+    ``float32`` 4.2 widens to 4.199999809, below a bound of 4.2 written as an
+    ordinary float, and a whole number above 2**53 cannot be widened at all. So
+    a bound is cast to the column's own float type instead, and on a column of
+    whole numbers it is rounded in the direction that leaves the comparison
+    unchanged. A bound that is infinite, or outside the range the column's type
+    can hold, is left as it is: widening then cannot change the outcome.
+    """
+    kind = values.dtype.kind
+    if not math.isfinite(bound):
+        return bound
+    # Every bound is a number a float can hold: PropertyFilter checked that.
+    size = abs(float(bound))
+    if kind == "f" and size <= float(np.finfo(values.dtype).max):
+        return values.dtype.type(bound)
+    if kind in "iu":
+        whole = round_to_whole(bound)
+        limits = np.iinfo(values.dtype)
+        if limits.min <= whole <= limits.max:
+            return whole
+    return bound
 
 
 def _require_no_missing(numeric: Mapping[str, np.ndarray]) -> None:
@@ -1081,10 +1233,8 @@ def _count_failures(
         for property_filter in filters:
             values = numeric[property_filter.column]
             failed = np.zeros(size, dtype=bool)
-            if property_filter.minimum is not None:
-                failed |= values < property_filter.minimum
-            if property_filter.maximum is not None:
-                failed |= values > property_filter.maximum
+            for bound, comparison in property_filter._comparisons():
+                failed |= _outside_bound(values, bound, comparison)
             missing = np.isnan(values) if drop_missing else np.zeros(size, dtype=bool)
 
             failure_count += failed.astype("int64") + missing.astype("int64")
@@ -1774,10 +1924,13 @@ def _check_score_column(
 
     A score that cannot be read as numbers would otherwise be treated as 'no
     row has a score', silently turning scoring off. Values that are null are
-    simply unscored; values that are present but not numeric are a mistake.
+    simply unscored; values that are present but not numeric are a mistake. A
+    column of timestamps or durations reads as whole numbers of nanoseconds, so
+    it is refused by its type rather than ranking rows by date.
 
     Raises:
-        TypeError: If the column has values but none of them is numeric.
+        TypeError: If the column has values but none of them is numeric, or it
+            holds timestamps or durations.
 
     Warns:
         UserWarning: If some values are not numeric, or no row has a score.
@@ -1785,6 +1938,11 @@ def _check_score_column(
     if score_column is None or df.empty:
         return
     column = df[score_column]
+    if _is_date_like(column):
+        raise TypeError(
+            f"{caller}: score column {score_column!r} is not numeric, so it "
+            "cannot be used to rank rows."
+        )
     converted = pd.to_numeric(column, errors="coerce")
     present = int(column.notna().sum())
     unreadable = int((column.notna() & converted.isna()).sum())

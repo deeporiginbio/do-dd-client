@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 from decimal import Decimal
 from fractions import Fraction
+import math
 import subprocess
 import sys
 import textwrap
@@ -2927,3 +2928,247 @@ def test_the_documented_way_to_leave_the_query_out_of_a_batch_works() -> None:
 
     pool = pool[pool["structure_key"] != normalize_structure(query)]
     assert best_two(pool)["structure_key"].tolist() == ["CCCN", "CCCCN"]
+
+
+# -- property windows compare in the column's own precision -------------------
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+def test_a_property_window_is_inclusive_whatever_the_float_width(dtype: str) -> None:
+    """A narrow float column keeps the rows sitting exactly on either bound."""
+    df = _pool(["C", "CC", "CCC"], logp=np.array([4.2, 0.1, 500.1], dtype=dtype))
+
+    at_the_minimum = filter_by_properties(
+        df, [PropertyFilter("logp", minimum=4.2)], on_missing="keep"
+    )
+    assert at_the_minimum["smiles"].tolist() == ["C", "CCC"]
+
+    at_the_maximum = filter_by_properties(
+        df,
+        [PropertyFilter("logp", maximum=500.1)],
+        on_missing="keep",
+        reason_column="why",
+    )
+    assert at_the_maximum["why"].tolist() == ["", "", ""]
+
+    one_value = filter_by_properties(
+        df, [PropertyFilter("logp", minimum=4.2, maximum=4.2)], on_missing="keep"
+    )
+    assert one_value["smiles"].tolist() == ["C"]
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+def test_a_float_window_still_excludes_the_values_outside_it(dtype: str) -> None:
+    """Keeping the column's own precision does not widen the window."""
+    just_outside = np.nextafter(np.array([4.2, 4.2], dtype=dtype), [-np.inf, np.inf])
+    df = _pool(["C", "CC"], logp=just_outside)
+    out = filter_by_properties(
+        df, [PropertyFilter("logp", minimum=4.2, maximum=4.2)], on_missing="keep"
+    )
+    assert out["smiles"].tolist() == []
+
+
+def test_a_whole_number_column_too_large_for_a_float_is_compared_exactly() -> None:
+    """Above 2**53 a float64 cannot tell two whole numbers apart; the column can."""
+    limit = 2**53
+    df = _pool(["C", "CC"], count=np.array([limit, limit + 1], dtype="int64"))
+    out = filter_by_properties(
+        df, [PropertyFilter("count", maximum=limit)], on_missing="keep"
+    )
+    assert out["smiles"].tolist() == ["C"]
+
+
+def test_a_whole_number_column_takes_a_fractional_bound_as_written() -> None:
+    """A bound between two whole numbers excludes everything above it."""
+    df = _pool(["C", "CC", "CCC"], count=np.array([4, 5, 6], dtype="int64"))
+    out = filter_by_properties(
+        df, [PropertyFilter("count", minimum=4.5, maximum=5.5)], on_missing="keep"
+    )
+    assert out["smiles"].tolist() == ["CC"]
+
+
+def test_an_infinite_bound_on_a_whole_number_column_is_still_a_window() -> None:
+    """An infinite bound cannot be rounded to a whole number; it still compares."""
+    df = _pool(["C", "CC"], count=np.array([1, 2], dtype="int64"))
+    assert filter_by_properties(
+        df, [PropertyFilter("count", maximum=math.inf)], on_missing="keep"
+    )["smiles"].tolist() == ["C", "CC"]
+    assert (
+        filter_by_properties(
+            df, [PropertyFilter("count", minimum=math.inf)], on_missing="keep"
+        )["smiles"].tolist()
+        == []
+    )
+
+
+def test_a_bound_far_outside_a_whole_number_column_is_not_an_error() -> None:
+    """A bound beyond what the column's type can hold compares, it does not raise."""
+    df = _pool(["C", "CC"], count=np.array([1, 2], dtype="int64"))
+    assert filter_by_properties(
+        df, [PropertyFilter("count", maximum=1e300)], on_missing="keep"
+    )["smiles"].tolist() == ["C", "CC"]
+    assert (
+        filter_by_properties(
+            df, [PropertyFilter("count", minimum=1e300)], on_missing="keep"
+        )["smiles"].tolist()
+        == []
+    )
+
+
+# -- dates are not property values --------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        pd.to_datetime(["2026-01-01", None, "2026-03-01"]),
+        pd.to_timedelta(["1 days", None, "3 days"]),
+    ],
+)
+def test_a_date_column_is_not_numeric_for_a_property_window(values) -> None:
+    """Dates convert to nanoseconds, which would silently pass as numbers."""
+    df = _pool(["C", "CC", "CCC"], measured=values)
+    with pytest.raises(TypeError, match="'measured' is not numeric"):
+        filter_by_properties(
+            df, [PropertyFilter("measured", maximum=3)], on_missing="drop"
+        )
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        pd.to_datetime(["2026-01-01", None, "2026-03-01"]),
+        pd.to_timedelta(["1 days", None, "3 days"]),
+    ],
+)
+def test_a_date_column_cannot_rank_a_batch(values) -> None:
+    """A date column would rank by nanoseconds and sort a missing date first."""
+    df = _pool(["C", "CC", "CCC"], measured=values)
+    for call in (
+        lambda: select_batch(df, 2, score_column="measured"),
+        lambda: pick_diverse(df, 2, score_column="measured"),
+        lambda: deduplicate(df, score_column="measured"),
+    ):
+        with pytest.raises(TypeError, match="score column 'measured' is not numeric"):
+            call()
+
+
+# -- strict property windows ---------------------------------------------------
+
+
+def test_an_exclusive_maximum_drops_the_rows_sitting_on_the_bound() -> None:
+    """A rule written as logp < 5 keeps 4.9 and drops 5.0."""
+    df = _pool(["C", "CC", "CCC"], logp=[4.9, 5.0, 5.1])
+    strict = filter_by_properties(
+        df, [PropertyFilter("logp", exclusive_maximum=5)], on_missing="keep"
+    )
+    assert strict["smiles"].tolist() == ["C"]
+    inclusive = filter_by_properties(
+        df, [PropertyFilter("logp", maximum=5)], on_missing="keep"
+    )
+    assert inclusive["smiles"].tolist() == ["C", "CC"]
+
+
+def test_an_exclusive_minimum_drops_the_rows_sitting_on_the_bound() -> None:
+    """A rule written as rotatable_bonds > 0 drops the rigid compounds."""
+    df = _pool(["C", "CC", "CCC"], rotatable=np.array([0, 1, 2], dtype="int64"))
+    strict = filter_by_properties(
+        df, [PropertyFilter("rotatable", exclusive_minimum=0)], on_missing="keep"
+    )
+    assert strict["smiles"].tolist() == ["CC", "CCC"]
+    inclusive = filter_by_properties(
+        df, [PropertyFilter("rotatable", minimum=0)], on_missing="keep"
+    )
+    assert inclusive["smiles"].tolist() == ["C", "CC", "CCC"]
+
+
+def test_a_window_can_be_open_on_one_side_and_closed_on_the_other() -> None:
+    """0 <= x < 5 keeps the lower bound and drops the upper one."""
+    df = _pool(["C", "CC", "CCC", "CCCC"], logp=[-0.1, 0.0, 4.9, 5.0])
+    out = filter_by_properties(
+        df,
+        [PropertyFilter("logp", minimum=0, exclusive_maximum=5)],
+        on_missing="keep",
+    )
+    assert out["smiles"].tolist() == ["CC", "CCC"]
+
+
+def test_a_strict_window_on_a_narrow_float_column_uses_its_precision() -> None:
+    """The row written as the bound itself is excluded, whatever the float width."""
+    df = _pool(["C", "CC"], logp=np.array([4.2, 4.1], dtype="float32"))
+    out = filter_by_properties(
+        df, [PropertyFilter("logp", exclusive_maximum=4.2)], on_missing="keep"
+    )
+    assert out["smiles"].tolist() == ["CC"]
+
+
+def test_a_strict_window_on_a_whole_number_column_is_exact_above_a_float() -> None:
+    """Above 2**53 the excluded bound is still only the one value."""
+    limit = 2**53
+    df = _pool(["C", "CC"], count=np.array([limit, limit + 1], dtype="int64"))
+    out = filter_by_properties(
+        df, [PropertyFilter("count", exclusive_minimum=limit)], on_missing="keep"
+    )
+    assert out["smiles"].tolist() == ["CC"]
+
+
+@pytest.mark.parametrize(
+    "window, text, outside",
+    [
+        (PropertyFilter("logp", exclusive_maximum=5), "logp < 5", 5.0),
+        (PropertyFilter("logp", exclusive_minimum=0), "logp > 0", 0.0),
+        (PropertyFilter("logp", minimum=0, exclusive_maximum=5), "0 <= logp < 5", 5.0),
+        (PropertyFilter("logp", exclusive_minimum=0, maximum=5), "0 < logp <= 5", 0.0),
+        (
+            PropertyFilter("logp", exclusive_minimum=0, exclusive_maximum=5),
+            "0 < logp < 5",
+            5.0,
+        ),
+        (PropertyFilter("logp", minimum=0, maximum=5), "0 <= logp <= 5", 5.1),
+    ],
+)
+def test_a_strict_window_describes_itself_with_the_operator_it_applies(
+    window, text, outside
+) -> None:
+    """``describe`` prints the comparison the window makes, for the reason column."""
+    assert window.describe() == text
+    flagged = filter_by_properties(
+        _pool(["C"], logp=[outside]), [window], on_missing="keep", reason_column="why"
+    )
+    assert flagged["why"].tolist() == [f"failed {text}"]
+
+
+def test_a_bound_cannot_be_both_inclusive_and_exclusive() -> None:
+    """Giving one side twice is a mistake, not a silent choice between them."""
+    for kwargs in (
+        {"minimum": 1, "exclusive_minimum": 2},
+        {"maximum": 1, "exclusive_maximum": 2},
+    ):
+        with pytest.raises(ValueError, match="either inclusive or exclusive"):
+            PropertyFilter("logp", **kwargs)
+
+
+def test_a_strict_window_with_no_room_in_it_is_refused() -> None:
+    """A bound excluded from both sides accepts nothing, so it is a mistake."""
+    for kwargs in (
+        {"minimum": 5, "exclusive_maximum": 5},
+        {"exclusive_minimum": 5, "maximum": 5},
+        {"exclusive_minimum": 5, "exclusive_maximum": 5},
+    ):
+        with pytest.raises(ValueError, match="window no value can fall in"):
+            PropertyFilter("logp", **kwargs)
+    with pytest.raises(ValueError, match="has minimum 6 above maximum 5"):
+        PropertyFilter("logp", exclusive_minimum=6, exclusive_maximum=5)
+    # Inclusive bounds that meet are a window of exactly one value, as before.
+    assert PropertyFilter("logp", minimum=5, maximum=5).describe() == "5 <= logp <= 5"
+
+
+@pytest.mark.parametrize("name", ["exclusive_minimum", "exclusive_maximum"])
+def test_an_exclusive_bound_is_checked_like_an_inclusive_one(name: str) -> None:
+    """The new bounds go through the same checks as the ones they mirror."""
+    with pytest.raises(ValueError, match=f"has a NaN {name}"):
+        PropertyFilter("logp", **{name: float("nan")})
+    with pytest.raises(TypeError, match=f"PropertyFilter.{name} on 'logp' must be"):
+        PropertyFilter("logp", **{name: "5"})
+    with pytest.raises(ValueError, match=f"PropertyFilter.{name} on 'logp' is too"):
+        PropertyFilter("logp", **{name: 10**400})
