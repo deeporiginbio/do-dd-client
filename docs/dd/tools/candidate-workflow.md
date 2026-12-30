@@ -384,7 +384,7 @@ are not ranked.
 | --- | --- |
 | `candidate_id` | Id of the candidate within the run |
 | `structure_key` | The normalised structure; the key of a candidate, and what is registered and docked |
-| `source` | Where the surviving row came from: `search:ecfp4`, `search:mcs` or `enum:<site>` |
+| `source` | Where the surviving row came from: `search:ecfp4` (a search on extended-connectivity fingerprints, ECFP4), `search:mcs` (a search on the maximum common substructure, MCS) or `enum:<site>` |
 | `selected_by` | Which part of the budget took it: `score`, `diversity`, `coverage` or `fill`, or `all` when the pool was no larger than the budget |
 | `similarity` | Tanimoto similarity of the structure to the hit, on Morgan fingerprints |
 | `ligand_id` | The platform ligand the candidate is registered as. Two spellings of one new molecule share a ligand, and a ligand is ranked once |
