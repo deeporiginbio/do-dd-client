@@ -35,7 +35,11 @@ from deeporigin.utils.constants import (
 from deeporigin.utils.constants import (
     CANDIDATE_DUPLICATE_COUNT_COLUMN as DUPLICATE_COUNT_COLUMN,
 )
-from deeporigin.utils.constants import CANDIDATE_MAX_ATOMS, CANDIDATE_MAX_SMILES_CHARS
+from deeporigin.utils.constants import (
+    CANDIDATE_MAX_ATOMS,
+    CANDIDATE_MAX_SMILES_CHARS,
+    CANDIDATE_SELECTION_STRATEGIES,
+)
 from deeporigin.utils.constants import (
     CANDIDATE_SELECTED_BY_COLUMN as SELECTED_BY_COLUMN,
 )
@@ -3284,3 +3288,32 @@ def test_an_empty_pool_has_nothing_to_report() -> None:
         assert pick_diverse(empty, 3).empty
         assert select_batch(empty, 3).empty
     assert caught == []
+
+
+def test_one_round_of_hand_on_leaves_nothing_a_second_round_could_take() -> None:
+    """A strategy takes every row it can, so offering the same slots again is idle.
+
+    The pool holds three rows and five slots are handed on, so every strategy
+    runs dry and two slots come back unplaced. Offering those two to each
+    strategy once more places none of them.
+    """
+    work = _pool(["CCO", "CCN", "CCC"], score=[1.0, 2.0, None], grp=["a", None, None])
+    positions, fingerprints, _ = candidate_selection._parse_in_structure_order(
+        work["smiles"].to_numpy(dtype=object), candidate_selection._morgan_generator()
+    )
+    state = candidate_selection._Selection(
+        remaining=work.iloc[positions],
+        score_column="score",
+        higher_is_better=True,
+        group_column="grp",
+        structures=dict(zip(positions, fingerprints, strict=True)),
+        seed=0,
+    )
+
+    left = state.hand_on(5)
+
+    assert left == 2
+    assert len(state.taken) == 3
+    assert all(
+        state.run(strategy, left) == 0 for strategy in CANDIDATE_SELECTION_STRATEGIES
+    )

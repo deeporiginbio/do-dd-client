@@ -1567,13 +1567,17 @@ def select_batch(
       they are exhausted. Rows with no group are not eligible for it.
 
     A strategy that cannot fill its share hands the remainder on in the order
-    score, diversity, coverage, and what the last cannot fill goes round again
-    from score. This happens routinely: coverage does nothing without
-    ``group_column``, so by default its share goes to the best scores rather than
-    to an arbitrary pick. Only if every strategy runs dry while budget remains is
-    the rest taken in structure order and labelled ``fill``. A pool no larger than the
-    budget is returned whole, labelled ``all``. Every row records which in
-    ``strategy_column``, so a share that never filled is visible in the output.
+    score, diversity, coverage, and what the last cannot fill is offered to each
+    of them once more, in the same order. This happens routinely: without
+    ``score_column`` and ``group_column`` only diversity can take rows, so by
+    default the whole budget is the spread that :func:`pick_diverse` would pick;
+    with a score column an unfillable share goes to the best scores. A later
+    diversity pass continues the earlier one rather than starting again, so no
+    structure is picked for being far from a batch it is already in. Only if
+    every strategy runs dry while budget remains is the rest taken in structure
+    order and labelled ``fill``. A pool no larger than the budget is returned
+    whole, labelled ``all``. Every row records which in ``strategy_column``, so a
+    share that never filled is visible in the output.
 
     The result is repeatable and independent of row order: the same pool and
     seed give the same batch, and ties in score are broken by canonical SMILES
@@ -1769,19 +1773,16 @@ class _Selection:
         )
 
     def hand_on(self, carry: int) -> int:
-        """Offer ``carry`` unfilled slots to each strategy in turn, until placed.
+        """Offer ``carry`` unfilled slots to each strategy in turn, once.
 
-        Goes round again while any strategy still takes rows, so a share one
-        strategy cannot use reaches a strategy that has rows left. Returns what
-        is still unplaced, which is nonzero only when every strategy ran dry.
+        A share one strategy cannot use reaches one that has rows left. One
+        round is enough: a strategy takes every row it can, so what it leaves
+        is what it had no row for, and no later strategy gives it one back.
+        Returns what is still unplaced, which is nonzero only when every
+        strategy ran dry.
         """
-        progressed = True
-        while carry > 0 and progressed:
-            progressed = False
-            for strategy in CANDIDATE_SELECTION_STRATEGIES:
-                took = self.run(strategy, carry)
-                carry -= took
-                progressed = progressed or took > 0
+        for strategy in CANDIDATE_SELECTION_STRATEGIES:
+            carry -= self.run(strategy, carry)
         return carry
 
 
@@ -1814,9 +1815,9 @@ def _split_budget(
         quota = quotas.get(strategy, 0) + carry
         carry = quota - state.run(strategy, quota)
 
-    # Whatever the last strategy could not fill goes round again, so a share that
-    # one strategy cannot use (coverage with no group column, say) goes to a
-    # strategy that still has rows, not to an arbitrary fill.
+    # Whatever the last strategy could not fill is offered to each strategy in
+    # turn, so a share that one strategy cannot use (coverage with no group
+    # column, say) goes to a strategy that still has rows, not to a fill.
     carry = state.hand_on(carry)
 
     # Every strategy ran dry while budget remained. Fill from what is left, in
