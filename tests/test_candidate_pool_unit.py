@@ -352,6 +352,11 @@ def test_unusable_core_raises_with_the_cause(
 
 
 def _search_results() -> pd.DataFrame:
+    """Three search hits whose property columns all hold different values.
+
+    No two property columns share a value, so a mapping that sends a column to
+    the wrong place changes what the table says instead of staying invisible.
+    """
     return pd.DataFrame(
         {
             "row_id": [1, 2, 3],
@@ -364,11 +369,11 @@ def _search_results() -> pd.DataFrame:
             "score_is_lower_bound": ["True", "False", ""],
             "vendor_molecular_weight": [170.6, 215.1, 154.2],
             "vendor_logp": [1.9, 2.1, 1.4],
-            "vendor_tpsa": [29.1, 29.1, 29.1],
-            "hbd": [1, 1, 1],
-            "hba": [1, 1, 1],
-            "rotatable_bonds": [1, 1, 1],
-            "heavy_atoms": [11, 11, 11],
+            "vendor_tpsa": [29.1, 31.2, 33.3],
+            "hbd": [1, 2, 3],
+            "hba": [4, 5, 6],
+            "rotatable_bonds": [7, 8, 9],
+            "heavy_atoms": [11, 12, 13],
         }
     )
 
@@ -410,11 +415,11 @@ def test_search_adapter_renames_vendor_columns_and_dtypes() -> None:
         assert str(out[column].dtype) == CANDIDATE_TABLE_DTYPES[column], column
     assert out["molecular_weight"].tolist() == [170.6, 215.1, 154.2]
     assert out["logp"].tolist() == [1.9, 2.1, 1.4]
-    assert out["tpsa"].tolist() == [29.1] * 3
-    assert out["hbond_donor_count"].tolist() == [1.0] * 3
-    assert out["hbond_acceptor_count"].tolist() == [1.0] * 3
-    assert out["rotatable_bond_count"].tolist() == [1.0] * 3
-    assert out["heavy_atoms"].tolist() == [11, 11, 11]
+    assert out["tpsa"].tolist() == [29.1, 31.2, 33.3]
+    assert out["hbond_donor_count"].tolist() == [1.0, 2.0, 3.0]
+    assert out["hbond_acceptor_count"].tolist() == [4.0, 5.0, 6.0]
+    assert out["rotatable_bond_count"].tolist() == [7.0, 8.0, 9.0]
+    assert out["heavy_atoms"].tolist() == [11, 12, 13]
     assert out["source_score"].tolist() == [0.9, 0.0, 0.7]
     assert out["source_row_id"].tolist() == [1, 2, 3]
     assert out["score_is_lower_bound"].tolist()[:2] == [True, False]
@@ -522,23 +527,29 @@ def test_search_adapter_reads_true_false_and_blank_flags_of_any_type() -> None:
 
 
 def _enumeration_results() -> pd.DataFrame:
+    """Three enumerated products whose property columns all hold different values.
+
+    As for the search results, no two property columns share a value, and the
+    parent ligand is filled in on two of the rows, so a column that is carried
+    to the wrong place, or not carried at all, shows up in the table.
+    """
     return pd.DataFrame(
         {
             "row_id": [1, 2, 3],
             "smiles": [_para("Cl"), _para("Br"), _para("F")],
             "parent_smiles": [HIT, HIT, np.nan],
             "enumeration_mode": ["MMP"] * 3,
-            "parent_ligand_id": ["", "", ""],
+            "parent_ligand_id": ["lig-1", "lig-2", ""],
             "job_type": ["ANALOGUE"] * 3,
             "replace_ix": ["[11]", "[11]", "[11]"],
             "radius": [3, 3, 3],
             "formal_charge": [0, 0, 0],
             "molecular_weight": [170.6, 215.1, np.nan],
-            "hbond_donor_count": [1, 1, 1],
-            "hbond_acceptor_count": [1, 1, 1],
+            "hbond_donor_count": [1, 2, 3],
+            "hbond_acceptor_count": [4, 5, 6],
             "logp": [1.9, 2.1, 1.4],
-            "tpsa": [29.1, 29.1, 29.1],
-            "rotatable_bond_count": [1, 1, 1],
+            "tpsa": [29.1, 31.2, 33.3],
+            "rotatable_bond_count": [7, 8, 9],
         }
     )
 
@@ -567,8 +578,63 @@ def test_enumeration_adapter_keeps_names_and_marks_origin() -> None:
     )  # the missing cell takes the argument
     assert out["molecular_weight"].iloc[:2].tolist() == [170.6, 215.1]
     assert pd.isna(out["molecular_weight"].iloc[2])
+    assert out["parent_ligand_id"].tolist() == ["lig-1", "lig-2", ""]
     assert "formal_charge" not in out.columns
     assert "radius" not in out.columns
+
+
+@pytest.mark.parametrize(
+    ("source_column", "table_column"),
+    [
+        ("hbd", "hbond_donor_count"),
+        ("hba", "hbond_acceptor_count"),
+        ("rotatable_bonds", "rotatable_bond_count"),
+        ("vendor_molecular_weight", "molecular_weight"),
+        ("vendor_logp", "logp"),
+        ("vendor_tpsa", "tpsa"),
+        ("heavy_atoms", "heavy_atoms"),
+    ],
+)
+def test_search_adapter_puts_each_property_in_its_own_column(
+    source_column: str, table_column: str
+) -> None:
+    """Each vendor property reaches its own table column and no other.
+
+    The three count columns hold different values, so a map that swaps two of
+    them (donors for acceptors, say) is caught here instead of passing because
+    every count happened to be the same number.
+    """
+    results = _search_results()
+
+    out = search_hits_to_candidates(results, mode="ECFP4", parent_smiles=HIT)
+
+    assert out[table_column].tolist() == results[source_column].astype(float).tolist()
+
+
+@pytest.mark.parametrize(
+    "column",
+    [
+        "hbond_donor_count",
+        "hbond_acceptor_count",
+        "rotatable_bond_count",
+        "molecular_weight",
+        "logp",
+        "tpsa",
+    ],
+)
+def test_enumeration_adapter_puts_each_property_in_its_own_column(
+    column: str,
+) -> None:
+    """Each descriptor the enumerator writes reaches the column of that name."""
+    results = _enumeration_results()
+
+    out = enumeration_to_candidates(results, site="s1", parent_smiles=HIT)
+
+    expected = results[column].astype(float).tolist()
+    assert out[column].iloc[:2].tolist() == expected[:2]
+    assert (out[column].iloc[2] == expected[2]) or (
+        pd.isna(out[column].iloc[2]) and pd.isna(expected[2])
+    )
 
 
 def test_enumeration_adapter_empty_and_invalid_inputs() -> None:
@@ -1496,6 +1562,77 @@ def test_dock_order_puts_score_picks_first() -> None:
     for _, group in table.groupby(table["selected_by"].map(rank)):
         similarity = group["similarity"].tolist()
         assert similarity == sorted(similarity, reverse=True)
+
+
+def test_a_row_no_strategy_chose_is_docked_after_every_strategy() -> None:
+    """A row labelled ``fill`` comes after score, diversity and coverage.
+
+    The selection labels a row ``fill`` when every strategy ran dry while the
+    budget was not spent. Such a row is the least wanted of the batch, so it is
+    docked last, after the rows a strategy asked for.
+    """
+    selected = _run(_pool_of_many(), budget=8).candidates
+    labels = [
+        "fill",
+        "coverage",
+        "diversity",
+        "score",
+        "fill",
+        "coverage",
+        "all",
+        "fill",
+    ]
+    relabelled = selected.assign(
+        selected_by=labels, similarity=np.linspace(0.9, 0.2, len(selected))
+    )
+
+    table = candidate_pool._finalise(relabelled, RUN_PREFIX)
+
+    assert table["selected_by"].tolist() == [
+        "score",
+        "all",
+        "diversity",
+        "coverage",
+        "coverage",
+        "fill",
+        "fill",
+        "fill",
+    ]
+    assert table["dock_order"].tolist() == list(range(len(table)))
+
+
+def test_a_structure_key_that_cannot_be_read_back_is_dropped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A key RDKit cannot parse is removed and listed, not carried without a molecule.
+
+    The key comes back from the normalization, so this cannot be provoked with
+    an input structure; the parse of that one key is made to fail instead.
+    """
+    lost = normalize_structure(_para("Br"))
+    real = Chem.MolFromSmiles
+
+    class _OneKeyFails:
+        """Stand-in for the RDKit namespace where one structure does not parse."""
+
+        def __getattr__(self, name: str):
+            """Return the attribute of the real namespace."""
+            return getattr(Chem, name)
+
+        @staticmethod
+        def MolFromSmiles(text, *args, **kwargs):  # noqa: N802
+            """Parse as RDKit does, except for the one structure that must fail."""
+            return None if text == lost else real(text, *args, **kwargs)
+
+    monkeypatch.setattr(candidate_pool, "Chem", _OneKeyFails())
+
+    result = _run({ENUM_S1: _enum([_para("Cl"), _para("Br")])})
+
+    assert result.candidates["smiles"].tolist() == [_para("Cl")]
+    assert _stage(result).reasons == {CANDIDATE_REASON_UNPARSABLE_STRUCTURE: 1}
+    dropped = result.dropped
+    assert dropped["smiles"].tolist() == [_para("Br")]
+    assert dropped["detail"].tolist() == ["normalized structure could not be read back"]
 
 
 def _shuffled(frame: pd.DataFrame, seed: int) -> pd.DataFrame:
