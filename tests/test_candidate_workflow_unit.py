@@ -4899,6 +4899,46 @@ def test_ranked_view_lists_the_ranked_then_the_listed_apart() -> None:
     assert view["final"].tolist() == [True, False, False, False]
 
 
+def test_a_ligand_shared_by_free_docked_candidates_is_ranked_once_and_not_listed_apart() -> (
+    None
+):
+    """With ``free_docked='rank'`` the candidate that shares a ranked ligand is neither listed apart nor counted as such."""
+    table = ranking_input(
+        [
+            {"score": 9.0, "constrained": False},
+            {"score": 9.0, "constrained": False},
+            {"score": 5.0},
+        ]
+    )
+    table.loc[1, "ligand_id"] = table.loc[0, "ligand_id"]
+
+    ranked, stage = rank(table, free_docked="rank")
+    view = _ranked_view(ranked)
+
+    assert ranked_ids(ranked) == ["c-0", "c-2"]
+    assert view["candidate_id"].tolist() == ["c-0", "c-2"]
+    assert "shared_ligand:1" in stage.notes
+    assert not any(note.startswith("listed_apart") for note in stage.notes)
+
+
+def test_free_docked_candidates_that_share_a_ligand_are_listed_apart_once() -> None:
+    """By default the free-docked candidates of one ligand are one entry after the ranked ones, the best of them."""
+    table = ranking_input(
+        [
+            {"score": 9.0, "constrained": False},
+            {"score": 8.0, "constrained": False},
+            {"score": 5.0},
+        ]
+    )
+    table.loc[1, "ligand_id"] = table.loc[0, "ligand_id"]
+
+    ranked, _ = rank(table)
+    view = _ranked_view(ranked)
+
+    assert ranked_ids(ranked) == ["c-2"]
+    assert view["candidate_id"].tolist() == ["c-2", "c-0"]
+
+
 def test_ranked_view_of_nothing_is_empty_with_the_columns() -> None:
     """A table with no ranked or free-docked row gives an empty frame with the same columns."""
     table = ranking_input([{"status": "failed", "reason": "no_pose"}])
