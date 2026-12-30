@@ -2172,6 +2172,8 @@ def create_tools_router(
             execution_id=str(eid),
             job_outputs={"panel_poses": rows},
         )
+        # As on dev, the poses reach result-explorer a moment after the run ends.
+        _defer_results_until_ingested(execution)
 
     def _metabolism_job_outputs_from_inputs(
         inputs: dict[str, Any],

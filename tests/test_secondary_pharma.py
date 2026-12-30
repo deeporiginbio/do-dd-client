@@ -19,7 +19,6 @@ from collections.abc import Iterator
 import hashlib
 import json
 from pathlib import Path
-import time
 from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 import uuid
@@ -41,7 +40,11 @@ from deeporigin.platform.constants import (
     is_success_status,
 )
 from deeporigin.plots import WHITE_RED_HAZARD_PALETTE
-from deeporigin.utils.constants import INLINE_LIGAND_CAP, QUOTE_APPROVE_AMOUNT
+from deeporigin.utils.constants import (
+    INLINE_LIGAND_CAP,
+    QUOTE_APPROVE_AMOUNT,
+    SYNC_RUN_INGESTION_TIMEOUT_SECONDS,
+)
 from tests.conftest import check_tool_exists
 from tests.mock_server.routers.tools import (
     MOCK_SECONDARY_PHARMA_PANEL,
@@ -829,15 +832,7 @@ def test_secondary_pharma_docking_start_sync_get_results_and_poses(
     assert ligand.id is not None, "start() syncs the ligand before submitting"
     synced_ligand_id = ligand.id
 
-    timeout_seconds = 5.0
-    poll_interval = 0.05
-    elapsed = 0.0
-    while elapsed < timeout_seconds:
-        job.sync()
-        if job.status in TERMINAL_STATES:
-            break
-        time.sleep(poll_interval)
-        elapsed += poll_interval
+    job.wait(poll_interval=0.05, timeout=10.0)
 
     assert job.status in TERMINAL_STATES
     assert is_success_status(job.status)
@@ -1004,13 +999,7 @@ def _completed_docking_job(
         **job_kwargs,
     )
     job.start(recompute=recompute)
-    elapsed = 0.0
-    while elapsed < 5.0:
-        job.sync()
-        if job.status in TERMINAL_STATES:
-            break
-        time.sleep(0.05)
-        elapsed += 0.05
+    job.wait(poll_interval=0.05, timeout=10.0)
     assert is_success_status(job.status)
     return job
 
@@ -1238,13 +1227,7 @@ def test_secondary_pharma_undocked_ligands_and_missing_pairs_after_reload(
         ligands=[docked_ligand], method="docking", client=client
     )
     job.start()
-    elapsed = 0.0
-    while elapsed < 5.0:
-        job.sync()
-        if job.status in TERMINAL_STATES:
-            break
-        time.sleep(0.05)
-        elapsed += 0.05
+    job.wait(poll_interval=0.05, timeout=10.0)
     assert is_success_status(job.status)
 
     # Nothing missing yet -- the one ligand is fully docked against the panel.
@@ -1514,14 +1497,7 @@ def test_secondary_pharma_plot_docking_heatmap_metric_choice(
     ligand = Ligand.from_smiles("CCO")
     job = SecondaryPharmacology(ligands=[ligand], method="docking", client=client)
     job.start()
-
-    elapsed = 0.0
-    while elapsed < 5.0:
-        job.sync()
-        if job.status in TERMINAL_STATES:
-            break
-        time.sleep(0.05)
-        elapsed += 0.05
+    job.wait(poll_interval=0.05, timeout=10.0)
     assert is_success_status(job.status)
 
     with patch("deeporigin.plots.show") as mock_show:
@@ -1980,8 +1956,8 @@ def test_secondary_pharma_reads_the_index_once_per_run_object(
 
     with patch.object(
         SecondaryPharmacology,
-        "fetch_results",
-        wraps=SecondaryPharmacology.fetch_results,
+        "_fetch_frame",
+        wraps=SecondaryPharmacology._fetch_frame,
     ) as spy:
         job.get_results()
         job.get_results()
@@ -1989,14 +1965,32 @@ def test_secondary_pharma_reads_the_index_once_per_run_object(
     assert spy.call_count == 0, "the run's own read already cached the stored rows"
 
 
-def test_secondary_pharma_wait_blocks_until_docking_results_are_indexed(
+def test_secondary_pharma_docking_wait_returns_after_the_rows_are_indexed(
     client: DeepOriginClient,
 ) -> None:
-    """A succeeded docking run's ``wait()`` returns only once its rows are ingested."""
+    """The mock holds a docking run's rows back until ingested; ``wait()`` outlasts that."""
     job = _completed_docking_job(client)
-    with patch.object(SecondaryPharmacology, "_wait_for_result_ingestion") as ingest:
-        job.wait(poll_interval=0.05, timeout=10.0)
-    ingest.assert_called_once()
+
+    df = job.get_results()
+
+    assert set(df["uniprot_id"]) == set(_PANEL_ACCESSIONS)
+
+
+def test_secondary_pharma_docking_wait_gives_ingestion_only_the_time_left(
+    client: DeepOriginClient,
+) -> None:
+    """``timeout`` bounds the ingestion wait too; with none it waits the full default."""
+    job = _completed_docking_job(client)
+    ingestion = client.executions
+    with patch.object(
+        ingestion, "wait_for_ingestion", wraps=ingestion.wait_for_ingestion
+    ) as spy:
+        job.wait(poll_interval=0.05, timeout=60.0)
+        job.wait(poll_interval=0.05)
+
+    bounded, unbounded = (call.kwargs["timeout"] for call in spy.call_args_list)
+    assert 0.0 <= bounded <= 60.0
+    assert unbounded == SYNC_RUN_INGESTION_TIMEOUT_SECONDS
 
 
 def test_secondary_pharma_docking_rerun_with_an_uncomputable_cell_still_reads(

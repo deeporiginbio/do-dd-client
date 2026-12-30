@@ -806,7 +806,7 @@ class Metabolism(
         """
         _validate_site_result_filters(top_k=top_k, min_prob=min_prob)
         self._ensure_run_ligand_count()
-        self._recompute = resolve_recompute(recompute, force)
+        self._recompute = resolve_recompute(recompute, force, stacklevel=4)
         self._preflight_already_scored(sync=True, recompute=self._recompute)
         dto = self._create_execution(
             data=self._make_payload(approve_amount=None, sync=True)
@@ -850,7 +850,7 @@ class Metabolism(
             DeepOriginException: If every ligand is already scored.
         """
         del kwargs
-        self._recompute = resolve_recompute(recompute, force)
+        self._recompute = resolve_recompute(recompute, force, stacklevel=4)
         self._preflight_already_scored(sync=False, recompute=self._recompute)
         execution_dto = self._create_execution(
             data=self._make_payload(approve_amount=approve_amount, sync=False)

@@ -573,7 +573,7 @@ class Execution:
         if result:
             self.update_from_dto(result)
 
-    def _wait_for_result_ingestion(self) -> None:
+    def _wait_for_result_ingestion(self, timeout: float | None = None) -> None:
         """Block until data platform has ingested this execution's result rows.
 
         A sync ``run()`` returns as soon as the tool finishes, but its result
@@ -586,18 +586,21 @@ class Execution:
         stream, or a data-platform read fails), or an ingestion that ends
         without success only warns: the run itself succeeded, and
         ``get_results`` can still fall back to ``jobOutputs``.
+
+        Args:
+            timeout: Maximum seconds to wait. Defaults to
+                ``SYNC_RUN_INGESTION_TIMEOUT_SECONDS``.
         """
         exec_id = self._ensure_id()
         executions_client: Any = self.client.executions
+        if timeout is None:
+            timeout = SYNC_RUN_INGESTION_TIMEOUT_SECONDS
         try:
-            row = executions_client.wait_for_ingestion(
-                exec_id,
-                timeout=SYNC_RUN_INGESTION_TIMEOUT_SECONDS,
-            )
+            row = executions_client.wait_for_ingestion(exec_id, timeout=timeout)
         except TimeoutError:
             warnings.warn(
                 f"Data platform did not finish ingesting results for execution "
-                f"{exec_id!r} within {SYNC_RUN_INGESTION_TIMEOUT_SECONDS:.0f}s; "
+                f"{exec_id!r} within {timeout:.0f}s; "
                 "results may be incomplete or lack data-platform ids.",
                 stacklevel=3,
             )

@@ -609,6 +609,15 @@ def test_admet_force_is_a_deprecated_alias_of_recompute(
 ) -> None:
     """``force=True`` still recomputes, and says to use ``recompute=``."""
     job = Admet(ligands=[Ligand.from_smiles("CCO")], client=client)
-    with pytest.warns(FutureWarning, match="recompute="):
+    with pytest.warns(FutureWarning, match="recompute=") as ran:
         job.run(force=True)
     assert job._recompute is True
+    assert ran[0].filename == __file__
+
+    many = [Ligand.from_smiles("CCO")] * (INLINE_LIGAND_CAP + 1)
+    started = Admet(ligands=many, client=client)
+    started.properties = list(_ADMET_PROPERTIES)
+    with pytest.warns(FutureWarning, match="recompute=") as begun:
+        started.start(force=True)
+    assert started._recompute is True
+    assert begun[0].filename == __file__

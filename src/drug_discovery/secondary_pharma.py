@@ -53,6 +53,7 @@ import os
 from pathlib import Path
 import re
 import tempfile
+import time
 from typing import Any, Literal, Self
 
 from beartype import beartype
@@ -1578,18 +1579,29 @@ class SecondaryPharmacology(
 
         Args:
             poll_interval: Seconds to sleep between polling cycles.
-            timeout: Maximum total seconds to wait for the execution to finish.
+            timeout: Maximum total seconds to wait, for the execution to finish
+                and then for its results to be ingested. If ``None``, waits
+                indefinitely for the execution and up to five minutes for the
+                results.
 
         Returns:
             The latest execution DTO, or ``None`` if the platform returned no DTO.
+            If the results are not ingested within the time left, a warning is
+            raised and the DTO is returned anyway.
 
         Raises:
             ValueError: If this instance has no execution id yet.
             TimeoutError: If ``timeout`` elapses before the execution terminates.
         """
+        started = time.monotonic()
         dto = super().wait(poll_interval=poll_interval, timeout=timeout)
         if self._method == "docking" and is_success_status(self.status):
-            self._wait_for_result_ingestion()
+            left = (
+                None
+                if timeout is None
+                else max(timeout - (time.monotonic() - started), 0.0)
+            )
+            self._wait_for_result_ingestion(timeout=left)
         return dto
 
     @beartype

@@ -39,9 +39,11 @@ flowchart TD
 `get_results()` always returns a `pandas.DataFrame` regardless of method,
 with a `method` column so a saved/exported result is still self-identifying.
 On the docking path, `wait()` returns once the results are in the platform's
-data index, so `get_results()` can read them straight away. After
-`watch()` completes, allow a moment: results land in the index rather than the
-immediate response, the same as [`Docking.get_results()`](../ref/docking.md).
+data index, so `get_results()` can read them straight away. It waits up to five
+minutes for that (within `timeout` if you set one) and warns, then returns, if
+the results are not in by then. `watch()` does not wait for them, so after it
+completes call `wait()` before reading, the same as for
+[`Docking.get_results()`](../ref/docking.md).
 
 ## Stored results are reused
 

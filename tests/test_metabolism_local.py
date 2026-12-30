@@ -470,13 +470,15 @@ def test_metabolism_force_is_a_deprecated_alias_of_recompute(
     Metabolism(ligands=ligand, client=client).run()
 
     ran = Metabolism(ligands=ligand, client=client)
-    with pytest.warns(FutureWarning, match="recompute="):
+    with pytest.warns(FutureWarning, match="recompute=") as run_warning:
         ran.run(force=True)
     assert ran._recompute is True
     assert ran.id is not None
+    assert run_warning[0].filename == __file__
 
     started = Metabolism(ligands=ligand, client=client)
-    with pytest.warns(FutureWarning, match="recompute="):
+    with pytest.warns(FutureWarning, match="recompute=") as start_warning:
         started.start(force=True)
     assert started._recompute is True
     assert started.id is not None
+    assert start_warning[0].filename == __file__

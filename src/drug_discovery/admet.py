@@ -770,7 +770,7 @@ class Admet(
         """
         self._ensure_run_ligand_count()
         self._ensure_properties_for_run()
-        self._recompute = resolve_recompute(recompute, force)
+        self._recompute = resolve_recompute(recompute, force, stacklevel=4)
         resolved_amount = QUOTE_APPROVE_AMOUNT if quote else approve_amount
         if resolved_amount != QUOTE_APPROVE_AMOUNT:
             self._ensure_platform_inputs()
@@ -821,7 +821,7 @@ class Admet(
         """
 
         del kwargs
-        self._recompute = resolve_recompute(recompute, force)
+        self._recompute = resolve_recompute(recompute, force, stacklevel=4)
         self._ensure_start_preconditions()
         self._ensure_properties_for_run()
         self._ensure_platform_inputs()
