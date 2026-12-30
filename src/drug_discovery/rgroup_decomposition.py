@@ -204,8 +204,9 @@ def _parse_core(core: str, core_format: CoreFormat) -> Chem.Mol:
     Raises:
         ValueError: If the core cannot be parsed, is empty, contains
             whitespace (RDKit would read only the text before the first space,
-            which can silently drop an attachment point), or has an explicit
-            hydrogen bonded to more than one atom.
+            which can silently drop an attachment point), has an explicit
+            hydrogen bonded to more than one atom, or falls into more than one
+            disconnected fragment once those hydrogens are gone.
     """
     text = core.strip()
     if any(c.isspace() for c in text):
@@ -220,7 +221,16 @@ def _parse_core(core: str, core_format: CoreFormat) -> Chem.Mol:
             mol = Chem.MolFromSmiles(text)
     if mol is None or mol.GetNumAtoms() == 0:
         raise ValueError(f"Could not parse core {core!r} as {core_format.upper()}.")
-    return _drop_explicit_hydrogens(mol)
+    mol = _drop_explicit_hydrogens(mol)
+    n_fragments = len(Chem.GetMolFrags(mol))
+    if n_fragments > 1:
+        raise ValueError(
+            f"Core {core!r} has {n_fragments} disconnected fragments. A core "
+            "is one connected structure; a dotted core would be matched as "
+            "the conjunction of its fragments, so a structure missing any of "
+            "them would be reported as not containing the core."
+        )
+    return mol
 
 
 @beartype
@@ -720,8 +730,9 @@ def decompose_rgroups(
     Args:
         structures: DataFrame with one structure per row.
         core: The core, as SMARTS (default) or SMILES, with attachment points
-            written as `[*:1]`, `[*:2]`, ... (labels 1 to 99). Required when
-            `core_source="given"`.
+            written as `[*:1]`, `[*:2]`, ... (labels 1 to 99). It must be one
+            connected structure: a dotted core such as `c1ccccc1.CC` is
+            rejected. Required when `core_source="given"`.
         smiles_column: Name of the column holding the structures as SMILES.
             If there is no column of exactly this name, a single column that
             differs only in case is used (so the table of a `LigandSet`, with
@@ -759,8 +770,9 @@ def decompose_rgroups(
             one attachment point, if a terminal atom of the core is
             a query with element alternatives such as `[N,O]` (RDKit would
             treat it as an attachment point and drop the constraint), if an
-            explicit hydrogen in the core is bonded to more than one atom, or
-            if the core contains whitespace. Whether RDKit accepts the core is
+            explicit hydrogen in the core is bonded to more than one atom, if
+            the core falls into more than one disconnected fragment, or if the
+            core contains whitespace. Whether RDKit accepts the core is
             checked whatever the data, including an empty frame; with
             `only_match_at_rgroups=True` the core needs at least one
             attachment point.

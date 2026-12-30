@@ -1528,6 +1528,29 @@ def test_core_that_is_only_hydrogen_and_attachment_points_is_rejected(core):
 
 
 @pytest.mark.parametrize("core_format", ["smarts", "smiles"])
+@pytest.mark.parametrize("core", ["c1ccccc1.CC", "c1ccccc1[*:1].CC", "C.C"])
+def test_core_of_several_disconnected_fragments_is_rejected(core, core_format):
+    # a dotted core was matched as the conjunction of its fragments, so a
+    # structure missing one of them was reported as not containing the core
+    with pytest.raises(ValueError, match="disconnected fragments"):
+        decompose_rgroups(
+            _frame(["CCc1ccc(Cl)cc1"]), core=core, core_format=core_format
+        )
+
+
+def test_disconnected_core_is_rejected_whatever_the_data():
+    with pytest.raises(ValueError, match="disconnected fragments"):
+        decompose_rgroups(pd.DataFrame({"smiles": []}), core="c1ccccc1.CC")
+
+
+def test_a_core_that_is_connected_once_its_hydrogens_go_is_accepted():
+    # the hydrogen is dropped, so what is matched is a single fragment
+    out = decompose_rgroups(_frame(["Cc1ccccc1"]), core="c1ccccc1[*:1].[H]")
+    assert list(out["rgroup_status"]) == ["ok"]
+    assert out.loc[0, "R1"] == "C[*:1]"
+
+
+@pytest.mark.parametrize("core_format", ["smarts", "smiles"])
 def test_the_core_parser_itself_removes_explicit_hydrogens(core_format):
     # every consumer of the parsed core, not only the decomposition, must see
     # the core without its explicit hydrogens
