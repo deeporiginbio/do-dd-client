@@ -558,6 +558,16 @@ LIGAND_SEARCH_CAPPED_LIMIT_MAX = 1000
 """Maximum ``limit`` for a search that covers only
 :data:`LIGAND_SEARCH_CAPPED_LIBRARIES`."""
 
+LIGAND_SEARCH_LARGE_LIMIT_MIN_VERSION = "3.1.0"
+"""Oldest ligand-search release that accepts a ``limit`` above
+:data:`LIGAND_SEARCH_CAPPED_LIMIT_MAX`.
+
+Older releases cap ``limit`` at :data:`LIGAND_SEARCH_CAPPED_LIMIT_MAX` in their
+input schema and refuse anything larger. The SDK cannot gate on this by itself:
+its pinned tool version is a bare major, which the platform resolves to the
+newest registered release of that major, so what a given environment accepts
+depends on what is registered there."""
+
 LIGAND_SEARCH_DEFAULT_LIMIT = 1000
 """Number of hits requested when the caller does not choose a ``limit``."""
 

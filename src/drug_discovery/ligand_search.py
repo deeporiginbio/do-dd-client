@@ -71,7 +71,7 @@ from deeporigin.drug_discovery.execution_mixins import (
 )
 from deeporigin.drug_discovery.notebook_watch_mixin import NotebookWatchMixin
 from deeporigin.drug_discovery.structures.ligand import Ligand
-from deeporigin.exceptions import DeepOriginException
+from deeporigin.exceptions import DeepOriginException, PlatformRestrictionError
 from deeporigin.platform.client import DeepOriginClient
 from deeporigin.platform.constants import (
     TERMINAL_STATES,
@@ -88,6 +88,7 @@ from deeporigin.utils.constants import (
     LIGAND_SEARCH_DEFAULT_LIMIT,
     LIGAND_SEARCH_DEFAULT_THRESHOLD,
     LIGAND_SEARCH_FINGERPRINTS,
+    LIGAND_SEARCH_LARGE_LIMIT_MIN_VERSION,
     LIGAND_SEARCH_LIBRARIES,
     LIGAND_SEARCH_LIMIT_MAX,
     LIGAND_SEARCH_LIMIT_MIN,
@@ -227,8 +228,12 @@ class LigandSearch(
                 :data:`~deeporigin.utils.constants.LIGAND_SEARCH_LIMIT_MAX`.
                 A search that covers only ``onepot`` is held to
                 :data:`~deeporigin.utils.constants.LIGAND_SEARCH_CAPPED_LIMIT_MAX`.
-                Applied once, after hits from every library are merged and
-                ranked together. Booleans are rejected.
+                A value above that ceiling needs ligand-search
+                3.1.0 or newer registered on the environment
+                (:data:`~deeporigin.utils.constants.LIGAND_SEARCH_LARGE_LIMIT_MIN_VERSION`);
+                an environment still on an older release refuses it. Applied
+                once, after hits from every library are merged and ranked
+                together. Booleans are rejected.
             tool_version: Platform tool version to run. Settable so callers can
                 pin or upgrade independently of the SDK release.
             client: Optional API client. Uses the default if not provided.
@@ -491,6 +496,55 @@ class LigandSearch(
             payload["approveAmount"] = approve_amount
         return payload
 
+    def _submit(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Create the execution, explaining a rejection the tool version causes.
+
+        The pinned tool version is a bare major, which the platform resolves to
+        the newest registered release of that major. A ``limit`` above
+        :data:`~deeporigin.utils.constants.LIGAND_SEARCH_CAPPED_LIMIT_MAX` is
+        therefore accepted by the SDK but refused by an environment where only
+        an older release is registered, with a message that names no version.
+
+        Args:
+            payload: Body for ``executions.create``.
+
+        Returns:
+            The created execution payload.
+
+        Raises:
+            DeepOriginException: Whatever the create raised, with the
+                prerequisite spelled out when the rejection can be explained by
+                the registered tool version.
+        """
+        try:
+            return self._create_execution(data=payload)
+        except PlatformRestrictionError:
+            raise
+        except DeepOriginException as error:
+            if (
+                error.http_status != 400
+                or self._limit <= LIGAND_SEARCH_CAPPED_LIMIT_MAX
+            ):
+                raise
+            raise DeepOriginException(
+                title="Ligand search rejected the request",
+                message=(
+                    f"{error.user_message} This search asks for limit="
+                    f"{self._limit}, which needs ligand-search "
+                    f"{LIGAND_SEARCH_LARGE_LIMIT_MIN_VERSION} or newer to be "
+                    f"registered. tool_version={self.tool_version!r} resolves to "
+                    "the newest registered release of that major version, so an "
+                    f"environment still on an older one caps limit at "
+                    f"{LIGAND_SEARCH_CAPPED_LIMIT_MAX}."
+                ),
+                fix=(
+                    f"Lower limit to {LIGAND_SEARCH_CAPPED_LIMIT_MAX} or less, or "
+                    "ask for the newer tool version to be registered."
+                ),
+                http_status=error.http_status,
+                response_data=error.response_data,
+            ) from error
+
     def _refuse_a_second_submission(self) -> None:
         """Refuse to submit when this instance already has an unfinished search.
 
@@ -530,7 +584,12 @@ class LigandSearch(
             timeout: Longest time, in seconds, to wait for a queued search.
                 ``None`` waits indefinitely. When it runs out, the search keeps
                 running: call :meth:`~deeporigin.drug_discovery.execution.Execution.wait`
-                and then :meth:`get_results` on this instance.
+                and then :meth:`get_results` on this instance. This bounds the
+                wait for the search itself, not the whole call: on the queued
+                route, collecting the results can add up to
+                300 seconds
+                (:data:`~deeporigin.utils.constants.SYNC_RUN_INGESTION_TIMEOUT_SECONDS`)
+                while data platform finishes ingesting them.
             poll_interval: Seconds between status checks while waiting.
 
         Returns:
@@ -566,7 +625,7 @@ class LigandSearch(
                 f"timeout must be a positive number or None, got {timeout!r}."
             )
         self._refuse_a_second_submission()
-        dto = self._create_execution(data=self._make_payload(sync=True))
+        dto = self._submit(self._make_payload(sync=True))
         self.update_from_dto(dto)
 
         if self.status not in TERMINAL_STATES:
@@ -628,7 +687,7 @@ class LigandSearch(
                 no ``executionId``.
         """
         payload = self._make_payload(approve_amount=approve_amount, sync=False)
-        execution_dto = self._create_execution(data=payload)
+        execution_dto = self._submit(payload)
         if execution_dto.get("executionId") is None:
             raise ValueError("Execution response must contain 'executionId'")
         self.update_from_dto(execution_dto)

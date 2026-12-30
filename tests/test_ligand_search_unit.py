@@ -19,12 +19,15 @@ from deeporigin.drug_discovery.structures.ligand import Ligand
 from deeporigin.exceptions import DeepOriginException, PlatformRestrictionError
 from deeporigin.platform.constants import TOOL_KEYS_AND_VERSIONS
 from deeporigin.utils.constants import (
+    LIGAND_SEARCH_CAPPED_LIMIT_MAX,
     LIGAND_SEARCH_DEFAULT_FINGERPRINT,
     LIGAND_SEARCH_DEFAULT_LIBRARIES,
     LIGAND_SEARCH_DEFAULT_LIMIT,
     LIGAND_SEARCH_DEFAULT_THRESHOLD,
+    LIGAND_SEARCH_LARGE_LIMIT_MIN_VERSION,
     LIGAND_SEARCH_RESULT_ROWS_LIMIT,
     LIGAND_SEARCH_RESULTS_CSV_COLUMNS,
+    SYNC_RUN_INGESTION_TIMEOUT_SECONDS,
 )
 
 _RESTRICTION_CODE = "MASON.TOOL_EXECUTION.TIER_LIMIT_EXCEEDED"
@@ -1737,3 +1740,136 @@ def test_run_falls_back_to_the_create_payload_when_the_wait_returns_nothing() ->
 
     assert client.executions.wait_calls != []
     assert "exec-1" in str(caught.value)
+
+
+# -- a rejected input points at the tool version that accepts it --------------
+
+
+class _RejectingExecutions(_RecordingExecutions):
+    """Executions double whose create is refused by the platform."""
+
+    def __init__(self, *, error: Exception) -> None:
+        super().__init__(created=_completed_dto())
+        self.error = error
+
+    def create(self, *, tool_key: str, tool_version: str, data: dict) -> dict:
+        self.create_calls.append(
+            {"tool_key": tool_key, "tool_version": tool_version, "data": data}
+        )
+        raise self.error
+
+
+def _rejecting(error: Exception) -> _RecordingClient:
+    """Build a client double whose create raises ``error``."""
+    return _RecordingClient(_RejectingExecutions(error=error))
+
+
+def _bad_request() -> DeepOriginException:
+    """The platform's own rejection of a limit the registered tool will not take."""
+    return DeepOriginException(
+        title="Bad request",
+        message="limit: 50000 is greater than the maximum of 1000",
+        http_status=400,
+    )
+
+
+def test_a_rejected_large_limit_names_the_version_that_accepts_it() -> None:
+    """The opaque platform message is kept and the prerequisite spelled out."""
+    error = _bad_request()
+    client = _rejecting(error)
+    search = _search(client, limit=50_000)
+
+    with pytest.raises(DeepOriginException) as caught:
+        search.run()
+
+    message = str(caught.value)
+    assert LIGAND_SEARCH_LARGE_LIMIT_MIN_VERSION in message
+    assert "50000" in message
+    assert caught.value.__cause__ is error
+
+
+def test_start_names_the_version_that_accepts_a_large_limit_too() -> None:
+    """The asynchronous route gives the same hint."""
+    client = _rejecting(_bad_request())
+    search = _search(client, limit=50_000)
+
+    with pytest.raises(DeepOriginException) as caught:
+        search.start()
+
+    assert LIGAND_SEARCH_LARGE_LIMIT_MIN_VERSION in str(caught.value)
+
+
+def test_a_rejection_of_a_limit_the_oldest_tool_takes_is_passed_through() -> None:
+    """At the ceiling every registered release accepts, the hint would be wrong."""
+    error = _bad_request()
+    client = _rejecting(error)
+    search = _search(client, limit=LIGAND_SEARCH_CAPPED_LIMIT_MAX)
+
+    with pytest.raises(DeepOriginException) as caught:
+        search.run()
+
+    assert caught.value is error
+
+
+def test_the_first_limit_above_the_old_ceiling_gets_the_hint() -> None:
+    """One above that ceiling is the first value an older release refuses."""
+    client = _rejecting(_bad_request())
+    search = _search(client, limit=LIGAND_SEARCH_CAPPED_LIMIT_MAX + 1)
+
+    with pytest.raises(DeepOriginException) as caught:
+        search.run()
+
+    assert LIGAND_SEARCH_LARGE_LIMIT_MIN_VERSION in str(caught.value)
+
+
+def test_a_restriction_is_not_rewritten_as_a_tool_version_problem() -> None:
+    """A licensing or billing rejection keeps its own type and message."""
+    error = PlatformRestrictionError("Tier limit reached", action="Upgrade")
+    client = _rejecting(error)
+    search = _search(client, limit=50_000)
+
+    with pytest.raises(PlatformRestrictionError) as caught:
+        search.run()
+
+    assert caught.value is error
+
+
+def test_a_server_error_is_not_rewritten_as_a_tool_version_problem() -> None:
+    """Only the platform's input rejection can be about the registered version."""
+    error = DeepOriginException(title="Server error", message="boom", http_status=500)
+    client = _rejecting(error)
+    search = _search(client, limit=50_000)
+
+    with pytest.raises(DeepOriginException) as caught:
+        search.run()
+
+    assert caught.value is error
+
+
+# -- the documented wait behaviour matches the code ---------------------------
+
+
+def test_the_run_docs_describe_what_infinity_does_to_each_wait() -> None:
+    """Infinity is refused for one argument and accepted for the other."""
+    doc = re.sub(r"\s+", " ", LigandSearch.run.__doc__ or "").replace("`", "")
+    sentences = [s for s in re.split(r"(?<=[.;])\s+", doc) if "infinity" in s]
+
+    assert sentences
+    for sentence in sentences:
+        assert "poll_interval" in sentence
+        assert "timeout" in sentence
+
+
+def test_the_run_docs_say_reading_results_can_outlast_the_timeout() -> None:
+    """The queued route can spend the ingestion wait on top of ``timeout``."""
+    doc = LigandSearch.run.__doc__ or ""
+
+    assert "ingest" in doc
+    assert f"{SYNC_RUN_INGESTION_TIMEOUT_SECONDS:.0f}" in doc
+
+
+def test_the_limit_docs_name_the_tool_version_a_large_limit_needs() -> None:
+    """A caller reading the signature learns the prerequisite before running."""
+    doc = LigandSearch.__init__.__doc__ or ""
+
+    assert LIGAND_SEARCH_LARGE_LIMIT_MIN_VERSION in doc
