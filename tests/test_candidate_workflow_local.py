@@ -59,9 +59,9 @@ from tests.test_sharded_docking_local import (
 
 HIT = "CC(=O)Nc1ccc(O)cc1"
 OTHER_HIT = "CC(=O)Nc1ccc(N)cc1"
+"""A hit with the same groups outside the core as ``HIT``, so only the hit differs."""
 BORONIC_HIT = "CC(=O)Nc1ccc(B(O)O)cc1"
 """A hit with an element the docking tool does not accept: every product of it keeps the element."""
-"""A hit with the same groups outside the core as ``HIT``, so only the hit differs."""
 SINGLE_ATOM_SITES_HIT = "Cc1ccc(O)cc1"
 """A hit whose two groups outside the core are one atom each, as a scaffold needs."""
 CORE = "c1ccccc1"
@@ -1134,6 +1134,36 @@ def test_session_is_stamped_on_every_registered_ligand_on_mock(
     assert all(item["version"] == 1 for item in plain), (
         "only the final batch was written to"
     )
+
+
+def test_a_run_id_that_shares_its_first_eight_characters_is_another_run_on_mock(
+    run: tuple[str, str],
+    base: DeepOriginClient,
+    registered_protein: Protein,
+    unregistered_pocket: Any,
+) -> None:
+    """A run id that differs only after its eighth character adopts the first run's ligands as existing and never writes to them."""
+    other = (f"{run[0][:8]}-{'b' * 12}", run[1])
+    assert other[0][:8] == run[0][:8] and other[0] != run[0]
+    first = docking_workflow(run, base, registered_protein, unregistered_pocket)
+    first.run(max_cost=CAP)
+    held = {
+        item["id"]: (item["name"], item["tags"], item["version"])
+        for item in project_ligands(run_client(*run))
+    }
+    first_executions = {dto["executionId"] for dto in stored(run)}
+    second = docking_workflow(other, base, registered_protein, unregistered_pocket)
+
+    final = second.run(max_cost=CAP)
+
+    assert set(second.candidates["registration"]) == {"existing"}
+    assert {
+        item["id"]: (item["name"], item["tags"], item["version"])
+        for item in project_ligands(run_client(*run))
+    } == held
+    assert {dto["executionId"] for dto in stored(run)} == first_executions
+    assert first_executions.isdisjoint(dto["executionId"] for dto in stored(other))
+    assert len(final) == FINAL_SIZE
 
 
 def test_run_with_changed_parameters_is_refused_on_mock(
