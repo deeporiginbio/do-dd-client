@@ -59,6 +59,7 @@ import os
 from pathlib import Path
 import tempfile
 from typing import Any, Self, TypeVar
+import warnings
 
 from beartype import beartype
 import pandas as pd
@@ -361,6 +362,24 @@ class LigandSearch(
         """
         return bool(set(self._libraries) & LIGAND_SEARCH_THIRD_PARTY_LIBRARIES)
 
+    def _warn_about_third_party_egress(self) -> None:
+        """Warn when submitting this search sends the query outside Deep Origin.
+
+        Selecting a third-party library is an explicit opt-in, but the opt-in
+        can be several calls away from the submission (a copied snippet, a
+        rehydrated execution, :meth:`duplicate`), so the egress is announced
+        again every time a payload is built.
+        """
+        if not self.sends_query_to_third_party:
+            return
+        outside = sorted(set(self._libraries) & LIGAND_SEARCH_THIRD_PARTY_LIBRARIES)
+        warnings.warn(
+            f"This search sends the query structure outside Deep Origin: "
+            f"{outside} are served by third parties, which receive the query "
+            "SMILES. Drop them from libraries to keep the query in Deep Origin.",
+            stacklevel=3,
+        )
+
     @property
     def cap_hit(self) -> bool | None:
         """Whether the tool reported the results CSV as cut short.
@@ -438,6 +457,7 @@ class LigandSearch(
             )
         self._validate()
         assert self._query is not None  # narrowed by _validate
+        self._warn_about_third_party_egress()
 
         query_input: dict[str, Any] = {"smiles": self._query.smiles}
         if self._query.id is not None:
@@ -462,6 +482,27 @@ class LigandSearch(
         if approve_amount is not None:
             payload["approveAmount"] = approve_amount
         return payload
+
+    def _refuse_a_second_submission(self) -> None:
+        """Refuse to submit when this instance already has an unfinished search.
+
+        :meth:`run` would otherwise create a second execution and rebind
+        :attr:`id` to it, orphaning the first one while it keeps running.
+        :meth:`~deeporigin.drug_discovery.execution_mixins.AsyncExecutableMixin.start`
+        refuses the same way.
+
+        Raises:
+            ValueError: If this instance has an execution in a non-terminal
+                state.
+        """
+        status = getattr(self, "status", None)
+        if status is None or status in TERMINAL_STATES:
+            return
+        raise ValueError(
+            f"Cannot run: execution {self.id!r} is already in {status!r} state. "
+            "Call wait() and then get_results() on this instance to collect it, "
+            "or duplicate() this search to submit a second one."
+        )
 
     @beartype
     def run(
@@ -491,9 +532,13 @@ class LigandSearch(
         Raises:
             ValueError: If ``poll_interval`` is not a positive number of at most
                 86400 seconds (one day), or ``timeout`` is neither ``None`` nor
-                a positive number. ``NaN``, infinity and booleans are refused
-                too. Checked before anything is submitted, so no execution is
-                created.
+                a positive number. ``NaN`` and booleans are refused for both;
+                infinity is refused for ``poll_interval`` (it is above the
+                one-day bound) and accepted for ``timeout``, where it means the
+                same as ``None``. Also raised when this instance already has an
+                execution that has not finished, since that one would be
+                orphaned. Everything is checked before anything is submitted,
+                so no execution is created.
             DeepOriginException: If the execution did not complete successfully
                 (the message carries the platform's reason, when it gave one),
                 did not finish within ``timeout``, or no results CSV could be
@@ -512,6 +557,7 @@ class LigandSearch(
             raise ValueError(
                 f"timeout must be a positive number or None, got {timeout!r}."
             )
+        self._refuse_a_second_submission()
         dto = self._create_execution(data=self._make_payload(sync=True))
         self.update_from_dto(dto)
 
@@ -635,7 +681,8 @@ class LigandSearch(
             A DataFrame of hits, best score first.
 
         Raises:
-            ValueError: If :attr:`id` is unset.
+            ValueError: If :attr:`id` is unset, or ``dto`` describes a different
+                execution.
             DeepOriginException: If the execution has not finished or did not
                 succeed, or no results CSV could be found.
         """
@@ -694,7 +741,8 @@ class LigandSearch(
             dto: Execution payload, or ``None`` to fetch it.
 
         Raises:
-            ValueError: If :attr:`id` is unset.
+            ValueError: If :attr:`id` is unset, or ``dto`` describes a different
+                execution.
             DeepOriginException: If the execution has not finished or did not
                 succeed, or names no results CSV.
         """
@@ -703,6 +751,13 @@ class LigandSearch(
             dto = self.client.executions.get(exec_id)  # ty:ignore[unresolved-attribute]
         if not isinstance(dto, dict):
             dto = {}
+        supplied_id = dto.get("executionId")
+        if supplied_id is not None and supplied_id != exec_id:
+            raise ValueError(
+                f"The execution payload describes execution {supplied_id!r}, "
+                f"not {exec_id!r}. Pass this execution's payload, or none at "
+                "all to have it fetched."
+            )
         self._raise_unless_completed(dto)
 
         job_outputs = dto.get("jobOutputs")
@@ -800,10 +855,12 @@ class LigandSearch(
     def duplicate(self, *, client: DeepOriginClient | None = None) -> Self:
         """Create a fresh copy with the same search but no execution state.
 
-        The copy has no ``id``, ``status`` or result metadata
-        (:attr:`cap_hit`, :attr:`row_count`, :attr:`search_mode`,
-        :attr:`results_csv_path` are all ``None``), and is ready for
-        :meth:`run` or :meth:`start`.
+        The copy has no ``id``, ``status``, execution payload, progress,
+        lifecycle timestamps or result metadata (:attr:`cap_hit`,
+        :attr:`row_count`, :attr:`search_mode`, :attr:`results_csv_path` are
+        all ``None``), and is ready for :meth:`run` or :meth:`start`. It does
+        not share the source's notebook watch task either, so watching the copy
+        cannot cancel a watch running on the source.
 
         Args:
             client: Optional API client for the new instance. Falls back to
@@ -817,8 +874,17 @@ class LigandSearch(
         new._row_count = None
         new._search_mode = None
         new._results_csv_path = None
-        if not hasattr(new, "status"):
-            new.status = None
+        # The base class deletes these rather than clearing them, which turns a
+        # read on the copy into an AttributeError, and leaves the source run's
+        # timestamps and watch task in place.
+        new.status = None
+        new.progress = None
+        new._dto = None
+        new.created_at = None
+        new.started_at = None
+        new.completed_at = None
+        new.session = None
+        new._watch_task = None
         return new
 
     @classmethod

@@ -1380,3 +1380,175 @@ def test_the_queued_route_with_no_row_naming_a_csv_says_none_was_published() -> 
 
     with pytest.raises(DeepOriginException, match="published no results file"):
         search.get_results()
+
+
+# -- run() refuses to submit a second execution over a live one ---------------
+
+
+@pytest.mark.parametrize("status", ["Created", "Queued", "Running"])
+def test_run_refuses_to_resubmit_over_a_live_execution(status: str) -> None:
+    """A search that is still going is never submitted a second time."""
+    client = _recording_client()
+    search = _search(client)
+    search.update_from_dto({**_dto(), "status": status})
+
+    with pytest.raises(ValueError, match="already"):
+        search.run()
+
+    assert client.executions.create_calls == []
+    assert search.id == "exec-1"
+
+
+def test_the_resubmission_refusal_points_at_the_live_execution() -> None:
+    """The refusal names the execution and says what to call instead."""
+    client = _recording_client()
+    search = _search(client)
+    search.update_from_dto({**_dto(), "status": "Running"})
+
+    with pytest.raises(ValueError) as caught:
+        search.run()
+
+    message = str(caught.value)
+    assert "exec-1" in message
+    assert "wait()" in message
+    assert "duplicate()" in message
+
+
+@pytest.mark.parametrize("status", ["Completed", "Failed", "Cancelled"])
+def test_run_again_after_a_terminal_status_submits_once_more(status: str) -> None:
+    """A finished search may be re-run: only a live one is refused."""
+    client = _recording_client()
+    search = _search(client)
+    search.update_from_dto({**_dto(), "status": status})
+
+    search.run()
+
+    assert len(client.executions.create_calls) == 1
+
+
+def test_a_duplicate_of_a_live_search_can_still_be_run() -> None:
+    """The refusal is per instance: duplicate() gives a runnable copy."""
+    client = _recording_client()
+    search = _search(client)
+    search.update_from_dto({**_dto(), "status": "Running"})
+
+    copy = search.duplicate()
+    copy.client = client  # ty:ignore[invalid-assignment]
+    copy.run()
+
+    assert len(client.executions.create_calls) == 1
+    assert search.id == "exec-1"
+
+
+# -- the query leaving Deep Origin is announced at submission -----------------
+
+
+def test_run_warns_that_a_third_party_library_sees_the_query() -> None:
+    """Submitting a onepot search says so in the session, not only in a property."""
+    client = _recording_client()
+    search = _search(client, libraries=["onepot"], limit=100)
+
+    with pytest.warns(UserWarning, match="onepot"):
+        search.run()
+
+
+def test_start_warns_that_a_third_party_library_sees_the_query() -> None:
+    """The asynchronous route announces the egress too."""
+    client = _recording_client()
+    search = _search(client, libraries=["onepot"], limit=100)
+
+    with pytest.warns(UserWarning, match="onepot"):
+        search.start()
+
+
+def test_the_egress_warning_says_the_query_leaves_deep_origin() -> None:
+    """The warning names what leaves and where it goes."""
+    client = _recording_client()
+    search = _search(client, libraries=["enamine_real_synthons", "onepot"])
+
+    with pytest.warns(UserWarning) as caught:
+        search.run()
+
+    text = " ".join(str(w.message) for w in caught)
+    assert "onepot" in text
+    assert "enamine_real_synthons" not in text
+    assert "Deep Origin" in text
+
+
+def test_a_search_without_a_third_party_library_does_not_warn() -> None:
+    """The default search stays silent."""
+    client = _recording_client()
+    search = _search(client)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        search.run()
+
+
+# -- get_results() only reads this execution's payload ------------------------
+
+
+def test_get_results_refuses_another_executions_payload() -> None:
+    """A DTO that describes a different execution is refused, not trusted."""
+    client = _recording_client()
+    search = _search(client)
+    search.update_from_dto(_dto())
+    other = {**_completed_dto(), "executionId": "exec-2"}
+
+    with pytest.raises(ValueError, match="exec-2"):
+        search.get_results(other)
+
+    assert search.results_csv_path is None
+    assert search.row_count is None
+
+
+def test_get_results_accepts_this_executions_own_payload() -> None:
+    """The documented shortcut still works."""
+    client = _recording_client()
+    search = _search(client)
+    search.update_from_dto(_dto())
+
+    df = search.get_results(_completed_dto())
+
+    assert len(df) == 1
+    assert search.row_count == 42
+
+
+def test_get_results_accepts_a_payload_that_names_no_execution() -> None:
+    """A payload without an executionId cannot contradict this instance."""
+    client = _recording_client()
+    search = _search(client)
+    search.update_from_dto(_dto())
+    anonymous = {k: v for k, v in _completed_dto().items() if k != "executionId"}
+
+    assert len(search.get_results(anonymous)) == 1
+
+
+# -- duplicate() leaves no trace of the source run ----------------------------
+
+
+def test_duplicate_of_a_finished_search_has_no_execution_data() -> None:
+    """Reading lifecycle fields on a copy reports no data instead of raising."""
+    client = _recording_client()
+    search = _search(client)
+    search.run()
+
+    copy = search.duplicate()
+
+    assert copy.dto is None
+    assert copy.progress is None
+    assert copy.runtime is None
+    assert copy.created_at is None
+    assert copy.started_at is None
+    assert copy.completed_at is None
+    assert copy.session is None
+
+
+def test_duplicate_does_not_share_the_sources_watch_task() -> None:
+    """A copy must not be able to cancel a watch running on the source."""
+    client = _recording_client()
+    search = _search(client)
+    search.run()
+    search._watch_task = object()  # ty:ignore[invalid-assignment]
+
+    assert search.duplicate()._watch_task is None
