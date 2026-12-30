@@ -2242,6 +2242,39 @@ def test_a_merge_into_a_ligand_the_call_had_not_met_stops_after_its_chunk() -> N
     assert theirs["version"] == 2  # the chunk that merged did write
 
 
+def test_a_merge_stop_counts_only_the_candidates_never_sent_as_remaining() -> None:
+    """A row of the chunk that merged which the database skipped was sent, so it is not remaining."""
+    fake, candidates, _ = spelling_clash_fake()
+    fake.skip = {PROPANOL}
+
+    with pytest.raises(RegistrationError, match="merged into by a create") as caught:
+        register(fake, candidates, chunk_size=2)
+
+    error = caught.value
+    assert [len(call) for call in fake.creates] == [2]
+    assert (error.registered, error.unresolved, error.remaining) == (1, 3, 2)
+    assert (
+        "3 of 4 candidates have no ligand yet, and no request was sent for 2 of them"
+        in str(error)
+    )
+
+
+def test_a_merge_stop_after_the_last_chunk_says_a_request_was_sent_for_each() -> None:
+    """When every chunk was sent, the candidates without a ligand were all sent: none remain."""
+    fake, candidates, _ = spelling_clash_fake()
+    fake.skip = {PROPANOL}
+
+    with pytest.raises(RegistrationError, match="merged into by a create") as caught:
+        register(fake, candidates.iloc[:2], chunk_size=2)
+
+    error = caught.value
+    assert (error.registered, error.unresolved, error.remaining) == (1, 1, 0)
+    assert (
+        "1 of 2 candidates have no ligand yet, although a request was sent for each"
+        in str(error)
+    )
+
+
 def test_a_merge_that_is_the_last_chunk_still_raises_with_every_candidate_matched() -> (
     None
 ):
