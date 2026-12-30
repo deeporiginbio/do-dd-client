@@ -949,9 +949,10 @@ def assemble_candidates(
     structure is normalised):
 
     1. The tables are merged in sorted label order and sorted again by
-       ``source``, ``smiles`` and ``source_row_id`` (missing ids last), so the
-       row that survives a tie, and with it the selection, does not depend on
-       the order of the mapping or of the rows. The label of each entry of
+       ``source``, ``smiles`` and ``source_row_id`` (missing ids last), then by
+       the remaining columns of the table as text, so the row that survives a
+       tie, and with it the selection, does not depend on the order of the
+       mapping or of the rows. The label of each entry of
        ``sources`` is written to the ``source`` column, replacing any value
        there; columns that are not part of the table are not carried.
     2. Rows are keyed on their normalised structure (``structure_key``). Rows
@@ -1346,17 +1347,30 @@ def _conform(merged: pd.DataFrame) -> pd.DataFrame:
 
 
 def _fixed_order(frame: pd.DataFrame) -> pd.DataFrame:
-    """Sort by source, structure text and source row id, missing ids last."""
+    """Sort by source, structure text and source row id, missing ids last.
+
+    Rows that tie on those three are then ordered by the rest of the columns
+    the table carries, written as text, so that two rows of one source with the
+    same structure and no row id are still put in the same order whatever order
+    they arrived in. Only rows that are equal in every carried column fall back
+    to the position they arrived in, and those are interchangeable.
+    """
+    rest = [
+        name
+        for name in _ADAPTER_COLUMNS
+        if name not in (_SOURCE, _SMILES, _SOURCE_ROW_ID)
+    ]
     keys = pd.DataFrame(
         {
             _SOURCE: frame[_SOURCE].astype(str),
             _SMILES: frame[_SMILES].map(lambda v: v if isinstance(v, str) else ""),
             "row": frame[_SOURCE_ROW_ID],
+            **{name: frame[name].astype(str) for name in rest},
             "position": np.arange(len(frame)),
         }
     )
     order = keys.sort_values(
-        [_SOURCE, _SMILES, "row", "position"], na_position="last"
+        [_SOURCE, _SMILES, "row", *rest, "position"], na_position="last"
     ).index
     return frame.loc[order].reset_index(drop=True)
 

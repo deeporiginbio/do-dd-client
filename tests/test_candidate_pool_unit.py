@@ -1524,6 +1524,91 @@ def test_survivor_among_equal_rows_does_not_depend_on_row_order() -> None:
     assert survivors == {sorted(spellings)[0]}
 
 
+def test_rows_tied_on_source_structure_and_row_id_still_order_the_same_way() -> None:
+    """Two rows of one source with the same structure and no row id are ordered by their values.
+
+    They differ only in a column the source supplied, so falling back to the
+    input order would let the row order decide which one survives and whether
+    it passes the property windows.
+    """
+    smiles = _para("Cl")
+    rows = pd.DataFrame(
+        {"smiles": [smiles, smiles], "molecular_weight": [100.0, 700.0]}
+    )
+
+    kept = []
+    for order in ([0, 1], [1, 0]):
+        frame = enumeration_to_candidates(
+            rows.iloc[order].reset_index(drop=True), site="s1", parent_smiles=HIT
+        )
+        result = _run({ENUM_S1: frame})
+        kept.append(result.candidates["molecular_weight"].tolist())
+
+    assert kept[0] == kept[1]
+
+
+def test_rows_tied_on_every_carried_column_give_the_same_table_in_any_order() -> None:
+    """Rows that are equal in every column the table carries are interchangeable."""
+    smiles = _para("Cl")
+    rows = pd.DataFrame({"smiles": [smiles, smiles, smiles]})
+
+    tables = [
+        _run(
+            {
+                ENUM_S1: enumeration_to_candidates(
+                    rows.iloc[list(order)].reset_index(drop=True),
+                    site="s1",
+                    parent_smiles=HIT,
+                )
+            }
+        ).candidates
+        for order in itertools.permutations(range(3))
+    ]
+
+    for table in tables[1:]:
+        pd.testing.assert_frame_equal(table, tables[0])
+
+
+def test_a_tie_broken_by_a_text_column_does_not_depend_on_row_order() -> None:
+    """A text column the source supplied breaks a tie the same way in any row order."""
+    smiles = _para("Cl")
+    rows = pd.DataFrame({"smiles": [smiles, smiles], "replace_ix": ["0,1", "2,3"]})
+
+    kept = []
+    for order in ([0, 1], [1, 0]):
+        frame = enumeration_to_candidates(
+            rows.iloc[order].reset_index(drop=True), site="s1", parent_smiles=HIT
+        )
+        kept.append(_run({ENUM_S1: frame}).candidates["replace_ix"].tolist())
+
+    assert kept[0] == kept[1] == ["0,1"]
+
+
+def test_order_independence_survives_a_property_window_on_the_tied_column() -> None:
+    """The row order cannot decide whether the surviving row passes a window."""
+    smiles = _para("Cl")
+    rows = pd.DataFrame(
+        {"smiles": [smiles, smiles], "molecular_weight": [100.0, 700.0]}
+    )
+    window = [PropertyFilter(column="molecular_weight", maximum=500.0)]
+
+    outcomes = []
+    for order in ([0, 1], [1, 0]):
+        frame = enumeration_to_candidates(
+            rows.iloc[order].reset_index(drop=True), site="s1", parent_smiles=HIT
+        )
+        try:
+            outcomes.append(
+                _run({ENUM_S1: frame}, property_filters=window)
+                .candidates["molecular_weight"]
+                .tolist()
+            )
+        except StageError as error:
+            outcomes.append(str(error))
+
+    assert outcomes[0] == outcomes[1]
+
+
 def test_missing_row_ids_sort_last() -> None:
     """Of two identical rows the one with a row id is kept, whichever comes first."""
     smiles = _para("Cl")
