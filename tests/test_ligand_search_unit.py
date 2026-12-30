@@ -1824,7 +1824,9 @@ def test_the_first_limit_above_the_old_ceiling_gets_the_hint() -> None:
 
 def test_a_restriction_is_not_rewritten_as_a_tool_version_problem() -> None:
     """A licensing or billing rejection keeps its own type and message."""
-    error = PlatformRestrictionError("Tier limit reached", action="Upgrade")
+    error = PlatformRestrictionError(
+        "This organization may not run this tool", action="Ask an administrator"
+    )
     client = _rejecting(error)
     search = _search(client, limit=50_000)
 
