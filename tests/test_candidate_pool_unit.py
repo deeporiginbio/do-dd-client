@@ -352,6 +352,32 @@ def _search_results() -> pd.DataFrame:
     )
 
 
+def test_adapter_source_columns_are_columns_the_tools_write() -> None:
+    """Every column the adapters read is one of the documented result columns.
+
+    The adapters fall back to an all-missing column for a source column that is
+    absent, so a column renamed on the tool side would otherwise be noticed
+    only as values that RDKit quietly recomputes, or as a score that disappears.
+    """
+    search_columns = set(constants.LIGAND_SEARCH_RESULTS_CSV_COLUMNS)
+    enumeration_columns = set(constants.ENUMERATOR_RESULTS_CSV_COLUMNS) | set(
+        constants.ENUMERATOR_RDKIT_DESCRIPTOR_COLUMNS
+    )
+
+    assert set(candidate_pool._SEARCH_COLUMNS) <= search_columns
+    assert set(candidate_pool._ENUMERATION_COLUMNS) <= enumeration_columns
+    assert "smiles" in search_columns & enumeration_columns
+
+
+def test_adapter_target_columns_are_columns_of_the_candidate_table() -> None:
+    """Every column the adapters write is one the table declares."""
+    targets = set(candidate_pool._SEARCH_COLUMNS.values()) | set(
+        candidate_pool._ENUMERATION_COLUMNS.values()
+    )
+
+    assert targets <= set(CANDIDATE_TABLE_DTYPES)
+
+
 def test_search_adapter_renames_vendor_columns_and_dtypes() -> None:
     """Vendor columns take the common names and the table dtypes; extras are not carried."""
     results = _search_results()
