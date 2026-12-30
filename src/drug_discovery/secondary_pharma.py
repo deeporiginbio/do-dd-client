@@ -1250,28 +1250,59 @@ class SecondaryPharmacology(
             DeepOriginException: If the run's rows could not be read, or the table
                 would be empty.
         """
-        try:
-            own = load()
-            error = None
-        except _NoRowsError as exc:
-            own, error = [], exc
-        succeeded = is_success_status(
-            (dto or {}).get("status") or getattr(self, "status", None)
-        )
-        if error is not None and (self._recompute or not succeeded):
-            raise error
-        if error is not None and self._method == "ligand-ml":
-            if not self._reported_nothing_due(dto):
-                raise error
+        own, error = self._own_rows(load, dto)
         if self._recompute:
             return self._in_run_order(own, None)
+        members = self._members_or_own(own)
+        return self._with_stored_rows(own, members, error)
 
+    def _own_rows(
+        self,
+        load: Callable[[], list[dict[str, Any]]],
+        dto: dict[str, Any] | None,
+    ) -> tuple[list[dict[str, Any]], _NoRowsError | None]:
+        """Read the rows this run wrote, tolerating a run that wrote none.
+
+        Returns:
+            The rows and the error from reading them, which is only kept for a
+            succeeded run that may legitimately have written none.
+
+        Raises:
+            _NoRowsError: If the run wrote no rows and that is not explained, or the
+                run did not succeed, or it recomputed.
+        """
         try:
-            members = self._members()
+            return load(), None
+        except _NoRowsError as error:
+            succeeded = is_success_status(
+                (dto or {}).get("status") or getattr(self, "status", None)
+            )
+            if self._recompute or not succeeded:
+                raise
+            if self._method == "ligand-ml" and not self._reported_nothing_due(dto):
+                raise
+            return [], error
+
+    def _members_or_own(self, own: list[dict[str, Any]]) -> list[str]:
+        """The panel members of this run, or those its own rows name if the panel is unreadable."""
+        try:
+            return self._members()
         except DeepOriginException:
             if not own:
                 raise
-            members = list(dict.fromkeys(row.get("uniprot_id") for row in own))
+            return list(dict.fromkeys(row.get("uniprot_id") for row in own))
+
+    def _with_stored_rows(
+        self,
+        own: list[dict[str, Any]],
+        members: list[str],
+        error: _NoRowsError | None,
+    ) -> list[dict[str, Any]]:
+        """The stored row for each cell, with this run's own rows filling the rest.
+
+        Raises:
+            _NoRowsError: If the table would be empty.
+        """
         covered = {(row.get("ligand_id"), row.get("uniprot_id")) for row in own}
         needed = {
             (lig.id, member)
