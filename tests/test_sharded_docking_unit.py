@@ -4542,3 +4542,34 @@ def test_the_module_names_a_text_it_repeats_once() -> None:
     )
 
     assert {text: n for text, n in counts.items() if n >= 3} == {}
+
+
+@pytest.mark.parametrize(
+    ("status_reason", "checks"),
+    [
+        (None, []),
+        ("text", []),
+        ({}, []),
+        ({"detail": "not a list"}, []),
+        ({"detail": [None, 3, "x", ["y"]]}, []),
+        (
+            {
+                "detail": [
+                    None,
+                    {"check_name": "kekulize"},
+                    3,
+                    {"title": "Bad Thing"},
+                    {},
+                ]
+            },
+            ["kekulize", "bad_thing", "unknown"],
+        ),
+    ],
+)
+def test_a_malformed_rejection_detail_is_paired_without_raising(
+    status_reason: Any, checks: list[str]
+) -> None:
+    """Only the mappings of a detail list count, and each one is paired with the check it names."""
+    pairs = sharded_docking._problems(status_reason)
+
+    assert [check for check, _ in pairs] == checks
