@@ -30,7 +30,9 @@ visible in the output rather than absorbed.
 **Selection is repeatable.** The same pool and seed give the same batch, and the
 batch does not depend on the order the rows arrive in, or on how a structure
 happens to be spelled. Pools built from a dict, a set or an unordered query
-therefore select identically.
+therefore select identically. Rows holding the very same structure string are
+indistinguishable to the picker and fall back to row position, so deduplicate
+first if a pool can repeat a structure and the rows differ in other columns.
 
 **Nothing is dropped without a trace.** Rows with no usable structure are left
 out with a warning that counts them, and a deduplicated pool keeps how many rows
