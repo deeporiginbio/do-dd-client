@@ -5534,3 +5534,22 @@ def test_a_failed_chunk_does_not_stop_the_chunks_after_it() -> None:
 
     assert sent == 50
     assert len(platform.entities.requests) == 3
+
+
+def test_the_pool_check_counts_candidates_not_distinct_structures(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Candidates that share a structure with no ligand count once each: the fraction is of all of them."""
+    workflow = make_workflow(limits=RunLimits(max_unresolved_fraction=0.1))
+    structures = ["CCO"] * 3 + ["CCC", "CCCC", "CCCCC", "CCCCCC", "CCCCCCC"]
+    key = candidate_workflow.CANDIDATE_STRUCTURE_KEY_COLUMN
+    candidates = pd.DataFrame({key: structures})
+    rows = pd.DataFrame({candidate_workflow._COL_STEP: [EXECUTION_STEP_DOCK]})
+    monkeypatch.setattr(
+        candidate_workflow,
+        "find_ligands",
+        lambda client, keys, *, project_id: pd.DataFrame({key: structures[3:]}),
+    )
+
+    with pytest.raises(RunMismatchError, match="3 of 8 have no ligand"):
+        workflow._require_same_pool(candidates, rows)

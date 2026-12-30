@@ -2570,9 +2570,11 @@ class CandidateWorkflow:
         """
         if rows.empty or not (rows[_COL_STEP] == EXECUTION_STEP_DOCK).any():
             return
-        keys = set(candidates[CANDIDATE_STRUCTURE_KEY_COLUMN])
-        found = find_ligands(self._client, sorted(keys), project_id=self._project_id)
-        missing = len(keys - set(found[CANDIDATE_STRUCTURE_KEY_COLUMN]))
+        structures = candidates[CANDIDATE_STRUCTURE_KEY_COLUMN]
+        found = find_ligands(
+            self._client, sorted(set(structures)), project_id=self._project_id
+        )
+        missing = int((~structures.isin(found[CANDIDATE_STRUCTURE_KEY_COLUMN])).sum())
         if not too_many_unresolved(
             missing, len(candidates), self._limits.max_unresolved_fraction
         ):
