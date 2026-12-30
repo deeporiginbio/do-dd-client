@@ -7,6 +7,7 @@ import subprocess
 import sys
 import threading
 import time
+import warnings
 
 import pandas as pd
 import pytest
@@ -1755,6 +1756,36 @@ def test_cells_with_no_value_are_still_missing_or_empty(cell):
     out = decompose_rgroups(frame, core=BENZENE_CORE)
     assert list(out["rgroup_status"]) == ["parse_error", "ok"]
     assert out.loc[0, "rgroup_reason"] == "SMILES is missing or empty"
+
+
+def test_large_set_against_an_unlabelled_core_warns_with_the_remedies(monkeypatch):
+    monkeypatch.setattr(rgd_module, "_SLOW_UNLABELLED_SET", 2)
+    rows = ["Cc1ccccc1", "CCc1ccccc1", "CCCc1ccccc1"]
+    with pytest.warns(UserWarning, match="3 distinct structures") as warned:
+        decompose_rgroups(_frame(rows), core="c1ccccc1")
+    message = str(warned[0].message)
+    assert "[*:1]" in message and "chunks" in message
+    # the warning points at the caller, not at a frame inside the package
+    assert warned[0].filename == __file__
+
+
+def test_a_labelled_core_and_a_small_set_do_not_warn(monkeypatch):
+    monkeypatch.setattr(rgd_module, "_SLOW_UNLABELLED_SET", 2)
+    rows = ["Cc1ccccc1", "CCc1ccccc1", "CCCc1ccccc1"]
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        decompose_rgroups(_frame(rows), core=BENZENE_CORE)
+        # the same core unlabelled, but one structure fewer than the threshold
+        decompose_rgroups(_frame(rows[:2]), core="c1ccccc1")
+        # repeated structures are decomposed once, so they do not add up
+        decompose_rgroups(_frame(rows[:1] * 10), core="c1ccccc1")
+
+
+def test_the_costly_set_warning_counts_distinct_structures(monkeypatch):
+    monkeypatch.setattr(rgd_module, "_SLOW_UNLABELLED_SET", 2)
+    rows = ["Cc1ccccc1", "Cc1ccccc1", "CCc1ccccc1", "bad!", "CCCc1ccccc1"]
+    with pytest.warns(UserWarning, match="3 distinct structures"):
+        decompose_rgroups(_frame(rows), core="c1ccccc1")
 
 
 def test_degree_constraint_in_the_core_is_named_in_the_error_reason():

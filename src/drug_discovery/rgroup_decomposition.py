@@ -89,10 +89,12 @@ Conventions:
 """
 
 from collections.abc import Sequence
+import inspect
 import os
 import re
 import threading
 from typing import Literal, Protocol, runtime_checkable
+import warnings
 
 from beartype import beartype
 import pandas as pd
@@ -139,6 +141,10 @@ _MAX_ATTACHMENT_LABEL = 99
 # instead of being handed to RDKit
 _MAX_SMILES_CHARS = 5000
 _MAX_ATOMS = 500
+# number of distinct structures above which a core with no labelled attachment
+# point is worth a warning: RDKit's run time and memory grow faster than
+# linearly, and labelling the attachment points cuts both by several times
+_SLOW_UNLABELLED_SET = 200
 # explicit hydrogens written in a core, which are removed as it is parsed, see
 # `_drop_explicit_hydrogens`
 _EXPLICIT_HYDROGEN_ATOM = re.compile(r"^\[(H|#1)\]$")
@@ -412,6 +418,62 @@ def _drop_explicit_hydrogens(core: Chem.Mol) -> Chem.Mol:
     for idx in sorted((atom.GetIdx() for atom in hydrogens), reverse=True):
         editable.RemoveAtom(idx)
     return editable.GetMol()
+
+
+def _caller_stacklevel() -> int:
+    """Find the stack level of the first frame outside this module.
+
+    The functions of this module are wrapped by a runtime type checker, whose
+    frames sit between them, so the number of frames to the caller cannot be
+    written down as a constant. Not type checked itself, so that it counts the
+    frames of the function that warns and not its own wrapper.
+
+    Returns:
+        The value to pass as `stacklevel` to `warnings.warn` from the function
+        that calls this one, so that the warning points at the caller.
+    """
+    level = 0
+    frame = inspect.currentframe()
+    while frame is not None:
+        frame = frame.f_back
+        level += 1
+        if frame is None:
+            break
+        outside = frame.f_globals.get("__name__") != __name__
+        if outside and not frame.f_code.co_filename.startswith("<@beartype"):
+            return level
+    return max(level - 1, 1)
+
+
+@beartype
+def _warn_if_costly(core: Chem.Mol, n_structures: int) -> None:
+    """Warn before a decomposition that is known to be slow and memory hungry.
+
+    RDKit's matching slows down as the set of structures that match the core
+    grows, and an attachment point that is not labelled multiplies the
+    labellings it tries. The warning carries the two remedies: label the
+    attachment points, or decompose in chunks.
+
+    Args:
+        core: Parsed core.
+        n_structures: Number of distinct structures about to be decomposed.
+    """
+    if n_structures <= _SLOW_UNLABELLED_SET:
+        return
+    attachments = [atom for atom in core.GetAtoms() if _is_attachment_atom(atom)]
+    if attachments and all(
+        atom.GetAtomMapNum() or atom.GetIsotope() for atom in attachments
+    ):
+        return
+    warnings.warn(
+        f"Decomposing {n_structures} distinct structures against a core whose "
+        "attachment points are not labelled: run time and memory grow faster "
+        "than linearly with the number of matching structures, so this can "
+        "take minutes and several gigabytes. Label the attachment points of "
+        "the core (for example [*:1]) or decompose in chunks.",
+        UserWarning,
+        stacklevel=_caller_stacklevel(),
+    )
 
 
 @beartype
@@ -725,9 +787,11 @@ def decompose_rgroups(
     206 unrelated structures that each contain a cyclohexane ring needed
     about 2 GB and 21 s against the unlabelled core `C1CCCCC1`, and about
     0.2 GB and 6 s against the labelled core `C1CCCCC1[*:1]`, so labelling the
-    attachment points of a symmetric core can help. There is no timeout, so a
-    caller with a time budget should decompose in chunks, bearing in mind that
-    the labelling can then differ between chunks.
+    attachment points of a symmetric core can help. A call that offers more
+    than 200 distinct structures to a core whose attachment points are not
+    labelled warns, since that is the costly combination. There is no timeout,
+    so a caller with a time budget should decompose in chunks, bearing in mind
+    that the labelling can then differ between chunks.
 
     Threads. RDKit's decomposer and its log settings are process-wide, so
     concurrent calls to this function are serialised by a lock. The lock does
@@ -1324,6 +1388,7 @@ def _decompose_rows(
     unique = sorted(
         {c for c in canonical if c is not None and c not in fragment_counts}
     )
+    _warn_if_costly(core_mol, len(unique))
     per_structure = _decompose_unique(
         unique,
         decomposer=decomposer,
