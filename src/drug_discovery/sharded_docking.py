@@ -111,6 +111,7 @@ from deeporigin.utils.constants import (
     CANDIDATE_REASON_REGISTRATION_UNRESOLVED,
     CANDIDATE_STRUCTURE_KEY_COLUMN,
     DATA_PLATFORM_INGESTION_TIMEOUT_SECONDS,
+    DOCKING_COST_TOLERANCE,
     DOCKING_ENTITY_RESOLUTION_CHECK,
     DOCKING_PER_LIGAND_CHECKS,
     DOCKING_REJECTED_TOLERATED,
@@ -143,8 +144,6 @@ ligands, which is what a docking execution needs to be started normally.
 _RESULT_TYPE_POSE = "pose"
 _PAGE_SIZE = 1000
 _REFUSED_FILTER_STATUSES = frozenset((400, 422))
-_TOLERANCE = 1e-9
-"""Amounts closer than this are equal: rounding noise in a sum of prices must not decide a cap."""
 _AMOUNT = "amount"
 
 _LIGAND_ID = "ligand_id"
@@ -598,7 +597,7 @@ class CostLedger:
         amount = _require_amount(_AMOUNT, amount)
         with self._lock:
             total = self._committed + self._reserved + amount
-            if self._cap is not None and total > self._cap + _TOLERANCE:
+            if self._cap is not None and total > self._cap + DOCKING_COST_TOLERANCE:
                 return False
             self._reserved += amount
             return True
@@ -615,7 +614,7 @@ class CostLedger:
         amount = _require_amount(_AMOUNT, amount)
         with self._lock:
             remainder = self._reserved - amount
-            self._reserved = remainder if remainder > _TOLERANCE else 0.0
+            self._reserved = remainder if remainder > DOCKING_COST_TOLERANCE else 0.0
 
     def confirm(self, amount: float) -> None:
         """Record a quote that the ledger's owner confirmed, after it was set aside.
@@ -636,7 +635,7 @@ class CostLedger:
         amount = _require_amount(_AMOUNT, amount)
         with self._lock:
             remainder = self._reserved - amount
-            self._reserved = remainder if remainder > _TOLERANCE else 0.0
+            self._reserved = remainder if remainder > DOCKING_COST_TOLERANCE else 0.0
             self._committed += amount
             self._confirmed += amount
 
@@ -2905,7 +2904,9 @@ class _Driver:
             self.n_isolation - self._round_mark,
         )
         tolerated = DOCKING_REJECTED_TOLERATED if allowed > 0 else 0
-        if len(found) <= max(allowed * len(in_round) + _TOLERANCE, tolerated):
+        if len(found) <= max(
+            allowed * len(in_round) + DOCKING_COST_TOLERANCE, tolerated
+        ):
             return
         always = (
             f" and than the {tolerated} that are always allowed" if tolerated else ""
@@ -2986,7 +2987,7 @@ class _Driver:
             committed,
             cap,
         )
-        if parked and committed + total > cap + _TOLERANCE:
+        if parked and committed + total > cap + DOCKING_COST_TOLERANCE:
             paid = [shard for shard in leaves if _is_paid(shard)]
             self.refused = {
                 ligand
