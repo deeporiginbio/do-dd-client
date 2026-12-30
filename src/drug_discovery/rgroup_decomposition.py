@@ -17,7 +17,8 @@ Conventions:
   index and columns preserved.
 - R-group columns are named `R1`, `R2`, ... and follow the attachment-point
   labels of the core (the atom map numbers in `[*:1]`, between 1 and 99).
-  Either label every attachment point of the core or none of them. If none
+  Either label every attachment point of the core or none of them, and give
+  each one its own label. If none
   is labelled (for example `*` or `[R1]`), RDKit numbers them; write `[*:n]`
   to choose the numbers. A core that labels some attachment points and not
   others is rejected, because RDKit would drop the substituent at an
@@ -305,13 +306,17 @@ def _check_attachment_labels(core: Chem.Mol) -> None:
     RDKit does not number the unlabelled one, so the substituent there would
     be dropped from the output while the row is still reported as `"ok"`.
 
+    Finally it rejects a label used twice (`[*:5]c1cc([*:5])ccc1`): RDKit keeps
+    one of them and renumbers the other to one more than the highest label, so
+    a column would be named after a label that is nowhere in the core.
+
     Args:
         core: Parsed core.
 
     Raises:
         ValueError: If an attachment point carries a label above 99, the two
-            labelling styles are mixed, or only some attachment points are
-            labelled.
+            labelling styles are mixed, only some attachment points are
+            labelled, or a label is used more than once.
     """
     attachments = [atom for atom in core.GetAtoms() if _is_attachment_atom(atom)]
     is_labelled = [bool(a.GetAtomMapNum() or a.GetIsotope()) for a in attachments]
@@ -334,6 +339,14 @@ def _check_attachment_labels(core: Chem.Mol) -> None:
         raise ValueError(
             f"Attachment point label {max(labels)} is out of range; labels "
             f"must be between 1 and {_MAX_ATTACHMENT_LABEL}."
+        )
+    repeated = sorted({label for label in labels if label and labels.count(label) > 1})
+    if repeated:
+        raise ValueError(
+            f"Attachment point label {repeated[0]} is on more than one atom of "
+            "the core; RDKit renumbers the repeat, so a column would be named "
+            "after a label that is not in the core. Give each attachment point "
+            f"its own label between 1 and {_MAX_ATTACHMENT_LABEL}."
         )
 
 
@@ -706,7 +719,8 @@ def decompose_rgroups(
             already has a column that this function writes, if the core consists
             only of attachment points, if an attachment label is above 99, if
             attachment labels mix the `[1*]` and `[*:1]` styles, if only some
-            attachment points are labelled, if a terminal atom of the core is
+            attachment points are labelled, if one label is used on more than
+            one attachment point, if a terminal atom of the core is
             a query with element alternatives such as `[N,O]` (RDKit would
             treat it as an attachment point and drop the constraint), if an
             explicit hydrogen in the core is bonded to more than one atom, or

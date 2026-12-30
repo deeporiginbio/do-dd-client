@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -21,6 +22,7 @@ from deeporigin.drug_discovery.rgroup_decomposition import (
 )
 
 BENZENE_CORE = "c1ccccc1[*:1]"
+_RGROUP = re.compile(r"^R\d+$")
 
 
 def _frame(smiles: list, index=None) -> pd.DataFrame:
@@ -1033,6 +1035,33 @@ def test_core_mixing_labelled_and_unlabelled_attachments_is_rejected(
 def test_core_mixing_labelled_and_unlabelled_query_attachments_is_rejected(core):
     with pytest.raises(ValueError, match="labelled"):
         decompose_rgroups(_frame(["Cc1cccc(F)c1"]), core=core)
+
+
+@pytest.mark.parametrize("core_format", ["smarts", "smiles"])
+@pytest.mark.parametrize(
+    "core",
+    [
+        "[*:5]c1cc([*:5])ccc1",
+        "[5*]c1cc([5*])ccc1",
+        "[*:1]c1cc([*:1])cc([*:2])c1",
+    ],
+)
+def test_core_that_repeats_an_attachment_label_is_rejected(core, core_format):
+    # RDKit renumbers the repeat, so a column would be named after a label
+    # that appears nowhere in the core
+    with pytest.raises(ValueError, match="more than one atom of the core"):
+        decompose_rgroups(_frame(["Cc1cc(F)ccc1"]), core=core, core_format=core_format)
+
+
+def test_repeated_attachment_label_is_rejected_whatever_the_data():
+    with pytest.raises(ValueError, match="more than one atom of the core"):
+        decompose_rgroups(pd.DataFrame({"smiles": []}), core="[*:3]c1cc([*:3])ccc1")
+
+
+def test_distinct_attachment_labels_on_the_same_shape_are_accepted():
+    out = decompose_rgroups(_frame(["Cc1cc(F)ccc1"]), core="[*:5]c1cc([*:6])ccc1")
+    assert list(out["rgroup_status"]) == ["ok"]
+    assert {c for c in out.columns if _RGROUP.match(c)} == {"R5", "R6"}
 
 
 @pytest.mark.parametrize("core", ["c1ccc(*)cc1*", "c1ccc([*:2])cc1[*:1]"])
