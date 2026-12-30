@@ -223,6 +223,27 @@ def test_core_with_element_alternatives_is_part_of_the_core() -> None:
     assert sites == {"s1": (0,)}
 
 
+def test_a_group_bonded_to_the_core_twice_is_one_site() -> None:
+    """A fused or bridging group is one site, with every atom of it, as documented.
+
+    The group is bonded to the core at two atoms, so replacing it opens the
+    ring it closes; the decomposition reports such a group the same way.
+    """
+    bridged = attachment_sites("c1ccc2c(c1)OCO2", BENZENE)
+    fused = attachment_sites("C1CCc2ccccc2C1", BENZENE)
+
+    assert bridged == {"s1": (6, 7, 8)}
+    assert _symbols("c1ccc2c(c1)OCO2", bridged["s1"]) == ["O", "C", "O"]
+    assert fused == {"s1": (0, 1, 2, 9)}
+
+
+def test_a_fused_group_and_a_plain_substituent_are_separate_sites() -> None:
+    """A single-bond substituent next to a fused group is still its own site."""
+    sites = attachment_sites("Cc1ccc2c(c1)OCO2", BENZENE, allow_multiple_matches=True)
+
+    assert sites == {"s1": (0,), "s2": (7, 8, 9)}
+
+
 def test_no_substituent_raises() -> None:
     """A hit that is the core, or has only hydrogen outside it, has no site."""
     with pytest.raises(ValueError, match="no substituents outside the core"):
@@ -1371,7 +1392,12 @@ def test_coverage_share_takes_one_candidate_from_each_site() -> None:
 
 
 def test_cut_without_enumerated_rows_still_fills_the_budget() -> None:
-    """With search hits only, the share meant for site coverage goes to other strategies."""
+    """With search hits only, the coverage share is filled from the one group they share.
+
+    Coverage groups on the site label, and every row that no enumeration
+    produced carries the label ``search``, so the share is spent on the next
+    most similar rows and those rows are still labelled ``coverage``.
+    """
     smiles = [_para(x) for x in _SUBSTITUENTS] + [_meta(x) for x in _SUBSTITUENTS]
     sources = {
         SEARCH_ECFP4: _search(smiles, scores=list(np.linspace(0.9, 0.1, len(smiles))))
@@ -1383,6 +1409,30 @@ def test_cut_without_enumerated_rows_still_fills_the_budget() -> None:
     assert set(result.candidates["site"]) == {"search"}
     assert set(result.candidates["origin"]) == {"search"}
     assert _stage(result).reasons == {CANDIDATE_REASON_BELOW_BUDGET: len(smiles) - 7}
+    assert CANDIDATE_SITE_SEARCH_LABEL in set(result.candidates["site"])
+    assert "coverage" in set(result.candidates["selected_by"])
+
+
+def test_coverage_of_a_search_only_pool_is_the_next_most_similar_rows() -> None:
+    """With one coverage group the share adds nothing the similarity order would not.
+
+    Coverage is keyed on the enumeration site, not on a decomposition of the
+    pool, so a pool of library hits has one group and the share comes down to
+    taking the next rows by similarity.
+    """
+    smiles = [_para(x) for x in _SUBSTITUENTS] + [_meta(x) for x in _SUBSTITUENTS]
+    sources = {
+        SEARCH_ECFP4: _search(smiles, scores=list(np.linspace(0.9, 0.1, len(smiles))))
+    }
+
+    default = _run(sources, budget=6)
+    no_coverage = _run(
+        sources, budget=6, shares={"score": 0.7, "diversity": 0.3, "coverage": 0.0}
+    )
+
+    assert sorted(default.candidates["structure_key"]) == sorted(
+        no_coverage.candidates["structure_key"]
+    )
 
 
 def test_budget_larger_than_pool_takes_all() -> None:

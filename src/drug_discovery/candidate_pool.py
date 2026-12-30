@@ -667,6 +667,13 @@ def attachment_sites(
     core carries only a hydrogen is not a site, and neither is a group of
     hydrogen atoms.
 
+    A group bonded to the core at more than one atom, such as a fused ring or a
+    bridge, is one site like any other and its atoms are returned together; the
+    decomposition reports such a group in the same way. Replacing it opens the
+    ring it closes, so an enumeration grown at that site answers with a
+    different kind of product than at a site held by a single bond. Leave the
+    site out of the enumeration if that is not wanted.
+
     Args:
         hit_smiles: The hit, a single component, as it will be sent.
         core: The part of the hit to keep, as SMARTS or SMILES, with attachment
@@ -960,7 +967,10 @@ def assemble_candidates(
        (``unparsable_structure``); rows of the same structure are collapsed into
        one (``duplicate``: counted, not listed), keeping the best native score and,
        on a tie, the first row. ``duplicate_count`` and ``sources`` record what
-       collapsed.
+       collapsed. Native scores are compared as the sources wrote them, so a
+       structure two libraries or two search modes returned keeps the row with
+       the larger number even though the two scales are not the same, and the
+       property values of that row are the ones the windows below see.
     3. A structure whose key carries a SMILES extension block, such as enhanced
        stereo, is removed (``unsupported_notation``): stripping the block would
        change what the stereo means.
@@ -981,9 +991,19 @@ def assemble_candidates(
        missing value is ``missing_property``. The stage notes give the number of
        rows that fail each window when rows fail several.
     9. With ``fixed_core``, the rows in scope must contain it
-       (``fixed_core_lost``). The core is matched without its attachment points.
-    10. ``select_batch`` cuts the rows to ``budget`` on ``similarity``, with the
-        coverage groups taken from ``site`` (``below_budget`` for the rest).
+       (``fixed_core_lost``). The core is matched without its attachment points,
+       so a position the core writes as an attachment point may carry anything,
+       a hydrogen included.
+    10. ``select_batch`` cuts the rows to ``budget`` on ``similarity``
+        (``below_budget`` for the rest) and records in ``selected_by`` which
+        share took each row: ``score`` takes the most similar rows,
+        ``diversity`` spreads its picks over the structures already chosen, and
+        ``coverage`` takes rows from each value of ``site`` in turn so that
+        every enumeration site is represented. Coverage groups on that label
+        and not on a decomposition of the pool, and every row that no
+        enumeration produced carries the one label ``search``, so in a pool of
+        library hits alone the coverage share is filled from a single group and
+        comes down to the next most similar rows, still labelled ``coverage``.
     11. ``candidate_id`` is ``<first 8 characters of run_id>-<ordinal>``, the
         ordinal being the 1-based position of the ``structure_key`` among the
         selected ones in sorted order, and ``dock_order`` is the priority in
@@ -1018,11 +1038,16 @@ def assemble_candidates(
         property_filters: Property windows; ``None`` gives
             :data:`DEFAULT_PROPERTY_FILTERS` and an empty sequence applies none.
         fixed_core: A core every row in scope must contain, or ``None`` for no
-            such filter.
+            such filter. It is one connected substructure: a core written as
+            several disconnected fragments is refused, so one call locks one
+            part. It is checked exactly as a decomposition checks a core.
         fixed_core_format: ``"smarts"`` or ``"smiles"``.
-        fixed_core_scope: ``"enumeration"`` applies the core to rows whose
-            ``origin`` is ``enumeration``, because a search hit is similar but not
-            built on the core; ``"all"`` applies it to every row.
+        fixed_core_scope: ``"enumeration"``, the default, applies the core to
+            rows whose ``origin`` is ``enumeration``, because a search hit is
+            similar to the hit but is not built on the core; a library hit that
+            does not contain the core is therefore still proposed, and docked.
+            ``"all"`` applies the core to every row, so that nothing without it
+            is proposed.
         exclude: Structures never to propose, besides the hit itself, as
             SMILES strings. An entry that cannot be read is refused, because
             ignoring it would leave the structure in the pool.
