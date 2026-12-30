@@ -202,6 +202,34 @@ def test_ligand_search_catalog_columns_are_blank_for_every_row(
     assert df["vendor_url"].isna().all()
 
 
+def test_ligand_search_price_and_supplier_risk_are_populated_for_onepot_only(
+    client: DeepOriginClient,
+) -> None:
+    """The documented split between the two libraries is checked, not assumed.
+
+    ``LIGAND_SEARCH_RESULTS_CSV_COLUMNS`` says these two columns are filled in
+    for catalog hits only; a reconstructed hit has no supplier to price.
+    """
+    _assert_tool_available(client)
+    search = LigandSearch(
+        query=_query(),
+        libraries=["enamine_real_synthons", "onepot"],
+        limit=100,
+        client=client,
+    )
+
+    df = search.run(poll_interval=_POLL)
+
+    onepot = df[df["library"] == "onepot"]
+    real = df[df["library"] == "enamine_real_synthons"]
+    assert not onepot.empty
+    assert not real.empty
+    assert onepot["price_usd"].notna().all()
+    assert onepot["supplier_risk"].notna().all()
+    assert real["price_usd"].isna().all()
+    assert real["supplier_risk"].isna().all()
+
+
 def test_ligand_search_respects_libraries(client: DeepOriginClient) -> None:
     """Only the requested libraries appear, and onepot alone reports ONEPOT."""
     _assert_tool_available(client)
@@ -377,6 +405,41 @@ def test_ligand_search_run_that_outlasts_its_timeout_keeps_running(
 
     assert search.id is not None
     assert search.status == "Running"
+
+
+def test_ligand_search_run_after_a_timeout_does_not_submit_a_second_search(
+    client: DeepOriginClient,
+) -> None:
+    """A second run() on a search that is still going is refused, not submitted.
+
+    Submitting again would orphan the first execution: the instance would point
+    at the new one while the old one kept running.
+    """
+    _assert_tool_available(client)
+    cfg = TOOL_KEYS_AND_VERSIONS["ligand_search"]
+
+    def stored() -> set[str]:
+        listed = client.executions.list(tool_key=cfg["tool_key"], fetch_all_pages=True)
+        return {dto["executionId"] for dto in listed["data"]}
+
+    search = LigandSearch(
+        query=_query(MOCK_LIGAND_SEARCH_STALL_LIGAND_ID), client=client
+    )
+    with pytest.raises(DeepOriginException, match="still running"):
+        _run_with_deadline(search, seconds=20, timeout=0.3, poll_interval=_POLL)
+    first = search.id
+    after_first = stored()
+
+    with pytest.raises(ValueError, match="already"):
+        search.run(timeout=0.3, poll_interval=_POLL)
+
+    assert search.id == first
+    assert stored() == after_first
+    # start() refuses the same way, and a duplicate is the documented way out.
+    with pytest.raises(ValueError, match="Cannot start"):
+        search.start()
+    copy = search.duplicate()
+    assert copy.id is None
 
 
 @pytest.mark.parametrize("onepot_only", [False, True], ids=["queued", "direct"])
@@ -844,6 +907,28 @@ def test_ligand_search_duplicate_clears_result_metadata_and_can_start(
     copy.wait(timeout=30.0, poll_interval=0.1)
     assert len(copy.get_results()) == 5
     assert copy.row_count == 5
+
+
+def test_ligand_search_duplicate_keeps_no_execution_data_of_the_source(
+    client: DeepOriginClient,
+) -> None:
+    """Lifecycle reads on a copy report no data rather than raising."""
+    _assert_tool_available(client)
+    search = LigandSearch(query=_query(), limit=3, client=client)
+    search.run(poll_interval=_POLL)
+    assert search.dto is not None
+
+    copy = search.duplicate()
+
+    assert copy.dto is None
+    assert copy.progress is None
+    assert copy.runtime is None
+    assert copy.created_at is None
+    assert copy.completed_at is None
+    assert copy.session is None
+    # The source keeps everything.
+    assert search.created_at is not None
+    assert search.dto is not None
 
 
 def test_ligand_search_wait_accepts_whole_second_timeout_and_poll_interval(

@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import inspect
 import json
+from pathlib import Path
+import re
 from typing import Any
 
 from beartype.roar import BeartypeCallHintParamViolation
@@ -16,6 +18,7 @@ import pytest
 from deeporigin.drug_discovery import Enumerator, Ligand
 from deeporigin.platform.constants import TOOL_KEYS_AND_VERSIONS
 from deeporigin.utils.constants import (
+    ENUMERATOR_JOB_TYPES,
     ENUMERATOR_SEED_MAX,
     ENUMERATOR_SEED_MIN,
     ENUMERATOR_TARGET_COUNT_MAX,
@@ -37,7 +40,18 @@ _JOB_ARGS: dict[str, dict[str, Any]] = {
     "REACTION": {"reaction_sites": [_SUZUKI_SITE]},
     "AVAILABLE_REACTIONS": {},
 }
-_SAMPLED_JOB_TYPES = ["SCAFFOLD", "ANALOGUE", "REACTION"]
+_SAMPLED_JOB_TYPES = sorted(ENUMERATOR_JOB_TYPES - {"AVAILABLE_REACTIONS"})
+_DOCS_PAGE = (
+    Path(__file__).resolve().parents[1] / "docs" / "dd" / "tools" / "enumerator.md"
+)
+
+
+def test_every_job_type_is_exercised_here() -> None:
+    """A job type added to the tool must be given arguments, or these tests miss it."""
+    assert set(_JOB_ARGS) == set(ENUMERATOR_JOB_TYPES)
+    assert set(_SAMPLED_JOB_TYPES) == set(ENUMERATOR_JOB_TYPES) - {
+        "AVAILABLE_REACTIONS"
+    }
 
 
 def _enumerator(job_type: str = "ANALOGUE", **kwargs: Any) -> Enumerator:
@@ -152,6 +166,17 @@ def test_payload_includes_name_only_when_set() -> None:
     assert "name" not in enumerator._make_payload(sync=True)
 
 
+def test_an_empty_name_is_sent_as_an_empty_name() -> None:
+    """The payload carries the name whenever one was set, the empty string included."""
+    enumerator = _enumerator()
+    enumerator.name = ""
+
+    payload = enumerator._make_payload(sync=True)
+
+    assert "name" in payload
+    assert payload["name"] == ""
+
+
 def test_name_does_not_displace_approve_amount() -> None:
     """``approveAmount`` is still forwarded next to ``name``."""
     enumerator = _enumerator()
@@ -240,7 +265,7 @@ def test_zero_seed_is_still_refused_for_available_reactions() -> None:
 
 
 @pytest.mark.parametrize("job_type", _SAMPLED_JOB_TYPES)
-def test_target_count_and_seed_allowed_for_reaction_and_scaffold(job_type: str) -> None:
+def test_target_count_and_seed_allowed_for_every_sampling_mode(job_type: str) -> None:
     """Every mode that samples its products accepts both inputs."""
     enumerator = _enumerator(job_type, target_count=100, seed=3)
 
@@ -268,14 +293,12 @@ def test_new_inputs_default_to_none() -> None:
     assert enumerator.seed is None
 
 
-def test_constructor_keeps_existing_order_and_adds_new_inputs_after_max_fragment_size() -> (
-    None
-):
-    """Existing keyword order and defaults are unchanged; the new inputs default to None."""
+def test_constructor_takes_the_new_inputs_as_optional_keywords() -> None:
+    """The two inputs join the existing keyword-only surface and default to None."""
     parameters = inspect.signature(Enumerator.__init__).parameters
-    names = [name for name in parameters if name != "self"]
+    names = {name for name in parameters if name != "self"}
 
-    assert names == [
+    assert names == {
         "ligand",
         "job_type",
         "replace_ix",
@@ -286,7 +309,7 @@ def test_constructor_keeps_existing_order_and_adds_new_inputs_after_max_fragment
         "seed",
         "tool_version",
         "client",
-    ]
+    }
     assert parameters["target_count"].default is None
     assert parameters["seed"].default is None
     assert all(
@@ -296,12 +319,26 @@ def test_constructor_keeps_existing_order_and_adds_new_inputs_after_max_fragment
     )
 
 
-def test_limit_constants_match_the_tool_ranges() -> None:
-    """The documented ranges of the two inputs."""
-    assert ENUMERATOR_TARGET_COUNT_MIN == 1
-    assert ENUMERATOR_TARGET_COUNT_MAX == 10_000
-    assert ENUMERATOR_SEED_MIN == 0
-    assert ENUMERATOR_SEED_MAX == 4_294_967_295
+def _documented_range(input_name: str) -> tuple[int, int]:
+    """Return the range the published page states for ``input_name``."""
+    for line in _DOCS_PAGE.read_text().splitlines():
+        cells = [cell.strip() for cell in line.split("|")]
+        if len(cells) > 2 and cells[1] == f"`{input_name}`":
+            numbers = [
+                int(number.replace(",", ""))
+                for number in re.findall(r"\d[\d,]*", cells[2])
+            ]
+            return numbers[0], numbers[-1]
+    raise AssertionError(f"{input_name} has no row in the published input table.")
+
+
+def test_limit_constants_match_the_ranges_the_published_page_states() -> None:
+    """The constants and the page a user reads cannot drift apart silently."""
+    assert _documented_range("target_count") == (
+        ENUMERATOR_TARGET_COUNT_MIN,
+        ENUMERATOR_TARGET_COUNT_MAX,
+    )
+    assert _documented_range("seed") == (ENUMERATOR_SEED_MIN, ENUMERATOR_SEED_MAX)
 
 
 def test_repr_is_unchanged_by_the_new_inputs() -> None:
@@ -397,4 +434,115 @@ def test_rehydrated_sampling_inputs_are_not_sent_for_available_reactions() -> No
     restored = Enumerator.from_dto(dto)
 
     assert (restored.target_count, restored.seed) == (5, 1)
+    assert set(_inputs(restored)) == {"ligand", "job_type"}
+
+
+# -- rehydration refuses what the constructor refuses --------------------------
+
+
+def _scaffold_dto(**sampling: Any) -> dict[str, Any]:
+    """Build a SCAFFOLD execution DTO carrying ``sampling`` as stored inputs."""
+    return _dto(
+        {
+            "ligand": {"smiles": _SMILES},
+            "job_type": "SCAFFOLD",
+            "replace_ix": [0],
+            **sampling,
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    ("argument", "stored", "restored"),
+    [
+        ("target_count", "250", 250),
+        ("seed", "0", 0),
+        ("target_count", 10000, 10000),
+        ("seed", 4294967295, 4294967295),
+    ],
+)
+def test_from_dto_restores_integers_and_numeric_strings(
+    argument: str, stored: Any, restored: int
+) -> None:
+    """A value stored as a string is a number too, and the range ends are accepted."""
+    assert getattr(
+        Enumerator.from_dto(_scaffold_dto(**{argument: stored})), argument
+    ) == (restored)
+
+
+@pytest.mark.parametrize(
+    ("argument", "stored"),
+    [
+        ("target_count", "abc"),
+        ("target_count", True),
+        ("target_count", False),
+        ("target_count", 3.9),
+        ("seed", "abc"),
+        ("seed", True),
+        ("seed", 2.5),
+        ("seed", [1]),
+    ],
+)
+def test_from_dto_refuses_a_stored_value_that_is_not_an_integer(
+    argument: str, stored: Any
+) -> None:
+    """A stored value the constructor would refuse does not slip in through rehydration."""
+    with pytest.raises(ValueError, match="Cannot rehydrate Enumerator: stored"):
+        Enumerator.from_dto(_scaffold_dto(**{argument: stored}))
+
+
+@pytest.mark.parametrize(
+    ("argument", "stored"),
+    [
+        ("target_count", 0),
+        ("target_count", ENUMERATOR_TARGET_COUNT_MAX + 1),
+        ("target_count", 1_000_000_000),
+        ("seed", -5),
+        ("seed", ENUMERATOR_SEED_MAX + 1),
+    ],
+)
+def test_from_dto_refuses_a_stored_value_outside_the_accepted_range(
+    argument: str, stored: int
+) -> None:
+    """An out-of-range stored value is refused rather than restored and re-sent."""
+    with pytest.raises(ValueError, match="outside the accepted range"):
+        Enumerator.from_dto(_scaffold_dto(**{argument: stored}))
+
+
+def test_rehydration_error_names_the_input_the_value_and_the_execution() -> None:
+    """The message says which input, which value and which execution, not just "int()"."""
+    with pytest.raises(ValueError) as excinfo:
+        Enumerator.from_dto(_scaffold_dto(seed="abc"))
+
+    message = str(excinfo.value)
+    assert "seed" in message
+    assert "'abc'" in message
+    assert "exec-1" in message
+
+
+def test_from_dto_keeps_the_range_ends_of_both_inputs() -> None:
+    """The boundary values themselves rehydrate: only what is past them is refused."""
+    restored = Enumerator.from_dto(
+        _scaffold_dto(
+            target_count=ENUMERATOR_TARGET_COUNT_MIN, seed=ENUMERATOR_SEED_MIN
+        )
+    )
+
+    assert restored.target_count == ENUMERATOR_TARGET_COUNT_MIN
+    assert restored.seed == ENUMERATOR_SEED_MIN
+
+
+def test_a_site_discovery_run_rehydrates_with_a_resolved_default() -> None:
+    """A recorded default on a job type that ignores it does not block rehydration."""
+    dto = _dto(
+        {
+            "ligand": {"smiles": _SMILES},
+            "job_type": "AVAILABLE_REACTIONS",
+            "target_count": 7500,
+        }
+    )
+
+    restored = Enumerator.from_dto(dto)
+
+    assert restored.target_count == 7500
     assert set(_inputs(restored)) == {"ligand", "job_type"}
