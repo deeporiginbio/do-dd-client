@@ -496,6 +496,36 @@ def test_search_adapter_rejects_bad_arguments_and_values() -> None:
         search_hits_to_candidates(twice, mode="ECFP4", parent_smiles=HIT)
 
 
+@pytest.mark.parametrize(
+    "value",
+    [float("inf"), float("-inf"), 1e30, 1.5, "abc"],
+    ids=["infinity", "minus infinity", "too large", "not whole", "not a number"],
+)
+def test_a_whole_number_column_that_cannot_hold_a_value_names_the_column(
+    value: object,
+) -> None:
+    """Every value a whole-number column cannot hold raises and names that column."""
+    results = _search_results().assign(row_id=[1, 2, value])
+
+    with pytest.raises(ValueError, match="source_row_id"):
+        search_hits_to_candidates(results, mode="ECFP4", parent_smiles=HIT)
+
+
+def test_a_text_column_holds_text_whatever_the_source_wrote() -> None:
+    """A source that writes numbers in a text column gives text, not numbers.
+
+    The table says its ``object`` columns hold text, and callers read them as
+    text: a library column of numbers would answer every string test with a
+    missing value instead.
+    """
+    results = _search_results().assign(library=[7, 8, 9])
+
+    out = search_hits_to_candidates(results, mode="ECFP4", parent_smiles=HIT)
+
+    assert out["library"].tolist() == ["7", "8", "9"]
+    assert out["library"].str.startswith("7").tolist() == [True, False, False]
+
+
 def test_search_adapter_reads_true_false_and_blank_flags_of_any_type() -> None:
     """The flag may be text, real booleans with gaps, or numbers."""
     base = _search_results()

@@ -430,17 +430,20 @@ def _parse_flag(value: object, name: str) -> object:
 def _convert(series: pd.Series, dtype: str, name: str) -> pd.Series:
     """Convert a column to a table dtype.
 
+    A text column takes what the source wrote as text, because the table says
+    its text columns hold text and callers read them that way.
+
     Raises:
         ValueError: If a value cannot be represented in that dtype.
     """
     if dtype == "object":
-        return series.astype(object)
+        return series.map(_text_or_missing).astype(object)
     if dtype == "boolean":
         values = [_parse_flag(value, name) for value in series]
         return pd.Series(pd.array(values, dtype="boolean"))
     try:
         return pd.to_numeric(series, errors="raise").astype(dtype)
-    except (ValueError, TypeError) as error:
+    except (ValueError, TypeError, OverflowError) as error:
         raise _column_error(
             name, f"must hold numbers that fit {dtype}: {error}"
         ) from error
@@ -625,7 +628,6 @@ def enumeration_to_candidates(
     }
     adapted = _adapt(rows, {_SMILES: _SMILES, **_ENUMERATION_COLUMNS}, constants)
     adapted[_PARENT_SMILES] = _fill_parent(adapted[_PARENT_SMILES], parent_smiles)
-    adapted[_REPLACE_IX] = adapted[_REPLACE_IX].map(_text_or_missing).astype(object)
     return adapted
 
 

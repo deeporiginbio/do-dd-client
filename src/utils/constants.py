@@ -869,10 +869,12 @@ CANDIDATE_TABLE_DTYPES = MappingProxyType(
 )
 """Columns of a candidate table that assembling fills, with their pandas dtypes (read-only).
 
-The order is the column order of the table. ``object`` columns hold text (a
-missing value is ``None`` or NaN), ``float64`` columns use NaN for a missing value,
-and ``Int64`` and ``boolean`` are the nullable pandas types (a missing value is
-``<NA>``). ``sources`` holds a list of source labels per row. Property counts are
-floats so that a missing value can be represented until it is completed.
-Columns added by later steps (platform ids, docking results, ranks) are not
-listed."""
+The order is the column order of the table. ``object`` columns hold text, and
+what a source wrote in one is written as text (a missing value stays missing,
+as ``None`` or NaN); the one exception is ``sources``, which holds a list of
+source labels per row. ``float64`` columns use NaN for a missing value, and
+``Int64`` and ``boolean`` are the nullable pandas types (a missing value is
+``<NA>``). The six descriptor columns are floats, counts among them, so that a
+value can be missing until it is computed; ``heavy_atoms``, which assembling
+always fills, is a nullable integer. Columns added by later steps (platform
+ids, docking results, ranks) are not listed."""
