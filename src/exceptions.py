@@ -199,8 +199,10 @@ class RegistrationError(WorkflowError):
             the first write, even though the look-ups for existing ligands have
             already run by then.
         unresolved: Candidates that could not be matched to a ligand.
-        remaining: Candidates that still have to be created. It is only set
-            when the stop came before the first write.
+        remaining: Candidates that still have to be created: those in chunks
+            that were never sent. It is set for the stop before the first write,
+            and for a stop after a chunk that merged into a ligand or after a
+            first write that the look-up could not see.
         outcome: The partial result of a stop after the last write, or ``None``
             for the stop before the first write. It is typed loosely because the
             result type belongs to the code that raises the error.
