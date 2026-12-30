@@ -123,10 +123,15 @@ numeric `score` into text.
 `select_batch` divides the budget between three strategies, by default 50%
 best score, 30% structural diversity and 20% coverage of the groups named in
 `group_column`. Change the split with `shares`, for example
-`shares={"score": 1.0}` to take the best scores only. `selected_by` records which
-strategy took each row. A strategy that cannot fill its share hands the
-remainder on, so a share is never lost; a pool no larger than the budget is
-returned whole.
+`shares={"score": 1.0}` together with `score_column` to take the best scores
+only. `selected_by` records which strategy took each row.
+
+A strategy only runs if it has what it needs: score needs `score_column` and
+coverage needs `group_column`, and either takes only the rows that have a value
+there. A share that cannot be filled is not lost, nor is it refused: it is
+handed on to the other strategies in turn, so `shares={"score": 1.0}` without a
+score column returns a batch picked for diversity, labelled as such in
+`selected_by`. A pool no larger than the budget is returned whole.
 
 Structural diversity uses the
 [MaxMin picker :octicons-link-external-16:](https://www.rdkit.org/docs/GettingStartedInPython.html#picking-diverse-molecules-using-fingerprints)
@@ -146,9 +151,15 @@ It favours outliers, so filter the pool for drug-likeness first.
   `deduplicate` applies the same rule to the source, `structure_key`,
   `duplicate_count` and `sources` columns, and a `source` column holding anything
   other than names or nulls is a `TypeError` rather than a lost record of where a
-  compound came from.
+  compound came from. `structure_key` is always recomputed: a pool that arrived
+  with a column of that name, such as one built from ligand records, is
+  overwritten with the normalized structure and a warning counts the rows whose
+  value changed, so rename the column first if you need to keep it.
 - **Repeatable.** The same pool and `seed` give the same batch, whatever the row
-  order or index. `seed` must be between 0 and 2\*\*31 - 1. With a `score_column`
+  order or index, as long as no structure appears twice as the same string:
+  rows written identically are interchangeable to the picker and fall back to
+  row position, so `deduplicate` first when they differ in other columns.
+  `seed` must be between 0 and 2\*\*31 - 1. With a `score_column`
   the best-scoring compound is always the first diversity pick, so the seed then
   has no effect and cannot be used to ask for an alternative batch; it only
   varies the result when no score anchors the pick.
@@ -167,6 +178,15 @@ It favours outliers, so filter the pool for drug-likeness first.
   structure that parses but fails normalization and, unless `require_carbon=False`,
   one with no carbon atom, such as `[Na+]` or water; `select_batch` and
   `pick_diverse` only need a structure to parse.
+- **A property window is inclusive unless you ask for a strict bound.**
+  `PropertyFilter("logp", maximum=5)` keeps a compound whose logP is exactly 5;
+  write `PropertyFilter("logp", exclusive_maximum=5)` for `logp < 5`, and
+  `exclusive_minimum` for `>`. One side cannot be given both ways. A bound is
+  compared in the precision of the column it is applied to, so a `float32`
+  column keeps the rows written exactly on either bound, and a column of whole
+  numbers is compared exactly however large the numbers are. Timestamps and
+  durations are not property values: a column of them is a `TypeError` rather
+  than a window on nanoseconds.
 - **A missing value under `on_missing="drop"` is one failure.** It is counted
   like a value outside its window, so `max_failures` can absorb it: with
   `max_failures=1` a compound missing one value is kept if every other window
