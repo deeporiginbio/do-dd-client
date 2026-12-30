@@ -374,6 +374,7 @@ _OUTPUT_COLUMNS = [
     "rgroup_core",
     "rgroup_n_core_matches",
     "rgroup_count",
+    "rgroup_fused",
 ]
 
 
@@ -1766,7 +1767,76 @@ def test_fused_substituent_appears_in_every_column_it_is_attached_to():
     assert out.loc[0, "R1"] == out.loc[0, "R2"]
     assert "[*:1]" in out.loc[0, "R1"]
     assert "[*:2]" in out.loc[0, "R1"]
+    # one substituent bonded twice, counted once, and flagged
+    assert out.loc[0, "rgroup_count"] == 1
+    assert bool(out.loc[0, "rgroup_fused"]) is True
+
+
+def test_fused_substituent_is_flagged_and_counted_once_in_an_ok_row():
+    # indole against a benzene core: the five-membered ring is one substituent
+    # bonded to the core at two atoms, and the cell is not valid SMILES
+    out = decompose_rgroups(
+        _frame(["c1ccc2[nH]ccc2c1", "Cc1ccccc1"]), core="c1ccccc1[*:1]"
+    )
+    assert list(out["rgroup_status"]) == ["ok", "ok"]
+    fused = out.loc[0, "R1"]
+    assert fused == out.loc[0, "R2"]
+    assert Chem.MolFromSmiles(fused) is None
+    assert list(out["rgroup_count"]) == [1, 1]
+    assert [bool(v) for v in out["rgroup_fused"]] == [True, False]
+    # the flag is what tells the two apart, so it survives successes_only
+    kept = decompose_rgroups(
+        _frame(["c1ccc2[nH]ccc2c1", "Cc1ccccc1"]),
+        core="c1ccccc1[*:1]",
+        successes_only=True,
+    )
+    assert [bool(v) for v in kept["rgroup_fused"]] == [True, False]
+
+
+def test_two_substituents_in_one_cell_are_counted_separately_and_not_fused():
+    # a dotted cell is two substituents, each with one attachment point
+    out = decompose_rgroups(_frame(["CC1(C)CCCCC1"]), core="C1CCCCC1")
     assert out.loc[0, "rgroup_count"] == 2
+    assert bool(out.loc[0, "rgroup_fused"]) is False
+
+
+def test_fused_flag_is_missing_where_there_is_no_decomposition():
+    out = decompose_rgroups(
+        _frame(["c1ccc2ccccc2c1", "C1CCCCC1", "bad!"]), core="c1ccccc1[*:1]"
+    )
+    assert list(out["rgroup_status"]) == ["ambiguous", "no_core_match", "parse_error"]
+    # an ambiguous row carries RDKit's chosen decomposition, so it is flagged
+    assert bool(out.loc[0, "rgroup_fused"]) is True
+    assert out.loc[[1, 2], "rgroup_fused"].isna().all()
+    assert str(out["rgroup_fused"].dtype) == "boolean"
+
+
+def test_counting_helpers_treat_a_bridging_fragment_as_one_substituent():
+    bridging = {"R1": "c(ccc:[*:2]):[*:1]", "R2": "c(ccc:[*:2]):[*:1]"}
+    assert rgd_module._count_non_hydrogen(bridging) == 1
+    assert rgd_module._has_fused_rgroup(bridging) is True
+    plain = {"R1": "C[*:1]", "R2": "C[*:2]"}
+    assert rgd_module._count_non_hydrogen(plain) == 2
+    assert rgd_module._has_fused_rgroup(plain) is False
+    # two different bridging substituents are two, and a hydrogen is none
+    two = {"R1": "c(c:[*:2]):[*:1]", "R2": "c(c:[*:2]):[*:1]", "R3": "C[*:3].C[*:3]"}
+    assert rgd_module._count_non_hydrogen(two) == 3
+    assert rgd_module._has_fused_rgroup({"R1": "[H][*:1]"}) is False
+
+
+def test_output_column_order_is_the_documented_one():
+    out = decompose_rgroups(_frame(["Cc1ccc(F)cc1"]), core="c1ccccc1")
+    tail = [c for c in out.columns if c not in ("id", "smiles")]
+    assert tail == [
+        "rgroup_status",
+        "rgroup_reason",
+        "rgroup_core",
+        "rgroup_n_core_matches",
+        "R1",
+        "R2",
+        "rgroup_count",
+        "rgroup_fused",
+    ]
 
 
 def test_tritium_r_group_is_reported_and_not_counted():

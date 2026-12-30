@@ -60,12 +60,15 @@ Conventions:
   attachment point, the configuration can also change which substituent is
   reported as R1 and which as R2 (against `[*:1][C@H](F)c1ccccc1`, the two
   enantiomers of `CC(F)c1ccccc1` swap R1 and R2).
-- A substituent that is fused to the core (for example the second ring of
-  naphthalene against a benzene core) is returned by RDKit as a fragment with
-  two attachment points, and it appears in each R column it is attached to.
-  Such a cell may not be valid SMILES (aromatic atoms joined to the attachment
-  point by `:` bonds), and `rgroup_count` counts such a fragment once per
-  attachment point.
+- A substituent that is fused or bridged to the core (for example the second
+  ring of naphthalene against a benzene core) is returned by RDKit as a
+  fragment with two attachment points, and it appears in each R column it is
+  attached to. Such a cell may not be valid SMILES (aromatic atoms joined to
+  the attachment point by `:` bonds), so the row is flagged with
+  `rgroup_fused`; the status stays `"ok"`, because no part of the structure is
+  missing, but a caller that parses the R-group cells or compares them between
+  rows should look at the flag first. `rgroup_count` counts such a fragment
+  once, however many attachment points it occupies.
 - Two substituents on the same atom of the core, where the core does not
   label that atom (for example the two methyl groups of 1,1-dimethylcyclohexane
   against a cyclohexane core), are returned in one cell as fragments joined by
@@ -102,6 +105,7 @@ REASON_COLUMN = "rgroup_reason"
 CORE_COLUMN = "rgroup_core"
 N_MATCHES_COLUMN = "rgroup_n_core_matches"
 N_RGROUPS_COLUMN = "rgroup_count"
+FUSED_COLUMN = "rgroup_fused"
 
 _RESERVED_COLUMNS = (
     STATUS_COLUMN,
@@ -109,10 +113,13 @@ _RESERVED_COLUMNS = (
     CORE_COLUMN,
     N_MATCHES_COLUMN,
     N_RGROUPS_COLUMN,
+    FUSED_COLUMN,
 )
 
 # a hydrogen R-group, including the isotopes `[2H]` and `[3H]`
 _HYDROGEN_RGROUP = re.compile(r"^\[\d*H\]\[\*:\d+\]$")
+# an attachment point as RDKit writes it into an R-group cell
+_RGROUP_ATTACHMENT = re.compile(r"\[\*:\d+\]")
 # attachment points written as a plain wildcard: `*`, `[*:1]`, `[1*]`, `[1*:1]`,
 # `[#0:1]`. Any other query atom that hangs off the core by a single bond (for
 # example `[R1]` or `[#0;D1:1]`) is also an attachment point to RDKit, see
@@ -635,15 +642,21 @@ def decompose_rgroups(
       missing for rows that failed, and for positions that do not exist in the
       structure.
     - `rgroup_count`: number of R-groups that are not hydrogen (missing on
-      failure).
+      failure). A substituent bonded to the core at more than one atom is one
+      R-group, counted once.
+    - `rgroup_fused`: True when some R-group of the row is bonded to the core
+      at more than one atom, so its cell is repeated at every attachment point
+      it occupies and may not be valid SMILES (missing on failure).
 
     A missing value is NaN or `pd.NA`, or `None` in the text columns on older
-    pandas versions (`rgroup_count` is a nullable integer column, so it holds
-    `pd.NA`): test for it with `pd.isna`, not `is None`.
+    pandas versions (`rgroup_count` is a nullable integer column and
+    `rgroup_fused` a nullable boolean one, so they hold `pd.NA`): test for it
+    with `pd.isna`, not `is None`.
 
     Statuses:
 
-    - `ok`: the core matched and the decomposition is usable.
+    - `ok`: the core matched and the decomposition is usable. The R-group
+      cells of such a row are valid SMILES unless `rgroup_fused` is True.
     - `ambiguous`: the core matches the structure in more than one distinct
       place (different sets of atoms, as opposed to the same atoms matched in
       a symmetric way). The R-group columns hold the decomposition RDKit
@@ -886,8 +899,8 @@ def _assemble_output(structures: pd.DataFrame, records: list[dict]) -> pd.DataFr
         records: One result record per input row, in the input order.
 
     Returns:
-        The input with the status, reason, core, match count, R-group and
-        R-group count columns added.
+        The input with the status, reason, core, match count, R-group,
+        R-group count and fused-R-group columns added, in that order.
     """
     r_columns = sorted(
         {key for record in records for key in record["rgroups"]},
@@ -902,24 +915,79 @@ def _assemble_output(structures: pd.DataFrame, records: list[dict]) -> pd.DataFr
     )
     for column in r_columns:
         output[column] = [r["rgroups"].get(column) for r in records]
+    decomposed = [r["status"] in ("ok", "ambiguous") for r in records]
     output[N_RGROUPS_COLUMN] = pd.array(
         [
-            _count_non_hydrogen(r["rgroups"])
-            if r["status"] in ("ok", "ambiguous")
-            else None
-            for r in records
+            _count_non_hydrogen(r["rgroups"]) if ok else None
+            for r, ok in zip(records, decomposed, strict=True)
         ],
         dtype="Int64",
     )
+    output[FUSED_COLUMN] = pd.array(
+        [
+            _has_fused_rgroup(r["rgroups"]) if ok else None
+            for r, ok in zip(records, decomposed, strict=True)
+        ],
+        dtype="boolean",
+    )
     return output
+
+
+@beartype
+def _rgroup_fragments(rgroups: dict[str, str | None]) -> list[str]:
+    """List the substituent fragments of a row, skipping bare hydrogens.
+
+    A cell can hold several substituents joined by a dot (two substituents on
+    the same core atom), and each is a fragment of its own.
+
+    Args:
+        rgroups: Mapping of R-group column name to SMILES.
+
+    Returns:
+        One entry per fragment of every cell that is not a bare hydrogen.
+    """
+    return [
+        fragment
+        for value in rgroups.values()
+        if value
+        for fragment in value.split(".")
+        if not _HYDROGEN_RGROUP.match(fragment)
+    ]
+
+
+@beartype
+def _is_fused_fragment(fragment: str) -> bool:
+    """Tell whether a fragment is bonded to the core at more than one atom.
+
+    Args:
+        fragment: One substituent of an R-group cell.
+
+    Returns:
+        True if the fragment carries more than one attachment point.
+    """
+    return len(_RGROUP_ATTACHMENT.findall(fragment)) > 1
+
+
+@beartype
+def _has_fused_rgroup(rgroups: dict[str, str | None]) -> bool:
+    """Tell whether any R-group of a row is bonded to the core twice or more.
+
+    Args:
+        rgroups: Mapping of R-group column name to SMILES.
+
+    Returns:
+        True if some fragment carries more than one attachment point.
+    """
+    return any(_is_fused_fragment(f) for f in _rgroup_fragments(rgroups))
 
 
 @beartype
 def _count_non_hydrogen(rgroups: dict[str, str | None]) -> int:
     """Count R-groups that are not a bare hydrogen.
 
-    A cell can hold several substituents joined by a dot (two substituents on
-    the same core atom); each fragment is counted.
+    A substituent bonded to the core at more than one atom (a fused or
+    bridging group) is written into the cell of every attachment point it
+    occupies; it is one substituent and is counted once.
 
     Args:
         rgroups: Mapping of R-group column name to SMILES.
@@ -927,13 +995,9 @@ def _count_non_hydrogen(rgroups: dict[str, str | None]) -> int:
     Returns:
         Number of non-hydrogen R-groups.
     """
-    return sum(
-        1
-        for value in rgroups.values()
-        if value
-        for fragment in value.split(".")
-        if not _HYDROGEN_RGROUP.match(fragment)
-    )
+    fragments = _rgroup_fragments(rgroups)
+    fused = {f for f in fragments if _is_fused_fragment(f)}
+    return sum(1 for f in fragments if f not in fused) + len(fused)
 
 
 @beartype
