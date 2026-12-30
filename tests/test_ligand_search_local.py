@@ -202,6 +202,34 @@ def test_ligand_search_catalog_columns_are_blank_for_every_row(
     assert df["vendor_url"].isna().all()
 
 
+def test_ligand_search_price_and_supplier_risk_are_populated_for_onepot_only(
+    client: DeepOriginClient,
+) -> None:
+    """The documented split between the two libraries is checked, not assumed.
+
+    ``LIGAND_SEARCH_RESULTS_CSV_COLUMNS`` says these two columns are filled in
+    for catalog hits only; a reconstructed hit has no supplier to price.
+    """
+    _assert_tool_available(client)
+    search = LigandSearch(
+        query=_query(),
+        libraries=["enamine_real_synthons", "onepot"],
+        limit=100,
+        client=client,
+    )
+
+    df = search.run(poll_interval=_POLL)
+
+    onepot = df[df["library"] == "onepot"]
+    real = df[df["library"] == "enamine_real_synthons"]
+    assert not onepot.empty
+    assert not real.empty
+    assert onepot["price_usd"].notna().all()
+    assert onepot["supplier_risk"].notna().all()
+    assert real["price_usd"].isna().all()
+    assert real["supplier_risk"].isna().all()
+
+
 def test_ligand_search_respects_libraries(client: DeepOriginClient) -> None:
     """Only the requested libraries appear, and onepot alone reports ONEPOT."""
     _assert_tool_available(client)
