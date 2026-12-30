@@ -1583,8 +1583,17 @@ def _complete_properties(frame: pd.DataFrame) -> pd.DataFrame:
 
 
 def _property_failures(text: str) -> list[str]:
-    """Split the reasons `filter_by_properties` wrote for one row into its entries."""
-    return [entry for entry in text.split(_REASON_SEPARATOR) if entry]
+    """Split the reasons `filter_by_properties` wrote for one row into its entries.
+
+    An entry that two windows word the same way (a value missing for a column
+    two windows are put on) is one failure of that row, so it is kept once, in
+    the order the windows are applied.
+    """
+    seen: dict[str, None] = {}
+    for entry in text.split(_REASON_SEPARATOR):
+        if entry:
+            seen.setdefault(entry, None)
+    return list(seen)
 
 
 def _reason_code(entry: str) -> str:

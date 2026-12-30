@@ -1226,6 +1226,46 @@ def test_missing_property_is_counted_not_silent() -> None:
     assert listed.loc[_para("Cl"), "detail"] == "missing source_score"
 
 
+def test_one_missing_value_counts_once_whatever_the_number_of_windows() -> None:
+    """Two windows on one column see one missing value, not one each.
+
+    Both windows report the same missing value for the row, so counting the
+    entries as written would say more rows failed than the stage removed, and
+    repeat the same words in the listed detail.
+    """
+    sources = {SEARCH_ECFP4: _search([_para("Cl"), _para("Br"), _para("F")])}
+    sources[SEARCH_ECFP4]["source_score"] = [np.nan, np.nan, 0.5]
+    windows = [
+        PropertyFilter("source_score", minimum=0.1),
+        PropertyFilter("source_score", maximum=0.9),
+    ]
+
+    result = _run(sources, property_filters=windows)
+    stage = _stage(result)
+
+    assert result.candidates["smiles"].tolist() == [_para("F")]
+    assert stage.reasons == {CANDIDATE_REASON_MISSING_PROPERTY: 2}
+    assert set(result.dropped["detail"]) == {"missing source_score"}
+    assert stage.notes == ()
+
+
+def test_a_row_outside_two_windows_is_still_counted_under_each() -> None:
+    """A row that really fails two different windows is listed and tallied under both."""
+    frames = [
+        _with_properties(_para("Cl"), molecular_weight=600.0, logp=6.0),
+        _with_properties(_para("Br"), molecular_weight=700.0),
+        _with_properties(_para("F")),
+    ]
+    sources = {f"enum:s{n}": frame for n, frame in enumerate(frames, 1)}
+
+    stage = _stage(_run(sources))
+
+    assert stage.reasons == {MOLECULAR_WEIGHT_WINDOW: 2}
+    note = stage.notes[0]
+    assert "failed molecular_weight <= 500: 2" in note
+    assert "failed logp <= 5: 1" in note
+
+
 def test_reason_codes_written_by_assembly_are_the_documented_words() -> None:
     """Every reason assembling writes is one of the first seven words, or a property window."""
     scored = _enum(
