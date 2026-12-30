@@ -1488,6 +1488,48 @@ def test_the_seed_of_the_assembly_reaches_the_batch_selection(
     assert seen == [11]
 
 
+@pytest.mark.parametrize(
+    "shares",
+    [None, {"score": 0.1, "diversity": 0.8, "coverage": 0.1}],
+    ids=["default shares", "mostly diversity"],
+)
+def test_the_seed_does_not_change_which_candidates_come_back(shares) -> None:
+    """The seed cannot move a pick, whatever share the diversity strategy has.
+
+    The diversity pick starts from the most similar row and is determined from
+    there, and the other shares are ordered by similarity, so the documented
+    promise is that a seed repeats a call rather than samples another set.
+    """
+    sources = _pool_of_many()
+
+    selections = {
+        tuple(
+            sorted(
+                _run(sources, budget=12, seed=seed, shares=shares).candidates[
+                    "structure_key"
+                ]
+            )
+        )
+        for seed in (0, 1, 2, 7, CANDIDATE_MAX_SEED)
+    }
+
+    assert len(selections) == 1
+
+
+def test_a_different_budget_or_share_does_change_the_candidates() -> None:
+    """What the seed cannot do, the budget and the shares can."""
+    sources = _pool_of_many()
+
+    reference = sorted(_run(sources, budget=12).candidates["structure_key"])
+    smaller = sorted(_run(sources, budget=6).candidates["structure_key"])
+    other_shares = sorted(
+        _run(sources, budget=12, shares=SHARES).candidates["structure_key"]
+    )
+
+    assert smaller != reference
+    assert other_shares != reference
+
+
 def test_the_same_inputs_give_the_same_table_across_calls_with_other_seeds_set_between() -> (
     None
 ):

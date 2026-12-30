@@ -991,8 +991,9 @@ def assemble_candidates(
         ``diversity``, ``coverage`` and ``fill``, then higher ``similarity``,
         then ``candidate_id``.
 
-    The result is the same for the same sources, hit, budget, shares and seed,
-    whatever the order of the rows and of the entries of ``sources``. The single
+    The result is the same for the same sources, hit, budget and shares,
+    whatever the order of the rows and of the entries of ``sources``, and
+    whatever the seed. The single
     :class:`StageCount` has ``n_in`` equal to the total number of source rows.
 
     Args:
@@ -1006,7 +1007,12 @@ def assemble_candidates(
         budget: Most candidates to return, at least 1.
         run_id: Identifier of the run, 8 to 64 characters of letters, digits and
             hyphens, the first 8 of them letters or digits.
-        seed: Seed of the selection, from 0 to ``CANDIDATE_MAX_SEED``.
+        seed: Seed of the selection, from 0 to ``CANDIDATE_MAX_SEED``. It is
+            passed to the batch selection so that a resume repeats the same
+            call, but it cannot change which candidates come back: the
+            diversity pick starts from the most similar row and is then
+            determined, and the other shares are ordered by similarity. Pass a
+            different budget or different shares to get a different set.
         shares: Split of the budget between ``score``, ``diversity`` and
             ``coverage``; ``None`` gives 0.5, 0.3 and 0.2.
         property_filters: Property windows; ``None`` gives
