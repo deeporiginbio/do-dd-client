@@ -59,10 +59,10 @@ of your ligands have predictions, you'll get an error instead.
 ADMET also skips ligands that got no prediction on an earlier run with the same
 method and model version. `fetch_results` names those ligands in its warning,
 apart from ligands that were never run. To predict every ligand again, pass
-`force=True`:
+`recompute=True`:
 
 ```{.python notest}
-df = admet.run(force=True)  # or admet.start(force=True)
+df = admet.run(recompute=True)  # or admet.start(recompute=True)
 ```
 
 ## Quotes and confirmation

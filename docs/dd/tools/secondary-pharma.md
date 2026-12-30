@@ -38,9 +38,44 @@ flowchart TD
 
 `get_results()` always returns a `pandas.DataFrame` regardless of method,
 with a `method` column so a saved/exported result is still self-identifying.
-On the docking path, allow a moment after `wait()`/`watch()` completes —
-results land in the platform's data index rather than the immediate
-response, the same as [`Docking.get_results()`](../ref/docking.md).
+On the docking path, `wait()` returns once the results are in the platform's
+data index, so `get_results()` can read them straight away. It waits up to five
+minutes for that (within `timeout` if you set one) and warns, then returns, if
+the results are not in by then. `watch()` does not wait for them, so after it
+completes call `wait()` before reading, the same as for
+[`Docking.get_results()`](../ref/docking.md).
+
+## Stored results are reused
+
+!!! warning "A stored result is reused whatever produced it"
+    A run computes only the ligand × panel-member cells that have no stored
+    result in the project. A stored result counts whichever panel version,
+    model version or docking `effort` produced it, so docking at `effort=5` a
+    ligand already docked at `effort=1` computes nothing for that cell. Pass
+    `recompute=True` to compute every cell again.
+
+```{.python notest}
+job = SecondaryPharmacology(ligands=[ligand], method="ligand-ml")
+df = job.run()                  # computes the cells with no stored result
+df = job.run(recompute=True)    # computes every cell again
+
+dock = SecondaryPharmacology(ligands=[ligand], method="docking", effort=5)
+dock.start(recompute=True)      # docks every cell again, at effort 5
+```
+
+`get_results()` and the table `run()` returns hold, for each of the run's
+ligands and panel members, the latest stored result: the cells the run computed
+and the ones it reused. A cell that was computed again later reads as the newer
+result; older results stay stored and come back from `fetch_results(...,
+latest=False)`. A run that finds every cell stored computes nothing, and a
+docking run in that state finishes at once. Poses and gap checks follow the same
+table, so `get_poses()`, `show_panel_pose()`, `get_missing_pairs()` and
+`get_undocked_ligands()` cover reused cells too. The run's own log says how many
+cells were reused.
+
+Ligands are registered with the platform before the run, since only a ligand
+with a platform id has results to find or reuse. Results are looked up in the
+project the client is scoped to; other projects' results are never read.
 
 ## Ligand-ML scoring
 
@@ -142,8 +177,9 @@ over `batch_size`. Ignored on the ligand-ml path.
 
 ## All of a ligand's results
 
-`get_results()` returns one execution's rows. To gather everything the panel
-has on a ligand, whichever run produced it, ask by ligand instead.
+`get_results()` returns the latest result for each of one run's ligands and panel
+members. To gather everything the panel has on a ligand, whichever run produced
+it and including older results, ask by ligand instead.
 
 Results are looked up by the ligand's platform id, so pass a ligand the
 platform already knows -- one you have run, or one loaded back by id:
@@ -170,7 +206,8 @@ The columns are the same whichever method answered: a method that produced no
 rows leaves its own columns empty rather than dropping them, so `pose_score`
 and `p_active` are always there to read.
 
-Results are kept, not replaced, so a ligand run twice has two sets of rows.
+Results are kept, not replaced: a ligand run again with `recompute=True` has two
+sets of rows. A run without it computes only the cells with no stored result.
 Only the newer of each ligand and panel member is returned, so a repeated run
 reads as one table rather than two. Pass `latest=False` for the full history:
 
@@ -181,7 +218,8 @@ history = SecondaryPharmacology.fetch_results(ligands, latest=False)
 Every row says which run wrote it -- `measured_at`, `compute_job_id` and
 `tool_version` -- so a history can be ranked or grouped another way. Docking
 rows also carry `panel_version`, which tells runs from different panels apart;
-ligand-ml rows do not record a panel version.
+from tool 3.0.10 ligand-ml rows carry `panel_version` and `model_version` too.
+[Reuse](#stored-results-are-reused) ignores both.
 
 ## Working with existing runs
 
@@ -199,7 +237,7 @@ df = job.get_results()
 ```
 
 `from_dto`/`from_id`/`from_last_run` restore `method`, `ligands`, `uniprots`,
-`effort`, and `self_test` from the stored execution inputs. `uniprots` of a
+`effort`, `self_test`, and `recompute` from the stored execution inputs. `uniprots` of a
 loaded run cannot be changed — call `duplicate()` first to get an editable
 copy, validated against the current panel.
 

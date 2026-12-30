@@ -250,6 +250,9 @@ is unique), so the window is wide enough to absorb client clock skew."""
 QUOTE_APPROVE_AMOUNT = -1
 """``approveAmount`` value sent when ``quote=True``.
 
+The platform decides what it means: a billed tool parks as ``Quoted``, an unbilled
+one (manifest billing code ``__SKIP``) starts straight away.
+
 Must be negative: tools-service auto-confirm is inclusive
 (``priceTotal <= threshold``), so ``0`` still dispatches free quotes. Matches
 MCP/pipeline after DDOS-7765 / platform PR #6769.

@@ -11,9 +11,11 @@ These mixins are combined with ``Execution`` to build concrete types:
   ``deeporigin.drug_discovery.notebook_watch_mixin``)
 
 Both ``run()`` and ``start()`` accept ``quote=True`` (sugar for
-``approve_amount=-1``) and an explicit ``approve_amount``. If the platform returns
-a ``Quoted`` DTO the instance is left in that state with no automatic
-confirmation. ``confirm()``, :meth:`~deeporigin.drug_discovery.execution.Execution.sync`,
+``approve_amount=-1``) and an explicit ``approve_amount``. ``quote=True`` asks the
+platform to quote; it does not guarantee nothing runs. A billed tool parks as
+``Quoted`` and the instance is left in that state with no automatic confirmation,
+but a tool that is not billed (manifest billing code ``__SKIP``) starts straight
+away. Check ``status`` after the call. ``confirm()``, :meth:`~deeporigin.drug_discovery.execution.Execution.sync`,
 and :attr:`~deeporigin.drug_discovery.execution.Execution.runtime` live on
 :class:`~deeporigin.drug_discovery.execution.Execution`.
 """
@@ -102,10 +104,12 @@ class AsyncExecutableMixin:
         Only valid when ``status`` is ``None`` (no execution exists yet).
         All other statuses raise immediately to prevent re-submission.
 
-        Pass ``quote=True`` or ``approve_amount=-1`` to request a cost estimate
-        without running. If the platform returns a ``Quoted`` DTO the instance
-        is left in that state — call :meth:`~deeporigin.drug_discovery.execution.Execution.confirm`
-        explicitly to proceed.
+        Pass ``quote=True`` or ``approve_amount=-1`` to ask the platform for a cost
+        estimate. This does not guarantee nothing runs: a billed tool parks as
+        ``Quoted`` and the instance is left in that state — call
+        :meth:`~deeporigin.drug_discovery.execution.Execution.confirm` explicitly to
+        proceed — but a tool that is not billed (manifest billing code ``__SKIP``)
+        starts straight away. Check ``status`` afterwards.
 
         Args:
             quote: Shorthand for ``approve_amount=-1``. Takes precedence when both

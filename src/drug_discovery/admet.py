@@ -26,7 +26,7 @@ predictions from any past execution with :meth:`Admet.fetch_results`::
 
     df = Admet.fetch_results([ligand], properties=admet.properties)
 
-Pass ``force=True`` to :meth:`run` or :meth:`start` to predict every ligand
+Pass ``recompute=True`` to :meth:`run` or :meth:`start` to predict every ligand
 again (sent to the tool as its ``recompute`` input).
 """
 
@@ -74,6 +74,7 @@ from deeporigin.utils.constants import (
     INLINE_LIGAND_CAP,
     QUOTE_APPROVE_AMOUNT,
 )
+from deeporigin.utils.deprecation import resolve_recompute
 
 _ADMET_ID_COLUMNS: tuple[str, ...] = ("ligand_id", "smiles")
 _ADMET_ENUM_MISSING = (
@@ -257,7 +258,7 @@ def _failed_properties(
 
     An ``admetfailure`` row lists the properties admet-now returned empty for one
     ligand. It counts only while no stored value for that property is newer by
-    ``measured_at``, so a later run that predicted it (e.g. ``force=True``) wins.
+    ``measured_at``, so a later run that predicted it (e.g. ``recompute=True``) wins.
     """
 
     newest_value = _newest_value_times(value_records)
@@ -504,7 +505,7 @@ class Admet(
         self._method = method
         self._batch_size = batch_size
         self._remote_ligands_file: str | None = None
-        self._force: bool = False
+        self._recompute: bool = False
 
     @property
     def ligands(self) -> list[Ligand]:
@@ -617,7 +618,7 @@ class Admet(
             inputs["method"] = self._method
         if self._properties is not None:
             inputs["properties"] = list(self._properties)
-        if self._force:
+        if self._recompute:
             inputs["recompute"] = True
         workflow_run = self._is_project_run() or len(self._ligands) > INLINE_LIGAND_CAP
         if workflow_run and self._batch_size is not None:
@@ -742,7 +743,8 @@ class Admet(
         *,
         quote: bool = False,
         approve_amount: int | None = None,
-        force: bool = False,
+        recompute: bool = False,
+        force: bool | None = None,
     ) -> pd.DataFrame | Admet | None:
         """Execute admet-properties synchronously and return predictions.
 
@@ -757,9 +759,10 @@ class Admet(
         Args:
             quote: Request a cost estimate only.
             approve_amount: Spend cap sent as ``approveAmount``.
-            force: Predict every ligand, including ligands with stored
+            recompute: Predict every ligand, including ligands with stored
                 predictions or a recorded failure for this method and
                 admet-now version (skipped by default).
+            force: Deprecated name of ``recompute``.
 
         Returns:
             A :class:`pandas.DataFrame` on success, ``self`` when quoting, or
@@ -767,7 +770,7 @@ class Admet(
         """
         self._ensure_run_ligand_count()
         self._ensure_properties_for_run()
-        self._force = force
+        self._recompute = resolve_recompute(recompute, force, stacklevel=4)
         resolved_amount = QUOTE_APPROVE_AMOUNT if quote else approve_amount
         if resolved_amount != QUOTE_APPROVE_AMOUNT:
             self._ensure_platform_inputs()
@@ -803,20 +806,22 @@ class Admet(
         self,
         *,
         approve_amount: int | None = None,
-        force: bool = False,
+        recompute: bool = False,
+        force: bool | None = None,
         **kwargs: Any,
     ) -> None:
         """Submit admet-properties as a persisted async execution.
 
         Args:
             approve_amount: Spend cap sent as ``approveAmount``.
-            force: Predict every ligand, including ligands with stored
+            recompute: Predict every ligand, including ligands with stored
                 predictions or a recorded failure (see :meth:`run`).
+            force: Deprecated name of ``recompute``.
             **kwargs: Unused extra keyword arguments from the mixin.
         """
 
         del kwargs
-        self._force = force
+        self._recompute = resolve_recompute(recompute, force, stacklevel=4)
         self._ensure_start_preconditions()
         self._ensure_properties_for_run()
         self._ensure_platform_inputs()
@@ -834,7 +839,7 @@ class Admet(
 
         Ligands the tool skipped are not included, and a warning names how
         many: load those that already had predictions with
-        :meth:`fetch_results`; rerun with ``force=True`` to retry those an
+        :meth:`fetch_results`; rerun with ``recompute=True`` to retry those an
         earlier run got no prediction for.
 
         Raises:
@@ -858,7 +863,7 @@ class Admet(
         if known_failures:
             hints.append(
                 f"{known_failures} ligand(s) were skipped because an earlier run "
-                f"got no prediction for them. Rerun with force=True to retry them."
+                f"got no prediction for them. Rerun with recompute=True to retry them."
             )
         fetch_hint = " ".join(hints)
         if not rows:
@@ -897,7 +902,7 @@ class Admet(
         newest value wins regardless of tool version. Recorded failures
         (``admetfailure`` rows, from any method or admet-now version) are read
         too: a property whose newest attempt came back empty is reported
-        separately, since ``force=True`` retries it.
+        separately, since ``recompute=True`` retries it.
 
         Args:
             ligands: A ligand, list, or :class:`LigandSet`.
@@ -963,7 +968,7 @@ class Admet(
         failed_hint = (
             f"{len(failed)} ligand(s) got no prediction for some properties on "
             f"their last attempt ({failed_examples}); a plain rerun retries them "
-            f"after an admet-now update, force=True retries them now"
+            f"after an admet-now update, recompute=True retries them now"
         )
 
         rows = backfill_smiles_from_ligands(
@@ -1015,7 +1020,7 @@ class Admet(
         instance._method = method if method in ("maplight", "togo") else "togo"
         raw_batch = inputs.get("batchSize")
         instance._batch_size = raw_batch if isinstance(raw_batch, int) else None
-        instance._force = inputs.get("recompute") is True
+        instance._recompute = inputs.get("recompute") is True
         remote = inputs.get("ligands_file")
         if isinstance(remote, str) and remote.strip():
             instance._remote_ligands_file = remote.strip()

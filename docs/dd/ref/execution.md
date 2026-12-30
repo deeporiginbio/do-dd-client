@@ -7,9 +7,17 @@ execution id (including sync-only tools and objects built from ``from_dto``).
 
 ## Quote mode (sync vs async)
 
+!!! warning "`quote=True` asks the platform to quote; it does not guarantee nothing runs"
+    `quote=True` creates an execution with `approveAmount=-1` and the platform
+    decides what that means. A billed tool parks as `Quoted` and runs only after
+    `confirm()`. A tool that is not billed (its manifest billing code is
+    `__SKIP`, e.g. secondary pharma, molprops, metabolism, protonation) has
+    nothing to price and **starts straight away**, whatever `approve_amount` is.
+    Check `status` after the call; it is `Quoted` only when nothing is running.
+
 ``quote=True`` / ``start(quote=True)`` creates a tools execution with
-``approveAmount=-1`` (forces ``Quoted``; ``0`` would still auto-confirm free
-quotes). The
+``approveAmount=-1`` (forces ``Quoted`` on a billed tool; ``0`` would still
+auto-confirm free quotes). The
 payload is built by :meth:`Execution._make_payload` and must match the
 path you will use after :meth:`Execution.confirm`:
 

@@ -372,8 +372,8 @@ def test_admet_batch_size_sent_on_workflow_paths_only(
     assert restored.batch_size == 50
 
 
-def test_admet_force_sends_recompute(client: DeepOriginClient) -> None:
-    """``force=True`` on run()/start() becomes the tool's ``recompute`` input."""
+def test_admet_recompute_sends_recompute(client: DeepOriginClient) -> None:
+    """``recompute=True`` on run()/start() becomes the tool's ``recompute`` input."""
     _assert_tool_available(client)
 
     default = Admet(ligands=[Ligand.from_smiles("CCO")], client=client)
@@ -383,15 +383,15 @@ def test_admet_force_sends_recompute(client: DeepOriginClient) -> None:
 
     inline = Admet(ligands=[Ligand.from_smiles("CCO")], client=client)
     inline.properties = list(_ADMET_PROPERTIES)
-    inline.run(force=True)
+    inline.run(recompute=True)
     assert (inline._dto or {})["userInputs"]["recompute"] is True
 
     many = [Ligand.from_smiles("CCO")] * (INLINE_LIGAND_CAP + 1)
     file_job = Admet(ligands=many, client=client)
     file_job.properties = list(_ADMET_PROPERTIES)
-    file_job.start(force=True)
+    file_job.start(recompute=True)
     assert (file_job._dto or {})["userInputs"]["recompute"] is True
-    assert Admet.from_dto(file_job._dto or {}, client=client)._force is True
+    assert Admet.from_dto(file_job._dto or {}, client=client)._recompute is True
 
 
 def test_admet_run_rejects_workflow_scale_batch(client: DeepOriginClient) -> None:
@@ -503,7 +503,7 @@ def test_admet_get_results_skip_hint_without_job_ligands(
 
 
 def test_admet_fetch_results_names_failed_ligands(client: DeepOriginClient) -> None:
-    """Ligands whose last attempt failed get a ``force=True`` hint, not "never run"."""
+    """Ligands whose last attempt failed get a ``recompute=True`` hint, not "never run"."""
     _assert_tool_available(client)
     good = Ligand.from_smiles("CCCO")
     bad = Ligand.from_smiles(MOCK_ADMET_FAILURE_SMILES[0])
@@ -511,7 +511,7 @@ def test_admet_fetch_results_names_failed_ligands(client: DeepOriginClient) -> N
     job.properties = list(_ADMET_PROPERTIES)
     job.run()
 
-    with pytest.warns(UserWarning, match="force=True") as record:
+    with pytest.warns(UserWarning, match="recompute=True") as record:
         df = Admet.fetch_results(
             [good, bad], properties=_ADMET_PROPERTIES, client=client
         )
@@ -522,10 +522,10 @@ def test_admet_fetch_results_names_failed_ligands(client: DeepOriginClient) -> N
     assert "no stored predictions" not in message
 
 
-def test_admet_get_results_points_failed_skips_to_force(
+def test_admet_get_results_points_failed_skips_to_recompute(
     client: DeepOriginClient,
 ) -> None:
-    """Ligands skipped after a failed attempt get a force=True hint, not fetch_results."""
+    """Ligands skipped after a failed attempt get a recompute=True hint, not fetch_results."""
     _assert_tool_available(client)
     dto = {
         **_historical_omit_dto(),
@@ -535,7 +535,7 @@ def test_admet_get_results_points_failed_skips_to_force(
     }
     job = Admet.from_dto(dto, client=client)
 
-    with pytest.raises(DeepOriginException, match="force=True") as excinfo:
+    with pytest.raises(DeepOriginException, match="recompute=True") as excinfo:
         job.get_results(dto)
     assert "fetch_results" not in str(excinfo.value)
 
@@ -556,7 +556,7 @@ def test_admet_fetch_results_failure_on_subset_reports_other_properties(
 
     message = str(record[0].message)
     assert "no stored predictions" in message
-    assert "force=True" in message
+    assert "recompute=True" in message
 
 
 def test_admet_fetch_results_warns_on_ligand_without_predictions(
@@ -602,3 +602,22 @@ def test_admet_get_results_warns_on_partial_skip(client: DeepOriginClient) -> No
         df = job.get_results(dto)
 
     assert list(df["ligand_id"]) == ["0"]
+
+
+def test_admet_force_is_a_deprecated_alias_of_recompute(
+    client: DeepOriginClient,
+) -> None:
+    """``force=True`` still recomputes, and says to use ``recompute=``."""
+    job = Admet(ligands=[Ligand.from_smiles("CCO")], client=client)
+    with pytest.warns(FutureWarning, match="recompute=") as ran:
+        job.run(force=True)
+    assert job._recompute is True
+    assert ran[0].filename == __file__
+
+    many = [Ligand.from_smiles("CCO")] * (INLINE_LIGAND_CAP + 1)
+    started = Admet(ligands=many, client=client)
+    started.properties = list(_ADMET_PROPERTIES)
+    with pytest.warns(FutureWarning, match="recompute=") as begun:
+        started.start(force=True)
+    assert started._recompute is True
+    assert begun[0].filename == __file__

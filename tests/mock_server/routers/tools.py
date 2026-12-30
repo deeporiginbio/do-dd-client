@@ -795,6 +795,8 @@ def _synthesize_secondary_pharma_ligand_ml_row(
         "gene_name": gene_name,
         "ligand_smiles": smiles,
         "type": "Enzyme (kinase)",
+        "panel_version": MOCK_SECONDARY_PHARMA_PANEL_VERSION,
+        "model_version": "mock-model-1",
         "p_active": round(_stable_unit_float(seed, "active"), 6)
         if is_classification
         else None,
@@ -1979,6 +1981,19 @@ def create_tools_router(
             if requested_uniprots is None or accession in requested_uniprots
         ]
 
+        # As on the platform, a cell with a stored result is not scored again
+        # unless the caller sets ``recompute``. Rows without a ligand id are
+        # never stored, so they are always scored.
+        stored = (
+            set()
+            if inputs.get("recompute") or inputs.get("self_test")
+            else {
+                (rec["data"].get("ligand_id"), rec["data"].get("uniprot_id"))
+                for rec in results
+                if rec.get("result_type") == "ligandmlprediction"
+                and rec.get("tool_key") == tool_key
+            }
+        )
         rows: list[dict[str, Any]] = []
         for lig in ligands_in:
             if not isinstance(lig, dict):
@@ -1986,6 +2001,8 @@ def create_tools_router(
             smiles = str(lig.get("smiles") or "")
             lid = lig.get("id")
             for accession, gene, _pdb_id in panel:
+                if lid is not None and (lid, accession) in stored:
+                    continue
                 rows.append(
                     _synthesize_secondary_pharma_ligand_ml_row(
                         smiles=smiles,
@@ -2116,6 +2133,16 @@ def create_tools_router(
         # so a self_test docking run publishes zero panel_poses rows. No
         # index fallback here (unlike the ligand-ml builder): a fallback
         # would mask that real, currently-unsupported combination.
+        # A cell with a stored pose is not docked again unless ``recompute``.
+        stored = (
+            set()
+            if user_inputs.get("recompute")
+            else {
+                (rec["data"].get("ligand_id"), rec["data"].get("uniprot_id"))
+                for rec in results
+                if rec.get("result_type") == "panelpose" and rec.get("tool_key") == tkey
+            }
+        )
         rows: list[dict[str, Any]] = []
         for lig in ligands_in:
             raw_id = lig.get("id")
@@ -2124,6 +2151,8 @@ def create_tools_router(
             smiles = str(lig.get("smiles") or "")
             lid = str(raw_id)
             for accession, gene, pdb_id in panel:
+                if (lid, accession) in stored:
+                    continue
                 rows.append(
                     _synthesize_secondary_pharma_panel_pose_row(
                         ligand_id=lid,
@@ -2143,6 +2172,8 @@ def create_tools_router(
             execution_id=str(eid),
             job_outputs={"panel_poses": rows},
         )
+        # As on dev, the poses reach result-explorer a moment after the run ends.
+        _defer_results_until_ingested(execution)
 
     def _metabolism_job_outputs_from_inputs(
         inputs: dict[str, Any],

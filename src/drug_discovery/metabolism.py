@@ -12,7 +12,7 @@ rows for a ligand set from the data platform (any past jobs) by
 ``ligand_id``. Before ``run`` / ``start``, if every ligand has a platform id
 and every id already has a Metabolism molecule, the client refuses (no
 execution). If the job still proceeds and any id is already indexed, it
-warns. Pass ``force=True`` to :meth:`run` or :meth:`start` to recompute ligands
+warns. Pass ``recompute=True`` to :meth:`run` or :meth:`start` to recompute ligands
 that already have indexed ``MetabolismMolecule`` rows (workflow skip filter).
 
 The tool scores every cytochrome P450 isoform it supports; the client does
@@ -86,6 +86,7 @@ from deeporigin.utils.constants import (
     METABOLISM_RESULT_EXPLORER_PAGE_SIZE,
     METABOLISM_WORKFLOW_LIGAND_THRESHOLD,
 )
+from deeporigin.utils.deprecation import resolve_recompute
 
 _SITE_COLUMNS: tuple[str, ...] = (
     "ligand_id",
@@ -524,7 +525,7 @@ class Metabolism(
         self.tool_version = tool_version
         self._ligands: list[Ligand] = _normalize_ligands(ligands)
         self._remote_ligands_file: str | None = None
-        self._force_recompute: bool = False
+        self._recompute: bool = False
         self.name = (
             name if name is not None else _metabolism_default_name(len(self._ligands))
         )
@@ -630,8 +631,8 @@ class Metabolism(
             }
         else:
             inputs = {"ligands": ligand_payloads(self._ligands)}
-        if self._force_recompute:
-            inputs["force"] = True
+        if self._recompute:
+            inputs["force"] = True  # the tool's own input is still named force
         return inputs
 
     def _make_payload(
@@ -700,7 +701,7 @@ class Metabolism(
                 f"(got {n}). Use start() then wait() or watch()."
             )
 
-    def _preflight_already_scored(self, *, sync: bool, force: bool = False) -> None:
+    def _preflight_already_scored(self, *, sync: bool, recompute: bool = False) -> None:
         """Refuse or warn based on indexed MetabolismMolecule coverage.
 
         Refuses when every ligand has a platform id and every id already has
@@ -713,7 +714,7 @@ class Metabolism(
         Raises:
             DeepOriginException: If nothing remains to compute.
         """
-        if force:
+        if recompute:
             return
 
         ligand_ids = platform_ligand_ids(self._ligands)
@@ -771,7 +772,8 @@ class Metabolism(
     def run(
         self,
         *,
-        force: bool = False,
+        recompute: bool = False,
+        force: bool | None = None,
         top_k: int | None = None,
         min_prob: float | None = None,
     ) -> pd.DataFrame:
@@ -785,7 +787,13 @@ class Metabolism(
 
         Refuses before create when every ligand has a platform id and every
         id already has a Metabolism molecule (use :meth:`fetch_results`
-        instead).
+        instead). Pass ``recompute=True`` to run them anyway.
+
+        Args:
+            recompute: Compute ligands that already have indexed molecules.
+            force: Deprecated name of ``recompute``.
+            top_k: Keep at most this many sites per molecule.
+            min_prob: Keep only sites at or above this probability.
 
         Returns:
             A :class:`pandas.DataFrame` of Metabolism site rows.
@@ -798,8 +806,8 @@ class Metabolism(
         """
         _validate_site_result_filters(top_k=top_k, min_prob=min_prob)
         self._ensure_run_ligand_count()
-        self._force_recompute = force
-        self._preflight_already_scored(sync=True, force=force)
+        self._recompute = resolve_recompute(recompute, force, stacklevel=4)
+        self._preflight_already_scored(sync=True, recompute=self._recompute)
         dto = self._create_execution(
             data=self._make_payload(approve_amount=None, sync=True)
         )
@@ -820,7 +828,8 @@ class Metabolism(
         self,
         *,
         approve_amount: int | None = None,
-        force: bool = False,
+        recompute: bool = False,
+        force: bool | None = None,
         **kwargs: Any,
     ) -> None:
         """Submit metabolism as a persisted async execution (``sync=False``).
@@ -841,8 +850,8 @@ class Metabolism(
             DeepOriginException: If every ligand is already scored.
         """
         del kwargs
-        self._force_recompute = force
-        self._preflight_already_scored(sync=False, force=force)
+        self._recompute = resolve_recompute(recompute, force, stacklevel=4)
+        self._preflight_already_scored(sync=False, recompute=self._recompute)
         execution_dto = self._create_execution(
             data=self._make_payload(approve_amount=approve_amount, sync=False)
         )

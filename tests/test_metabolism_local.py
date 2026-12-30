@@ -383,10 +383,10 @@ def test_metabolism_fetch_without_ids_returns_empty(
     assert list(mols.columns)[:3] == ["ligand_id", "smiles", "confidence_tier"]
 
 
-def test_metabolism_run_force_recomputes_when_already_scored(
+def test_metabolism_run_recompute_recomputes_when_already_scored(
     client: DeepOriginClient,
 ) -> None:
-    """``run(force=True)`` creates a new execution when already scored."""
+    """``run(recompute=True)`` creates a new execution when already scored."""
     _assert_tool_available(client)
     ligand = Ligand.from_smiles("CCO")
     ligand.id = "lig-force-recompute"
@@ -395,7 +395,7 @@ def test_metabolism_run_force_recomputes_when_already_scored(
     first_id = first.id
 
     second = Metabolism(ligands=ligand, client=client)
-    second.run(force=True)
+    second.run(recompute=True)
     assert second.id is not None
     assert second.id != first_id
 
@@ -458,3 +458,27 @@ def test_metabolism_run_warns_when_some_already_scored(
     ]
     assert matching
     assert "sync path may recompute" in str(matching[0].message)
+
+
+def test_metabolism_force_is_a_deprecated_alias_of_recompute(
+    client: DeepOriginClient,
+) -> None:
+    """``run(force=True)`` and ``start(force=True)`` recompute and warn."""
+    _assert_tool_available(client)
+    ligand = Ligand.from_smiles("CCO")
+    ligand.id = "lig-force-alias"
+    Metabolism(ligands=ligand, client=client).run()
+
+    ran = Metabolism(ligands=ligand, client=client)
+    with pytest.warns(FutureWarning, match="recompute=") as run_warning:
+        ran.run(force=True)
+    assert ran._recompute is True
+    assert ran.id is not None
+    assert run_warning[0].filename == __file__
+
+    started = Metabolism(ligands=ligand, client=client)
+    with pytest.warns(FutureWarning, match="recompute=") as start_warning:
+        started.start(force=True)
+    assert started._recompute is True
+    assert started.id is not None
+    assert start_warning[0].filename == __file__
