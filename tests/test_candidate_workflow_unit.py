@@ -2889,12 +2889,31 @@ def test_enumerated_sites_run_one_at_a_time_unless_asked(
     monkeypatch.setattr(_StepRunner, "run", run)
 
     make_workflow().plan()
+
     assert peak[0] == 1
 
-    make_workflow(
-        enumeration=EnumerationSettings(max_parallel_sites=2),
-    ).plan()
-    assert peak[0] == 2
+
+def test_enumerated_sites_run_together_when_asked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With two sites allowed at once, both are inside the step at the same moment.
+
+    The two workers wait for each other at a barrier, so the test passes only
+    when they are in flight together, whatever the speed of the machine.
+    """
+    both_inside = threading.Barrier(2, timeout=5.0)
+
+    def run(self: _StepRunner, steps: list[_FreeStep]) -> list[_StepOutcome]:
+        if steps[0].kind != EXECUTION_STEP_ENUM:
+            return [outcome_of(step, pool("O", 2)) for step in steps]
+        both_inside.wait()
+        return [outcome_of(step, pool("F", 2)) for step in steps]
+
+    monkeypatch.setattr(_StepRunner, "run", run)
+
+    make_workflow(enumeration=EnumerationSettings(max_parallel_sites=2)).plan()
+
+    assert not both_inside.broken
 
 
 def test_a_worker_error_stops_the_other_worker_and_is_raised(
@@ -2924,32 +2943,45 @@ def test_a_worker_error_stops_the_other_worker_and_is_raised(
 def test_keyboard_interrupt_during_free_steps_names_the_run_id(
     monkeypatch: pytest.MonkeyPatch, interruptible: None
 ) -> None:
-    """Ctrl-C during the free steps returns control within a second, naming the run id."""
+    """Ctrl-C during the free steps returns control at once, naming the run id.
+
+    One worker waits for the stop flag, the other cannot be stopped until the
+    test lets it go. The call returns while that worker is still inside its
+    step, so it did not wait for it, and the stop flag reached the first.
+    """
     entered = threading.Event()
-    released = threading.Event()
+    slow_entered = threading.Event()
+    stopped = threading.Event()
+    hold = threading.Event()
+    slow_finished = threading.Event()
 
     def run(self: _StepRunner, steps: list[_FreeStep]) -> list[_StepOutcome]:
-        entered.set()
-        self._stop.wait(10.0)
-        released.set()
+        if steps[0].kind == EXECUTION_STEP_SEARCH:
+            entered.set()
+            if self._stop.wait(5.0):
+                stopped.set()
+            raise _Stopped
+        slow_entered.set()
+        hold.wait(5.0)
+        slow_finished.set()
         raise _Stopped
 
     monkeypatch.setattr(_StepRunner, "run", run)
 
     def interrupt() -> None:
         entered.wait(5.0)
-        time.sleep(0.05)
+        slow_entered.wait(5.0)
         _thread.interrupt_main()
 
     threading.Thread(target=interrupt, daemon=True).start()
-    started = time.monotonic()
 
     with pytest.raises(StageError, match=RUN_ID) as raised:
         make_workflow().plan()
 
-    assert time.monotonic() - started < 3.0
+    assert not slow_finished.is_set(), "the call did not wait for the slowest worker"
+    hold.set()
     assert "same run id" in str(raised.value)
-    assert released.wait(5.0)
+    assert stopped.wait(5.0), "the stop flag was set"
 
 
 # -- status ----------------------------------------------------------------------
