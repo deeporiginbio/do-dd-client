@@ -212,9 +212,9 @@ def load(identifier: str, *, client: DeepOriginClient | None = None) -> None:
     for column in ("id", "name", "slug"):
         try:
             found = client.projects.search(filter_dict={column: ident}, limit=1)
-        except DeepOriginException:
+        except DeepOriginException as error:
             # The platform rejects an ``id`` filter that is not shaped like an ID.
-            if column != "id":
+            if column != "id" or error.http_status != 400:
                 raise
             continue
         rows = found.get("data")

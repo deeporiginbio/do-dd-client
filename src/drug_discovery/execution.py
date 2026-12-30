@@ -153,6 +153,22 @@ def _stamps_run_project(getter: Any) -> Any:
     return wrapper
 
 
+def _restoring_client(
+    client: DeepOriginClient, project_id: str | None
+) -> DeepOriginClient:
+    """Return the client to restore a run of *project_id* with.
+
+    Refuses a run from another project than the one *client* has selected.
+    """
+    if client.project_id is None:
+        return client.for_project(project_id) if project_id else client
+    if project_id is None:
+        return client._view(None)
+    if client.project_id != project_id:
+        client._refuse_project(project_id)
+    return client
+
+
 def _restores_project(from_dto: Any) -> Any:
     """Wrap ``from_dto``: select the run's project only if the restore succeeds.
 
@@ -171,14 +187,7 @@ def _restores_project(from_dto: Any) -> Any:
 
             client = DeepOriginClient()
         project_id = str(dto.get("projectId") or "").strip() or None
-        reader = client
-        if client.project_id is None:
-            if project_id:
-                reader = client.for_project(project_id)
-        elif project_id is None:
-            reader = client._view(None)
-        elif client.project_id != project_id:
-            client._refuse_project(project_id)
+        reader = _restoring_client(client, project_id)
         instance = func(cls, dto, client=reader)
         if reader is not client:
             if client.project_id is None:
