@@ -48,6 +48,9 @@ print(str(uuid.uuid4()))  # run this once, then paste the printed value below
 from deeporigin.drug_discovery import CandidateWorkflow, Ligand
 
 hit = Ligand.from_smiles("Cc1ccc(NC(=O)c2ccc(CN3CCN(C)CC3)cc2)cc1")
+protein = ...  # a prepared Protein, as in the constrained docking page
+pocket = ...  # its Pocket
+hit_pose = ...  # a 3D pose of the hit, as a Ligand
 
 workflow = CandidateWorkflow(
     protein=protein,
@@ -98,10 +101,10 @@ parks as a quote is cancelled and refused.
   a warning before the first write that says how many ligands it is about to
   register, in which project and under which cap. The estimate is not the limit:
   the quotes of the docking executions are.
-- **Registration cannot be undone from the SDK.** It creates a project ligand
-  for every candidate, and the SDK has no way to delete a ligand. Check the
-  estimate and your project's ligand limit first (see
-  [Limits](#limits)).
+- **The workflow has no undo step for registration.** It creates a project
+  ligand for every candidate and never removes one. A ligand can be deleted by
+  hand (for example with `client.entities.delete`), one at a time. Check the
+  estimate and your project's ligand limit first (see [Limits](#limits)).
 
 ## Plan first
 
@@ -162,7 +165,7 @@ The reasons you will meet:
 | `fixed_core_lost` | The candidate does not contain the core it must keep |
 | `below_budget` | It passed every check but did not make the cut to `budget` |
 | `dock_preflight_rejected` | The docking tool would reject the structure (or did). The failing check is in the `detail` column of `workflow.dropped` |
-| `registration_unresolved` | A candidate could not be matched to a project ligand |
+| `registration_unresolved` | A candidate could not be matched to a project ligand. `run()` lists it in `workflow.dropped`. A table with such a row that is given to the docking step on its own (see [Using the pieces on their own](#using-the-pieces-on-their-own)) keeps the row, which ends `skipped` with this reason and counts as a gap |
 | `execution_failed` | A search or an enumeration failed, after the attempts allowed |
 | `no_pose`, `cost_cap`, `ingestion_pending` | A candidate was docked and got no pose, it was not docked because of the cap, or its results were not stored in time |
 | `update_failed`, `annotate_skipped_existing` | Annotation: a rename that failed, or a ligand the project already had that was left alone |
@@ -194,7 +197,9 @@ If the quotes come to more than what is left under the cap, `run()` raises
 `ApprovalError` before anything is confirmed. It carries `quoted`, `committed`
 and `cap`. Nothing was spent. To go on, raise `max_cost` and call `run()` again
 with the same run id: the shards that already ran are found again, and the
-others are quoted again at no cost.
+others are quoted again at no cost. Lowering `budget` or changing what is docked
+changes the shards that the run id already names, so once docking has started it
+needs a new run id.
 
 Shards are confirmed a few at a time (`DockingSettings.max_parallel_shards`).
 If a shard no longer fits under the cap when its turn comes, it and every later
@@ -211,8 +216,13 @@ and call `run(max_cost=...)` again. The searches, the enumerations and the
 docking executions are found by name and adopted, the ligands are found again
 and nothing is created twice, and only docking that has no result is quoted
 again. A run that is fully docked spends nothing, also under a lower cap. If an
-input changed, the names no longer match and the call raises `RunMismatchError`;
-restore the input, or start a new run with a new run id (the ligands the first
+input changed, the names no longer match and the call raises `RunMismatchError`.
+That includes the settings that define the pool (`budget`, `seed`, `shares`,
+`exclude`, the property filters and the fixed core): once the run has docked, a
+call whose candidates have no ligand in the project raises it before anything is
+registered, and the error lists those settings, because the platform keeps a
+hash of the inputs and not their values. Restore the input, or start a new run
+with a new run id (the ligands the first
 run registered are then found as ligands the project already has).
 
 **A lost run id.** `CandidateWorkflow.find_runs` is read-only and lists the runs
@@ -235,11 +245,14 @@ and the executions. `workflow.status(deep=True)` reads the docking results too
 and is slower. `workflow.cancel()` cancels every execution of the run that can
 still be cancelled, parked quotes included. An enumeration cannot be cancelled
 and finishes by itself, and an execution that was already confirmed may still be
-charged for what it used.
+charged for what it used. These three calls take the platform's listing at face
+value: an execution that the listing does not show is not counted or cancelled,
+and when only free steps are listed a note says that the listing shows no
+docking execution, which is not the same as saying that none exists.
 
 **The access token.** The client reads its token once and never refreshes it.
-`run()` refuses to start when the token has less than two hours left, with a
-margin of 15 minutes (`RunLimits.min_token_seconds_at_start` and
+`plan()` and `run()` refuse to start when the token has less than two hours
+left, with a margin of 15 minutes (`RunLimits.min_token_seconds_at_start` and
 `token_margin_seconds`), and no new execution is created or confirmed once the
 token would expire within the margin. That raises `TokenExpiryError` early, not
 a platform error half way. Get a new token, build a new client and call again
@@ -248,10 +261,12 @@ picked up. If a token has no readable expiry the check is off and a warning says
 so once.
 
 **Ctrl-C.** An interrupt ends the call with a `StageError` that names the run
-id, during the free steps and during docking alike. Executions that were already
-created keep running on the platform, and a docking execution that was already
-confirmed costs what it costs. Quotes that were parked are not cancelled, which costs
-nothing, and the next call adopts them. Call `run()` again with the same run id.
+id, during the free steps, registration, docking, ranking and annotation alike.
+Executions that were already created keep running on the platform, and a docking
+execution that was already confirmed costs what it costs. Ligands that were
+already registered stay in the project and are found again. Quotes that were
+parked are not cancelled, which costs nothing, and the next call adopts them.
+Call `run()` again with the same run id.
 Waits are made in slices of up to 60 seconds, so a plain script may need a
 moment to exit after Ctrl-C.
 
@@ -278,9 +293,12 @@ ligand merges into it and overwrites its name and tags. An answer that is not a
 list of ligands stops the call with a `RegistrationError` before anything is
 written. Before the first create, one structure that the project is known to
 hold is looked up as a check, and a look-up that does not find it stops the call
-the same way. If a create merges into a ligand the call did not know about,
-registration stops after the chunk that did it, with the partial result, so one
-chunk is the most that can be affected. Find out why the look-up missed the
+the same way. When no ligand has been found yet, the first request creates one
+ligand only (the first chunk is a single row), and that ligand is looked up
+before the next chunk is sent: a look-up that cannot see it stops the call with
+at most one ligand written. If a create merges into a ligand the call did not
+know about, registration stops after the chunk that did it, with the partial
+result, so one chunk is the most that can be affected. Find out why the look-up missed the
 structure before calling again: the merged ligand is found and used as it is.
 Set `RunLimits.allow_ligand_merges` to accept merges and go on.
 
@@ -313,10 +331,11 @@ ligands at fault are alone. They are reported (stage `dock`, reason
 never docked again, and the rest of the shard is docked as usual. Two limits
 turn a fault that hits everything into an error instead of a long search:
 `DockingSettings.max_isolation_creates` bounds the executions made to find the
-offenders in a round, and `DockingSettings.max_rejected_fraction` (0.05) stops a
-round before anything is confirmed when more than that share of its ligands is
-rejected. For a round of fewer than 20 ligands a single rejection is already
-more than 5 percent, so raise the fraction for a tiny run. A rejection that is
+offenders in a round (that many for each shard of the round, so a larger round
+may search for longer), and `DockingSettings.max_rejected_fraction` (0.05) stops
+a round before anything is confirmed when more than that share of its ligands is
+rejected. At least two rejected ligands in a round never stop it, so a tiny run
+does not need the fraction raised; a fraction of 0 allows none. A rejection that is
 not about single ligands stops the call with the platform's text, and nothing
 was spent.
 
@@ -336,7 +355,7 @@ the whole table at the latest stage, also after an error, and
 | `similarity` | Tanimoto similarity of the structure to the hit, on Morgan fingerprints |
 | `ligand_id` | The platform ligand the candidate is registered as. Two spellings of one new molecule share a ligand, and a ligand is ranked once |
 | `registration` | `created` (a ligand this run made and owns), `existing` (one the project already had) or `unresolved` |
-| `dock_status` | `scored`, `failed`, `skipped` or `pending` (not docked yet, or its results are not stored yet) |
+| `dock_status` | `scored`, `failed`, `skipped` (not docked, for example because of the cap, or because the row has no ligand) or `pending` (not docked yet, or its results are not stored yet) |
 | `pose_score` | The best pose score of the ligand. **Higher is better** |
 | `dock_constrained` | Whether the tool applied the constraint; see below |
 | `rank` | 1 is the best `pose_score` among the candidates that count for ranking |
@@ -412,9 +431,10 @@ keyword-only and the defaults are shown.
 | `max_parallel_shards` | `2` | Confirmed executions running at once |
 | `max_gap_rounds` | `2` | Times ligands without a score are docked again |
 | `shard_timeout_seconds` | `21600.0` | How long to wait for one execution |
-| `max_isolation_creates` | `400` | Executions that may be made in a round to find rejected ligands |
-| `max_rejected_fraction` | `0.05` | Share of a round that may be rejected before the round stops |
+| `max_isolation_creates` | `400` | Executions that may be made to find rejected ligands, for each shard of a round |
+| `max_rejected_fraction` | `0.05` | Share of a round that may be rejected before the round stops; at least two rejected ligands never stop it, and 0 allows none |
 | `prescreen` | `True` | Screen candidates locally for the tool's input checks before registering |
+| `allowed_elements` | `None` | Element symbols the local screen lets through; `None` is the docking tool's own list |
 
 ### `RunLimits`
 
@@ -425,7 +445,7 @@ keyword-only and the defaults are shown.
 | `token_margin_seconds` | `900.0` | Safety margin of the token check |
 | `min_token_seconds_at_start` | `7200.0` | Time the token must still be valid for at the start |
 | `poll_interval_seconds` | `5.0` | Seconds between status checks |
-| `max_unresolved_fraction` | `0.02` | Share of candidates that may end registration without a ligand, 0 to 1; more stops the run before docking |
+| `max_unresolved_fraction` | `0.02` | Share of candidates that may end registration without a ligand, 0 to 1; more stops the run before docking, but two never do and 0 allows none |
 | `ligand_headroom` | `None` | How many new ligands the project may take; more stops the run before the first write |
 | `registration_chunk_size` | `500` | Candidates per registration request, 1 to 1000 |
 | `cancel_quoted_on_stop` | `True` | Cancel parked quotes when the run stops on the cap or an error |
