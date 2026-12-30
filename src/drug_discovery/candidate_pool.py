@@ -984,7 +984,11 @@ def assemble_candidates(
     6. The hit and the structures in ``exclude`` are removed
        (``excluded_known``), each matched on its normalised structure.
     7. Descriptors that a row lacks are computed with RDKit from its
-       ``structure_key``; a value that is present is never overwritten.
+       ``structure_key``. A value the source supplied is kept, unless keying
+       the row gave another compound than the source sent (a salt or solvent
+       component removed, a charge neutralised): the supplied value is then
+       about a structure that is not the one proposed, so every descriptor of
+       that row is computed from the key instead.
     8. Property windows are applied. A row that fails one is removed under the
        first window it fails, in the order of the windows
        (``property:<window>``), and ``detail`` lists every window it fails; a
@@ -1533,15 +1537,45 @@ def _describe(compute: Callable[[Chem.Mol], float | int], mol: Chem.Mol) -> floa
         return float("nan")
 
 
+def _canonical_form(structure: object) -> str | None:
+    """Return the structure as RDKit writes it, or ``None`` if it cannot be read."""
+    if not isinstance(structure, str):
+        return None
+    with rdBase.BlockLogs():
+        mol = Chem.MolFromSmiles(structure)
+        return None if mol is None else Chem.MolToSmiles(mol)
+
+
+def _values_are_about_another_structure(frame: pd.DataFrame) -> np.ndarray:
+    """Say, for each row, whether the values a source gave describe another structure.
+
+    A source states its properties for the structure it sent. Keying the row
+    normalises that structure, and where the normalisation gives a different
+    compound - a salt or solvent component removed, a charge neutralised - the
+    row is proposed, filtered and docked as that compound, so the stated values
+    are not about it.
+    """
+    keys = frame[CANDIDATE_STRUCTURE_KEY_COLUMN].tolist()
+    given = frame[_SMILES].tolist()
+    return np.array(
+        [
+            _canonical_form(structure) != key
+            for structure, key in zip(given, keys, strict=True)
+        ],
+        dtype=bool,
+    )
+
+
 def _complete_properties(frame: pd.DataFrame) -> pd.DataFrame:
-    """Compute the descriptors that are missing, never replacing a value that is present."""
+    """Compute the descriptors that are missing or that describe another structure."""
     out = frame.copy()
     mols = out[_MOL].to_numpy()
+    stale = _values_are_about_another_structure(out)
     for column, compute in _DESCRIPTORS.items():
-        missing = out[column].isna().to_numpy()
-        if not missing.any():
+        recompute = out[column].isna().to_numpy() | stale
+        if not recompute.any():
             continue
-        positions = np.flatnonzero(missing)
+        positions = np.flatnonzero(recompute)
         completed = out[column].copy()
         completed.iloc[positions] = [_describe(compute, mols[p]) for p in positions]
         out[column] = completed

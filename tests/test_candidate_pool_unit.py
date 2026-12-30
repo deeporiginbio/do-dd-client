@@ -1077,6 +1077,65 @@ def test_property_completion_fills_only_missing_values() -> None:
     assert other["heavy_atoms"] == mol.GetNumHeavyAtoms()
 
 
+def test_properties_of_a_salt_are_recomputed_for_the_structure_that_is_kept() -> None:
+    """A value a source states for the salt does not judge the desalted structure.
+
+    The counter-ion is dropped when the row is keyed, so the structure that is
+    proposed and docked is the free base; a window on the weight of the salt
+    would otherwise remove a free base that is well inside it.
+    """
+    salt = "CC(=O)Nc1ccc(Cl)cc1.Cl"
+    free_base = Chem.MolFromSmiles(normalize_structure(salt))
+    assert Descriptors.MolWt(free_base) < 200 < 206.07  # the salt is over the window
+    hits = pd.DataFrame(
+        {
+            "smiles": [salt],
+            "row_id": [1],
+            "score": [0.9],
+            "library": ["onepot"],
+            "vendor_molecular_weight": [206.07],
+            "hbd": [9.0],
+        }
+    )
+    source = search_hits_to_candidates(hits, mode="ECFP4", parent_smiles=HIT)
+    assert source["molecular_weight"].tolist() == [206.07]
+
+    result = _run(
+        {SEARCH_ECFP4: source},
+        property_filters=[PropertyFilter("molecular_weight", maximum=200)],
+    )
+
+    row = result.candidates.iloc[0]
+    assert row["structure_key"] == normalize_structure(salt)
+    assert row["molecular_weight"] == pytest.approx(Descriptors.MolWt(free_base))
+    assert row["hbond_donor_count"] == Lipinski.NumHDonors(free_base)
+
+
+def test_properties_of_a_charged_form_are_recomputed_for_the_neutral_key() -> None:
+    """Neutralizing a structure also makes the values the source stated stale."""
+    charged = "CC(=O)Nc1ccc(CC(=O)[O-])cc1"
+    neutral = Chem.MolFromSmiles(normalize_structure(charged))
+    frame = _enum([charged], molecular_weight=[500.0], hbond_donor_count=[0.0])
+
+    row = _run({ENUM_S1: frame}).candidates.iloc[0]
+
+    assert row["molecular_weight"] == pytest.approx(Descriptors.MolWt(neutral))
+    assert row["hbond_donor_count"] == Lipinski.NumHDonors(neutral)
+
+
+def test_properties_of_a_structure_written_another_way_are_kept() -> None:
+    """A structure written in another valid way is the same compound, so its values stand."""
+    written = "Clc1ccc(NC(C)=O)cc1"  # the same compound as _para("Cl")
+    assert normalize_structure(written) == normalize_structure(_para("Cl"))
+    assert written != normalize_structure(written)
+    frame = _enum([written], molecular_weight=[123.0], logp=[9.5])
+
+    row = _run({ENUM_S1: frame}, property_filters=()).candidates.iloc[0]
+
+    assert row["molecular_weight"] == 123.0
+    assert row["logp"] == 9.5
+
+
 def _with_properties(smiles: str, **values) -> pd.DataFrame:
     """One enumeration row with every descriptor given, so none is computed."""
     properties = {
