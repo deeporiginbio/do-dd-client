@@ -1415,10 +1415,31 @@ def test_a_malformed_listing_answer_stops_a_resumed_run_before_any_step_on_mock(
 
 
 def seed_a_users_ligand(
-    run: tuple[str, str], base: DeepOriginClient, workflow: CandidateWorkflow
+    run: tuple[str, str],
+    base: DeepOriginClient,
+    workflow: CandidateWorkflow,
+    *,
+    first: bool = False,
 ) -> dict[str, Any]:
-    """Create, in the run's project, a ligand of somebody else that a candidate of the run also is."""
-    structure = workflow.plan().candidates.loc[3, "structure_key"]
+    """Create, in the run's project, a ligand of somebody else that a candidate of the run also is.
+
+    Args:
+        run: The run id and project.
+        base: The client the run's own client is made from.
+        workflow: The workflow whose plan names the candidate.
+        first: Whether the candidate is the first one registration sends, which
+            makes the one-row first chunk merge into the ligand. By default it is
+            a later one.
+
+    Returns:
+        The ligand that was created.
+    """
+    candidates = workflow.plan().candidates
+    structure = (
+        candidates.sort_values("candidate_id")["structure_key"].iloc[0]
+        if first
+        else candidates.loc[3, "structure_key"]
+    )
     owner = run_client(DeepOriginClient.from_local()._session, run[1])
     return create_rows(
         owner, [structure], name="a scientist's ligand", tags={"note": "keep me"}
@@ -1487,6 +1508,39 @@ def test_a_lookup_blind_to_structures_stops_the_run_before_it_writes_on_mock(
     assert docking_rows(run) == []
 
 
+def test_a_search_blind_to_everything_is_caught_by_the_first_write_without_a_merge_on_mock(
+    run: tuple[str, str],
+    base: DeepOriginClient,
+    registered_protein: Protein,
+    unregistered_pocket: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When the first ligand to be created is new, a look-up that cannot see it stops the run at once: no ligand of the user is merged into."""
+    workflow = docking_workflow(
+        run,
+        base,
+        registered_protein,
+        unregistered_pocket,
+        final_size=RUN_BUDGET,
+        limits=dataclasses.replace(_RUN_LIMITS, registration_chunk_size=2),
+    )
+    seeded = seed_a_users_ligand(run, base, workflow)
+    monkeypatch.setattr(
+        Entities, "search_ligands", lambda self, **kwargs: {"data": [], "count": 0}
+    )
+
+    with pytest.raises(RegistrationError, match="which this call created") as raised:
+        workflow.run(max_cost=CAP)
+
+    monkeypatch.undo()
+    assert raised.value.outcome.n_overwritten == 0
+    assert users_ligand_is_untouched(run, seeded["id"])
+    assert len(project_ligands(run_client(*run))) == 2, (
+        "the user's ligand and the one single-row first chunk created"
+    )
+    assert docking_rows(run) == []
+
+
 def test_a_search_blind_to_everything_costs_one_merge_and_a_rerun_goes_on_on_mock(
     run: tuple[str, str],
     base: DeepOriginClient,
@@ -1507,7 +1561,7 @@ def test_a_search_blind_to_everything_costs_one_merge_and_a_rerun_goes_on_on_moc
         final_size=RUN_BUDGET,
         limits=dataclasses.replace(_RUN_LIMITS, registration_chunk_size=2),
     )
-    seeded = seed_a_users_ligand(run, base, workflow)
+    seeded = seed_a_users_ligand(run, base, workflow, first=True)
     monkeypatch.setattr(
         Entities, "search_ligands", lambda self, **kwargs: {"data": [], "count": 0}
     )
