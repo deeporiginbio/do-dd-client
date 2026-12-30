@@ -2492,7 +2492,8 @@ class SecondaryPharmacology(
         read.
 
         Like the poses from :meth:`get_poses`, these are panel poses with no pose
-        result id, so they can't be passed to ABFE or RBFE.
+        result id, so they can't be passed to absolute binding free energy (ABFE)
+        or relative binding free energy (RBFE) calculations.
 
         Args:
             ligand: A ligand, or its platform ligand id. A ligand without an id is
