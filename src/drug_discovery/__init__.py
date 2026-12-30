@@ -45,12 +45,15 @@ __all__ = [
     "UniprotDiscovery",
     "UniprotDiscoveryCandidate",
     "SecondaryPharmacology",
+    "Panel",
+    "PanelSelection",
 ]
 
 DATA_DIR = files("deeporigin.data")
 BRD_DATA_DIR = DATA_DIR / "brd"
 
 _POCKET_FINDER_MODULE = "deeporigin.drug_discovery.pocket_finder"
+_SECONDARY_PHARMA_MODULE = "deeporigin.drug_discovery.secondary_pharma"
 
 _LAZY_IMPORTS = {
     "Protein": ("deeporigin.drug_discovery.structures.protein", "Protein"),
@@ -80,10 +83,9 @@ _LAZY_IMPORTS = {
     "Molprops": ("deeporigin.drug_discovery.molprops", "Molprops"),
     "Admet": ("deeporigin.drug_discovery.admet", "Admet"),
     "Metabolism": ("deeporigin.drug_discovery.metabolism", "Metabolism"),
-    "SecondaryPharmacology": (
-        "deeporigin.drug_discovery.secondary_pharma",
-        "SecondaryPharmacology",
-    ),
+    "SecondaryPharmacology": (_SECONDARY_PHARMA_MODULE, "SecondaryPharmacology"),
+    "Panel": (_SECONDARY_PHARMA_MODULE, "Panel"),
+    "PanelSelection": (_SECONDARY_PHARMA_MODULE, "PanelSelection"),
     "Protonation": ("deeporigin.drug_discovery.protonation", "Protonation"),
     "Konnektor": ("deeporigin.drug_discovery.konnektor", "Konnektor"),
     "KonnektorResult": ("deeporigin.drug_discovery.konnektor", "KonnektorResult"),
