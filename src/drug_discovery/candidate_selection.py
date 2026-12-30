@@ -127,15 +127,15 @@ _Int = int | np.integer
 _Real = float | int | np.number
 
 
-#: Each bound of a window: the comparison that fails a value, and whether it is
-#: the lower bound. ``minimum`` fails a value below it, ``exclusive_minimum``
-#: also a value equal to it, and so on for the upper bounds.
-_BOUNDS: Mapping[str, tuple[str, bool]] = MappingProxyType(
+#: Each bound a window can carry, lower ones first, with the comparison that
+#: fails a value: ``minimum`` fails a value below it, ``exclusive_minimum`` one
+#: below or equal to it, and so on for the upper bounds.
+_BOUNDS: Mapping[str, str] = MappingProxyType(
     {
-        "minimum": ("lt", True),
-        "exclusive_minimum": ("le", True),
-        "maximum": ("gt", False),
-        "exclusive_maximum": ("ge", False),
+        "minimum": "lt",
+        "exclusive_minimum": "le",
+        "maximum": "gt",
+        "exclusive_maximum": "ge",
     }
 )
 
@@ -245,9 +245,7 @@ class PropertyFilter:
 
     def _comparisons(self) -> list[tuple[Any, str]]:
         """Return each given bound with the comparison a value fails it by."""
-        return [
-            (bound, _BOUNDS[name][0]) for name, bound in self._given_bounds().items()
-        ]
+        return [(bound, _BOUNDS[name]) for name, bound in self._given_bounds().items()]
 
     def _as_float(self, name: str, bound: Any) -> float:
         """Return ``bound`` as a float, or raise if it is not a usable number.
@@ -1530,8 +1528,13 @@ def _diverse_positions(
         return [], len(unparsed)
 
     structures = dict(zip(positions, fingerprints, strict=True))
-    scores = _scores_of(df.iloc[positions], score_column)
-    anchor = _best_scoring_key(scores, positions, higher_is_better=higher_is_better)
+    anchor = None
+    if score_column is not None:
+        anchor = _best_scoring_key(
+            df[score_column].iloc[positions],
+            positions,
+            higher_is_better=higher_is_better,
+        )
     picked = _pick_spread(structures, positions, count, anchor=anchor, seed=seed)
     return sorted(picked), len(unparsed)
 
@@ -1557,10 +1560,10 @@ def _pick_spread(
     if count >= len(candidates):
         return list(candidates)
     taken = list(already)
-    fingerprints = [structures[key] for key in taken + list(candidates)]
+    fingerprints = [structures[key] for key in (*taken, *candidates)]
     first_picks = list(range(len(taken)))
     if anchor is not None:
-        first_picks.append(len(taken) + list(candidates).index(anchor))
+        first_picks.append(len(taken) + candidates.index(anchor))
     picked = rdSimDivPickers.MaxMinPicker().LazyBitVectorPick(
         fingerprints,
         len(fingerprints),
@@ -1572,21 +1575,16 @@ def _pick_spread(
     return [candidates[int(index) - offset] for index in picked if int(index) >= offset]
 
 
-def _scores_of(df: pd.DataFrame, score_column: str | None) -> np.ndarray:
-    """Return the rows' scores as floats, with anything unreadable as NaN."""
-    if score_column is None:
-        return np.empty(0, dtype="float64")
-    return pd.to_numeric(df[score_column], errors="coerce").to_numpy(dtype="float64")
-
-
 def _best_scoring_key(
-    scores: np.ndarray, keys: Sequence[int], *, higher_is_better: bool
+    column: pd.Series, keys: Sequence[int], *, higher_is_better: bool
 ) -> int | None:
     """Return the key of the best-scoring row, or ``None`` if none has a score.
 
-    ``scores`` and ``keys`` are in the same order, so among equal scores the
-    first in structure order wins.
+    ``column`` holds the candidates' scores in the order of ``keys``, so among
+    equal scores the first in structure order wins. Anything that does not read
+    as a number is no score.
     """
+    scores = pd.to_numeric(column, errors="coerce").to_numpy(dtype="float64")
     if scores.size == 0 or np.isnan(scores).all():
         return None
     best = np.nanargmax(scores) if higher_is_better else np.nanargmin(scores)
@@ -1815,10 +1813,13 @@ class _Selection:
         already = [
             label for label, strategy in self.taken.items() if strategy == "diversity"
         ]
-        scores = _scores_of(self.remaining.loc[candidates], self.score_column)
-        anchor = _best_scoring_key(
-            scores, candidates, higher_is_better=self.higher_is_better
-        )
+        anchor = None
+        if self.score_column is not None:
+            anchor = _best_scoring_key(
+                self.remaining[self.score_column].loc[candidates],
+                candidates,
+                higher_is_better=self.higher_is_better,
+            )
         return pd.Index(
             _pick_spread(
                 self.structures,
