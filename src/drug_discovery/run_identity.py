@@ -474,9 +474,10 @@ def _belongs_to(record: Mapping[str, Any], *, run_id: str, project_id: str) -> b
         run's first 8 characters, and it is not recorded under another project.
     """
     row_project = record[_PROJECT_ID]
+    run8 = run_id[:_RUN8_LENGTH]
     return (
         record[_SESSION] == run_id
-        and record[_RUN8_COLUMN] == run_id[:_RUN8_LENGTH]
+        and record[_RUN8_COLUMN] == run8
         and (_is_missing(row_project) or row_project == project_id)
     )
 

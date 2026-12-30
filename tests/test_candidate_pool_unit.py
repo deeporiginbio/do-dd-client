@@ -1880,3 +1880,35 @@ def test_the_checks_that_the_workflow_reuses_are_public_and_refuse_what_they_sho
         candidate_pool.checked_core("C", "smarts", "nowhere")
     assert candidate_pool.checked_filters(None) is DEFAULT_PROPERTY_FILTERS
     assert candidate_pool.checked_exclude(None) == ()
+
+
+def test_row_by_row_columns_follow_their_rows_whatever_the_index() -> None:
+    """Origin, site and similarity belong to their own row when the index is not 0, 1, 2, ..."""
+    keys = [
+        normalize_structure(_para(substituent)) for substituent in ("Cl", "Br", "F")
+    ]
+    frame = pd.DataFrame(
+        {
+            constants.CANDIDATE_STRUCTURE_KEY_COLUMN: keys,
+            constants.CANDIDATE_SOURCES_COLUMN: [
+                (ENUM_S2,),
+                (SEARCH_ECFP4,),
+                (ENUM_S1, SEARCH_MCS),
+            ],
+        },
+        index=[7, 3, 9],
+    )
+    hit_key = normalize_structure(HIT)
+
+    provenance = candidate_pool._recompute_provenance(frame)
+    assert provenance["origin"].tolist() == ["enumeration", "search", "search"]
+    assert provenance["site"].tolist() == ["s2", "search", "s1"]
+
+    scored = candidate_pool._add_similarity(
+        frame, hit_key=hit_key, ledger=candidate_pool._Ledger()
+    )
+    expected = candidate_pool._hit_similarity(
+        hit_key, [Chem.MolFromSmiles(key) for key in keys]
+    )
+    assert scored["similarity"].tolist() == pytest.approx(expected.tolist())
+    assert scored.index.tolist() == [7, 3, 9]
