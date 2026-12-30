@@ -2840,7 +2840,8 @@ def create_tools_router(
         ``MOCK_LIGAND_SEARCH_HITS_PER_LIBRARY`` hits with descending scores.
         REAL hits below ``threshold`` are dropped (onepot hits are not, as in
         the tool), the rest are merged and ranked best first, and ``limit`` is
-        applied once to the merged list.
+        applied once to the merged list. ``price_usd`` and ``supplier_risk``
+        are filled in for onepot (catalog) hits only, as the tool does.
         """
         from deeporigin.utils.constants import (
             LIGAND_SEARCH_DEFAULT_LIBRARIES,
@@ -2858,19 +2859,23 @@ def create_tools_router(
                 # The tool applies the threshold to REAL only.
                 if library == "enamine_real_synthons" and score < threshold:
                     continue
-                hits.append(
-                    {
-                        "smiles": f"{'C' * (k + 1)}C(=O)Nc1ccc(O)cc1",
-                        "inchikey": f"MOCK{lib_index}{k:09d}-UHFFFAOYSA-N",
-                        "library": library,
-                        "vendor_name": "Mock Vendor",
-                        "vendor_catalog_id": "",
-                        "result_type": (
-                            "catalog" if library == "onepot" else "reconstructed"
-                        ),
-                        "score": score,
-                    }
-                )
+                hit = {
+                    "smiles": f"{'C' * (k + 1)}C(=O)Nc1ccc(O)cc1",
+                    "inchikey": f"MOCK{lib_index}{k:09d}-UHFFFAOYSA-N",
+                    "library": library,
+                    "vendor_name": "Mock Vendor",
+                    "vendor_catalog_id": "",
+                    "result_type": (
+                        "catalog" if library == "onepot" else "reconstructed"
+                    ),
+                    "score": score,
+                }
+                if library == "onepot":
+                    # Only a catalog hit has a supplier to price: a
+                    # reconstructed product leaves both columns blank.
+                    hit["price_usd"] = round(10.0 + k, 2)
+                    hit["supplier_risk"] = "low" if k % 2 == 0 else "medium"
+                hits.append(hit)
         hits.sort(key=lambda h: -h["score"])
         return hits[:limit] if limit < len(hits) else hits
 

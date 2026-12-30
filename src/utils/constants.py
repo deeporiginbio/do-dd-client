@@ -547,7 +547,13 @@ LIGAND_SEARCH_LIMIT_MAX = 100_000
 The limit is applied once, after hits from every selected library are merged and
 ranked together, so one library can fill it. A search that covers only
 :data:`LIGAND_SEARCH_CAPPED_LIBRARIES` is held to
-:data:`LIGAND_SEARCH_CAPPED_LIMIT_MAX` instead."""
+:data:`LIGAND_SEARCH_CAPPED_LIMIT_MAX` instead.
+
+This is the ceiling the tool's input schema accepts, not a promise about how
+long such a search takes. A limit in the tens of thousands takes proportionally
+longer to run and can outlast
+:data:`LIGAND_SEARCH_RUN_TIMEOUT_SECONDS`; submit one asynchronously and wait
+for it instead of relying on the default blocking timeout."""
 
 LIGAND_SEARCH_CAPPED_LIBRARIES: frozenset[str] = frozenset({"onepot"})
 """Libraries that cannot fill a ``limit`` above
@@ -559,6 +565,16 @@ this set; adding any other library lifts it to :data:`LIGAND_SEARCH_LIMIT_MAX`."
 LIGAND_SEARCH_CAPPED_LIMIT_MAX = 1000
 """Maximum ``limit`` for a search that covers only
 :data:`LIGAND_SEARCH_CAPPED_LIBRARIES`."""
+
+LIGAND_SEARCH_LARGE_LIMIT_MIN_VERSION = "3.1.0"
+"""Oldest ligand-search release that accepts a ``limit`` above
+:data:`LIGAND_SEARCH_CAPPED_LIMIT_MAX`.
+
+Older releases cap ``limit`` at :data:`LIGAND_SEARCH_CAPPED_LIMIT_MAX` in their
+input schema and refuse anything larger. The SDK cannot gate on this by itself:
+its pinned tool version is a bare major, which the platform resolves to the
+newest registered release of that major, so what a given environment accepts
+depends on what is registered there."""
 
 LIGAND_SEARCH_DEFAULT_LIMIT = 1000
 """Number of hits requested when the caller does not choose a ``limit``."""
