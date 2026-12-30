@@ -17,10 +17,12 @@ To run it you need:
   [constrained docking](docking.md#constrained-docking)
 - a reference ligand, the hit, with a structure file on the platform as for
   constrained docking, and `reference_pose`, a 3D pose of the hit
-- a `core`: the part of the hit to keep, as
-  [SMARTS :octicons-link-external-16:](https://www.daylight.com/dayhtml/doc/theory/theory.smarts.html)
-  (or SMILES, with `core_format="smiles"`). The groups of the hit outside the
-  core are the positions that are enumerated.
+- a `core`: the part of the hit to keep, as a simplified molecular-input
+  line-entry system (SMILES) string with `core_format="smiles"`, or, by default,
+  as a
+  [SMILES arbitrary target specification (SMARTS) :octicons-link-external-16:](https://www.daylight.com/dayhtml/doc/theory/theory.smarts.html)
+  pattern. The groups of the hit outside the core are the positions that are
+  enumerated.
 - a `budget`: an upper bound on the number of candidates that are registered and
   docked
 - a `run_id` that you choose and keep
@@ -364,7 +366,7 @@ turn a fault that hits everything into an error instead of a long search:
 offenders in a round (that many for each shard of the round, so a larger round
 may search for longer), and `DockingSettings.max_rejected_fraction` (0.05) stops
 a round before anything is confirmed when more than that share of its ligands is
-rejected. At least two rejected ligands in a round never stop it, so a tiny run
+rejected. Up to two rejected ligands in a round never stop it, so a tiny run
 does not need the fraction raised; a fraction of 0 allows none. A rejection that is
 not about single ligands stops the call with the platform's text, and nothing
 was spent.
@@ -430,7 +432,7 @@ keyword-only and the defaults are shown.
 
 | Field | Default | What it does |
 | --- | --- | --- |
-| `modes` | `('ECFP4', 'MCS')` | Similarity methods; one search per mode |
+| `modes` | `('ECFP4', 'MCS')` | Similarity methods, one search per mode: `ECFP4` (extended-connectivity fingerprint) and `MCS` (maximum common substructure) |
 | `libraries` | `('enamine_real_synthons',)` | Libraries to search; see [Third-party library](#third-party-library) |
 | `limit` | `1000` | Most hits one search returns, 1 to 100,000 |
 | `threshold` | `0.4` | Lowest similarity a hit may have, 0 to 1 |
@@ -464,7 +466,7 @@ keyword-only and the defaults are shown.
 | `max_gap_rounds` | `2` | Times ligands without a score are docked again |
 | `shard_timeout_seconds` | `21600.0` | How long to wait for one execution |
 | `max_isolation_creates` | `400` | Executions that may be made to find rejected ligands, for each shard of a round |
-| `max_rejected_fraction` | `0.05` | Share of a round that may be rejected before the round stops; at least two rejected ligands never stop it, and 0 allows none |
+| `max_rejected_fraction` | `0.05` | Share of a round that may be rejected before the round stops; up to two rejected ligands never stop it, and 0 allows none |
 | `prescreen` | `True` | Screen candidates locally for the tool's input checks before registering |
 | `allowed_elements` | `None` | Element symbols the local screen lets through; `None` is the SDK's copy of the docking tool's list |
 

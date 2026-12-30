@@ -80,7 +80,7 @@ def test_the_page_names_the_tolerances_and_the_first_chunk_the_code_applies():
     text = PAGE.read_text(encoding="utf-8")
 
     assert DOCKING_REJECTED_TOLERATED == 2
-    assert "At least two rejected ligands in a round never stop it" in text
+    assert "Up to two rejected ligands in a round never stop it" in text
     assert LIGAND_REGISTRATION_UNRESOLVED_TOLERATED == 2
     assert "two never do and 0 allows none" in text
     assert LIGAND_REGISTRATION_FIRST_CHUNK_ROWS == 1
