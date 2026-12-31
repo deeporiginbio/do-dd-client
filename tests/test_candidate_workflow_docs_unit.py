@@ -392,16 +392,17 @@ def test_the_result_table_names_real_columns_and_the_ones_the_text_uses():
     } <= documented
 
 
-NOTE_PREFIXES = (
-    "capped",
-    "truncated",
-    "below_target",
-    "empty_result",
-    "no_rows",
-    "adopted",
-    "check",
-    "retracted",
+NOTE_LITERALS = (
+    ("capped", '"capped"'),
+    ("truncated", '"truncated"'),
+    ("below_target", 'f"below_target:'),
+    ("empty_result", 'f"empty_result:'),
+    ("no_rows", 'f"no_rows:'),
+    ("adopted", 'f"adopted:'),
+    ("check", 'f"check:'),
+    ("retracted", 'f"retracted:'),
 )
+"""Each note the page gives as an example, and the literal the code writes it with."""
 SOURCES = (
     PAGE.parent.parent.parent.parent
     / "src"
@@ -414,14 +415,14 @@ SOURCES = (
 )
 
 
-@pytest.mark.parametrize("prefix", NOTE_PREFIXES)
-def test_every_stage_note_the_page_names_is_one_the_code_writes(prefix):
+@pytest.mark.parametrize(("prefix", "literal"), NOTE_LITERALS)
+def test_every_stage_note_the_page_names_is_one_the_code_writes(prefix, literal):
     """The examples of stage notes are the note names the run really records."""
     page = PAGE.read_text(encoding="utf-8")
     code = "".join(source.read_text(encoding="utf-8") for source in SOURCES)
 
     assert f"`{prefix}:" in page, "the page gives this note as an example"
-    assert f'"{prefix}' in code, "the code writes a note of this name"
+    assert code.count(literal) == 1, "the code writes a note of this name, once"
 
 
 REFERENCE_PAGES = (
