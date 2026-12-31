@@ -923,6 +923,39 @@ def test_read_scores_reads_each_execution_once_when_the_in_operator_is_refused()
     assert len(frame) == 501
 
 
+def test_read_scores_keeps_the_flagged_and_the_unflagged_whole_reads_apart() -> None:
+    """After a refusal, a ligand with no flagged pose is read again from every execution, without the flag.
+
+    The rows kept for the call belong to the flag they were asked with: the
+    flagged answer holds no row of a ligand whose poses are all unflagged.
+    """
+    client = client_with(
+        [
+            pose_row("a", 5.0, execution="e1"),
+            pose_row("b", 3.0, execution="e2", best=False),
+        ],
+        refuse_in=_refused(422),
+    )
+
+    frame = read(client, ["a", "b"], execution_ids=["e1", "e2"])
+
+    calls = client.results.calls
+    assert [next(iter(call["filter"]["compute_job_id"])) for call in calls] == [
+        "in",
+        "eq",
+        "eq",
+        "eq",
+        "eq",
+    ]
+    assert ["best_pose" in call["filter"] for call in calls[1:]] == [
+        True,
+        True,
+        False,
+        False,
+    ], "the unflagged pass asks every execution again, without the flag"
+    assert scores_by_ligand(frame) == {"a": 5.0, "b": 3.0}
+
+
 def test_read_scores_names_no_filter_it_cannot_know_was_refused(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
