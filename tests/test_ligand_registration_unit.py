@@ -2894,3 +2894,27 @@ def test_one_candidate_the_database_skips_stops_a_call_that_allows_none() -> Non
 
     assert too_many_unresolved(1, 1, 0.0) is True
     assert too_many_unresolved(1, 1, 0.5) is False
+
+
+@pytest.mark.usefixtures("single_row_first_chunk")
+def test_a_first_row_whose_structure_the_look_up_now_finds_as_existing_proves_the_look_up() -> (
+    None
+):
+    """A row that left no ligand of its own, but whose structure is found, is proof enough.
+
+    The look-ups made before the first write (the two that adopt, and the check
+    that asks for a ligand the project holds) all miss the user's ligand, and
+    the create for it never lands; the look-up made after it finds the ligand.
+    That look-up works, so the rest of the rows go out together.
+    """
+    fake = FakeEntities()
+    candidates = make_candidates(4)
+    theirs = seeded_user_ligand(fake, candidates.loc[0, "structure_key"])
+    fake.blind_searches = 3
+    fake.skip = {candidates.loc[0, "structure_key"]}
+
+    outcome = register(fake, candidates, chunk_size=500)
+
+    assert [len(call) for call in fake.creates] == [1, 3]
+    assert keeps_its_name_and_tags(theirs)
+    assert outcome.table["registration"].tolist() == [EXISTING] + [CREATED] * 3
