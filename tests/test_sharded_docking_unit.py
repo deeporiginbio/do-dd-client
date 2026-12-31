@@ -5137,6 +5137,34 @@ def test_a_resume_at_a_smaller_shard_size_says_which_setting_to_restore() -> Non
     assert "shard_size" in caught.value.footer
 
 
+def test_another_shard_size_after_a_stop_that_cancelled_every_quote_starts_the_shards_again() -> (
+    None
+):
+    """With nothing live left at a position, another shard size is not refused, and the shard is paid once."""
+    platform = FakePlatform()
+    raises_approval(
+        platform,
+        candidates_of(8),
+        settings=DockingSettings(shard_size=4),
+        max_cost=1.0,
+    )
+    assert len(platform.of("create")) == 2
+    assert set(platform.statuses().values()) == {"Cancelled"}, "the stop cancelled both"
+    assert len(platform.of("confirm")) == 0, "nothing was paid"
+
+    outcome = run_dock(
+        platform,
+        candidates_of(8),
+        settings=DockingSettings(shard_size=8),
+        max_cost=100.0,
+    )
+
+    assert [len(c.ligands) for c in platform.of("create")] == [4, 4, 8]
+    assert len(platform.of("confirm")) == 1, "only the new shard was confirmed"
+    assert statuses_of(outcome) == ["scored"] * 8
+    assert outcome.committed_cost == pytest.approx(8.0), "paid once"
+
+
 def test_a_shard_size_that_matches_no_part_of_a_split_is_refused_before_any_create() -> (
     None
 ):
