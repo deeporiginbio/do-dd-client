@@ -1205,6 +1205,23 @@ def test_runner_refuses_a_step_that_exists_under_other_inputs() -> None:
     assert platform.executions.kinds() == ["list"]
 
 
+def test_an_enumeration_is_waited_for_under_the_search_timeout() -> None:
+    """The enumerations have no wait of their own: an adopted enumeration that keeps running is bounded by the same setting, and the message names it."""
+    step = step_of(EXECUTION_STEP_ENUM, "s1")
+    platform = FakePlatform([dto_of(step, status=RUNNING)])
+    platform.executions.wait_error = TimeoutError("still running")
+
+    with pytest.raises(StageError, match="keeps running") as raised:
+        runner_of(platform, timeout=0.05).run([step])
+
+    assert raised.value.stage == "enumerate"
+    assert step.name in str(raised.value)
+    assert "search.timeout_seconds" in str(raised.value)
+    assert wait_timeouts(platform) and all(
+        timeout <= 0.05 for timeout in wait_timeouts(platform)
+    )
+
+
 def test_runner_times_out_naming_the_step_and_keeps_the_execution_running() -> None:
     """A step that does not finish in time stops the stage with a message that says it keeps running."""
     step = step_of(EXECUTION_STEP_SEARCH, "ecfp4")

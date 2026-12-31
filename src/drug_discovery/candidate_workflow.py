@@ -415,8 +415,10 @@ class SearchSettings:
             mode its own cutoff and must name every mode of ``modes``, because
             what counts as similar differs between the methods.
         tool_version: The search tool version, or ``None`` for the SDK's pin.
-        timeout_seconds: How long to wait for one search to finish. It keeps
-            running on the platform when this runs out.
+        timeout_seconds: How long to wait for one free step to finish. It bounds
+            every step the plan waits for, the enumerations included, because
+            they have no wait of their own. The step keeps running on the
+            platform when this runs out, and the next call picks it up.
     """
 
     modes: tuple[str, ...] = ("ECFP4", "MCS")
@@ -479,6 +481,9 @@ class SearchSettings:
 @dataclass(frozen=True, kw_only=True)
 class EnumerationSettings:
     """How analogues of the hit are enumerated, one execution per site.
+
+    There is no wait here: how long one enumeration is waited for is
+    :attr:`SearchSettings.timeout_seconds`, which bounds every free step.
 
     Attributes:
         enabled: Whether to enumerate at all. ``False`` skips the stage: no site
