@@ -182,12 +182,14 @@ class Enumerator(Execution, SyncExecutableMixin):
         reaction_sites: Named-reaction sites for REACTION enumeration.
         radius: CReM environment radius (MMP modes).
         max_fragment_size: Maximum heavy atoms in the added/replacement fragment (MMP modes).
-        target_count: Upper bound on the number of products returned, or ``None``
-            to use the tool's own default limit. A run can return fewer.
+        target_count: Number of products to return, or ``None`` to use the
+            tool's own default limit. A run returns that many whenever the tool
+            finds that many distinct products; a shorter result means it ran out.
         seed: Sampling seed that makes the retained subset repeatable, or ``None``
             to let the tool choose one per execution.
-        cap_hit: Whether the last run returned as many products as it asked for
-            (MMP/REACTION), or ``None`` before a run or for ``AVAILABLE_REACTIONS``.
+        cap_hit: Whether the last run found more products than it returned and
+            dropped the surplus (MMP/REACTION), or ``None`` before a run or for
+            ``AVAILABLE_REACTIONS``.
     """
 
     tool_key: str = TOOL_KEYS_AND_VERSIONS["enumerator"]["tool_key"]
@@ -222,19 +224,21 @@ class Enumerator(Execution, SyncExecutableMixin):
             radius: CReM environment radius for MMP modes (1-5). Defaults to 1.
             max_fragment_size: Maximum heavy atoms in the added/replacement fragment
                 for MMP modes (1-15). Defaults to 10.
-            target_count: Upper bound on the number of products returned (1-10,000).
-                It is a bound, not a promise: ``ANALOGUE`` and ``REACTION`` can
-                return fewer products while more are still reachable, and a short
-                result does not mean the parent was exhausted. When more products
-                are available than are returned, the retained subset is an
-                arbitrary sample. Not sent when ``None``, in which case the tool
-                applies its own default limit. Not used by ``AVAILABLE_REACTIONS``.
+            target_count: Number of products to return (1-10,000). A run returns
+                that many whenever the tool finds that many distinct products;
+                a shorter result means it ran out of distinct products within its
+                search, which says nothing about other parents or settings. When
+                more products are available than are returned, the surplus is
+                dropped and the retained subset is an arbitrary sample. Not sent
+                when ``None``, in which case the tool applies its own default
+                limit. Not used by ``AVAILABLE_REACTIONS``.
             seed: Seed (0-4,294,967,295) for the sampling that picks the retained
                 products, so the same inputs, seed, tool version and fragment
-                library return the same set. It changes nothing when the bound
-                does not force a choice, including a single-site ``REACTION`` run.
-                Not sent when ``None``, in which case the tool chooses a seed per
-                execution. Not used by ``AVAILABLE_REACTIONS``.
+                library return the same set. It changes nothing when there is no
+                surplus to choose from, or in a ``REACTION`` run where only one
+                site contributed products. Not sent when ``None``, in which case
+                the tool chooses a seed per execution. Not used by
+                ``AVAILABLE_REACTIONS``.
             tool_version: Platform tool version to run. Settable so callers can pin
                 or upgrade independently of the SDK release.
             client: Optional API client. Uses the default if not provided.
@@ -409,9 +413,10 @@ class Enumerator(Execution, SyncExecutableMixin):
 
     @property
     def target_count(self) -> int | None:
-        """Upper bound on the products returned, or ``None`` when not set (read-only).
+        """Number of products asked for, or ``None`` when not set (read-only).
 
-        A run can return fewer products than this, with more still reachable.
+        A run returns that many whenever the tool finds that many distinct
+        products; a shorter result means it ran out of them.
         """
         return self._target_count
 
@@ -422,12 +427,15 @@ class Enumerator(Execution, SyncExecutableMixin):
 
     @property
     def cap_hit(self) -> bool | None:
-        """Whether the last MMP/REACTION run returned as many products as it asked for.
+        """Whether the last MMP/REACTION run dropped products it had found.
 
-        ``True`` when the run reached its ``target_count``, ``False`` otherwise -
-        including a short run that left products behind, so ``False`` does not
-        mean the parent was enumerated exhaustively. ``None`` before :meth:`run`,
-        or for ``AVAILABLE_REACTIONS`` (which returns every site it finds).
+        ``True`` when the tool found more products than ``target_count`` and
+        dropped the surplus, so the products returned are an arbitrary sample.
+        ``False`` when it returned everything it found, which includes an exact
+        fit and a shorter result that ran out of products, so ``False`` does not
+        mean the parent was enumerated exhaustively. ``None`` before
+        :meth:`run`, or for ``AVAILABLE_REACTIONS`` (which returns every site it
+        finds).
         """
         return self._cap_hit
 

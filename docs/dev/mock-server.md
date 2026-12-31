@@ -12,7 +12,7 @@ The mock server is organized into routers, each handling a group of related endp
 
 | Router | File | Responsibilities |
 |---|---|---|
-| **data_platform** | `routers/data_platform.py` | Entity CRUD (proteins, ligands, including a batch create that follows the platform: see [Ligand batch create and search](#ligand-batch-create-and-search)), entity search (`offset` or `cursor`, with `meta.nextCursor` while more rows remain), result-explorer search |
+| **data_platform** | `routers/data_platform.py` | Entity CRUD (proteins, ligands, including a batch create that models the platform's endpoint as the SDK understands it: see [Ligand batch create and search](#ligand-batch-create-and-search)), entity search (`offset` or `cursor`, with `meta.nextCursor` while more rows remain), result-explorer search |
 | **tools** | `routers/tools.py` | Tool executions (list/get/cancel/confirm/run), clusters |
 | **files** | `routers/files.py` | File upload/download |
 | **entities** | `routers/entities.py` | Entity management |
@@ -273,8 +273,9 @@ Ligand IDs are **deterministic** — derived from a SHA-256 hash of the canonica
 - A structure the project does not have yet is inserted with a new id (13 characters of the Crockford base32 alphabet), unless the row carries its own `id`. The row's `name`, `tags` and `project_id` are stored; a row without a `project_id` lands in the default mock project.
 - A structure the project already has is merged. When the row changes the name or the tags, the ligand gets a new `version` with the new values (its id stays); when the row changes neither, the ligand is returned as it is.
 - The answer lists the inserted records, then the updated ones, then the unchanged ones, each group in reverse input order, and `meta` counts `inserted`, `updated` and `already_existed`. It matches the rows neither in length nor in order, so code that binds ids by position or by count fails against the mock too. Rows are matched by the echoed `name`.
+- The batch path is scoped by project. The single create and the update path share one index keyed only on the structure and the variant, and the batch create registers its inserts in it, so a single create or an update that collides with a batch-created ligand gets HTTP 409 even in another project. That asymmetry is the mock's, not a platform behaviour that was checked.
 
-A ligand search with a `project_id` filter matches only the ligands of exactly that project. The pre-loaded ligands belong to the default mock project, so a project of your own starts empty. A `props` entry with the operator `in` can filter on the stored `smiles` column as well as on `canonical_smiles`. `select` is honoured for ligands, and `meta.nextCursor` pages through larger results. The mock clamps a page to 1 to 1,000 rows, which is the limit the SDK assumes the platform has; call sites that ask for more rows than that therefore get them page by page here, which is the point of the clamp, but the real page limit was not measured.
+A ligand search with a `project_id` filter matches only the ligands of exactly that project. The pre-loaded ligands belong to the default mock project, so a project of your own starts empty. A `props` entry with the operator `in` can filter on the stored `smiles` column as well as on `canonical_smiles`. `select` is honoured for ligands, and `meta.nextCursor` pages through larger results. The mock clamps a page to 1 to 1,000 rows: a search that asks for more rows than that gets the first 1,000 of them and a `meta.nextCursor`. `search_ligands` follows that cursor, a plain `search` call does not, so a test whose call site asks for one large page sees only the first 1,000 rows here. The 1,000 is the limit the SDK assumes the platform has; the real one was not measured.
 
 ### Faults
 
@@ -365,27 +366,37 @@ The executions list always sorts by `createdAt` descending and ignores the
 `order` query parameter, so a test cannot show on the mock what a client's
 explicit order buys it. It also fills in `startedAt`, `completedAt`,
 `billingTransaction` and `quotationResult` as `null` when a recorded fixture
-lacks them (`_normalize_execution`), while the platform leaves a null field out
-of the DTO altogether: code that reads those fields has to treat a missing key
-and a null the same way, and a unit test is the place to cover the shape the
-mock does not produce.
+lacks them (`_normalize_execution`). The recorded DTOs are not uniform: the two
+`Quoted` captures
+(`tests/fixtures/executions/abfe9819-4204-474e-af9f-c92a7f20a9cc.json` and
+`tests/fixtures/tool-runs/deeporigin.bulk-docking/quote.json`) carry no
+`startedAt`, `completedAt` or `billingTransaction` key at all, while other
+recorded DTOs carry a field with an explicit `null` (`completedAt` in
+`tests/fixtures/execution_example.json`, `quotationResult` in the two
+protein-prep execution fixtures). No capture of a cancelled execution exists, so
+what the platform sends for one is not shown here. Code that reads those fields
+therefore has to treat a missing key and a null the same way, and a unit test is
+the place to cover the shape the mock does not produce.
 
 ### Enumerator simplifications
 
 The enumerator mock reproduces the shape of the served tool, not its chemistry.
 It follows the tool where a test could otherwise pin a promise the tool does not
-make: `cap_hit` is true only when a run returned as many products as
-`target_count` asked for, an `ANALOGUE` run deliberately delivers fewer products
-than requested while more remain reachable, a `REACTION` run on a single site
-keeps its partners in a fixed order whatever the seed, and an unset seed is
+make: a run returns `target_count` products whenever the parent has that many,
+and all of them when it has fewer, `cap_hit` is true only when more products
+were reachable than were asked for and the surplus was dropped (an exact fit and
+a run that used up the products are both false), a `REACTION` run on a single
+site keeps its partners in a fixed order whatever the seed, and an unset seed is
 derived from the execution id rather than collapsed into seed 0. It still
 differs from the tool in these ways:
 
 - Products are fragments bolted onto the parent, not CReM matched molecular
   pairs or catalogue building blocks, and the pool is capped at
-  `MOCK_ENUMERATOR_AVAILABLE_PRODUCTS`
-- The short delivery of `ANALOGUE` is a fixed fraction
-  (`MOCK_ENUMERATOR_ANALOGUE_DELIVERY`), not the outcome of de-duplication
+  `MOCK_ENUMERATOR_AVAILABLE_PRODUCTS`, so a request for more than that is how a
+  test gets a short result
+- The served tool can fall short of the count even when its library holds more,
+  because it draws a bounded number of candidates before it removes duplicates;
+  the mock never falls short while its pool lasts
 - `AVAILABLE_REACTIONS` sites are synthesized from the parent SMILES, and a
   `REACTION` request is not checked against them
 
