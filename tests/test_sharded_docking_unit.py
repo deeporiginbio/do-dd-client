@@ -1203,6 +1203,17 @@ def test_a_quote_over_the_cap_by_exactly_the_tolerance_is_still_confirmed() -> N
     assert statuses_of(outcome) == ["scored"]
 
 
+def test_the_confirms_of_one_wave_go_out_without_a_listing_between_them() -> None:
+    """A confirm that the platform answered is not checked by listing the executions again: the ledger is derived once for the wave."""
+    platform = FakePlatform()
+
+    run_dock(platform, candidates_of(6), max_cost=10.0)
+
+    kinds = [call.kind for call in platform.calls]
+    first, second = [at for at, kind in enumerate(kinds) if kind == "confirm"][:2]
+    assert "list" not in kinds[first:second]
+
+
 def test_confirm_is_called_with_retry_false() -> None:
     """The confirm is a single attempt with the long timeout: the SDK's own retries are off."""
     platform = FakePlatform()
