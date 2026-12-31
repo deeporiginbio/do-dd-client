@@ -349,15 +349,15 @@ The executions list always sorts by `createdAt` descending and ignores the
 `order` query parameter, so a test cannot show on the mock what a client's
 explicit order buys it. It also fills in `startedAt`, `completedAt`,
 `billingTransaction` and `quotationResult` as `null` when a recorded fixture
-lacks them (`_normalize_execution`). The recorded DTOs are not uniform: the two
-`Quoted` captures
-(`tests/fixtures/executions/abfe9819-4204-474e-af9f-c92a7f20a9cc.json` and
-`tests/fixtures/tool-runs/deeporigin.bulk-docking/quote.json`) carry no
-`startedAt`, `completedAt` or `billingTransaction` key at all, while other
-recorded DTOs carry a field with an explicit `null` (`completedAt` in
-`tests/fixtures/execution_example.json`, `quotationResult` in the two
-protein-prep execution fixtures). No capture of a cancelled execution exists, so
-what the platform sends for one is not shown here. Code that reads those fields
+lacks them (`_normalize_execution`). The recorded DTOs are not uniform: the
+execution captures under `tests/fixtures/tool-runs`, the `Quoted` execution
+`tests/fixtures/executions/abfe9819-4204-474e-af9f-c92a7f20a9cc.json` and the
+`Failed` one `tests/fixtures/executions/rbfe-v2-progress-tree.json` carry no
+`startedAt`, `completedAt` or `billingTransaction` key at all, while the two
+protein-prep execution fixtures carry `quotationResult` as an explicit `null`
+and the constrained-docking one has neither `billingTransaction` nor
+`quotationResult`. No capture of a cancelled execution exists, so what the
+platform sends for one is not shown here. Code that reads those fields
 therefore has to treat a missing key and a null the same way, and a unit test is
 the place to cover the shape the mock does not produce.
 
