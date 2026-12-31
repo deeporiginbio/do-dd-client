@@ -461,7 +461,10 @@ class EnumerationSettings:
             is sent to the tool.
         job_type: The enumeration mode, ``ANALOGUE`` or ``SCAFFOLD``.
         target_count: The most products per site, from 1 to 10,000, or ``None``
-            to send nothing and leave the tool's own limit in place.
+            to send nothing and leave the tool's own limit in place. It is an
+            upper bound, not a promise: a site can come back with fewer products
+            while more exist, and the stage then carries a ``below_target``
+            note instead of a ``capped`` one.
         seed: The sampling seed, or ``None`` to send nothing and let the tool
             choose one.
         radius: The environment radius of the enumeration, from 1 to 5.
@@ -2022,7 +2025,14 @@ class CandidateWorkflow:
         searches, enumerations = self._run_free_steps()
         self._record(_steps_stage(_STAGE_SEARCH, searches, "truncated"))
         if self._enumeration.enabled:
-            self._record(_steps_stage(_STAGE_ENUMERATE, enumerations, "capped"))
+            self._record(
+                _steps_stage(
+                    _STAGE_ENUMERATE,
+                    enumerations,
+                    "capped",
+                    asked_for=self._enumeration.target_count,
+                )
+            )
         else:
             self._record(StageCount(_STAGE_ENUMERATE, 0, 0, 0, 0, 0, {}, ("disabled",)))
         _raise_for_failures(searches + enumerations)
@@ -2085,15 +2095,14 @@ class CandidateWorkflow:
             enumerations: The outcomes of the enumerations.
 
         Returns:
-            The warnings: capped enumerations and a third-party library.
+            The warnings: enumerations that reached or fell short of the target
+            count, and a third-party library.
         """
         warnings = []
+        asked_for = self._enumeration.target_count
         for outcome in enumerations:
-            if outcome.result is not None and outcome.result.cap_hit:
-                text = (
-                    f"the enumeration of site {outcome.step.label} reached its "
-                    "target count: the products kept are a sample"
-                )
+            text = _enumeration_warning(outcome, asked_for)
+            if text is not None:
                 warnings.append(text)
                 logger.warning("%s", text)
         if "onepot" in self._search.libraries:
@@ -2708,7 +2717,11 @@ def _checked_project(project_id: str | None, client: DeepOriginClient | None) ->
 
 
 def _steps_stage(
-    stage: str, outcomes: Sequence[_StepOutcome], cap_note: str
+    stage: str,
+    outcomes: Sequence[_StepOutcome],
+    cap_note: str,
+    *,
+    asked_for: int | None = None,
 ) -> StageCount:
     """Count the free steps of one stage.
 
@@ -2716,11 +2729,16 @@ def _steps_stage(
         stage: The stage name.
         outcomes: The outcomes of the stage's steps.
         cap_note: The prefix of the note for a result the tool cut short.
+        asked_for: The rows each step was asked for, or ``None`` when the step
+            was given no count. A step that returned fewer rows than this
+            without reporting a cut-short result is noted as well: the count is
+            an upper bound, so a short result cannot be told from a complete one
+            by the tool's flag alone.
 
     Returns:
         The count: executions requested, completed with results read, failed, with
-        notes for empty results, cut-short results and executions that were found
-        instead of created.
+        notes for empty results, cut-short results, results below the count that
+        was asked for and executions that were found instead of created.
     """
     done = [
         (outcome, outcome.result) for outcome in outcomes if outcome.result is not None
@@ -2733,6 +2751,8 @@ def _steps_stage(
     for outcome, result in done:
         if result.frame.empty:
             notes.append(f"empty_result:{outcome.step.label}")
+        elif _below_target(result, asked_for):
+            notes.append(f"below_target:{outcome.step.label}")
         if result.cap_hit:
             notes.append(f"{cap_note}:{outcome.step.label}")
     return StageCount(
@@ -2745,6 +2765,50 @@ def _steps_stage(
         {CANDIDATE_REASON_EXECUTION_FAILED: failed} if failed else {},
         tuple(notes),
     )
+
+
+def _enumeration_warning(outcome: _StepOutcome, asked_for: int | None) -> str | None:
+    """Say what to know about one site's products before running.
+
+    Args:
+        outcome: The outcome of the site's enumeration.
+        asked_for: The products the site was asked for, or ``None``.
+
+    Returns:
+        The warning text, or ``None`` when the site returned what was asked for.
+    """
+    result = outcome.result
+    if result is None:
+        return None
+    site = outcome.step.label
+    if result.cap_hit:
+        return (
+            f"the enumeration of site {site} returned as many products as it was "
+            "asked for: the products kept are a sample, and more exist"
+        )
+    if _below_target(result, asked_for):
+        return (
+            f"the enumeration of site {site} returned {len(result.frame)} of the "
+            f"{asked_for} products asked for: the target count is an upper bound, "
+            "not a promise, so the products are not every analogue of the site"
+        )
+    return None
+
+
+def _below_target(result: _Read, asked_for: int | None) -> bool:
+    """Say whether a result holds fewer rows than the step was asked for.
+
+    Args:
+        result: The rows a step returned and what the tool said about them.
+        asked_for: The rows the step was asked for, or ``None``.
+
+    Returns:
+        ``True`` when a count was asked for, the tool did not report the result
+        as cut short and fewer rows came back than were asked for.
+    """
+    if asked_for is None or result.cap_hit:
+        return False
+    return len(result.frame) < asked_for
 
 
 def _raise_for_failures(outcomes: Sequence[_StepOutcome]) -> None:

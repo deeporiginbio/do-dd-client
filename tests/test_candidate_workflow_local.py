@@ -295,8 +295,9 @@ def test_a_capped_result_is_noted_when_it_is_made_and_again_when_it_is_read_back
 ) -> None:
     """A search or enumeration the tool cut short says so in its stage, and so does the same one found again by a new instance."""
     settings: dict[str, Any] = {
+        "reference_ligand": Ligand.from_smiles(SINGLE_ATOM_SITES_HIT),
         "search": SearchSettings(limit=10),
-        "enumeration": EnumerationSettings(target_count=3, seed=1),
+        "enumeration": EnumerationSettings(job_type="SCAFFOLD", target_count=3, seed=1),
     }
     first = workflow_for(run, base, **settings)
     made = first.plan()
@@ -317,6 +318,27 @@ def test_a_capped_result_is_noted_when_it_is_made_and_again_when_it_is_read_back
         assert ("adopted:2" in enumerate_.notes) is adopted
         for site in ("s1", "s2"):
             assert any(f"site {site}" in warning for warning in plan.warnings)
+
+
+def test_an_enumeration_that_falls_short_of_its_target_count_is_noted_and_warned_about(
+    run: tuple[str, str], base: DeepOriginClient
+) -> None:
+    """The tool reports a short result as uncapped, so the shortfall is read from the rows themselves."""
+    settings: dict[str, Any] = {
+        "search": SearchSettings(limit=10),
+        "enumeration": EnumerationSettings(target_count=20, seed=1),
+    }
+
+    plan = workflow_for(run, base, **settings).plan()
+
+    enumerate_ = next(s for s in plan.stages if s.stage == "enumerate")
+    assert {"below_target:s1", "below_target:s2"} <= set(enumerate_.notes)
+    assert not [note for note in enumerate_.notes if note.startswith("capped:")]
+    for site in ("s1", "s2"):
+        assert any(
+            f"site {site}" in warning and "upper bound" in warning
+            for warning in plan.warnings
+        )
 
 
 def test_empty_search_mode_on_mock(

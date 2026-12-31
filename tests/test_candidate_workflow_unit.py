@@ -1958,6 +1958,74 @@ def test_enumerator_cap_hit_is_noted(
     assert not any("site s2" in warning for warning in plan.warnings)
 
 
+def test_an_enumeration_that_returned_fewer_products_than_asked_for_says_so(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The target count is an upper bound: a site that came back short is noted and warned about, even though the tool did not call it capped."""
+    workflow = make_workflow(enumeration=EnumerationSettings(target_count=4))
+    scripted_steps(
+        monkeypatch,
+        [outcome_of(search_step("MCS"), pool("O", 4))],
+        [
+            outcome_of(step_of(EXECUTION_STEP_ENUM, "s1"), pool("F", 3), cap_hit=False),
+            outcome_of(
+                step_of(EXECUTION_STEP_ENUM, "s2"), pool("Cl", 4), cap_hit=False
+            ),
+        ],
+    )
+
+    plan = workflow.plan()
+
+    notes = stage_named(plan, "enumerate").notes
+    assert "below_target:s1" in notes
+    assert "below_target:s2" not in notes
+    assert any(
+        "site s1" in warning and "3 of the 4" in warning for warning in plan.warnings
+    )
+    assert not any("site s2" in warning for warning in plan.warnings)
+
+
+def test_no_target_count_and_an_empty_site_leave_the_shortfall_note_out(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Without a target count there is nothing to fall short of, and a site that returned nothing is already named by its own note."""
+    scripted_steps(
+        monkeypatch,
+        [outcome_of(search_step("MCS"), pool("O", 4))],
+        [
+            outcome_of(step_of(EXECUTION_STEP_ENUM, "s1"), [], cap_hit=False),
+            outcome_of(
+                step_of(EXECUTION_STEP_ENUM, "s2"), pool("Cl", 1), cap_hit=False
+            ),
+        ],
+    )
+
+    open_ended = make_workflow().plan()
+
+    assert not [
+        note
+        for note in stage_named(open_ended, "enumerate").notes
+        if note.startswith("below_target")
+    ]
+
+    scripted_steps(
+        monkeypatch,
+        [outcome_of(search_step("MCS"), pool("O", 4))],
+        [
+            outcome_of(step_of(EXECUTION_STEP_ENUM, "s1"), [], cap_hit=False),
+            outcome_of(
+                step_of(EXECUTION_STEP_ENUM, "s2"), pool("Cl", 1), cap_hit=False
+            ),
+        ],
+    )
+    bounded = make_workflow(enumeration=EnumerationSettings(target_count=2)).plan()
+
+    notes = stage_named(bounded, "enumerate").notes
+    assert "empty_result:s1" in notes
+    assert "below_target:s1" not in notes
+    assert "below_target:s2" in notes
+
+
 def test_plan_stops_with_the_reasons_when_a_step_failed_for_good(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
