@@ -3028,6 +3028,46 @@ def test_a_bound_far_outside_a_whole_number_column_is_not_an_error() -> None:
     )
 
 
+@pytest.mark.parametrize("dtype", ["int64", "uint64"])
+def test_a_bound_far_below_a_whole_number_column_is_below_every_value(
+    dtype: str,
+) -> None:
+    """A bound beyond the type's floor compares with the sign it was written with."""
+    df = _pool(["C", "CC"], count=np.array([1, 2], dtype=dtype))
+    for bound_name, kept in (
+        ("minimum", ["C", "CC"]),
+        ("exclusive_minimum", ["C", "CC"]),
+        ("maximum", []),
+        ("exclusive_maximum", []),
+    ):
+        out = filter_by_properties(
+            df, [PropertyFilter("count", **{bound_name: -1e300})], on_missing="keep"
+        )
+        assert out["smiles"].tolist() == kept, bound_name
+
+
+@pytest.mark.parametrize("dtype", ["int64", "uint64", "Int64"])
+def test_a_strict_bound_with_a_fraction_rounds_the_right_way_on_whole_numbers(
+    dtype: str,
+) -> None:
+    """Above 4.5 is 5 and up; below 5.5 is 5 and down."""
+    values = (
+        pd.array([4, 5, 6], dtype=dtype)
+        if dtype == "Int64"
+        else np.array([4, 5, 6], dtype=dtype)
+    )
+    df = _pool(["C", "CC", "CCC"], count=values)
+
+    def kept(**bound: float) -> list[str]:
+        return filter_by_properties(
+            df, [PropertyFilter("count", **bound)], on_missing="keep"
+        )["smiles"].tolist()
+
+    assert kept(exclusive_minimum=4.5) == ["CC", "CCC"]
+    assert kept(exclusive_maximum=5.5) == ["C", "CC"]
+    assert kept(exclusive_minimum=4.5, exclusive_maximum=5.5) == ["CC"]
+
+
 def test_a_nullable_float_column_is_compared_at_its_own_width() -> None:
     """A column read as a nullable float keeps the rows sitting on its bounds."""
     df = _pool(["C", "CC", "CCC"], logp=np.array([4.2, 0.1, 500.1], dtype="float32"))
@@ -3086,6 +3126,25 @@ def test_a_bound_too_large_for_a_float_column_compares_quietly(
         )
     assert below["smiles"].tolist() == ["C", "CC"]
     assert above["smiles"].tolist() == []
+
+
+@pytest.mark.parametrize("dtype", ["float16", "float32"])
+@pytest.mark.parametrize("bound", [-1e39, -1e300])
+def test_a_bound_far_below_a_float_column_compares_quietly(
+    dtype: str, bound: float
+) -> None:
+    """A bound no narrow float can hold, written below the column, is a window."""
+    df = _pool(["C", "CC"], logp=np.array([1.0, 2.0], dtype=dtype))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        above = filter_by_properties(
+            df, [PropertyFilter("logp", minimum=bound)], on_missing="keep"
+        )
+        below = filter_by_properties(
+            df, [PropertyFilter("logp", maximum=bound)], on_missing="keep"
+        )
+    assert above["smiles"].tolist() == ["C", "CC"]
+    assert below["smiles"].tolist() == []
 
 
 @pytest.mark.parametrize(
