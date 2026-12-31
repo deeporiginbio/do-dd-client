@@ -744,7 +744,7 @@ CANDIDATE_REASON_DUPLICATE = "duplicate"
 """Reason: the row was merged into a surviving row of the same structure."""
 
 CANDIDATE_REASON_UNPARSABLE_STRUCTURE = "unparsable_structure"
-"""Reason: the structure is missing, cannot be parsed or is too large."""
+"""Reason: the structure is missing, cannot be parsed, is too large or has no carbon atom."""
 
 CANDIDATE_REASON_UNSUPPORTED_NOTATION = "unsupported_notation"
 """Reason: the normalized structure carries a SMILES extension block."""
