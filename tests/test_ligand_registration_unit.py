@@ -2184,6 +2184,76 @@ def test_the_real_ligand_search_does_not_turn_an_unusable_answer_into_an_empty_p
     assert entities.pages == 1
 
 
+class ScriptedPages(Entities):
+    """The real ligand search in front of one scripted answer for each page."""
+
+    def __init__(self, answers: list[Any]) -> None:
+        """Answer the pages with ``answers``, in order, and record what was asked."""
+        super().__init__(SimpleNamespace(org_key="org"))
+        self.answers = list(answers)
+        self.calls: list[dict[str, Any]] = []
+
+    def search(self, entity: str, **kwargs: Any) -> Any:
+        """Answer one page without going near the network."""
+        self.calls.append(kwargs)
+        return self.answers.pop(0)
+
+
+def assert_handed_back_as_it_came(answer: Any, result: Any) -> None:
+    """Check that a body which is not a listing was not turned into one."""
+    if isinstance(answer, dict):
+        assert result is answer
+    else:
+        assert isinstance(result, dict)
+        assert not isinstance(result.get("data"), list)
+
+
+@pytest.mark.parametrize("answer", UNUSABLE_ANSWERS)
+def test_the_real_ligand_search_hands_back_a_page_that_is_not_a_listing_as_it_came(
+    answer: Any,
+) -> None:
+    """A mapping comes back as itself, anything else as a mapping whose data is not a list.
+
+    Either way the caller can tell "the search did not answer" from "the search
+    matched nothing", which a list of no records would hide.
+    """
+    entities = ScriptedPages([answer])
+
+    result = entities.search_ligands()
+
+    assert_handed_back_as_it_came(answer, result)
+    assert len(entities.calls) == 1
+
+
+@pytest.mark.parametrize("later", UNUSABLE_ANSWERS)
+def test_a_later_page_that_is_not_a_listing_is_handed_back_not_the_records_read_so_far(
+    later: Any,
+) -> None:
+    """The records of earlier pages are not written into a body that says nothing about them."""
+    first = {"data": [{"id": "a"}], "meta": {"nextCursor": "c1"}}
+    entities = ScriptedPages([first, later])
+
+    result = entities.search_ligands(limit=None)
+
+    assert_handed_back_as_it_came(later, result)
+    assert [call["cursor"] for call in entities.calls] == [None, "c1"]
+
+
+def test_the_offset_is_sent_with_the_first_page_only() -> None:
+    """Later pages continue from a cursor, so an offset sent again would skip records."""
+    entities = ScriptedPages(
+        [
+            {"data": [{"id": "a"}], "meta": {"nextCursor": "c1"}},
+            {"data": [{"id": "b"}], "meta": {}},
+        ]
+    )
+
+    result = entities.search_ligands(limit=None, offset=5)
+
+    assert [call["offset"] for call in entities.calls] == [5, None]
+    assert [row["id"] for row in result["data"]] == ["a", "b"]
+
+
 def test_the_real_ligand_search_still_pages_a_listing() -> None:
     """A listing is read as before: the guard must not fire on a good answer."""
     entities = PagedEntities({"data": [], "meta": {}})
