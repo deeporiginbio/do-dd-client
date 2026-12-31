@@ -39,6 +39,11 @@ from deeporigin.utils.constants import (
     LIGAND_SEARCH_CAPPED_LIMIT_MAX,
     LIGAND_SEARCH_LIMIT_MAX,
 )
+from tests.test_candidate_workflow_unit import (
+    base_client,
+    factory_of,
+    make_workflow,
+)
 
 PAGE = (
     Path(__file__).resolve().parent.parent
@@ -147,6 +152,35 @@ def test_the_search_limit_row_gives_both_bounds_the_code_enforces():
     assert "1,000" in row
     assert LIGAND_SEARCH_CAPPED_LIBRARIES == frozenset({"onepot"})
     assert "catalogue library" in row
+
+
+def _third_party_section() -> str:
+    """Return the section of the page that tells a reader how to add a catalogue library.
+
+    Returns:
+        The text of that section, up to the next heading.
+    """
+    text = PAGE.read_text(encoding="utf-8")
+    section = text.split("## Third-party library\n", 1)[1]
+    return re.split(r"^#{2,3} ", section, maxsplit=1, flags=re.MULTILINE)[0]
+
+
+def test_a_limit_above_the_catalogue_bound_is_held_to_it_rather_than_refused():
+    """A catalogue-only search asked for more than the bound is built and held to it, and both places that give the bound say so."""
+    settings = SearchSettings(
+        libraries=("onepot",), limit=5 * LIGAND_SEARCH_CAPPED_LIMIT_MAX
+    )
+    text = PAGE.read_text(encoding="utf-8")
+
+    make_workflow(search=settings)  # the build holds the limit; it does not refuse it
+    factory = factory_of(base_client(), search=settings)
+
+    assert factory.search_modes() == [None]
+    assert factory.make_search(None).limit == LIGAND_SEARCH_CAPPED_LIMIT_MAX
+    assert "fails when the workflow is built" not in text
+    assert "refused when the workflow is built" not in text
+    assert "at most 1,000 hits" in _table_row("SearchSettings", "limit")
+    assert "at most 1,000 hits" in _third_party_section()
 
 
 def test_the_search_timeout_row_says_it_bounds_an_enumeration_too():

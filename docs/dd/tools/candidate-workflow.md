@@ -487,7 +487,7 @@ keyword-only and the defaults are shown.
 | --- | --- | --- |
 | `modes` | `('ECFP4', 'MCS')` | Similarity methods: `ECFP4` (extended-connectivity fingerprint) and `MCS` (maximum common substructure). One search per mode over the libraries that score by fingerprint. A catalogue library, such as `onepot`, scores by its own method and is searched once whatever the modes are, so extra modes add nothing for it |
 | `libraries` | `('enamine_real_synthons',)` | Libraries to search; see [Third-party library](#third-party-library) |
-| `limit` | `1000` | Most hits one search returns, 1 to 100,000, and 1,000 for the search of a catalogue library, which is the most that library accepts. Asking for more when `onepot` is the only library fails when the workflow is built |
+| `limit` | `1000` | Most hits one search returns, 1 to 100,000, and 1,000 for the search of a catalogue library, which is the most that library accepts. A larger limit is not refused: with `onepot` as the only library the workflow is built and that one search returns at most 1,000 hits |
 | `threshold` | `0.4` | Lowest similarity a hit may have, 0 to 1. One number holds for every mode; a mapping of mode to number gives each mode its own cutoff and must name every mode of `modes`. It is not sent to a catalogue library, which has no fingerprint score |
 | `tool_version` | `None` | Search tool version; `None` is the SDK's pin |
 | `timeout_seconds` | `3600.0` | How long to wait for one free step. It bounds every step the plan waits for, the enumerations included, because they have no wait of their own |
@@ -745,8 +745,9 @@ workflow = CandidateWorkflow(
 It is searched once, whatever `modes` says, because it scores by its own method
 and takes neither a fingerprint nor a cutoff; that search is one more execution
 beside the one per mode, its rows carry the source `search:onepot`, and its
-`limit` is held to 1,000. A `SearchSettings` that asks for more than that with
-`onepot` as the only library is refused when the workflow is built.
+`limit` is held to 1,000. A `SearchSettings` that asks for more is not refused:
+with `onepot` as the only library the workflow is built and that search returns
+at most 1,000 hits.
 
 `plan()` lists it in `plan.warnings` when it is included. See
 [`LigandSearch`](../ref/ligand_search.md) for what each library does.
