@@ -2097,6 +2097,7 @@ def test_an_unusable_lookup_answer_stops_before_any_write(answer: Any) -> None:
     assert keeps_its_name_and_tags(theirs)
     assert caught.value.outcome is None
     assert "project-1" in str(caught.value)
+    assert "not filled in" not in str(caught.value)
 
 
 @pytest.mark.parametrize("answer", UNUSABLE_ANSWERS)
@@ -2671,6 +2672,7 @@ def test_a_look_up_that_stops_being_a_listing_after_a_chunk_carries_the_progress
     assert isinstance(error.outcome, RegistrationOutcome)
     assert error.outcome.table["registration"].tolist()[:2] == [CREATED, CREATED]
     assert "instead of sending them" not in str(error)
+    assert "not filled in" not in str(error)
 
 
 def test_a_merge_into_a_ligand_an_earlier_candidate_of_the_call_made_does_not_stop() -> (

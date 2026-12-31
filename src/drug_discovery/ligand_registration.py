@@ -300,9 +300,9 @@ def _answer_records(response: Any, project_id: str) -> list[Any]:
         raise RegistrationError(
             f"The platform's answer to a look-up of the ligands of project "
             f"{project_id} is not a list of ligands, so the registration cannot "
-            "tell which structures the project already has. It stopped. "
-            "Candidates that already had a ligand keep it, and the counts of "
-            "this error are not filled in for this stop.",
+            "tell which structures the project already has. It stopped; "
+            "ligands that were already created stay, and the counts and the "
+            "outcome of this error say how far it got.",
             fix=_LOOKUP_FIX,
         )
     return data
