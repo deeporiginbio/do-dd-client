@@ -204,35 +204,64 @@ HIT = "Cc1ccc(NC(=O)c2ccc(CN3CCN(C)CC3)cc2)cc1"
 CORE = "c1ccc(NC(=O)c2ccccc2)cc1"
 
 
+def _unwrapped_page() -> str:
+    """Return the page as one line, so a sentence is found however it is wrapped.
+
+    Returns:
+        The text of the page with every run of whitespace as a single space.
+    """
+    return " ".join(PAGE.read_text(encoding="utf-8").split())
+
+
 @pytest.mark.parametrize(
-    ("hit", "core", "message"),
+    ("hit", "core", "message", "bullet"),
     [
-        (HIT, "c1ccncc1", "does not match the hit"),
+        (
+            HIT,
+            "c1ccncc1",
+            "does not match the hit",
+            "a core that does not match the hit",
+        ),
         (
             "Cc1ccc(NC(=O)c2ccc(NC(=O)c3ccc(C)cc3)cc2)cc1",
             CORE,
             "more than one place",
+            "a core that matches the hit in more than one place",
         ),
-        (f"{HIT}.c1ccccc1", CORE, "single component"),
-        (CORE, CORE, "no substituents outside the core"),
+        (
+            f"{HIT}.c1ccccc1",
+            CORE,
+            "single component",
+            "a hit of more than one component",
+        ),
+        (
+            CORE,
+            CORE,
+            "no substituents outside the core",
+            "a hit with no group outside the core",
+        ),
     ],
 )
-def test_the_page_lists_every_way_the_core_and_the_hit_are_refused(hit, core, message):
+def test_the_page_lists_every_way_the_core_and_the_hit_are_refused(
+    hit, core, message, bullet
+):
     """Every check the workflow makes on its core and its hit is on the page."""
     with pytest.raises(ValueError, match=message):
         attachment_sites(hit, core)
 
+    assert bullet in _unwrapped_page()
+
 
 def test_the_page_does_not_send_the_reader_to_an_argument_the_workflow_lacks():
     """The advice in the ambiguity message is for the helper, and the page says so."""
-    text = PAGE.read_text(encoding="utf-8")
+    text = _unwrapped_page()
     accepted = inspect.signature(CandidateWorkflow.__init__).parameters
 
     assert "allow_multiple_matches" not in accepted
     assert "allow_multiple_matches" in inspect.signature(attachment_sites).parameters
     assert "more than one place" in text, "the ambiguous core is on the page"
-    sentence = text.split("more than one place", 1)[1].split("\n-", 1)[0]
-    assert "the workflow\n  does not" in sentence
+    sentence = text.split("more than one place", 1)[1].split("; - ", 1)[0]
+    assert "the workflow does not" in sentence
     assert "make the core more specific" in sentence
 
 
