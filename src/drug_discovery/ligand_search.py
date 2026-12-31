@@ -1,10 +1,9 @@
 """LigandSearch -- find purchasable analogues of a query molecule.
 
-Backed by the platform tool ``deeporigin.ligand-search``. A
-:class:`LigandSearch` is configured with a query molecule and the libraries to
-search, then executed with a blocking :meth:`run` or an asynchronous
-:meth:`start`. Either way, results are retrieved with :meth:`get_results` as a
-:class:`pandas.DataFrame`.
+Backed by the platform tool ``deeporigin.ligand-search``. A ``LigandSearch`` is
+configured with a query molecule and the libraries to search, then executed with
+a blocking ``run`` or an asynchronous ``start``. Either way, results are
+retrieved with ``get_results`` as a ``pandas.DataFrame``.
 
 Each library has one way to be searched, so there is no search-mode input:
 
@@ -17,13 +16,13 @@ Selecting both searches each in one execution and ranks all hits together by
 score, best first, whichever library they came from. ``limit`` is applied once,
 after that merge, so one library can fill it.
 
-The tool writes hits to a CSV in file storage; :meth:`get_results` finds it,
-downloads it and parses it for you, and :meth:`download_results` saves it
-without parsing. A search over ``enamine_real_synthons`` runs as a queued job
-that can take a few minutes, so :meth:`run` waits for it (see its ``timeout``);
-for a long wait, use :meth:`start`, then
-:meth:`~deeporigin.drug_discovery.execution.Execution.wait` (or ``await``
-:meth:`watch` in a notebook).
+The tool writes hits to a CSV in file storage; ``get_results`` finds it,
+downloads it and parses it for you, and ``download_results`` saves it without
+parsing. A search over ``enamine_real_synthons`` runs as a queued job that can
+take a few minutes, so ``run`` waits for it (see its ``timeout``); for a long
+wait, use ``start``, then ``wait`` (the one of
+``deeporigin.drug_discovery.execution.Execution``), or ``await watch`` in a
+notebook.
 
 Usage::
 

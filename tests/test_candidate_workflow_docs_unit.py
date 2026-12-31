@@ -398,6 +398,7 @@ def test_every_stage_note_the_page_names_is_one_the_code_writes(prefix):
 REFERENCE_PAGES = (
     PAGE.parent.parent / "ref" / "candidate_helpers.md",
     PAGE.parent.parent / "ref" / "candidate_workflow.md",
+    PAGE.parent.parent / "ref" / "ligand_search.md",
 )
 RENDERED = re.compile(r"^::: src\.(\S+)", re.MULTILINE)
 SPHINX_ROLE = re.compile(r":(?:func|class|data|meth|mod|attr|exc|obj):`")
@@ -411,7 +412,7 @@ def test_the_module_overviews_of_the_reference_pages_are_written_in_markdown():
         for name in RENDERED.findall(page.read_text(encoding="utf-8"))
     ]
 
-    assert len(rendered) == 6, rendered
+    assert len(rendered) == 7, rendered
     for name in rendered:
         module = importlib.import_module(f"deeporigin.{name}")
         assert module.__doc__ is not None, name
