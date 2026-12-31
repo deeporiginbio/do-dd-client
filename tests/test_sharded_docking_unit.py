@@ -3078,6 +3078,10 @@ def test_the_fraction_stop_of_a_first_round_still_says_nothing_was_spent() -> No
     assert "nothing has been spent" in message
     assert all(ligand in message for ligand in _REJECTED_OF_EIGHT)
     assert "a new run id pays for every ligand" in info.value.footer
+    assert "needs fewer creates still" in info.value.footer
+    assert "cheaper" not in info.value.footer, (
+        "it saves creates, not money already paid"
+    )
 
 
 def test_the_budget_stop_says_what_the_run_has_spent_and_which_ligands() -> None:
@@ -3095,6 +3099,10 @@ def test_the_budget_stop_says_what_the_run_has_spent_and_which_ligands() -> None
     message = info.value.user_message
     assert "nothing has been spent" in message
     assert "a new run id pays for every ligand" in info.value.footer
+    assert "needs fewer creates, and" in info.value.footer
+    assert "cheaper" not in info.value.footer, (
+        "it saves creates, not money already paid"
+    )
 
 
 def test_the_summary_of_a_stop_names_the_ligands_and_counts_the_checks() -> None:

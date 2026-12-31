@@ -3378,9 +3378,10 @@ class _Driver:
                 "id: the limit counts the splits found from earlier calls too, "
                 "and shards that were rejected are not created again. If many "
                 "ligands fail the same check, leaving them out of the candidates "
-                "is cheaper, and the same run id takes the shorter list as long "
-                "as no round of this run has been paid for; after that a new run "
-                "id pays for every ligand again, this run's scored ones included."
+                "needs fewer creates, and the same run id takes the shorter list "
+                "as long as no round of this run has been paid for; after that a "
+                "new run id pays for every ligand again, this run's scored ones "
+                "included."
             ),
         )
 
@@ -3452,10 +3453,10 @@ class _Driver:
                 "molecules, raise max_rejected_fraction and call again with the "
                 "same run id: rejected shards are found by name and are not "
                 "created again. Leaving the named ligands out of the candidates "
-                "is cheaper still, and the same run id takes the shorter list as "
-                "long as no round of this run has been paid for; after that a "
-                "new run id pays for every ligand again, this run's scored ones "
-                "included."
+                "needs fewer creates still, and the same run id takes the shorter "
+                "list as long as no round of this run has been paid for; after "
+                "that a new run id pays for every ligand again, this run's scored "
+                "ones included."
             ),
         )
 
