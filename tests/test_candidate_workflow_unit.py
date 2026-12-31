@@ -7208,6 +7208,31 @@ def test_a_smaller_final_batch_takes_the_name_and_the_rank_back(
     assert (annotate.n_in, annotate.n_out) == (2, 2), "the counts are the final batch"
 
 
+def test_a_changed_run_name_leaves_the_old_names_on_the_ligands_that_left_the_batch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The take-back goes by the run name of the call, so a new name does not reach what an earlier name gave."""
+    first = rig(monkeypatch, n=6, final_size=4, run_name="alpha")
+    first.workflow.run(max_cost=100.0)
+
+    second = rig(
+        monkeypatch, n=6, final_size=2, run_name="beta", platform=first.platform
+    )
+    final = second.workflow.run(max_cost=100.0)
+
+    by_name = {
+        entry["name"]: ligand_id for ligand_id, entry in labelled(second).items()
+    }
+    assert sorted(by_name) == ["alpha-0003", "alpha-0004", "beta-0001", "beta-0002"]
+    assert {by_name["beta-0001"], by_name["beta-0002"]} == set(final["ligand_id"]), (
+        "the final batch is named under the new run name"
+    )
+    annotate = next(s for s in second.workflow._stages if s.stage == "annotate")
+    assert not [note for note in annotate.notes if note.startswith("retract")], (
+        "nothing is taken back: the old names are not this call's"
+    )
+
+
 def test_a_candidate_that_scores_best_on_a_later_call_does_not_leave_a_twin(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
