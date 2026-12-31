@@ -2727,3 +2727,46 @@ def test_row_by_row_columns_follow_their_rows_whatever_the_index() -> None:
     )
     assert scored["similarity"].tolist() == pytest.approx(expected.tolist())
     assert scored.index.tolist() == [7, 3, 9]
+
+
+# -- the results are values: they are not edited, and are compared by identity ---
+
+
+def test_a_stage_count_cannot_be_changed_once_it_is_checked() -> None:
+    """The counts are checked when the object is made, so they are not edited afterwards."""
+    stage = _stage(_run({ENUM_S1: _enum([_para("Cl")])}))
+
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        stage.n_out = 0  # type: ignore[misc]
+
+
+def test_an_assembly_result_cannot_be_replaced_piece_by_piece() -> None:
+    """A result is the whole outcome of one call: its tables are not swapped out."""
+    result = _run({ENUM_S1: _enum([_para("Cl")])})
+
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        result.dropped = result.candidates  # type: ignore[misc]
+
+
+def test_two_results_are_equal_only_when_they_are_the_same_object() -> None:
+    """A result holds tables, which have no single answer to "are they equal"."""
+    first = _run({ENUM_S1: _enum([_para("Cl")])})
+    second = _run({ENUM_S1: _enum([_para("Cl")])})
+
+    assert first == first
+    assert first != second
+
+
+def test_the_listed_rows_of_all_the_removals_are_numbered_from_zero() -> None:
+    """Rows are listed in several places along the way; the table counts them as one list."""
+    frame = _enum(["not a structure", HIT, _para("Cl"), _para("Br")])
+
+    result = _run({ENUM_S1: frame}, exclude=[_para("Br")])
+
+    listed = result.dropped
+    assert len(listed) == 3
+    assert set(listed["reason"]) == {
+        CANDIDATE_REASON_UNPARSABLE_STRUCTURE,
+        CANDIDATE_REASON_EXCLUDED_KNOWN,
+    }
+    assert listed.index.tolist() == [0, 1, 2]
