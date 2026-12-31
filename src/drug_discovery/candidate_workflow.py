@@ -3166,8 +3166,12 @@ def _raise_for_failures(outcomes: Sequence[_StepOutcome]) -> None:
         if failed[0].step.kind == EXECUTION_STEP_SEARCH
         else _STAGE_ENUMERATE,
         fix=(
-            "Look at the reasons above. Call plan() again with the same run id to "
-            "try again, or raise limits.max_free_step_attempts."
+            "Look at the reasons above. The step has used up the attempts the "
+            "platform shows for it, so another call under the same limits "
+            "creates nothing and stops here again: build the workflow again "
+            "with the same run id and the same inputs and a higher "
+            "limits.max_free_step_attempts to let it try once more, or start a "
+            "new run id once the cause is dealt with."
         ),
     )
 

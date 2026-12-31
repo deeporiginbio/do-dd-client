@@ -1091,6 +1091,27 @@ def test_runner_leaves_one_attempt_after_one_ended_execution(status: str) -> Non
     assert platform.executions.kinds().count("create") == 1
 
 
+def test_a_step_with_no_attempt_left_needs_a_higher_limit_to_be_created_again() -> None:
+    """What the stop tells the caller has to be true: the same limits create nothing at all, a higher one creates the step again."""
+    platform = FakePlatform()
+    step = step_of(EXECUTION_STEP_SEARCH, "ecfp4")
+    platform.executions.rows.append(dto_of(step, status=FAILED))
+    platform.executions.rows.append(dto_of(step, status=FAILED))
+    step = _FreeStep(
+        **{**vars(step), "create": create_that_adds(platform, step, COMPLETED)}
+    )
+
+    [stopped] = runner_of(platform).run([step])
+    [retried] = runner_of(
+        platform,
+        limits=RunLimits(max_free_step_attempts=3, poll_interval_seconds=0.01),
+    ).run([step])
+
+    assert stopped.result is None
+    assert retried.result is not None
+    assert platform.executions.kinds().count("create") == 1
+
+
 def test_runner_does_not_count_a_cancelled_execution_as_a_failed_attempt() -> None:
     """A cancelled step is not an attempt that failed: it is created, and both attempts are still open."""
     platform = FakePlatform()
@@ -2484,6 +2505,10 @@ def test_plan_stops_with_the_reasons_when_a_step_failed_for_good(
 
     assert "timeout" in str(raised.value)
     assert "MCS" in str(raised.value)
+    assert "limits.max_free_step_attempts" in str(raised.value)
+    assert "Call plan() again" not in str(raised.value), (
+        "the attempts are used up, so a plain repeat creates nothing"
+    )
     search = next(s for s in workflow._stages if s.stage == "search")
     assert (search.n_in, search.n_out, search.n_failed) == (2, 1, 1)
     assert search.reasons == {"execution_failed": 1}
