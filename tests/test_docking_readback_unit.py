@@ -2014,6 +2014,48 @@ def test_giving_back_what_was_not_reserved_is_logged_and_changes_nothing(
     assert ledger.reserved == 0.0
 
 
+@pytest.mark.parametrize("method", ["release", "confirm"])
+def test_a_call_without_a_key_matches_an_amount_within_the_tolerance_and_no_other(
+    method: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Without a key the amount is all there is to go by, and amounts a hair apart are equal."""
+    monkeypatch.setattr(sharded_docking, "DOCKING_COST_TOLERANCE", 0.125)
+    ledger = CostLedger(100.0)
+    ledger.reserve(4.0)
+
+    with caplog.at_level(logging.ERROR, logger=sharded_docking.logger.name):
+        getattr(ledger, method)(4.0 + 0.1)
+
+    assert ledger.reserved == 0.0, "an amount within the tolerance matches"
+    assert caplog.records == []
+
+    ledger.reserve(4.0)
+    with caplog.at_level(logging.ERROR, logger=sharded_docking.logger.name):
+        getattr(ledger, method)(4.0 + 0.2)
+
+    assert ledger.reserved == 4.0, "an amount beyond the tolerance matches nothing"
+    assert len(caplog.records) == 1
+
+
+@pytest.mark.parametrize("method", ["release", "confirm"])
+def test_a_call_under_a_key_that_is_not_outstanding_names_the_key_in_the_log(
+    method: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The error says which shard asked, and the room of the shard that did hold some is kept."""
+    ledger = CostLedger(100.0)
+    ledger.reserve(4.0, key="shard-a")
+
+    with caplog.at_level(logging.ERROR, logger=sharded_docking.logger.name):
+        getattr(ledger, method)(4.0, key="shard-b")
+
+    assert [
+        record.getMessage()
+        for record in caplog.records
+        if "'shard-b'" in record.getMessage()
+    ]
+    assert ledger.reserved == 4.0, "the room of shard-a is kept"
+
+
 class _NoPlatform:
     """A client that fails the test when anything on it is used."""
 
