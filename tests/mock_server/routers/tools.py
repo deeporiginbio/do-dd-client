@@ -3388,6 +3388,17 @@ def create_tools_router(
             return f"{'C' * (j - shared + 1)}C(=O)Nc1ccc(N)cc1"
         return f"{'C' * (j + 1)}C(=O)Nc1ccc(O)cc1"
 
+    def _mock_inchikey(smiles: str) -> str:
+        """Return the key of a mock hit, derived from the structure beside it.
+
+        One structure has one key, whichever library or mode returned it, as on
+        the platform: a caller that joins or de-duplicates hits on the key then
+        sees the same overlap here as there.
+        """
+        digest = hashlib.sha256(smiles.encode()).digest()
+        block = "".join(string.ascii_uppercase[byte % 26] for byte in digest[:14])
+        return f"{block}-UHFFFAOYSA-N"
+
     def _synthesize_ligand_search_hits(inputs: dict[str, Any]) -> list[dict[str, Any]]:
         """Return ranked mock hits for a ``deeporigin.ligand-search`` request.
 
@@ -3420,9 +3431,10 @@ def create_tools_router(
                 # The tool applies the threshold to REAL only.
                 if library == "enamine_real_synthons" and score < threshold:
                     continue
+                smiles = _mock_search_hit_smiles(library, mode, k)
                 hit = {
-                    "smiles": _mock_search_hit_smiles(library, mode, k),
-                    "inchikey": f"MOCK{lib_index}{k:09d}-UHFFFAOYSA-N",
+                    "smiles": smiles,
+                    "inchikey": _mock_inchikey(smiles),
                     "library": library,
                     "vendor_name": "Mock Vendor",
                     "vendor_catalog_id": "",

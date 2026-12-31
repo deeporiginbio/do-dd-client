@@ -515,6 +515,21 @@ def test_resuming_with_another_hit_core_or_enumerator_version_is_refused_and_cre
     assert {dto["executionId"] for dto in stored(run)} == created
 
 
+def test_the_faults_this_module_uses_are_off_by_default_and_a_reset_turns_them_off(
+    mock_faults: MockFaults,
+) -> None:
+    """A fault one test sets must not reach the next one: both default to nothing and a reset empties them again."""
+    assert mock_faults.search_empty_modes == set()
+    assert mock_faults.listing_hidden_name_parts == set()
+
+    mock_faults.search_empty_modes = {"ECFP4"}
+    mock_faults.listing_hidden_name_parts = {f":{EXECUTION_STEP_SEARCH}:"}
+    mock_faults.reset()
+
+    assert mock_faults.search_empty_modes == set()
+    assert mock_faults.listing_hidden_name_parts == set()
+
+
 def test_a_listing_that_lags_is_noticed_before_anything_is_paid(
     run: tuple[str, str], base: DeepOriginClient, mock_faults: MockFaults
 ) -> None:
