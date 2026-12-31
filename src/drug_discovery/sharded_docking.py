@@ -3160,6 +3160,9 @@ class _Driver:
         Args:
             shard: A parked shard.
 
+        The room is set aside under the shard's execution id, so that it can be
+        given back or confirmed only under that id.
+
         Returns:
             Whether the quote fits under the cap together with what is committed
             and already set aside.
@@ -3168,7 +3171,7 @@ class _Driver:
             ValueError: If the shard has no quote, which the ledger does not take
                 as an amount.
         """
-        return self._ledger.reserve(shard.quote)
+        return self._ledger.reserve(shard.quote, key=shard.execution_id)
 
     def _skip_for_cap(self, shard: _Shard) -> None:
         """Leave a shard undocked because the cap is reached.
@@ -3298,7 +3301,9 @@ class _Driver:
         The set-aside is given back if the confirm does not go through. If the
         confirm was found to have landed by reading the execution, it is given
         back too and the ledger is derived again from the platform, which counts
-        the quote once whoever confirmed it.
+        the quote once whoever confirmed it. The ledger is told the shard's
+        execution id, the name the room was set aside under, when the room is
+        given back and when it is confirmed.
 
         Args:
             shard: A parked shard.
@@ -3318,10 +3323,10 @@ class _Driver:
                     fix="Call again with the same run id once the cause is cleared.",
                 )
         except BaseException:
-            self._ledger.release(shard.quote or 0.0)
+            self._ledger.release(shard.quote or 0.0, key=shard.execution_id)
             raise
         shard.status = status
-        self._ledger.confirm(shard.quote or 0.0)
+        self._ledger.confirm(shard.quote or 0.0, key=shard.execution_id)
         if not direct:
             self._ledger.rederive(self._list())
 

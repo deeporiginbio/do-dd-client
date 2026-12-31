@@ -1287,6 +1287,62 @@ def test_failed_quotation_answer_to_a_confirm_stops_the_round() -> None:
     assert platform.of("wait") == []
 
 
+class _LedgerThatNamesWhoAsked(CostLedger):
+    """A ledger that lists the calls it was given with the key each one carried."""
+
+    def __init__(self, cap: float | None = None) -> None:
+        """Create the ledger with an empty list of calls."""
+        super().__init__(cap)
+        self.calls: list[tuple[str, Any]] = []
+
+    def reserve(self, amount: float, *, key: Any = None) -> bool:
+        """Note the call and set the room aside."""
+        self.calls.append(("reserve", key))
+        return super().reserve(amount, key=key)
+
+    def release(self, amount: float, *, key: Any = None) -> None:
+        """Note the call and give the room back."""
+        self.calls.append(("release", key))
+        super().release(amount, key=key)
+
+    def confirm(self, amount: float, *, key: Any = None) -> None:
+        """Note the call and record the confirmed quote."""
+        self.calls.append(("confirm", key))
+        super().confirm(amount, key=key)
+
+
+def test_a_shard_is_set_aside_and_confirmed_under_its_execution_id() -> None:
+    """Each shard names itself to the ledger, so another shard's room cannot be taken by mistake."""
+    platform = FakePlatform()
+    ledger = _LedgerThatNamesWhoAsked(1000.0)
+
+    run_dock(platform, candidates_of(5), ledger=ledger)
+
+    first, second = platform.exec_id("r0-s0"), platform.exec_id("r0-s1")
+    assert ledger.calls == [
+        ("reserve", first),
+        ("confirm", first),
+        ("reserve", second),
+        ("confirm", second),
+    ]
+
+
+def test_a_refused_confirm_gives_the_room_back_under_the_id_it_was_set_aside_under() -> (
+    None
+):
+    """The shard whose confirm is refused is the one whose room is given back."""
+    platform = FakePlatform()
+    platform.confirm_script[:] = ["failed_quotation"]
+    ledger = _LedgerThatNamesWhoAsked(1000.0)
+
+    with pytest.raises(StageError):
+        run_dock(platform, candidates_of(5), ledger=ledger)
+
+    first = platform.exec_id("r0-s0")
+    assert ledger.calls == [("reserve", first), ("release", first)]
+    assert ledger.reserved == 0.0
+
+
 def test_platform_restriction_stops_the_run() -> None:
     """A restriction on the confirm is raised as it is; the reservation is released and quotes cancelled."""
     platform = FakePlatform()
