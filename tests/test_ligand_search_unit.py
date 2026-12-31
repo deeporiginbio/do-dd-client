@@ -1758,16 +1758,24 @@ def test_run_does_not_wait_when_the_create_already_finished() -> None:
 def test_run_falls_back_to_the_create_payload_when_the_wait_returns_nothing() -> None:
     """A wait that reports no payload must not lose the one the create returned.
 
-    Without the fallback the run reports an attribute error on ``None`` instead
-    of saying which execution is still going.
+    Without the fallback the run hands the results step nothing, and it fetches
+    the execution again to learn what the create call had already said.
     """
 
     class _EmptyWait(_RecordingExecutions):
-        """Executions double whose wait returns no payload at all."""
+        """Executions double whose wait returns no payload, and that counts gets."""
+
+        def __init__(self, *, created: dict, finished: dict | None = None) -> None:
+            super().__init__(created=created, finished=finished)
+            self.get_calls: list[str] = []
 
         def wait(self, executions: str, *, poll_interval: float, timeout) -> list[dict]:
             self.wait_calls.append({"poll_interval": poll_interval, "timeout": timeout})
             return []
+
+        def get(self, execution_id: str) -> dict:
+            self.get_calls.append(execution_id)
+            return self.finished
 
     created = {**_completed_dto(), "status": "Running"}
     client = _RecordingClient(_EmptyWait(created=created))
@@ -1776,6 +1784,7 @@ def test_run_falls_back_to_the_create_payload_when_the_wait_returns_nothing() ->
         _search(client).run()
 
     assert client.executions.wait_calls != []
+    assert client.executions.get_calls == []
     assert "exec-1" in str(caught.value)
 
 
