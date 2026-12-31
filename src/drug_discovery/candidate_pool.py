@@ -26,7 +26,6 @@ from functools import partial
 import logging
 import re
 import time
-from types import MappingProxyType
 from typing import Any
 import warnings
 
@@ -250,6 +249,41 @@ _DESCRIPTORS: dict[str, Callable[[Chem.Mol], float | int]] = {
 }
 
 
+class _ReasonCounts(dict[str, int]):
+    """Reason counts that refuse a write but behave like a plain dictionary.
+
+    :class:`StageCount` checks its counts once, when it is created, so the
+    mapping it holds must not change afterwards. A mapping proxy refuses the
+    write as well, but it cannot be copied, pickled or walked by
+    :func:`dataclasses.asdict`, so a result holding one could not be sent
+    between processes, cached or turned into JSON. This mapping refuses every
+    write and keeps all of those.
+    """
+
+    __slots__ = ()
+
+    def _refuse(self, *args: object, **kwargs: object) -> None:
+        """Refuse a write.
+
+        Raises:
+            TypeError: Always, because the counts are read-only.
+        """
+        raise TypeError("the reasons of a stage count are read-only.")
+
+    __setitem__ = _refuse
+    __delitem__ = _refuse
+    __ior__ = _refuse
+    clear = _refuse
+    pop = _refuse
+    popitem = _refuse
+    setdefault = _refuse
+    update = _refuse
+
+    def __reduce__(self) -> tuple[type[_ReasonCounts], tuple[dict[str, int]]]:
+        """Return how to rebuild the mapping, so copying and pickling work."""
+        return (type(self), (dict(self),))
+
+
 @dataclass(frozen=True)
 class StageCount:
     """What one stage of a candidate run took in, kept, removed and why.
@@ -308,7 +342,7 @@ class StageCount:
             _checked_reason(reason): _as_count(number, f"reasons[{reason!r}]")
             for reason, number in self.reasons.items()
         }
-        object.__setattr__(self, "reasons", MappingProxyType(reasons))
+        object.__setattr__(self, "reasons", _ReasonCounts(reasons))
         object.__setattr__(self, "notes", tuple(self.notes))
 
         removed = self.n_dropped + self.n_failed + self.n_skipped

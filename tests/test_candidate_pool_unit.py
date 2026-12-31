@@ -3,9 +3,14 @@
 from __future__ import annotations
 
 import ast
+import copy
+import dataclasses
 import itertools
+import json
 import logging
+import operator
 from pathlib import Path
+import pickle
 import re
 
 import numpy as np
@@ -2378,6 +2383,71 @@ def test_stage_count_reasons_cannot_be_changed_once_they_have_been_checked() -> 
     assert stage.reasons == {CANDIDATE_REASON_NO_POSE: 2}
     assert dict(stage.reasons) == {CANDIDATE_REASON_NO_POSE: 2}
     assert sum(stage.reasons.values()) == stage.n_dropped
+
+    for write in (
+        lambda: stage.reasons.update({CANDIDATE_REASON_COST_CAP: 7}),  # type: ignore[attr-defined]
+        lambda: stage.reasons.pop(CANDIDATE_REASON_NO_POSE),  # type: ignore[attr-defined]
+        lambda: stage.reasons.popitem(),  # type: ignore[attr-defined]
+        lambda: stage.reasons.setdefault(CANDIDATE_REASON_COST_CAP, 1),  # type: ignore[attr-defined]
+        lambda: stage.reasons.clear(),  # type: ignore[attr-defined]
+        lambda: operator.delitem(stage.reasons, CANDIDATE_REASON_NO_POSE),
+        lambda: operator.ior(stage.reasons, {CANDIDATE_REASON_COST_CAP: 7}),
+    ):
+        with pytest.raises(TypeError, match="read-only"):
+            write()
+
+    assert stage.reasons == {CANDIDATE_REASON_NO_POSE: 2}
+
+
+def test_a_stage_count_survives_copying_pickling_and_being_written_out() -> None:
+    """A stage count can be deep-copied, pickled, flattened and written as JSON.
+
+    The counts are public: a caller hands the result to a worker process,
+    caches it or writes a report from it, so the read-only reasons must still
+    be an ordinary mapping to copy, pickle, :func:`dataclasses.asdict` and
+    JSON, and must still refuse a write after the round trip.
+    """
+    stage = StageCount("dock", 10, 8, 2, 0, 0, {CANDIDATE_REASON_NO_POSE: 2}, ("n",))
+    expected = {CANDIDATE_REASON_NO_POSE: 2}
+
+    copied = copy.deepcopy(stage)
+    restored = pickle.loads(pickle.dumps(stage))
+    flattened = dataclasses.asdict(stage)
+
+    assert copied == stage
+    assert restored == stage
+    assert copied.reasons == restored.reasons == expected
+    assert flattened["reasons"] == expected
+    assert flattened["notes"] == ("n",)
+    assert json.loads(json.dumps(stage.reasons)) == expected
+    for round_tripped in (copied, restored):
+        with pytest.raises(TypeError, match="read-only"):
+            round_tripped.reasons[CANDIDATE_REASON_COST_CAP] = 7  # type: ignore[index]
+
+
+def test_an_assembly_result_survives_copying_and_pickling() -> None:
+    """The whole result of an assembly can be deep-copied and pickled.
+
+    It is what a caller sends back from a worker process or caches, and it
+    carries the stage counts, so a count that could not be pickled would make
+    the result unusable there.
+    """
+    sources = {ENUM_S1: _enum([_para("Cl"), _para("Br")])}
+
+    result = _run(sources)
+    copied = copy.deepcopy(result)
+    restored = pickle.loads(pickle.dumps(result))
+
+    for other in (copied, restored):
+        assert [stage.stage for stage in other.stages] == [
+            stage.stage for stage in result.stages
+        ]
+        assert [dict(stage.reasons) for stage in other.stages] == [
+            dict(stage.reasons) for stage in result.stages
+        ]
+        assert (
+            other.candidates["smiles"].tolist() == result.candidates["smiles"].tolist()
+        )
 
 
 def test_reason_text_the_filter_writes_maps_to_reason_codes() -> None:
