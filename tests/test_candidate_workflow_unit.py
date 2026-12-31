@@ -3146,6 +3146,22 @@ def test_a_prescreen_drop_is_listed_with_the_structure_as_it_was_written(
     assert as_written not in plan.candidates["smiles"].tolist()
 
 
+def test_the_dropped_table_is_one_list_numbered_from_zero_whichever_step_listed_the_rows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The assembly and the screen each list rows; together they are one table, so a row is found by its position."""
+    structures = [*pool("O", 4), BORON]
+    workflow = make_workflow(exclude=[structures[0]])
+    scripted_steps(monkeypatch, [outcome_of(search_step("MCS"), structures)], [])
+
+    workflow.plan()
+
+    dropped = workflow.dropped
+    assert dropped["smiles"].tolist() == [structures[0], BORON]
+    assert dropped["stage"].tolist() == ["assemble", "prescreen"]
+    assert dropped.index.tolist() == [0, 1]
+
+
 def test_plan_skips_the_screen_when_asked(monkeypatch: pytest.MonkeyPatch) -> None:
     """With the screen off the candidates are those assembled, and no prescreen stage exists."""
     workflow = make_workflow(docking=DockingSettings(prescreen=False))
