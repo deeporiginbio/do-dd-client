@@ -19,6 +19,7 @@ from deeporigin.drug_discovery.candidate_pool import (
     enumeration_to_candidates,
     search_hits_to_candidates,
 )
+from deeporigin.drug_discovery.candidate_selection import normalize_structure
 from deeporigin.drug_discovery.candidate_workflow import (
     CandidateWorkflow,
     DockingSettings,
@@ -27,6 +28,7 @@ from deeporigin.drug_discovery.candidate_workflow import (
     SearchSettings,
 )
 from deeporigin.drug_discovery.run_identity import execution_name
+from deeporigin.exceptions import StageError
 from deeporigin.utils.constants import (
     CANDIDATE_BUDGET_MAX,
     CANDIDATE_DOCK_TABLE_DTYPES,
@@ -649,3 +651,72 @@ def test_the_page_says_the_take_back_goes_by_the_run_name():
     assert (
         "the ligands that left it keep the names and tags the old name gave them"
     ) in text
+
+
+def test_the_page_says_a_structure_with_no_carbon_is_dropped_as_unparsable():
+    """The table of reasons names the structure that RDKit reads but that has no carbon atom."""
+    text = _unwrapped_page()
+    frame = pd.DataFrame({"row_id": [1, 2], "smiles": ["O", "CCO"]})
+
+    assert (
+        "| `unparsable_structure` | The structure is missing, cannot be read, is "
+        "too large, or has no carbon atom |"
+    ) in text
+    result = assemble_candidates(
+        {"enum:s1": enumeration_to_candidates(frame, site="s1", parent_smiles="CCN")},
+        hit_smiles="CCN",
+        budget=10,
+        run_id="abcdefgh",
+        property_filters=[],
+    )
+    assert result.candidates["smiles"].tolist() == ["CCO"]
+    assert result.stages[0].reasons == {"unparsable_structure": 1}
+
+
+def test_the_page_says_how_a_core_is_matched_against_the_standardised_candidates():
+    """A SMILES core is matched in two spellings and a SMARTS core as written; the page says so and the code does it."""
+    text = _unwrapped_page()
+    hit = "NC(=O)CS(=O)C(c1ccccc1)c1ccccc1"
+    products = [
+        "CNC(=O)CS(=O)C(c1ccccc1)c1ccccc1",
+        "OC(=O)CS(=O)C(c1ccccc1)c1ccccc1",
+    ]
+    sources = {
+        "enum:s1": enumeration_to_candidates(
+            pd.DataFrame({"row_id": [1, 2], "smiles": products}),
+            site="s1",
+            parent_smiles=hit,
+        )
+    }
+
+    def kept(core: str, core_format: str) -> list[str]:
+        result = assemble_candidates(
+            sources,
+            hit_smiles=hit,
+            budget=10,
+            run_id="abcdefgh",
+            property_filters=[],
+            fixed_core=core,
+            fixed_core_format=core_format,
+        )
+        return sorted(result.candidates["smiles"])
+
+    assert (
+        "The candidates are kept in a standardised form, in which a sulfoxide "
+        "written `S=O` reads `[S+][O-]` and a charged group is neutral."
+    ) in text
+    assert normalize_structure(products[0]) == "CNC(=O)C[S+]([O-])C(c1ccccc1)c1ccccc1"
+    assert (
+        "A SMILES core is matched as written and in its own standardised form, "
+        "so it can be written the usual way; a SMARTS core is matched as "
+        "written, so write the bond of such a group as `~`."
+    ) in text
+    assert kept("O=S(C)C(c1ccccc1)c1ccccc1", "smiles") == sorted(products)
+    assert kept("[#16](~[#8])C(c1ccccc1)c1ccccc1", "smarts") == sorted(products)
+    with pytest.raises(StageError):
+        kept("O=S(C)C(c1ccccc1)c1ccccc1", "smarts")
+    assert (
+        "The core is matched against the hit as written too, so write the two the "
+        "same way (a sulfoxide as `S=O` in both, or as `[S+][O-]` in both)"
+    ) in text
+    assert attachment_sites(hit, "[*:1]S(=O)C(c1ccccc1)c1ccccc1", core_format="smiles")

@@ -205,7 +205,7 @@ The reasons you will meet:
 | Reason | What it says |
 | --- | --- |
 | `duplicate` | A row was merged into another of the same structure. Counted, not listed one by one: `duplicate_count` and `sources` record it |
-| `unparsable_structure` | The structure is missing, cannot be read, or is too large |
+| `unparsable_structure` | The structure is missing, cannot be read, is too large, or has no carbon atom |
 | `unsupported_notation` | The structure carries a SMILES extension block, such as enhanced stereo. It is dropped, because removing the block would change what the stereo means |
 | `excluded_known` | The hit itself, or a structure you asked never to propose |
 | `property:<window>`, `missing_property` | A property window was not met, for example `property:logp <= 5`, or a value needed for a window is missing |
@@ -575,7 +575,11 @@ applies none), `exclude`, `run_name` and `client`.
 
 `fixed_core` is the substructure a candidate must keep, one connected pattern;
 `None` means the `core`. It is applied to the candidates and never sent to the
-docking tool. `fixed_core_scope` says who is held to it: `'enumeration'`, the
+docking tool. The candidates are kept in a standardised form, in which a
+sulfoxide written `S=O` reads `[S+][O-]` and a charged group is neutral. A
+SMILES core is matched as written and in its own standardised form, so it can be
+written the usual way; a SMARTS core is matched as written, so write the bond of
+such a group as `~`. `fixed_core_scope` says who is held to it: `'enumeration'`, the
 default, holds the enumerated products alone, so a library hit that does not
 contain the core is still registered, docked and ranked (and, when the docking
 tool cannot apply the constraint to it, listed apart as free-docked). Pass
@@ -588,7 +592,9 @@ Each step of the chain is a function you can call by itself. These examples run
 on your machine, with no connection to the platform.
 
 Find the substituents of a hit outside its core. These are the positions that
-the workflow enumerates, as groups of atom indices in the hit as written:
+the workflow enumerates, as groups of atom indices in the hit as written. The
+core is matched against the hit as written too, so write the two the same way (a
+sulfoxide as `S=O` in both, or as `[S+][O-]` in both):
 
 ```python
 from deeporigin.drug_discovery.candidate_pool import attachment_sites
