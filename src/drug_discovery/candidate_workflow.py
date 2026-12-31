@@ -106,6 +106,7 @@ from deeporigin.platform.constants import (
     normalize_platform_status,
 )
 from deeporigin.utils.constants import (
+    CANDIDATE_BUDGET_MAX,
     CANDIDATE_MAX_SEED,
     CANDIDATE_REASON_BELOW_BUDGET,
     CANDIDATE_REASON_DUPLICATE,
@@ -1666,8 +1667,11 @@ class CandidateWorkflow:
                 points ``[*:1]``, ``[*:2]`` or none. The groups of the hit outside
                 it are the sites that are enumerated.
             budget: An upper bound on the number of candidates that will be
-                registered and docked, at least 1. The local docking-input screen
-                can remove a few after the cut.
+                registered and docked, from 1 to
+                :data:`~deeporigin.utils.constants.CANDIDATE_BUDGET_MAX`. The
+                local docking-input screen can remove a few after the cut. Every
+                candidate that is kept becomes a project ligand that no step of
+                this package removes, so the ceiling bounds what one run writes.
             run_id: Names the run. Required: 8 to 64 letters, digits and hyphens,
                 the first 8 letters or digits (a ``str(uuid.uuid4())`` qualifies).
                 Write it into your notebook and keep it: it is how a restarted
@@ -1705,7 +1709,9 @@ class CandidateWorkflow:
                 in this session.
         """
         self._run_id = validate_run_id(run_id)
-        self._budget = _plain_int("budget", budget, minimum=1)
+        self._budget = _plain_int(
+            "budget", budget, minimum=1, maximum=CANDIDATE_BUDGET_MAX
+        )
         self._final_size = _plain_int(
             "final_size",
             min(_DEFAULT_FINAL_SIZE, self._budget)

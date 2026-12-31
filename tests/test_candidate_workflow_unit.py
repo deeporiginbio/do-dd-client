@@ -63,7 +63,10 @@ from deeporigin.exceptions import (
     TokenExpiryError,
 )
 from deeporigin.platform import DeepOriginClient
-from deeporigin.utils.constants import DOCKING_SUPPORTED_ELEMENTS
+from deeporigin.utils.constants import (
+    CANDIDATE_BUDGET_MAX,
+    DOCKING_SUPPORTED_ELEMENTS,
+)
 from tests.test_run_identity_unit import (
     CANCELLED,
     COMPLETED,
@@ -343,6 +346,7 @@ def test_run_id_format_is_validated(run_id: Any) -> None:
         ({"budget": 0}, "budget"),
         ({"budget": True}, "budget"),
         ({"budget": 2.5}, "budget"),
+        ({"budget": CANDIDATE_BUDGET_MAX + 1}, "budget"),
         ({"final_size": 0}, "final_size"),
         ({"final_size": 21}, "final_size"),
         ({"seed": -1}, "seed"),
@@ -366,6 +370,15 @@ def test_constructor_validates_arguments(
     """Every argument is checked when the workflow is built, and the message names it."""
     with pytest.raises(ValueError, match=message):
         make_workflow(**overrides)
+
+
+def test_the_budget_is_bounded_on_both_sides_and_the_bound_is_itself_accepted() -> None:
+    """A run registers and docks one ligand per candidate, so the budget has a ceiling; the ceiling itself is a valid budget."""
+    assert make_workflow(budget=CANDIDATE_BUDGET_MAX)._budget == CANDIDATE_BUDGET_MAX
+    assert make_workflow(budget=1)._budget == 1
+
+    with pytest.raises(ValueError, match="at most"):
+        make_workflow(budget=CANDIDATE_BUDGET_MAX + 1)
 
 
 @pytest.mark.parametrize("ligand", [SimpleNamespace(smiles=None), SimpleNamespace()])
