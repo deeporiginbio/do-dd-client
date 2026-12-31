@@ -3132,6 +3132,17 @@ def test_a_float_bound_on_a_large_whole_number_column_is_rounded_first() -> None
     )["smiles"].tolist() == ["CC"]
 
 
+def test_a_column_of_whole_numbers_read_as_objects_is_still_a_window() -> None:
+    """Numbers too large for any column type are compared as floats."""
+    df = _pool(["C", "CC"], count=pd.Series([1, 2**70], dtype=object))
+    assert filter_by_properties(
+        df, [PropertyFilter("count", maximum=10)], on_missing="keep"
+    )["smiles"].tolist() == ["C"]
+    assert filter_by_properties(
+        df, [PropertyFilter("count", minimum=10)], on_missing="keep"
+    )["smiles"].tolist() == ["CC"]
+
+
 # -- dates are not property values --------------------------------------------
 
 
