@@ -1285,10 +1285,14 @@ def test_ledger_ignores_rounding_noise_at_the_cap() -> None:
 
 def test_the_cost_tolerance_covers_the_float_sum_of_twelve_prices() -> None:
     """The shared tolerance is wider than the noise in a sum of decimal prices and far below any price."""
-    total = sum([0.2] * 12)
+    prices = [0.23] * 12
+    running = 0.0
+    for price in prices:
+        running += price
 
-    assert total != 2.4, "a float sum of decimal prices is not exact"
-    assert total - 2.4 <= DOCKING_COST_TOLERANCE
+    assert running != 2.76, "a float sum of decimal prices is not exact"
+    assert sum(prices) != 2.76, "and compensating the sum does not make it exact"
+    assert running - 2.76 <= DOCKING_COST_TOLERANCE
     assert DOCKING_COST_TOLERANCE < 1e-6
 
 

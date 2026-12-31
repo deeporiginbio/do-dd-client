@@ -2237,15 +2237,30 @@ def test_the_smiles_column_is_what_is_sent_when_there_is_no_structure_key() -> N
     assert sent == dict(zip(frame["ligand_id"], _TAUTOMERS, strict=True))
 
 
+def added_up(values: list[float]) -> float:
+    """Add floats one at a time, as a running total does, without any compensation.
+
+    ``sum`` compensates for the rounding of each step from CPython 3.12 on, so a
+    test that needs the same answer on every supported interpreter cannot use it
+    to say what the noise of a total is.
+    """
+    total = 0.0
+    for value in values:
+        total += value
+    return total
+
+
 def test_total_quote_a_hair_above_the_cap_by_float_rounding_is_confirmed() -> None:
-    """Six shards of 0.4 add up to just above 2.4 in floats; a cap of 2.4 still holds them."""
-    platform = FakePlatform(price=0.1)
-    assert sum([0.4] * 6) > 2.4, "the sum rounds above the cap"
+    """Three shards of 0.8 add up to just above 2.4 in floats; a cap of 2.4 still holds them."""
+    platform = FakePlatform(price=0.2)
+    quotes = [0.8] * 3
+    assert added_up(quotes) > 2.4, "the sum rounds above the cap, step by step"
+    assert sum(quotes) > 2.4, "and it rounds above the cap when it is compensated"
 
-    outcome = run_dock(platform, candidates_of(24), max_cost=2.4)
+    outcome = run_dock(platform, candidates_of(12), max_cost=2.4)
 
-    assert len(platform.of("confirm")) == 6
-    assert statuses_of(outcome) == ["scored"] * 24
+    assert len(platform.of("confirm")) == 3
+    assert statuses_of(outcome) == ["scored"] * 12
 
 
 def test_ligands_without_id_are_never_submitted() -> None:
