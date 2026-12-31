@@ -1643,6 +1643,47 @@ def test_plan_waits_for_a_search_as_long_and_as_often_as_its_settings_say(
     assert len(plan.candidates) == 4
 
 
+def test_plan_gives_the_enumerations_the_wait_budget_of_the_search_settings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The enumerations have no wait of their own: the plan must hand them the timeout of the search settings, which is the setting its error tells the user to raise."""
+    platform = FakePlatform()
+    workflow = make_workflow(
+        search=SearchSettings(modes=("MCS",), timeout_seconds=0.05),
+        enumeration=EnumerationSettings(),
+    )
+    workflow._client = platform
+    site, atoms = next(iter(workflow._sites.items()))
+    workflow._sites = {site: atoms}
+    enumeration = workflow._factory().enumeration_step(site, atoms)
+    platform.executions.rows.append(listed_search(workflow, COMPLETED))
+    platform.executions.rows.append(
+        make_dto(
+            run_id=RUN_ID,
+            step=EXECUTION_STEP_ENUM,
+            index=site,
+            name=enumeration.name,
+            status=RUNNING,
+            session=RUN_ID,
+            project=PROJECT,
+        )
+    )
+    monkeypatch.setattr(
+        _StepFactory,
+        "_read_search",
+        lambda self, dto: _Read(pd.DataFrame({"smiles": pool("O", 4)}), None),
+    )
+    platform.executions.wait_error = TimeoutError("still running")
+
+    with pytest.raises(StageError, match="keeps running") as raised:
+        workflow.plan()
+
+    assert raised.value.stage == "enumerate"
+    assert "search.timeout_seconds" in str(raised.value)
+    timeouts = wait_timeouts(platform)
+    assert timeouts and max(timeouts) == pytest.approx(0.05, abs=1e-3)
+
+
 def test_plan_creates_a_failed_search_again_only_while_the_limit_allows(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
