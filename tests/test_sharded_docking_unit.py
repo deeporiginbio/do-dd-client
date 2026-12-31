@@ -4173,6 +4173,38 @@ def test_a_shard_size_that_matches_no_part_of_a_split_is_refused_before_any_crea
     assert caught.value.step == "dock"
 
 
+def test_a_resume_that_regroups_the_ligands_is_refused_before_any_create_although_one_shard_matches() -> (
+    None
+):
+    """Ten ligands in shards of 4 plan 4, 3 and 3: the first shard is the one the run paid for.
+
+    The second shard sits at a position the run holds with other ligands, and the
+    third is new. The call is refused as a whole, before the third is created or
+    confirmed, and not after it has created the shard that does not match.
+    """
+    platform = FakePlatform()
+    run_dock(
+        platform,
+        candidates_of(8),
+        settings=DockingSettings(shard_size=4),
+        max_cost=100.0,
+    )
+    before = counts(platform)
+    assert before == (2, 2)
+
+    with pytest.raises(
+        RunMismatchError, match=r"\('r0-s1'\) already exists in this run with other"
+    ):
+        run_dock(
+            platform,
+            candidates_of(10),
+            settings=DockingSettings(shard_size=4),
+            max_cost=100.0,
+        )
+
+    assert counts(platform) == before, "nothing was created or confirmed"
+
+
 def test_a_resume_with_fewer_candidates_adopts_the_parts_of_an_earlier_split() -> None:
     """Fewer candidates at a smaller shard size still find the parts a split left, and pay nothing twice."""
     platform = FakePlatform(max_create_ligands=8)
