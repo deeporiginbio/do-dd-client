@@ -50,6 +50,7 @@ from deeporigin.exceptions import (
     StageError,
 )
 from deeporigin.platform.constants import TERMINAL_STATES
+from deeporigin.utils.constants import DOCKING_COST_TOLERANCE
 from tests.ligand_registration_helpers import alcohols
 from tests.mock_server.faults import MockFaults
 from tests.test_docking_readback_unit import _ABSENT, FakeResults, pose_row
@@ -1190,6 +1191,16 @@ def test_a_quote_the_cap_left_out_is_not_cancelled_again_when_the_round_then_sto
         platform.exec_id("r0-s2"),
     ], "the cap cancelled the second quote and the stop the third, once each"
     assert "could not be cancelled" not in info.value.user_message
+
+
+def test_a_quote_over_the_cap_by_exactly_the_tolerance_is_still_confirmed() -> None:
+    """The gate keeps the room that the ledger gives: a total over the cap by no more than the tolerance goes through."""
+    platform = FakePlatform(price=1.0 + DOCKING_COST_TOLERANCE)
+
+    outcome = run_dock(platform, candidates_of(1), max_cost=1.0)
+
+    assert len(platform.of("confirm")) == 1
+    assert statuses_of(outcome) == ["scored"]
 
 
 def test_confirm_is_called_with_retry_false() -> None:
