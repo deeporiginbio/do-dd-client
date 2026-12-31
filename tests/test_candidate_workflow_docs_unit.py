@@ -582,6 +582,18 @@ def test_the_page_says_the_plan_counts_the_first_round_of_shards_only():
     assert "What bounds the spending is the cap you give `run()`" in text
 
 
+def test_the_page_says_the_capped_note_also_covers_the_tools_own_limit():
+    """An enumeration given no count is cut short by the tool's own limit, and the page says the note covers both."""
+    text = _unwrapped_page()
+
+    assert (
+        "`capped:s1` (an enumeration reached its limit, which is the count it was "
+        "asked for or, when none was set, the tool's own, and more products exist)"
+    ) in text
+    assert "`None` leaves the tool's own limit" in text
+    assert EnumerationSettings().target_count is None
+
+
 def test_the_page_says_run_ids_of_one_project_differ_within_their_first_eight_characters():
     """Only 8 characters of a run id reach the names, so two ids that share them build the same names, as the page says."""
     text = _unwrapped_page()

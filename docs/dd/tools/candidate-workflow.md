@@ -198,7 +198,7 @@ pd.DataFrame([dataclasses.asdict(stage) for stage in plan.stages])
 | `n_failed` | Rows that were tried and could not be done |
 | `n_skipped` | Rows deliberately not attempted, for example because of the cost cap |
 | `reasons` | Reason code to number of rows. The counts add up: `n_in = n_out + n_dropped + n_failed + n_skipped`, and the reasons add up to the rows that did not come out |
-| `notes` | Remarks that are not row counts, for example `capped:s1` (an enumeration returned as many products as it was asked for, and more exist), `truncated:ECFP4` (a search the tool cut short), `below_target:s1` (an enumeration returned fewer products than it was asked for without saying it was cut short), `empty_result:MCS` and `no_rows:<library>` (a step or a library that returned nothing), `adopted:2` (executions found on the platform instead of created), `check:unsupported_element=1` (how many structures failed that check) or `retracted:3` (ligands that left the final batch of an earlier call) |
+| `notes` | Remarks that are not row counts, for example `capped:s1` (an enumeration reached its limit, which is the count it was asked for or, when none was set, the tool's own, and more products exist), `truncated:ECFP4` (a search the tool cut short), `below_target:s1` (an enumeration returned fewer products than it was asked for without saying it was cut short), `empty_result:MCS` and `no_rows:<library>` (a step or a library that returned nothing), `adopted:2` (executions found on the platform instead of created), `check:unsupported_element=1` (how many structures failed that check) or `retracted:3` (ligands that left the final batch of an earlier call) |
 
 The reasons you will meet:
 
