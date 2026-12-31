@@ -2787,6 +2787,41 @@ def test_a_stored_rejection_of_a_lookup_and_a_molecule_is_not_tried_again() -> N
     assert "r0-s0" not in created_again, "the shard held a molecular rejection too"
 
 
+_UNREADABLE = "oc1ccoc1"
+"""A structure the screen's parse accepts but the ligand class cannot read."""
+
+
+def test_a_structure_the_ligand_class_cannot_read_is_set_aside_not_fatal() -> None:
+    """A structure that no request could carry is left out of the rounds, and the rest are docked."""
+    platform = FakePlatform()
+    candidates = candidates_of(8)
+    candidates.loc[3, "structure_key"] = _UNREADABLE
+
+    outcome = run_dock(platform, candidates, settings=ISOLATING)
+
+    assert statuses_of(outcome) == ["scored"] * 3 + ["failed"] + ["scored"] * 4
+    assert outcome.table.loc[3, "dock_reason"] == REJECTED
+    assert "ligand_structure_unreadable" in outcome.dropped.iloc[0]["detail"]
+    assert "rejected_check:ligand_structure_unreadable=1" in outcome.stages[0].notes
+    assert outcome.committed_cost == pytest.approx(7.0)
+    assert all("L003" not in call.ligands for call in platform.of("create"))
+    assert_stage_adds_up(outcome)
+
+
+def test_a_call_whose_structures_are_all_unreadable_creates_nothing() -> None:
+    """Every candidate unreadable means no round at all, and an outcome that says so."""
+    platform = FakePlatform()
+    candidates = candidates_of(2)
+    candidates["structure_key"] = _UNREADABLE
+
+    outcome = run_dock(platform, candidates, settings=ISOLATING)
+
+    assert statuses_of(outcome) == ["failed"] * 2
+    assert platform.of("create") == []
+    assert outcome.committed_cost == 0.0
+    assert outcome.has_gaps
+
+
 def test_a_transient_resolution_error_is_absorbed_by_the_split() -> None:
     """A shard rejected once for a ligand that could not be resolved is created again as halves that pass."""
     platform = FakePlatform()

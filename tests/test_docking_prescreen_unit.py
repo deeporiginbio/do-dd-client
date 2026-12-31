@@ -130,18 +130,31 @@ def test_prescreen_passes_drug_like_molecules() -> None:
     assert result.stages[0].notes == ()
 
 
-def test_prescreen_checks_the_text_that_will_be_sent() -> None:
-    """The text is not stripped first: a space the tool would reject is rejected here too."""
+def test_prescreen_strips_the_text_the_way_the_tool_does() -> None:
+    """The tool strips a structure before it reads it, so padding of any width passes the screen as well."""
     plain = ["CC(=O)Nc1ccc(O)cc1", "C1CCNCC1"]
     padded_ascii = [" CC(=O)Nc1ccc(O)cc1", "C1CCNCC1\n"]
     padded_wide = ["CC(=O)Nc1ccc(O)cc1\u00a0", "\u3000C1CCNCC1"]
+    blank = ["   ", "", "\u00a0"]
 
     result = screen_for_docking(
-        frame_of([*plain, *padded_ascii, *padded_wide, "   ", ""])
+        frame_of([*plain, *padded_ascii, *padded_wide, *blank])
     )
 
-    assert result.candidates["structure_key"].tolist() == [*plain, *padded_ascii]
-    assert details_of(result) == [docking_prescreen._ASCII_PARSE] * 4
+    assert result.candidates["structure_key"].tolist() == [
+        *plain,
+        *padded_ascii,
+        *padded_wide,
+    ], "the structure is kept as it was given, padding and all"
+    assert details_of(result) == [docking_prescreen._ASCII_PARSE] * len(blank)
+
+
+def test_prescreen_still_rejects_text_that_is_not_ascii_once_it_is_stripped() -> None:
+    """Stripping removes the padding, not a character of the structure itself."""
+    result = screen_for_docking(frame_of([" CC(=O)N\u2013c1ccccc1 ", " CCO "]))
+
+    assert result.candidates["structure_key"].tolist() == [" CCO "]
+    assert details_of(result) == [docking_prescreen._ASCII_PARSE]
 
 
 def test_prescreen_accepts_elements_the_ligand_class_does_not_know() -> None:
@@ -265,6 +278,16 @@ def test_prescreen_refuses_a_string_for_the_element_list() -> None:
     """A bare string would be read as its letters, so it is refused."""
     with pytest.raises(ValueError, match="collection of element symbols"):
         screen_for_docking(frame_of(["CCO"]), allowed_elements="CHON")
+
+
+@pytest.mark.parametrize("bad", ["CNO", 7, ["C", ""], ["C", 6], [None], [6, 7, 8]])
+def test_the_screen_refuses_the_element_lists_the_settings_refuse(bad: object) -> None:
+    """A malformed element list is a configuration error on both entry points, not a reason to remove every structure."""
+    with pytest.raises(ValueError, match="allowed_elements"):
+        DockingSettings(allowed_elements=bad)
+
+    with pytest.raises(ValueError, match="allowed_elements"):
+        screen_for_docking(frame_of(["CCO"]), allowed_elements=bad)
 
 
 @pytest.mark.parametrize("not_a_table", [None, ["CCO"], {"structure_key": ["CCO"]}])

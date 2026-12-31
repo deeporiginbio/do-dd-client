@@ -48,7 +48,7 @@ and its rules are the reason this module exists:
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent import futures
 from dataclasses import dataclass, field
 import functools
@@ -68,6 +68,7 @@ import pandas as pd
 from deeporigin.drug_discovery.candidate_pool import StageCount
 from deeporigin.drug_discovery.constrained_docking import ConstrainedDocking
 from deeporigin.drug_discovery.docking_common import resolve_docking_box_geometry
+from deeporigin.drug_discovery.docking_prescreen import checked_elements
 from deeporigin.drug_discovery.run_identity import (
     EXECUTION_STEP_DOCK,
     committed_cost,
@@ -120,6 +121,7 @@ from deeporigin.utils.constants import (
     DOCKING_PER_LIGAND_CHECKS,
     DOCKING_REJECTED_TOLERATED,
     DOCKING_TRANSIENT_CHECKS,
+    DOCKING_UNREADABLE_STRUCTURE_CHECK,
     DOCKING_UNSAFE_PATH_CHECK,
     EXECUTION_ID_QUERY_BATCH_SIZE,
     LIGAND_ID_QUERY_BATCH_SIZE,
@@ -348,33 +350,6 @@ def _check_isolation_settings(max_rejected_fraction: Any, prescreen: Any) -> Non
         raise ValueError(f"prescreen must be True or False, got {prescreen!r}")
 
 
-def _checked_elements(value: Any) -> tuple[str, ...] | None:
-    """Check the allowed elements of the local screen and return them as a tuple.
-
-    Args:
-        value: ``None``, or a collection of element symbols.
-
-    Returns:
-        ``None``, or the distinct symbols, sorted.
-
-    Raises:
-        ValueError: If a single string is given, or a symbol is not a non-empty
-            string.
-    """
-    if value is None:
-        return None
-    if isinstance(value, str) or not isinstance(value, Collection):
-        raise ValueError(
-            f"allowed_elements must be None or a collection of element symbols, "
-            f"got {value!r}"
-        )
-    if not all(isinstance(symbol, str) and symbol for symbol in value):
-        raise ValueError(
-            f"allowed_elements must hold non-empty element symbols, got {value!r}"
-        )
-    return tuple(sorted(set(value)))
-
-
 @dataclass(frozen=True, kw_only=True)
 class DockingSettings:
     """How the candidates are docked.
@@ -487,7 +462,7 @@ class DockingSettings:
             raise ValueError("mcs_smarts and mcs_smiles are mutually exclusive")
         _check_isolation_settings(self.max_rejected_fraction, self.prescreen)
         object.__setattr__(
-            self, "allowed_elements", _checked_elements(self.allowed_elements)
+            self, "allowed_elements", checked_elements(self.allowed_elements)
         )
 
 
@@ -1400,8 +1375,7 @@ _DETAIL_NOT_RETRIED = (
     "spending cap was reached: raise max_cost and call again to dock it again"
 )
 _DETAIL_REJECTED = (
-    "the docking tool's input checks rejected this ligand ({checks}), so it was "
-    "not docked"
+    "the docking input checks rejected this ligand ({checks}), so it was not docked"
 )
 _LAYOUT_FIX = (
     "Call again with the inputs, the candidates and the shard_size of the first "
@@ -1454,7 +1428,10 @@ class DockOutcome:
             ``shards``, ``free_docked``, ``shard_split``, ``duplicates`` and
             ``isolation_creates`` (the creates that finding the rejected ligands
             took), then ``rejected_check:<name>=<count>`` for every check that
-            rejected a ligand.
+            rejected a ligand. One of those names,
+            :data:`~deeporigin.utils.constants.DOCKING_UNREADABLE_STRUCTURE_CHECK`,
+            is not the tool's: it counts the candidates whose structure this
+            package could not read, which no request can carry.
         committed_cost: What the run has committed in total, from the platform's
             executions after docking.
         executions: The docking executions of the run, with the columns ``name``,
@@ -1859,6 +1836,40 @@ def _candidate_ids(candidates: pd.DataFrame) -> tuple[list[str], dict[str, str]]
         ids.append(ligand_id)
         found[ligand_id] = structure
     return ids, found
+
+
+def _unreadable_structures(
+    ids: list[str], structures: dict[str, str]
+) -> dict[str, tuple[str, ...]]:
+    """Find the candidates whose structure this package cannot turn into a ligand.
+
+    Every request carries ligands built from the structure text, so a structure
+    that cannot be read here can be in no request: it is reported like a
+    rejected ligand instead of ending the call when its shard is built. The
+    local screen reads a structure the way the docking tool does, which is
+    looser than this, so a structure can pass the screen and fail here.
+
+    Args:
+        ids: The ligands to dock, in order.
+        structures: The structure text of each of them.
+
+    Returns:
+        The checks of each ligand that could not be read, keyed by ligand id,
+        in the order given.
+    """
+    found: dict[str, tuple[str, ...]] = {}
+    for ligand_id in ids:
+        try:
+            Ligand.from_smiles(structures[ligand_id])
+        except (DeepOriginException, ValueError) as error:
+            found[ligand_id] = (DOCKING_UNREADABLE_STRUCTURE_CHECK,)
+            logger.warning(
+                "dock: the structure of ligand %s cannot be read (%s); it is not "
+                "docked",
+                ligand_id,
+                error,
+            )
+    return found
 
 
 def _check_amount(max_cost: Any) -> float:
@@ -4547,6 +4558,8 @@ def dock_in_shards(
     if ledger is not None and ledger.cap != cap:
         raise ValueError("the ledger's cap must equal max_cost")
     ids, structures = _candidate_ids(candidates)
+    unreadable = _unreadable_structures(ids, structures)
+    ids = [ligand_id for ligand_id in ids if ligand_id not in unreadable]
     if ids:
         sync_inputs(client, protein, reference_ligand, reference_pose)
     ctx = _Context(
@@ -4576,6 +4589,7 @@ def dock_in_shards(
     ledger = ledger if ledger is not None else CostLedger.from_executions(rows, cap)
     ledger.rederive(rows)
     driver = _Driver(ctx, ledger)
+    driver.quarantined.update(unreadable)
     driver.remember(rows)
     approval: ApprovalError | None = None
     try:

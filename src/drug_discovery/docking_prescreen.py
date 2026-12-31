@@ -58,8 +58,9 @@ SCREEN_CHECKS: tuple[str, ...] = (
 A structure is reported with the first check it fails, and that name is the
 ``detail`` of its row in the dropped table:
 
-- ``ascii_parse``: the structure is not a non-empty ASCII string that RDKit can
-  read (sanitisation without the kekulisation step).
+- ``ascii_parse``: the structure, once the spaces around it are stripped as the
+  tool strips them, is not a non-empty ASCII string that RDKit can read
+  (sanitisation without the kekulisation step).
 - ``unsupported_element``: an atom is of an element that is not allowed.
 - ``metal_only``: every heavy atom is a metal, so the ligand is an ion.
 - ``multiple_fragments``: the structure has more than one fragment.
@@ -196,6 +197,10 @@ def _first_failure(
 ) -> str | None:
     """Find the first check that one structure fails.
 
+    The tool strips the text before it reads it, and a space of any width is
+    stripped, so the padding is removed here as well: a structure the tool would
+    read is not removed for a space around it.
+
     Args:
         structure: The value of the structure cell: expected to be text.
         allowed: The elements that are allowed.
@@ -204,8 +209,8 @@ def _first_failure(
     Returns:
         The name of the first failed check, or ``None`` when it passes.
     """
-    text = structure if isinstance(structure, str) else ""
-    if not text.strip() or not text.isascii():
+    text = structure.strip() if isinstance(structure, str) else ""
+    if not text or not text.isascii():
         return _ASCII_PARSE
     mol = _parse(text)
     if mol is None:
@@ -313,6 +318,38 @@ def _stage_count(n_in: int, failures: list[str], errors: int) -> StageCount:
     )
 
 
+def checked_elements(value: Any) -> tuple[str, ...] | None:
+    """Check an element list and return its distinct symbols, sorted.
+
+    This is the one rule for both entry points that take an element list, the
+    settings of a docking run and :func:`screen_for_docking`, so that the same
+    argument is a configuration error on both instead of removing every
+    structure on one of them. It is not exported.
+
+    Args:
+        value: ``None``, or a collection of element symbols.
+
+    Returns:
+        ``None``, or the distinct symbols, sorted.
+
+    Raises:
+        ValueError: If a single string is given (it would be read as its
+            characters), or a symbol is not a non-empty string.
+    """
+    if value is None:
+        return None
+    if isinstance(value, str) or not isinstance(value, Collection):
+        raise ValueError(
+            f"allowed_elements must be None or a collection of element symbols, "
+            f"got {value!r}"
+        )
+    if not all(isinstance(symbol, str) and symbol for symbol in value):
+        raise ValueError(
+            f"allowed_elements must hold non-empty element symbols, got {value!r}"
+        )
+    return tuple(sorted(set(value)))
+
+
 def _allowed_elements(allowed_elements: Collection[str] | None) -> frozenset[str]:
     """Check the allowed elements and return them as a set.
 
@@ -323,16 +360,10 @@ def _allowed_elements(allowed_elements: Collection[str] | None) -> frozenset[str
         The set of allowed element symbols.
 
     Raises:
-        ValueError: If a single string is given instead of a collection of
-            symbols, which would be read as its characters.
+        ValueError: If the elements are not a collection of non-empty symbols.
     """
-    if allowed_elements is None:
-        return DOCKING_SUPPORTED_ELEMENTS
-    if isinstance(allowed_elements, str):
-        raise ValueError(
-            "allowed_elements must be a collection of element symbols, not a string"
-        )
-    return frozenset(allowed_elements)
+    symbols = checked_elements(allowed_elements)
+    return DOCKING_SUPPORTED_ELEMENTS if symbols is None else frozenset(symbols)
 
 
 def screen_for_docking(
@@ -361,17 +392,20 @@ def screen_for_docking(
         candidates: The candidates. The frame is not modified.
         structure_column: The column that holds the structure to dock.
         embedding: Whether to try the 3D embedding, the slowest check.
-        allowed_elements: The element symbols the docking tool accepts. Defaults
-            to :data:`~deeporigin.utils.constants.DOCKING_SUPPORTED_ELEMENTS`;
-            pass your own when the tool's list changes. An empty collection
-            rejects every structure.
+        allowed_elements: The element symbols the docking tool accepts, checked
+            by the rule the docking settings use. Defaults to
+            :data:`~deeporigin.utils.constants.DOCKING_SUPPORTED_ELEMENTS`; pass
+            your own when the tool's list changes. An empty collection rejects
+            every structure. Atomic numbers, an empty symbol and anything that
+            is not a collection of strings are refused.
 
     Returns:
         The candidates that passed, the ones removed and the stage count.
 
     Raises:
         ValueError: If ``candidates`` is not a table with the structure column,
-            or ``allowed_elements`` is a string.
+            or ``allowed_elements`` is not ``None`` or a collection of non-empty
+            element symbols.
     """
     if not isinstance(candidates, pd.DataFrame) or structure_column not in candidates:
         raise ValueError(

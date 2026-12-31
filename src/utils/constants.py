@@ -955,6 +955,15 @@ This is a copy of the tool's rules: a check the tool adds is unknown here until
 this package is released again, and a request rejected for it stops the call
 instead of setting one ligand aside."""
 
+DOCKING_UNREADABLE_STRUCTURE_CHECK = "ligand_structure_unreadable"
+"""Name this package gives a structure its own ligand class cannot read.
+
+It is not one of the docking tool's checks. The tool reads a structure with a
+looser pipeline than :class:`~deeporigin.drug_discovery.structures.ligand.Ligand`
+does, so a structure can pass the local screen and the tool's own checks and
+still not be loadable here, in which case no request can carry it. A candidate
+of that kind is reported under this name instead of stopping the call."""
+
 DOCKING_TRANSIENT_CHECKS: frozenset[str] = frozenset(
     {
         DOCKING_ENTITY_RESOLUTION_CHECK,
