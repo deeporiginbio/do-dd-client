@@ -2303,6 +2303,28 @@ def test_plan_returns_the_prescreened_cut_set_and_counts_the_prescreen(
     assert len(plan.candidates) == 4
 
 
+def test_a_prescreen_drop_is_listed_with_the_structure_as_it_was_written(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Both halves of the dropped table name the structure the same way, so a row can be found by the text the search returned."""
+    as_written = "OB(O)c1ccc(NC(C)=O)cc1"
+    workflow = make_workflow()
+    scripted_steps(
+        monkeypatch,
+        [outcome_of(search_step("MCS"), [*pool("O", 4), as_written])],
+        [],
+    )
+
+    plan = workflow.plan()
+
+    dropped = workflow.dropped
+    assert as_written != BORON
+    assert (dropped["stage"] == "prescreen").sum() == 1
+    assert as_written in dropped["smiles"].tolist()
+    assert BORON not in dropped["smiles"].tolist()
+    assert as_written not in plan.candidates["smiles"].tolist()
+
+
 def test_plan_skips_the_screen_when_asked(monkeypatch: pytest.MonkeyPatch) -> None:
     """With the screen off the candidates are those assembled, and no prescreen stage exists."""
     workflow = make_workflow(docking=DockingSettings(prescreen=False))

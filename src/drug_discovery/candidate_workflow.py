@@ -113,6 +113,7 @@ from deeporigin.utils.constants import (
     CANDIDATE_REASON_EXECUTION_FAILED,
     CANDIDATE_REASON_NO_POSE,
     CANDIDATE_STAGES,
+    CANDIDATE_STRUCTURE_KEY_COLUMN,
     CANDIDATE_TABLE_DTYPES,
     DATA_PLATFORM_INGESTION_TIMEOUT_SECONDS,
     ENUMERATOR_MMP_JOB_TYPES,
@@ -1695,6 +1696,40 @@ def _join_dropped(*frames: pd.DataFrame) -> pd.DataFrame:
     return pd.concat(parts, ignore_index=True)
 
 
+def _as_written(dropped: pd.DataFrame, screened: pd.DataFrame) -> pd.DataFrame:
+    """Name the structures of the screen's dropped rows as their sources wrote them.
+
+    The screen lists the column it read, which is the normalised structure key,
+    while the assembly lists the structure as the source wrote it. Both end up
+    in one table under one column name, so the screen's rows are mapped back
+    through the table that was screened before they are joined.
+
+    Args:
+        dropped: The rows the screen removed.
+        screened: The candidate table the screen was given.
+
+    Returns:
+        The dropped rows, with the structure spelled as its source wrote it
+        wherever the key is one of the screened table's.
+    """
+    if dropped.empty or not {_COL_SMILES, CANDIDATE_STRUCTURE_KEY_COLUMN} <= set(
+        screened.columns
+    ):
+        return dropped
+    written = dict(
+        zip(
+            screened[CANDIDATE_STRUCTURE_KEY_COLUMN],
+            screened[_COL_SMILES],
+            strict=True,
+        )
+    )
+    mapped = dropped.copy()
+    mapped[_COL_SMILES] = [
+        written.get(value, value) for value in mapped[_COL_SMILES].tolist()
+    ]
+    return mapped
+
+
 def _empty_candidates() -> pd.DataFrame:
     """Return the candidate table with no row.
 
@@ -1987,8 +2022,10 @@ class CandidateWorkflow:
         """A copy of the candidates that were removed and listed, with the reason.
 
         The columns are ``smiles``, ``source``, ``stage``, ``reason`` and
-        ``detail``. Candidates merged into another of the same structure are
-        counted in the stage counts and not listed.
+        ``detail``. The structure is spelled as its source wrote it, whichever
+        stage removed the row, so it can be matched against the candidate
+        table's ``smiles``. Candidates merged into another of the same
+        structure are counted in the stage counts and not listed.
         """
         return self._dropped.copy()
 
@@ -2205,7 +2242,7 @@ class CandidateWorkflow:
                 candidates, allowed_elements=self._docking.allowed_elements
             )
             self._record(screened.stages[0])
-            dropped = _join_dropped(dropped, screened.dropped)
+            dropped = _join_dropped(dropped, _as_written(screened.dropped, candidates))
             candidates = screened.candidates
             if screened.stages[0].n_dropped:
                 warnings.append(_prescreen_warning(screened.stages[0]))
