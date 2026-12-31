@@ -4178,6 +4178,75 @@ def test_enumerated_sites_run_together_when_asked(
     assert not both_inside.broken
 
 
+def test_an_error_in_one_site_is_raised_without_waiting_for_the_sites_still_running(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The other site is left to stop on its own: the error is not held back until its step ends."""
+    workflow = make_workflow(enumeration=EnumerationSettings(max_parallel_sites=2))
+    first = next(iter(workflow._sites))
+    other_entered = threading.Event()
+    hold = threading.Event()
+    other_finished = threading.Event()
+
+    def run(self: _StepRunner, steps: list[_FreeStep]) -> list[_StepOutcome]:
+        if steps[0].kind != EXECUTION_STEP_ENUM:
+            return [outcome_of(step, pool("O", 2)) for step in steps]
+        if steps[0].index == first:
+            other_entered.wait(5.0)
+            raise StageError(
+                "the first site failed", stage="enumerate", fix="call again"
+            )
+        other_entered.set()
+        hold.wait(5.0)
+        other_finished.set()
+        return [outcome_of(step, pool("F", 2)) for step in steps]
+
+    monkeypatch.setattr(_StepRunner, "run", run)
+
+    with pytest.raises(StageError, match="first site failed"):
+        workflow.plan()
+
+    assert not other_finished.is_set(), "the error waited for the other site"
+    hold.set()
+
+
+def test_sites_that_have_not_started_are_not_started_after_an_error_in_another(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Sites still queued behind the two that run are cancelled when one fails; the running ones are left to end."""
+    workflow = make_workflow(enumeration=EnumerationSettings(max_parallel_sites=2))
+    workflow._sites = {f"s{number}": [number] for number in range(1, 7)}
+    second_entered = threading.Event()
+    hold = threading.Event()
+    lock = threading.Lock()
+    ran: list[str] = []
+
+    def run(self: _StepRunner, steps: list[_FreeStep]) -> list[_StepOutcome]:
+        if steps[0].kind != EXECUTION_STEP_ENUM:
+            return [outcome_of(step, pool("O", 2)) for step in steps]
+        with lock:
+            ran.append(steps[0].index)
+        if steps[0].index == "s1":
+            second_entered.wait(5.0)
+            raise StageError(
+                "the first site failed", stage="enumerate", fix="call again"
+            )
+        second_entered.set()
+        hold.wait(5.0)
+        return [outcome_of(step, pool("F", 2)) for step in steps]
+
+    monkeypatch.setattr(_StepRunner, "run", run)
+
+    with pytest.raises(StageError, match="first site failed"):
+        workflow.plan()
+
+    hold.set()
+    for thread in threading.enumerate():
+        if thread.name.startswith("ThreadPoolExecutor"):
+            thread.join(5.0)
+    assert len(ran) <= 3, f"sites that were still queued ran: {ran}"
+
+
 def test_a_worker_error_stops_the_other_worker_and_is_raised(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
