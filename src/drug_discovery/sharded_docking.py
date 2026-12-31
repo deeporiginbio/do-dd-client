@@ -3157,11 +3157,11 @@ class _Driver:
         readable quote, so none gets here. Were one to, the ledger would refuse
         the missing amount before anything is confirmed.
 
-        Args:
-            shard: A parked shard.
-
         The room is set aside under the shard's execution id, so that it can be
         given back or confirmed only under that id.
+
+        Args:
+            shard: A parked shard.
 
         Returns:
             Whether the quote fits under the cap together with what is committed
