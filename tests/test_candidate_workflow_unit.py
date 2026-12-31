@@ -1182,6 +1182,54 @@ def test_runner_leaves_at_once_when_it_is_told_to_stop() -> None:
     assert "wait" not in platform.executions.kinds()
 
 
+def test_a_step_is_not_even_listed_or_created_once_the_caller_has_left() -> None:
+    """The stop flag ends a step before it is looked up, so an abandoned call creates nothing."""
+    platform = FakePlatform()
+    stop = threading.Event()
+    stop.set()
+    step = _FreeStep(
+        **{
+            **vars(step_of(EXECUTION_STEP_SEARCH, "ecfp4")),
+            "create": lambda: pytest.fail("no execution should be created"),
+        }
+    )
+
+    with pytest.raises(_Stopped):
+        runner_of(platform, stop=stop).run([step])
+
+    assert platform.executions.kinds() == []
+
+
+def test_the_next_site_is_not_enumerated_once_the_caller_has_left() -> None:
+    """A site that finishes while the call is being abandoned is the last one created."""
+    workflow = make_workflow()
+    platform = FakePlatform()
+    stop = threading.Event()
+    created: list[str] = []
+
+    class StoppingFactory:
+        """Builds enumeration steps whose create ends the call."""
+
+        def enumeration_step(self, site: str, atoms: Sequence[int]) -> _FreeStep:
+            """Return a step that records its site, stops the call and completes."""
+            step = step_of(EXECUTION_STEP_ENUM, site)
+
+            def create() -> tuple[dict[str, Any], _Read]:
+                created.append(site)
+                stop.set()
+                dto = dto_of(step)
+                platform.executions.rows.append(dto)
+                return dto, _Read(pd.DataFrame({"smiles": ["CCO"]}), None)
+
+            return _FreeStep(**{**vars(step), "create": create})
+
+    with pytest.raises(_Stopped):
+        workflow._enumeration_stage(runner_of(platform, stop=stop), StoppingFactory())
+
+    assert created == ["s1"]
+    assert len(workflow._sites) > 1
+
+
 # -- the settings reach the step runner ------------------------------------------
 
 

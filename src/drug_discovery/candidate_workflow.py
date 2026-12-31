@@ -955,6 +955,19 @@ class _StepRunner:
         slots = [self._start(step) for step in steps]
         return [self._finish(slot) for slot in slots]
 
+    def _check_stop(self) -> None:
+        """Leave the step at once when the caller is no longer waiting for it.
+
+        The flag is set when a worker failed or the call was interrupted. A step
+        that is not started then is never created, so an abandoned call leaves
+        no execution behind.
+
+        Raises:
+            _Stopped: If the caller is leaving.
+        """
+        if self._stop.is_set():
+            raise _Stopped
+
     def _rows(self) -> pd.DataFrame:
         """List the executions of the run.
 
@@ -974,7 +987,11 @@ class _StepRunner:
         Returns:
             The slot holding the execution (``dto`` is ``None`` when the platform
             already shows as many failed attempts as are allowed).
+
+        Raises:
+            _Stopped: If the caller is leaving. Nothing is listed or created.
         """
+        self._check_stop()
         rows = self._rows()
         found = select_execution(
             rows, step=step.kind, index=step.index, hash=step.digest
@@ -1021,7 +1038,9 @@ class _StepRunner:
             PlatformRestrictionError: If the platform refuses the request.
             DeepOriginException: If the create failed and no execution of the
                 step exists.
+            _Stopped: If the caller is leaving. Nothing is created.
         """
+        self._check_stop()
         self._guard.check()
         slot.attempts_left -= 1
         try:
@@ -1179,8 +1198,7 @@ class _StepRunner:
         """
         deadline = time.monotonic() + self._timeout
         while True:
-            if self._stop.is_set():
-                raise _Stopped
+            self._check_stop()
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise StageError(
