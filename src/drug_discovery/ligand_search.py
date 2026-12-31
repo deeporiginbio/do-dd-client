@@ -965,9 +965,10 @@ class LigandSearch(
         """Create a fresh copy with the same search but no execution state.
 
         The copy has no ``id``, ``status``, execution payload, progress,
-        lifecycle timestamps or result metadata (:attr:`cap_hit`,
-        :attr:`row_count`, :attr:`search_mode`, :attr:`results_csv_path` are
-        all ``None``), and is ready for :meth:`run` or :meth:`start`. It does
+        lifecycle fields (timestamps, owner, app, session and spend cap) or
+        result metadata (:attr:`cap_hit`, :attr:`row_count`,
+        :attr:`search_mode`, :attr:`results_csv_path` are all ``None``), and is
+        ready for :meth:`run` or :meth:`start`. It does
         not share the source's notebook watch task either, so watching the copy
         cannot cancel a watch running on the source.
 
@@ -985,11 +986,14 @@ class LigandSearch(
         new._results_csv_path = None
         # The base class deletes these rather than clearing them, which turns a
         # read on the copy into an AttributeError, and leaves the source run's
-        # timestamps and watch task in place.
+        # lifecycle fields and watch task in place.
         new.status = None
         new.progress = None
         new._dto = None
+        new.app = None
+        new.approve_amount = None
         new.created_at = None
+        new.created_by = None
         new.started_at = None
         new.completed_at = None
         new.session = None

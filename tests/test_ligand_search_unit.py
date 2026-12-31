@@ -1530,21 +1530,58 @@ def test_get_results_accepts_a_payload_that_names_no_execution() -> None:
 # -- duplicate() leaves no trace of the source run ----------------------------
 
 
+# Every instance field a source execution's payload sets, with the value the
+# payload below carries, so an assertion on the copy cannot pass vacuously.
+_SOURCE_RUN_FIELDS = {
+    "progress": {"percent": 100},
+    "app": "some-app",
+    "approve_amount": 25,
+    "created_at": "2026-01-02T03:04:05Z",
+    "created_by": "user-7",
+    "started_at": "2026-01-02T03:04:06Z",
+    "completed_at": "2026-01-02T03:09:06Z",
+    "session": "session-9",
+}
+
+
+def _populated_dto() -> dict:
+    """A finished execution payload carrying every lifecycle field the SDK reads."""
+    return {
+        **_completed_dto(),
+        "progressReport": _SOURCE_RUN_FIELDS["progress"],
+        "app": _SOURCE_RUN_FIELDS["app"],
+        "approveAmount": _SOURCE_RUN_FIELDS["approve_amount"],
+        "createdAt": _SOURCE_RUN_FIELDS["created_at"],
+        "createdBy": _SOURCE_RUN_FIELDS["created_by"],
+        "startedAt": _SOURCE_RUN_FIELDS["started_at"],
+        "completedAt": _SOURCE_RUN_FIELDS["completed_at"],
+        "session": _SOURCE_RUN_FIELDS["session"],
+    }
+
+
 def test_duplicate_of_a_finished_search_has_no_execution_data() -> None:
     """Reading lifecycle fields on a copy reports no data instead of raising."""
-    client = _recording_client()
+    client = _recording_client(created=_populated_dto())
     search = _search(client)
     search.run()
+    assert search.dto is not None
+    assert search.runtime == 300.0
 
     copy = search.duplicate()
 
     assert copy.dto is None
-    assert copy.progress is None
     assert copy.runtime is None
-    assert copy.created_at is None
-    assert copy.started_at is None
-    assert copy.completed_at is None
-    assert copy.session is None
+
+
+@pytest.mark.parametrize("field", sorted(_SOURCE_RUN_FIELDS))
+def test_duplicate_keeps_no_field_of_the_source_run(field: str) -> None:
+    """Every value the source execution left on the instance is cleared on the copy."""
+    client = _recording_client(created=_populated_dto())
+    search = _search(client)
+    search.run()
+    assert getattr(search, field) == _SOURCE_RUN_FIELDS[field]
+
+    assert getattr(search.duplicate(), field) is None
 
 
 def test_duplicate_does_not_share_the_sources_watch_task() -> None:
