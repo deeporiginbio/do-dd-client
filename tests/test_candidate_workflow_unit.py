@@ -1544,7 +1544,7 @@ def test_an_enumeration_is_waited_for_under_the_search_timeout() -> None:
     assert step.name in str(raised.value)
     assert "search.timeout_seconds" in str(raised.value)
     assert wait_timeouts(platform) and all(
-        timeout <= 0.05 for timeout in wait_timeouts(platform)
+        timeout <= 0.05 + CLOCK_ROUNDING for timeout in wait_timeouts(platform)
     )
 
 
@@ -1560,6 +1560,12 @@ def test_runner_times_out_naming_the_step_and_keeps_the_execution_running() -> N
     assert step.name in str(raised.value)
     assert raised.value.stage == "search"
     assert "cancel" not in platform.executions.kinds()
+
+
+# A coarse clock (Windows with Python 3.12 moves in steps of about 15 ms) can
+# return the same time twice. The time left is then a difference of two large
+# floats and can come out a few ulps above the setting it was taken from.
+CLOCK_ROUNDING = 1e-6
 
 
 def wait_timeouts(platform: FakePlatform) -> list[float]:
@@ -1597,7 +1603,7 @@ def test_runner_waits_in_slices_and_never_asks_for_more_than_is_left() -> None:
 
     assert long_budget == [candidate_workflow._WAIT_SLICE_SECONDS] * 3
     assert len(short_budget) == 2
-    assert all(0 < timeout <= 10.0 for timeout in short_budget)
+    assert all(0 < timeout <= 10.0 + CLOCK_ROUNDING for timeout in short_budget)
 
 
 def test_runner_gives_up_between_slices_when_the_caller_has_left() -> None:
@@ -1813,7 +1819,7 @@ def test_plan_waits_for_a_search_as_long_and_as_often_as_its_settings_say(
     plan = workflow.plan()
 
     [wait] = [call for kind, call in platform.executions.calls if kind == "wait"]
-    assert 5.0 < wait["timeout"] <= 5.5
+    assert 5.0 < wait["timeout"] <= 5.5 + CLOCK_ROUNDING
     assert wait["poll_interval"] == 0.25
     assert len(plan.candidates) == 4
 
