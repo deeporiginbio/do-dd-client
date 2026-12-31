@@ -1831,6 +1831,17 @@ def test_large_set_against_an_unlabelled_core_warns_with_the_remedies(monkeypatc
     assert warned[0].filename == __file__
 
 
+def test_the_costly_set_warning_starts_above_two_hundred_structures():
+    """The real threshold, not the lowered one: 200 distinct structures run quietly."""
+    rows = ["C" * length for length in range(1, 202)]
+    assert len(set(rows)) == 201
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        decompose_rgroups(_frame(rows[:200]), core="c1ccccc1")
+    with pytest.warns(UserWarning, match="201 distinct structures"):
+        decompose_rgroups(_frame(rows), core="c1ccccc1")
+
+
 def test_a_labelled_core_and_a_small_set_do_not_warn(monkeypatch):
     monkeypatch.setattr(rgd_module, "_SLOW_UNLABELLED_SET", 2)
     rows = ["Cc1ccccc1", "CCc1ccccc1", "CCCc1ccccc1"]
