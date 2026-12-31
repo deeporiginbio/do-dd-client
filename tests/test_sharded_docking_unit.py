@@ -787,7 +787,7 @@ def test_a_refused_round_leaves_a_paid_shard_that_does_not_finish_pending() -> N
 
 
 def test_the_advice_after_a_cap_stop_is_one_that_works() -> None:
-    """The text says to raise the cap or use a new run id, and docking other candidates under the same run id is in fact refused."""
+    """The text says to raise the cap, which docks the same candidates, and other candidates are refused once a shard is paid."""
     platform = FakePlatform()
     error = raises_approval(platform, candidates_of(9), max_cost=5.0)
 
@@ -795,10 +795,11 @@ def test_the_advice_after_a_cap_stop_is_one_that_works() -> None:
     assert "new run id" in error.footer
     assert "fewer" not in error.footer
 
-    with pytest.raises(RunMismatchError):
-        run_dock(platform, candidates_of(8), max_cost=100.0)
     outcome = run_dock(platform, candidates_of(9), max_cost=100.0)
     assert statuses_of(outcome) == ["scored"] * 9
+
+    with pytest.raises(RunMismatchError):
+        run_dock(platform, candidates_of(8), max_cost=100.0)
 
 
 def test_a_shard_quoted_at_exactly_zero_is_confirmed_like_any_other() -> None:

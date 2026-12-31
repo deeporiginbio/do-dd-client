@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 import pandas as pd
 import pytest
 from rdkit import Chem
+from rdkit.Chem import Crippen, Descriptors, rdMolDescriptors
 
 from deeporigin.drug_discovery import Enumerator, Ligand
 from deeporigin.platform.constants import TOOL_KEYS_AND_VERSIONS
@@ -388,7 +389,7 @@ def test_default_run_sends_no_new_inputs(client: DeepOriginClient) -> None:
 
 
 def test_cap_hit_is_exposed_after_run(client: DeepOriginClient) -> None:
-    """``cap_hit`` is true when the cap bound the result and false otherwise."""
+    """``cap_hit`` is true when the run reached ``target_count`` and false otherwise."""
     _assert_tool_available(client)
     available = MOCK_ENUMERATOR_AVAILABLE_PRODUCTS
 
@@ -398,7 +399,7 @@ def test_cap_hit_is_exposed_after_run(client: DeepOriginClient) -> None:
 
     exact = _scaffold(client, target_count=available)
     assert len(exact.run()) == available
-    assert exact.cap_hit is False
+    assert exact.cap_hit is True
 
     larger = _scaffold(client, target_count=available + 40)
     assert len(larger.run()) == available
@@ -424,10 +425,10 @@ def test_seed_zero_is_sent_and_recorded(client: DeepOriginClient) -> None:
     _assert_tool_available(client)
     enum = _scaffold(client, target_count=_CAP, seed=0)
     zero = enum.run()
-    unset = _scaffold(client, target_count=_CAP).run()
+    again = _scaffold(client, target_count=_CAP, seed=0).run()
 
     assert client.executions.get(enum.id)["userInputs"]["seed"] == 0
-    assert list(zero["smiles"]) == list(unset["smiles"])
+    assert list(zero["smiles"]) == list(again["smiles"])
 
 
 def test_target_count_applies_to_reaction_mode(client: DeepOriginClient) -> None:
@@ -542,3 +543,159 @@ def test_from_dto_round_trip_of_a_default_run(client: DeepOriginClient) -> None:
     assert restored.name is None
     pd.testing.assert_frame_equal(restored.get_results(), original)
     assert restored.cap_hit is False
+
+
+# -- the mock's contract with the served tool ----------------------------------
+#
+# The served tool bounds a run by target_count but does not promise to reach it:
+# ANALOGUE counts replacements before it de-duplicates its products, and a
+# REACTION site contributes its partners once. cap_hit therefore reports only
+# "the run reached the count it was asked for". The mock reproduces that shape so
+# a test or a doc sentence that assumes exact delivery cannot stay green here.
+
+
+def _analogue(client: DeepOriginClient, **kwargs: object) -> Enumerator:
+    """Build an ANALOGUE enumerator on the mock client, plus ``kwargs``."""
+    return Enumerator(
+        ligand=Ligand.from_smiles(_PARENT_SMILES),
+        job_type="ANALOGUE",
+        replace_ix=[3, 4],
+        client=client,
+        **kwargs,
+    )
+
+
+def _reaction(
+    client: DeepOriginClient, sites: list[dict], **kwargs: object
+) -> Enumerator:
+    """Build a REACTION enumerator on ``sites`` on the mock client, plus ``kwargs``."""
+    return Enumerator(
+        ligand=Ligand.from_smiles(_PARENT_SMILES),
+        job_type="REACTION",
+        reaction_sites=sites,
+        client=client,
+        **kwargs,
+    )
+
+
+def test_analogue_returns_fewer_products_than_requested_with_cap_hit_false(
+    client: DeepOriginClient,
+) -> None:
+    """A short ANALOGUE run does not mean the parent was exhausted."""
+    _assert_tool_available(client)
+    short = _analogue(client, target_count=_CAP, seed=1)
+
+    df = short.run()
+
+    assert len(df) < _CAP
+    assert short.cap_hit is False
+    reachable = _analogue(client, target_count=MOCK_ENUMERATOR_AVAILABLE_PRODUCTS).run()
+    assert len(reachable) > len(df)
+
+
+def test_analogue_target_count_of_one_can_return_no_rows(
+    client: DeepOriginClient,
+) -> None:
+    """The smallest accepted target_count is the boundary where a run can come back empty."""
+    _assert_tool_available(client)
+    enum = _analogue(client, target_count=1)
+
+    df = enum.run()
+
+    assert len(df) == 0
+    assert enum.cap_hit is False
+
+
+def test_cap_hit_is_true_only_when_the_run_reached_target_count(
+    client: DeepOriginClient,
+) -> None:
+    """Both sides of the boundary: reaching the count sets the flag, falling short does not."""
+    _assert_tool_available(client)
+    available = MOCK_ENUMERATOR_AVAILABLE_PRODUCTS
+
+    reached = _scaffold(client, target_count=available)
+    assert len(reached.run()) == available
+    assert reached.cap_hit is True
+
+    short = _scaffold(client, target_count=available + 1)
+    assert len(short.run()) == available
+    assert short.cap_hit is False
+
+
+def test_unseeded_runs_draw_their_own_sample(client: DeepOriginClient) -> None:
+    """An unset seed is not seed 0: the tool picks one per execution."""
+    _assert_tool_available(client)
+
+    first = _scaffold(client, target_count=_CAP).run()
+    second = _scaffold(client, target_count=_CAP).run()
+    zero = _scaffold(client, target_count=_CAP, seed=0).run()
+    zero_again = _scaffold(client, target_count=_CAP, seed=0).run()
+
+    assert list(first["smiles"]) != list(second["smiles"])
+    assert list(zero["smiles"]) == list(zero_again["smiles"])
+    assert list(zero["smiles"]) != list(first["smiles"])
+
+
+def test_single_site_reaction_keeps_its_partners_whatever_the_seed(
+    client: DeepOriginClient,
+) -> None:
+    """One site contributes its partners in a fixed order, so the seed cannot move them."""
+    _assert_tool_available(client)
+
+    one = _reaction(client, [_SUZUKI_SITE], target_count=_CAP, seed=1).run()
+    two = _reaction(client, [_SUZUKI_SITE], target_count=_CAP, seed=2).run()
+
+    assert list(one["smiles"]) == list(two["smiles"])
+
+
+def test_multi_site_reaction_samples_with_the_seed(client: DeepOriginClient) -> None:
+    """With more than one site there is a choice to make, and the seed makes it."""
+    _assert_tool_available(client)
+    sites = [
+        _SUZUKI_SITE,
+        {
+            "reaction_id": "suzuki",
+            "reactant_role": "core_halide",
+            "atom_indices": [2, 3],
+        },
+    ]
+
+    one = _reaction(client, sites, target_count=_CAP, seed=1).run()
+    two = _reaction(client, sites, target_count=_CAP, seed=2).run()
+
+    assert list(one["smiles"]) != list(two["smiles"])
+
+
+def test_capped_reaction_products_are_not_the_mmp_products(
+    client: DeepOriginClient,
+) -> None:
+    """A capped REACTION run enumerates its own chemistry, not the MMP pool."""
+    _assert_tool_available(client)
+
+    mmp = _scaffold(client, target_count=MOCK_ENUMERATOR_AVAILABLE_PRODUCTS).run()
+    reaction = _reaction(
+        client, [_SUZUKI_SITE], target_count=MOCK_ENUMERATOR_AVAILABLE_PRODUCTS
+    ).run()
+
+    assert not set(mmp["smiles"]) & set(reaction["smiles"])
+
+
+def test_descriptor_columns_describe_the_product(client: DeepOriginClient) -> None:
+    """Every descriptor is computed from the product SMILES of its own row."""
+    _assert_tool_available(client)
+
+    df = _scaffold(client, target_count=_CAP, seed=1).run()
+
+    for _, row in df.iterrows():
+        mol = Chem.MolFromSmiles(row["smiles"])
+        assert mol is not None
+        assert row["molecular_weight"] == pytest.approx(
+            Descriptors.MolWt(mol), abs=0.01
+        )
+        assert row["logp"] == pytest.approx(Crippen.MolLogP(mol), abs=0.01)
+        assert row["hbond_donor_count"] == rdMolDescriptors.CalcNumHBD(mol)
+        assert row["hbond_acceptor_count"] == rdMolDescriptors.CalcNumHBA(mol)
+        assert row["tpsa"] == pytest.approx(rdMolDescriptors.CalcTPSA(mol), abs=0.01)
+        assert row["rotatable_bond_count"] == rdMolDescriptors.CalcNumRotatableBonds(
+            mol
+        )

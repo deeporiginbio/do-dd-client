@@ -1,8 +1,9 @@
 """Plan docking batches, read scores back by ligand, and keep a cost ledger.
 
 Docking a large candidate set is done in batches (shards), each its own platform
-execution. Three small pieces decide whether that is safe, and they hold no
-state of their own beyond what the platform already holds:
+execution. Three small pieces decide whether that is safe. The planner and the
+read-back hold no state of their own; the ledger holds a little, in memory, on
+top of what the platform already holds:
 
 - :func:`plan_shards` splits the ligands into balanced batches.
 - :func:`read_scores` reads what the batches produced, by ligand and only from
@@ -12,10 +13,12 @@ state of their own beyond what the platform already holds:
   run's results for the same ligand never count.
 - :class:`CostLedger` is the running total of quotes that were confirmed. It is
   re-derived from the executions the platform lists, so a run that is resumed
-  cannot spend its cap twice.
+  cannot spend its cap twice. On top of that listing it keeps, in memory, the
+  quotes of the shards about to be confirmed and a floor under the total: what
+  it confirmed itself, which a listing that is blind to those cannot undo.
 
 Scores here are ``pose_score``: higher is better. They must not be mixed with
-the scores of the docking-score module, where lower is better.
+``binding_energy``, which the same rows carry and where lower is better.
 
 :func:`dock_in_shards` puts the three together into the driver that spends money,
 and its rules are the reason this module exists:
@@ -103,6 +106,7 @@ from deeporigin.utils.constants import (
     CANDIDATE_STRUCTURE_KEY_COLUMN,
     DATA_PLATFORM_INGESTION_TIMEOUT_SECONDS,
     DOCKING_COST_TOLERANCE,
+    EXECUTION_ID_QUERY_BATCH_SIZE,
     LIGAND_ID_QUERY_BATCH_SIZE,
 )
 
@@ -155,12 +159,14 @@ _FLOAT = "float64"
 
 _SELECT = [
     _RECORD_ID,
-    _LIGAND_ID,
     _COMPUTE_JOB_ID,
     _TOOL_VERSION,
     _MEASURED_AT,
     _DATA,
 ]
+"""Fields every result row is asked for. The ligand id is read from ``data``,
+which is where the docking tool writes it and where the recorded answers of the
+platform carry it."""
 _SCORE_DTYPES: dict[str, str] = {
     _LIGAND_ID: _OBJECT,
     _POSE_SCORE: _FLOAT,
@@ -183,6 +189,8 @@ _MCS_SMILES = "mcs_smiles"
 _POSE_RESULT_ID = "pose_result_id"
 _HTTP_STATUS = "http_status"
 _DTO_STATUS_REASON = "statusReason"
+_CONFIRMED = "confirmed"
+_CREATED = "Created"
 _LEDGER_COLUMNS = (_STEP, _STATUS, _QUOTE, "started_known", "started_at")
 _INTEGER_SETTINGS: tuple[tuple[str, int, int | None, bool], ...] = (
     (_EFFORT, 1, 5, True),
@@ -223,26 +231,71 @@ def _require_integer(
     return number
 
 
-def _require_number(name: str, value: Any, *, positive: bool = False) -> None:
-    """Check that ``value`` is a finite real number (not a ``bool``).
+_NOT_A_FINITE_NUMBER = "{name} must be a finite number{what}, got {value!r}"
+_AT_LEAST_0 = " of at least 0"
+
+
+def _number_error(name: str, value: Any, what: str = "") -> ValueError:
+    """Build the error for a value that is not the finite number it must be.
+
+    Args:
+        name: The setting's or argument's name, used in the message.
+        value: The value that was given.
+        what: What else the number must be, such as ``" of at least 0"``.
+
+    Returns:
+        The error to raise.
+    """
+    return ValueError(_NOT_A_FINITE_NUMBER.format(name=name, what=what, value=value))
+
+
+def _as_finite_float(name: str, value: Any) -> float:
+    """Return ``value`` as a plain ``float``, or raise.
+
+    A NumPy float or any other real number is converted, so that what is stored
+    can be put in a request body. A whole number too large for a float is not a
+    finite number here and is refused like any other out-of-range value.
+
+    Args:
+        name: The setting's name, used in the message.
+        value: The value to convert.
+
+    Returns:
+        The value as a ``float``.
+
+    Raises:
+        ValueError: If the value is a ``bool``, not a real number, or not finite.
+    """
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
+        raise _number_error(name, value)
+    try:
+        number = float(value)
+    except (OverflowError, ValueError) as error:
+        raise _number_error(name, value) from error
+    if not math.isfinite(number):
+        raise _number_error(name, value)
+    return number
+
+
+def _require_number(name: str, value: Any, *, positive: bool = False) -> float:
+    """Check that ``value`` is a finite real number (not a ``bool``) and return it.
 
     Args:
         name: The setting's name, used in the message.
         value: The value to check.
         positive: Whether the value must also be greater than zero.
 
+    Returns:
+        The value as a plain ``float``.
+
     Raises:
         ValueError: If the value is not a finite number, or not positive when
             ``positive`` is set.
     """
-    if (
-        isinstance(value, bool)
-        or not isinstance(value, numbers.Real)
-        or not math.isfinite(value)
-    ):
-        raise ValueError(f"{name} must be a finite number, got {value!r}")
-    if positive and value <= 0:
-        raise ValueError(f"{name} must be greater than zero, got {value}")
+    number = _as_finite_float(name, value)
+    if positive and number <= 0:
+        raise ValueError(f"{name} must be greater than zero, got {number}")
+    return number
 
 
 def _require_text(name: str, value: Any) -> None:
@@ -303,7 +356,8 @@ class DockingSettings:
     def __post_init__(self) -> None:
         """Check every field and name the first one that is not valid.
 
-        A NumPy integer in an integer field is stored as a plain ``int``.
+        A NumPy integer in an integer field is stored as a plain ``int``, and a
+        number in a float field as a plain ``float``.
 
         Raises:
             ValueError: If an integer field holds a ``bool`` or another type, a
@@ -317,9 +371,17 @@ class DockingSettings:
             checked = _require_integer(name, value, minimum=minimum, maximum=maximum)
             object.__setattr__(self, name, checked)
         if self.constraint_energy is not None:
-            _require_number(_CONSTRAINT_ENERGY, self.constraint_energy)
-        _require_number(
-            "shard_timeout_seconds", self.shard_timeout_seconds, positive=True
+            object.__setattr__(
+                self,
+                "constraint_energy",
+                _require_number(_CONSTRAINT_ENERGY, self.constraint_energy),
+            )
+        object.__setattr__(
+            self,
+            "shard_timeout_seconds",
+            _require_number(
+                "shard_timeout_seconds", self.shard_timeout_seconds, positive=True
+            ),
         )
         for name in _TEXT_SETTINGS:
             value = getattr(self, name)
@@ -414,14 +476,15 @@ def _require_amount(name: str, value: Any) -> float:
         ValueError: If the value is a ``bool``, not a real number, not finite, or
             negative.
     """
-    if (
-        isinstance(value, bool)
-        or not isinstance(value, numbers.Real)
-        or not math.isfinite(value)
-        or value < 0
-    ):
-        raise ValueError(f"{name} must be a finite number of at least 0, got {value!r}")
-    return float(value)
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
+        raise _number_error(name, value, _AT_LEAST_0)
+    try:
+        number = float(value)
+    except (OverflowError, ValueError) as error:
+        raise _number_error(name, value, _AT_LEAST_0) from error
+    if not math.isfinite(number) or number < 0:
+        raise _number_error(name, value, _AT_LEAST_0)
+    return number
 
 
 class CostLedger:
@@ -433,7 +496,11 @@ class CostLedger:
     confirmed and cannot spend its cap twice. ``reserved`` is the quotes of
     shards that are about to be confirmed: :meth:`reserve` sets one aside
     before the confirm call, and :meth:`release` gives it back when the call
-    did not take effect. A quote that the ledger's owner has confirmed itself is
+    did not take effect. Each reservation is kept on its own: a release or a
+    confirm of an amount that is not outstanding (the room of a shard given back
+    twice, say) frees nothing and so cannot spend the room of a shard that is
+    still live, and is reported in the log.
+    A quote that the ledger's owner has confirmed itself is
     recorded with :meth:`confirm`, and :meth:`rederive` never sets the committed
     total below the sum of those: a listing that does not show them cannot free
     their room under the cap. All methods are safe to call from several threads.
@@ -452,8 +519,32 @@ class CostLedger:
         self._cap = None if cap is None else _require_amount("cap", cap)
         self._lock = threading.Lock()
         self._committed = 0.0
-        self._reserved = 0.0
+        self._outstanding: list[float] = []
         self._confirmed = 0.0
+
+    def _reserved_total(self) -> float:
+        """Return the sum of the live reservations. The lock must be held.
+
+        Returns:
+            The total set aside, 0.0 when nothing is.
+        """
+        return math.fsum(self._outstanding)
+
+    def _take(self, amount: float) -> bool:
+        """Remove one live reservation of ``amount``. The lock must be held.
+
+        Args:
+            amount: The amount a caller is giving back or confirming.
+
+        Returns:
+            ``True`` when a reservation of that amount was outstanding and has
+            been removed, ``False`` when none was.
+        """
+        for position, outstanding in enumerate(self._outstanding):
+            if abs(outstanding - amount) <= DOCKING_COST_TOLERANCE:
+                del self._outstanding[position]
+                return True
+        return False
 
     @property
     def cap(self) -> float | None:
@@ -462,7 +553,11 @@ class CostLedger:
 
     @property
     def committed(self) -> float:
-        """The total of confirmed quotes as of the last :meth:`rederive`."""
+        """The total of confirmed quotes.
+
+        It is what the last :meth:`rederive` derived from the platform's
+        listing, raised by every amount recorded with :meth:`confirm` since.
+        """
         with self._lock:
             return self._committed
 
@@ -470,20 +565,23 @@ class CostLedger:
     def reserved(self) -> float:
         """The total set aside for shards about to be confirmed."""
         with self._lock:
-            return self._reserved
+            return self._reserved_total()
 
     @property
     def remaining(self) -> float | None:
         """What is left under the cap, or ``None`` when there is no cap.
 
-        It is ``cap - committed - reserved`` and is negative when the confirmed
-        quotes of the run already exceed the cap (for example when a resumed run
-        is given a lower cap).
+        It is ``cap - committed - reserved``, snapped to 0.0 when it is within
+        :data:`~deeporigin.utils.constants.DOCKING_COST_TOLERANCE` of it, which
+        is the room :meth:`reserve` still admits. It is negative when the
+        confirmed quotes of the run already exceed the cap (for example when a
+        resumed run is given a lower cap).
         """
         if self._cap is None:
             return None
         with self._lock:
-            return self._cap - self._committed - self._reserved
+            left = self._cap - self._committed - self._reserved_total()
+        return 0.0 if abs(left) <= DOCKING_COST_TOLERANCE else left
 
     def reserve(self, amount: float) -> bool:
         """Set an amount aside, unless it would take the total over the cap.
@@ -504,14 +602,19 @@ class CostLedger:
         """
         amount = _require_amount(_AMOUNT, amount)
         with self._lock:
-            total = self._committed + self._reserved + amount
+            total = self._committed + self._reserved_total() + amount
             if self._cap is not None and total > self._cap + DOCKING_COST_TOLERANCE:
                 return False
-            self._reserved += amount
+            self._outstanding.append(amount)
             return True
 
     def release(self, amount: float) -> None:
-        """Give back an amount that was set aside; the reserved total never goes below zero.
+        """Give back one amount that was set aside, and only that one.
+
+        A release that no live reservation matches (an amount already given
+        back, or one that was never set aside) frees nothing: the room of the
+        shards still waiting to be confirmed is theirs. It is reported in the
+        log, because it is a mistake in the calling code.
 
         Args:
             amount: The amount passed to the matching :meth:`reserve`.
@@ -521,8 +624,13 @@ class CostLedger:
         """
         amount = _require_amount(_AMOUNT, amount)
         with self._lock:
-            remainder = self._reserved - amount
-            self._reserved = remainder if remainder > DOCKING_COST_TOLERANCE else 0.0
+            taken = self._take(amount)
+        if not taken:
+            logger.error(
+                "%s was given back although no reservation of it is outstanding; "
+                "nothing was freed, so the room of the shards still waiting is kept",
+                amount,
+            )
 
     def confirm(self, amount: float) -> None:
         """Record a quote that the ledger's owner confirmed, after it was set aside.
@@ -542,10 +650,16 @@ class CostLedger:
         """
         amount = _require_amount(_AMOUNT, amount)
         with self._lock:
-            remainder = self._reserved - amount
-            self._reserved = remainder if remainder > DOCKING_COST_TOLERANCE else 0.0
+            taken = self._take(amount)
             self._committed += amount
             self._confirmed += amount
+        if not taken:
+            logger.error(
+                "%s was confirmed although no reservation of it is outstanding; "
+                "it is added to the committed total and the room of the shards "
+                "still waiting is kept",
+                amount,
+            )
 
     def rederive(self, rows: pd.DataFrame) -> float:
         """Replace the committed total with what the platform's executions show.
@@ -557,8 +671,9 @@ class CostLedger:
         :func:`~deeporigin.drug_discovery.run_identity.list_run_executions`).
         A quote that a stop on the cap cancelled before it started therefore
         does not count, and a run resumed with a higher cap quotes that shard
-        again without paying for it twice. Every reservation is cleared: call
-        this between waves, or after releasing the reservations of a wave. The
+        again without paying for it twice. Every reservation is cleared, and one
+        that was still outstanding is reported in the log: call this between
+        waves, or after releasing the reservations of a wave. The
         total is never below the sum of the amounts recorded with
         :meth:`confirm`, so a listing that is blind to them does not lower it.
 
@@ -578,7 +693,15 @@ class CostLedger:
         with self._lock:
             committed = max(derived, self._confirmed)
             self._committed = committed
-            self._reserved = 0.0
+            cleared = len(self._outstanding)
+            self._outstanding.clear()
+        if cleared:
+            logger.warning(
+                "%d reservation(s) were still outstanding when the committed cost "
+                "was re-derived and have been cleared; a shard confirmed after "
+                "this holds no room under the cap until it is reserved again",
+                cleared,
+            )
         return committed
 
     @classmethod
@@ -606,8 +729,34 @@ class CostLedger:
         return ledger
 
 
+def _never_quoted(row: pd.Series) -> bool:
+    """Return whether an execution was never quoted, so it can hide no spending.
+
+    Two kinds are: one the platform rejected when it was created, which is
+    stored as ``Failed`` before any quote exists, and one that is still
+    ``Created`` without a billing transaction, which has not been quoted yet.
+    Both cost nothing, so a missing quote on them is no sign of hidden spending.
+
+    Args:
+        row: An execution row, with or without the ``status_reason`` and
+            ``confirmed`` columns.
+
+    Returns:
+        ``True`` when the execution has no quote to read because it never had one.
+    """
+    if _STATUS_REASON in row.index and is_create_rejection(row[_STATUS_REASON]):
+        return True
+    if row[_STATUS] != _CREATED:
+        return False
+    confirmed = row[_CONFIRMED] if _CONFIRMED in row.index else False
+    return not (bool(confirmed) and not bool(pd.isna(confirmed)))
+
+
 def _unquoted_confirmed(rows: pd.DataFrame) -> int:
     """Count the docking executions that count as confirmed but have no readable quote.
+
+    An execution that was never quoted (see :func:`_never_quoted`) is not one of
+    them: nothing was confirmed for it.
 
     Args:
         rows: Executions with the ledger columns.
@@ -619,7 +768,9 @@ def _unquoted_confirmed(rows: pd.DataFrame) -> int:
     return sum(
         1
         for _, row in docking.iterrows()
-        if counts_toward_cost(row) and bool(pd.isna(row[_QUOTE]))
+        if counts_toward_cost(row)
+        and not _never_quoted(row)
+        and bool(pd.isna(row[_QUOTE]))
     )
 
 
@@ -751,9 +902,14 @@ class _PoseReader:
     """Reads the scored poses of some ligands from the executions of one run.
 
     The result search is asked for the run's execution ids with the ``in``
-    operator. When the platform refuses that operator, the reader asks for one
-    execution at a time instead, for this and every later read, and the answer
-    is the same.
+    operator, in chunks of
+    :data:`~deeporigin.utils.constants.EXECUTION_ID_QUERY_BATCH_SIZE`, so that
+    the filter does not grow with the number of shards. When the platform
+    refuses a filter it was sent, the reader asks for one execution at a time
+    instead, for this and every later read, and the answer is the same: it then
+    reads each execution whole, once for the whole call, and keeps the rows of
+    the ligands it was asked for, rather than asking every execution again for
+    every batch of ligands.
     """
 
     def __init__(
@@ -775,6 +931,7 @@ class _PoseReader:
         self._execution_set = set(execution_ids)
         self._protein_id = protein_id
         self._use_in = True
+        self._whole_executions: dict[bool, list[Mapping[str, Any]]] = {}
 
     def read(self, ligand_ids: list[str], *, best_only: bool) -> list[dict[str, Any]]:
         """Read the scored poses of ``ligand_ids``.
@@ -787,15 +944,9 @@ class _PoseReader:
         Returns:
             Every scored pose found (several per ligand are possible).
         """
-        base: dict[str, Any] = {
-            _LIGAND_ID: {_IN: ligand_ids},
-            _PROTEIN_ID: {_EQ: self._protein_id},
-        }
-        if best_only:
-            base[_BEST_POSE] = {_EQ: True}
         ligands = set(ligand_ids)
         poses: list[dict[str, Any]] = []
-        for record in self._records(base):
+        for record in self._records(ligand_ids, best_only=best_only):
             pose = _pose_row(
                 record,
                 ligands=ligands,
@@ -806,31 +957,96 @@ class _PoseReader:
                 poses.append(pose)
         return poses
 
-    def _records(self, base: dict[str, Any]) -> list[Mapping[str, Any]]:
+    def _base(self, *, best_only: bool, ligand_ids: list[str] | None) -> dict[str, Any]:
+        """Build the filter every search of one read has in common.
+
+        Args:
+            best_only: Whether to ask for the poses flagged as the best of their
+                ligand only.
+            ligand_ids: The ligands to name in the filter, or ``None`` to name
+                none and keep the wanted ones from the answer instead.
+
+        Returns:
+            The filter without the execution ids.
+        """
+        base: dict[str, Any] = {_PROTEIN_ID: {_EQ: self._protein_id}}
+        if ligand_ids is not None:
+            base[_LIGAND_ID] = {_IN: ligand_ids}
+        if best_only:
+            base[_BEST_POSE] = {_EQ: True}
+        return base
+
+    def _records(
+        self, ligand_ids: list[str], *, best_only: bool
+    ) -> list[Mapping[str, Any]]:
         """Run the search for the run's executions, with the fallback.
+
+        Args:
+            ligand_ids: The ligands to read.
+            best_only: Whether to ask for the flagged poses only.
+
+        Returns:
+            The result rows, which in the fallback also hold other ligands.
+
+        Raises:
+            DeepOriginException: Whatever the search raised, when it is not a
+                refused filter or the fallback is refused as well.
+        """
+        if not self._use_in:
+            return self._whole(best_only=best_only)
+        base = self._base(best_only=best_only, ligand_ids=ligand_ids)
+        try:
+            return self._by_chunks(base)
+        except DeepOriginException as error:
+            if not _is_refused_filter(error):
+                raise
+            records = self._whole(best_only=best_only)
+            self._use_in = False
+            logger.warning(
+                "the result search refused a filter it was sent (HTTP %s: %s); "
+                "reading one execution at a time from now on",
+                getattr(error, _HTTP_STATUS, None),
+                getattr(error, "user_message", "") or error,
+            )
+            return records
+
+    def _by_chunks(self, base: dict[str, Any]) -> list[Mapping[str, Any]]:
+        """Read the executions in chunks, naming each chunk with the ``in`` operator.
 
         Args:
             base: The filter without the execution ids.
 
         Returns:
-            The result rows.
+            The rows of every chunk. A row belongs to one execution, so the
+            chunks cannot answer with the same row twice.
         """
-        if self._use_in:
-            try:
-                return self._page({**base, _COMPUTE_JOB_ID: {_IN: self._executions}})
-            except DeepOriginException as error:
-                if not _is_refused_filter(error):
-                    raise
-                self._use_in = False
-                logger.warning(
-                    "the result search refused the 'in' operator on %s (HTTP %s): "
-                    "reading one execution at a time",
-                    _COMPUTE_JOB_ID,
-                    getattr(error, _HTTP_STATUS, None),
-                )
+        records: list[Mapping[str, Any]] = []
+        for start in range(0, len(self._executions), EXECUTION_ID_QUERY_BATCH_SIZE):
+            chunk = self._executions[start : start + EXECUTION_ID_QUERY_BATCH_SIZE]
+            records.extend(self._page({**base, _COMPUTE_JOB_ID: {_IN: chunk}}))
+        return records
+
+    def _whole(self, *, best_only: bool) -> list[Mapping[str, Any]]:
+        """Read every execution of the run once, without naming the ligands.
+
+        The rows are kept for the rest of the call, so that a second batch of
+        ligands does not ask every execution again. Which ligand a row belongs
+        to is decided from the row itself.
+
+        Args:
+            best_only: Whether to ask for the flagged poses only.
+
+        Returns:
+            Every row of the run's executions in that flag's answer.
+        """
+        kept = self._whole_executions.get(best_only)
+        if kept is not None:
+            return kept
+        base = self._base(best_only=best_only, ligand_ids=None)
         records: list[Mapping[str, Any]] = []
         for execution_id in self._executions:
             records.extend(self._page({**base, _COMPUTE_JOB_ID: {_EQ: execution_id}}))
+        self._whole_executions[best_only] = records
         return records
 
     def _page(self, filter_dict: dict[str, Any]) -> list[Mapping[str, Any]]:
@@ -923,7 +1139,7 @@ def read_scores(
     execution_ids: Sequence[str],
     protein_id: str,
 ) -> pd.DataFrame:
-    """Read the best docking score of each ligand from the executions of a run.
+    """Read the best scored pose of each ligand from the executions of a run.
 
     Rows are looked up by ligand, in the given executions only, so a ligand that
     another run (or an earlier unrelated execution) also docked is scored from
@@ -931,17 +1147,29 @@ def read_scores(
     execution that failed after publishing poses still yields scores, and a ligand
     that has none is simply absent from the result.
 
+    Call it once the results of those executions are in the data platform (for
+    example after
+    :meth:`~deeporigin.platform.executions.Executions.wait_for_ingestion`): rows
+    of an execution that has only just finished may not be readable yet, and a
+    ligand whose rows are not there reads as unscored, which a caller that docks
+    the ligands without a score would pay for a second time.
+
     Ligands are read in batches of
     :data:`~deeporigin.utils.constants.LIGAND_ID_QUERY_BATCH_SIZE`. Each batch is
     first asked for the poses flagged as the best of their ligand; the ligands
     without a score in that answer are asked again without the flag, because an
-    execution that failed can publish poses without it. Rows without a finite
+    execution that failed can publish poses without it. A ligand that does have
+    a flagged pose is therefore scored from its flagged poses alone: if another
+    execution of the same run also docked it and published a higher score
+    without the flag, that pose is not read. Rows without a finite
     ``pose_score`` (the reference pose a run publishes has none) are not scores;
     a ``pose_score`` of 0.0 is one. ``pose_score`` is higher-is-better and must
-    not be mixed with the docking-score module, where lower is better.
+    not be mixed with ``binding_energy``, where lower is better.
 
-    If the platform refuses the ``in`` operator on the execution id, one search is
-    made per execution instead; the result is the same.
+    The executions are named in chunks of
+    :data:`~deeporigin.utils.constants.EXECUTION_ID_QUERY_BATCH_SIZE`. If the
+    platform refuses a filter, one search is made per execution instead, each
+    execution is read whole once for the call, and the result is the same.
 
     Args:
         client: A client of the platform.
@@ -1501,7 +1729,7 @@ def _check_amount(max_cost: Any) -> float:
         or not math.isfinite(max_cost)
         or max_cost <= 0
     ):
-        raise ValueError(f"max_cost must be a finite number above 0, got {max_cost!r}")
+        raise _number_error("max_cost", max_cost, " above 0")
     return float(max_cost)
 
 
