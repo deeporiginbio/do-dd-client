@@ -345,9 +345,10 @@ class ApprovalError(WorkflowError):
 
         Args:
             message: What went wrong.
-            quoted: The total of the refused quotes, or ``None`` when it is not
-                known (an estimate stopped before any quote, or a step that was
-                never meant to be quoted).
+            quoted: What was held against the cap: the total of the refused
+                quotes, or the estimate when the stop came before anything was
+                quoted. ``None`` when neither is known, as for a step that was
+                never meant to be quoted.
             committed: What the run had already committed.
             cap: The spending cap, or ``None`` when there was none.
             outcome: The partial result, if there is one.
