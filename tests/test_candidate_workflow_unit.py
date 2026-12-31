@@ -1796,6 +1796,30 @@ def test_plan_creates_a_failed_search_again_only_while_the_limit_allows(
     assert created == []
 
 
+def test_a_step_with_no_attempt_left_is_not_counted_as_adopted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The count of a stage that stopped on a step with no attempt left says nothing about adopting one.
+
+    Nothing was found for the step and nothing was created: the failed attempt
+    on the platform is all there is, and it is not an execution the call used.
+    """
+    platform = FakePlatform()
+    workflow = search_only_workflow(
+        platform, limits=RunLimits(max_free_step_attempts=1)
+    )
+    platform.executions.rows.append(
+        listed_search(workflow, FAILED, reason={"message": "out of memory"})
+    )
+
+    with pytest.raises(StageError, match="out of memory"):
+        workflow.plan()
+
+    (search,) = [stage for stage in workflow._stages if stage.stage == "search"]
+    assert (search.n_in, search.n_out, search.n_failed) == (1, 0, 1)
+    assert search.notes == ()
+
+
 def test_plan_creates_a_failed_search_again_when_the_limit_allows_another_attempt(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
