@@ -824,25 +824,55 @@ def _docking_ligand_score(ligand_id: str) -> float:
     )
 
 
+def _pose_file_path(
+    *,
+    protein_id: str | None,
+    execution_id: str,
+    ligand_id: str,
+    is_best: bool,
+) -> str:
+    """Return the remote path of one published pose.
+
+    Args:
+        protein_id: The protein the run docked against.
+        execution_id: The execution publishing the pose.
+        ligand_id: The ligand the pose belongs to.
+        is_best: Whether it is the ligand's best pose.
+
+    Returns:
+        A path no other pose of the mock uses.
+    """
+    protein = protein_id or "protein"
+    return (
+        f"docking/{protein}/{execution_id}/"
+        f"{ligand_id}-{'best' if is_best else 'alt'}.sdf"
+    )
+
+
 def _constrained_docking_pose_rows(
     *,
     ligand_rows: list[dict[str, Any]],
     template: dict[str, Any],
     protein_id: str | None,
     effort: Any,
+    execution_id: str,
 ) -> tuple[list[dict[str, Any]], bool]:
     """Build the pose rows a constrained docking run publishes, one set per ligand.
 
     Each ligand that publishes gets its best pose and one other pose. The score
     comes from the ligand id (higher is better), the energy is the negative of
     the score (lower is better), and the flag ``constrained`` is false for the
-    ligands in ``MOCK_FAULTS.docking_free_dock_ligands``.
+    ligands in ``MOCK_FAULTS.docking_free_dock_ligands``. Every pose names a
+    file of its own, built from the protein, the execution, the ligand and which
+    of the two poses it is, so that a caller that downloads the chosen pose of
+    each ligand cannot pass a test by reading one file for all of them.
 
     Args:
         ligand_rows: The ``ligands`` rows of the execution's inputs.
         template: A pose row whose other fields every published row copies.
         protein_id: The protein the run docked against.
         effort: The effort input of the run.
+        execution_id: The execution publishing the rows.
 
     Returns:
         The pose rows, and whether the run ends ``Failed`` (the fault
@@ -872,6 +902,12 @@ def _constrained_docking_pose_rows(
                 **template,
                 "ligand_id": ligand_id,
                 "protein_id": protein_id,
+                "file_path": _pose_file_path(
+                    protein_id=protein_id,
+                    execution_id=execution_id,
+                    ligand_id=ligand_id,
+                    is_best=is_best,
+                ),
                 "pose_score": round(score, 6),
                 "binding_energy": round(-score, 6),
                 "best_pose": is_best,
@@ -3545,6 +3581,27 @@ def create_tools_router(
         execution["dataPlatformStatus"] = "DataIngesting"
         execution["resultsHiddenUntilIngested"] = True
 
+    def _serve_pose_files(rows: list[dict[str, Any]], *, source: Any) -> None:
+        """Make every published pose downloadable, with the bytes of the fixture pose.
+
+        Each row names a file of its own, so the mock has to serve each of them:
+        the content is the one of the recorded pose the rows were built from.
+
+        Args:
+            rows: The published pose rows.
+            source: The ``file_path`` of the recorded pose, if it has one.
+        """
+        if not isinstance(source, str):
+            return
+        fixture_file = fixtures_dir / "files" / source.lstrip("/")
+        if not fixture_file.is_file():
+            return
+        content = fixture_file.read_bytes()
+        for row in rows:
+            path = row.get("file_path") if isinstance(row, dict) else None
+            if isinstance(path, str):
+                file_storage.setdefault(path, content)
+
     def _inject_docking_tool_execution_results(execution: dict[str, Any]) -> None:
         """Mirror docking fixture poses into ``results`` when an execution completes."""
         eid = execution.get("executionId")
@@ -3595,7 +3652,9 @@ def create_tools_router(
                     template=poses[0],
                     protein_id=protein_id,
                     effort=user_inputs.get("effort", 1),
+                    execution_id=eid,
                 )
+                _serve_pose_files(outputs["poses"], source=poses[0].get("file_path"))
                 if failed:
                     execution["status"] = "Failed"
                     execution["statusReason"] = {
