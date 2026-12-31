@@ -7101,6 +7101,43 @@ def test_free_docked_rows_rank_with_the_option_in_a_run(
     assert setup.workflow.status().free_docked == 1, "it is still counted"
 
 
+@pytest.mark.parametrize(
+    ("specs", "limits", "warned"),
+    [
+        ([{"score": 90.0, "constrained": False}] + [{}] * 5, RunLimits(), True),
+        (
+            [{"score": 90.0, "constrained": False}] + [{}] * 5,
+            RunLimits(free_docked="rank"),
+            False,
+        ),
+        ([{}] * 6, RunLimits(), False),
+    ],
+    ids=["listed apart", "ranked by the option", "none docked free"],
+)
+def test_the_warning_about_candidates_docked_without_the_constraint_says_what_it_does_not_hide(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    specs: list[dict[str, Any]],
+    limits: RunLimits,
+    warned: bool,
+) -> None:
+    """The warning is for candidates that are listed apart: not when they are ranked, and not when there are none."""
+    setup = rig(monkeypatch, fake_docking=ScriptedDocking(specs), limits=limits)
+
+    with caplog.at_level(logging.WARNING, logger=candidate_workflow.logger.name):
+        setup.workflow.run(max_cost=100.0)
+
+    said = [
+        r.getMessage()
+        for r in caplog.records
+        if "docked without the constraint" in r.getMessage()
+    ]
+    if warned:
+        assert len(said) == 1 and said[0].startswith("1 scored candidate(s)")
+    else:
+        assert said == []
+
+
 def test_all_free_docked_run_stops_with_an_explanation_and_annotates_nothing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
