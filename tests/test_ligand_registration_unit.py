@@ -738,6 +738,23 @@ def test_a_limit_of_zero_allows_no_unresolved_candidate() -> None:
         register(fake, candidates, max_unresolved_fraction=0.0)
 
 
+def test_the_unresolved_stop_does_not_promise_that_calling_again_finds_the_created_ligands() -> (
+    None
+):
+    """Calling again finds the ligands an earlier call created only while the look-up can see them, and the remedy says so."""
+    candidates = make_candidates(10)
+    fake = FakeEntities()
+    fake.skip = {candidates.loc[0, "structure_key"]}
+
+    with pytest.raises(RegistrationError, match="have no platform ligand") as excinfo:
+        register(fake, candidates, max_unresolved_fraction=0.0)
+
+    text = str(excinfo.value)
+    assert "ligands that were created stay" in text
+    assert "only if the platform's look-up can see them" in text
+    assert "max_unresolved_fraction" in text
+
+
 @pytest.mark.parametrize(
     ("unresolved", "total", "limit", "stops"),
     [

@@ -1196,8 +1196,11 @@ def _unresolved_error(outcome: RegistrationOutcome, limit: float) -> Registratio
         remaining=0,
         outcome=outcome,
         fix=(
-            "Nothing is lost: call again with the same inputs to find the "
-            "ligands that were created and retry the rest, or raise "
+            "Nothing is lost: ligands that were created stay. Call again with "
+            "the same inputs to retry the rest; a call finds the ligands "
+            "created earlier only if the platform's look-up can see them, so if "
+            "the same candidates stay unresolved, look at the platform's ligand "
+            "search for this project before calling again. Or raise "
             "max_unresolved_fraction to continue without the unresolved "
             "candidates."
         ),
