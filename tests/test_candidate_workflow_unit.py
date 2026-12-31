@@ -1182,6 +1182,53 @@ def test_runner_leaves_at_once_when_it_is_told_to_stop() -> None:
     assert "wait" not in platform.executions.kinds()
 
 
+def test_a_result_that_cannot_be_read_stops_the_stage_naming_the_run_and_the_execution() -> (
+    None
+):
+    """A step that completed but whose results do not come back is a stage error, not a bare lower-layer error."""
+    step = step_of(EXECUTION_STEP_SEARCH, "ecfp4")
+    dto = dto_of(step)
+    platform = FakePlatform([dto])
+    step = _FreeStep(
+        **{
+            **vars(step),
+            "read": _raise_read_failure,
+        }
+    )
+
+    with pytest.raises(StageError) as raised:
+        runner_of(platform).run([step])
+
+    message = str(raised.value)
+    assert RUN_ID in message
+    assert step.name in message
+    assert dto["executionId"] in message
+    assert "not ready" in message
+    assert raised.value.stage == "search"
+    assert "cancel" not in platform.executions.kinds()
+
+
+def test_a_read_failure_of_an_enumeration_names_its_own_stage() -> None:
+    """The stage of the error is the stage of the step, so the message points at the right half of the run."""
+    step = step_of(EXECUTION_STEP_ENUM, "s1")
+    platform = FakePlatform([dto_of(step)])
+    step = _FreeStep(**{**vars(step), "read": _raise_read_failure})
+
+    with pytest.raises(StageError) as raised:
+        runner_of(platform).run([step])
+
+    assert raised.value.stage == "enumerate"
+    assert raised.value.footer
+
+
+def _raise_read_failure(dto: dict[str, Any]) -> _Read:
+    """Fail as the result read of a completed step does when its rows are not stored yet."""
+    raise DeepOriginException(
+        title="Ligand search results not ready",
+        message="Call get_results() again in a moment.",
+    )
+
+
 def test_a_step_is_not_even_listed_or_created_once_the_caller_has_left() -> None:
     """The stop flag ends a step before it is looked up, so an abandoned call creates nothing."""
     platform = FakePlatform()

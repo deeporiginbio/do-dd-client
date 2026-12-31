@@ -1091,7 +1091,7 @@ class _StepRunner:
             if is_success_status(normalize_platform_status(dto.get(_COL_STATUS))):
                 return _StepOutcome(
                     slot.step,
-                    slot.preread or slot.step.read(dto),
+                    slot.preread or self._read(slot.step, dto),
                     slot.adopted,
                     execution_id=str(dto[_EXECUTION_ID]),
                 )
@@ -1102,6 +1102,46 @@ class _StepRunner:
         return _StepOutcome(
             slot.step, None, slot.adopted, tuple(failures or self._earlier(slot))
         )
+
+    def _read(self, step: _FreeStep, dto: Mapping[str, Any]) -> _Read:
+        """Read the results of a step that completed.
+
+        The execution ran, so this is not an attempt that can be used up: the
+        rows are on the platform and the same execution is read again on the
+        next call.
+
+        Args:
+            step: The step.
+            dto: Its completed execution.
+
+        Returns:
+            The results.
+
+        Raises:
+            StageError: If the results cannot be read, naming the run, the step
+                and the execution.
+        """
+        try:
+            return step.read(dict(dto))
+        except WorkflowError:
+            raise
+        except (DeepOriginException, httpx.TransportError) as error:
+            execution_id = str(dto.get(_EXECUTION_ID))
+            raise StageError(
+                f"The {step.kind} step {step.name!r} of run {self._run_id} "
+                f"completed as execution {execution_id}, but its results could "
+                f"not be read: {error}",
+                stage=_STAGE_SEARCH
+                if step.kind == EXECUTION_STEP_SEARCH
+                else _STAGE_ENUMERATE,
+                fix=(
+                    "The execution keeps its results, so call plan() again with "
+                    "the same run id to read them again. Results that have just "
+                    "been written can take a moment to become readable. A read "
+                    "that keeps failing needs a new run id, which makes the step "
+                    "again."
+                ),
+            ) from error
 
     def _earlier(self, slot: _Slot) -> list[str]:
         """Name the failed executions of a step that the platform already shows.
@@ -1904,8 +1944,9 @@ class CandidateWorkflow:
                 finite number above zero, or ``probe_price`` is set and the hit,
                 the protein or the reference pose is not on the platform.
             TokenExpiryError: If the access token is too close to its expiry.
-            StageError: If a search or enumeration failed for good or did not
-                finish in time, or no candidate is left.
+            StageError: If a search or enumeration failed for good, did not
+                finish in time or completed without its results becoming
+                readable, or no candidate is left.
             ApprovalError: If a free step was found parked as a quote.
             RunMismatchError: If a step of this run id exists with other inputs.
             PlatformRestrictionError: If the platform refuses a request.
