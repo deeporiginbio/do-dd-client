@@ -85,6 +85,7 @@ from deeporigin.utils.constants import (
     CANDIDATE_DEFAULT_BUDGET_SHARES,
     CANDIDATE_DOCK_TABLE_DTYPES,
     CANDIDATE_TABLE_DTYPES,
+    DOCKING_COST_TOLERANCE,
     DOCKING_SUPPORTED_ELEMENTS,
     LIGAND_SEARCH_CAPPED_LIMIT_MAX,
     LIGAND_TAG_PARENT,
@@ -5831,6 +5832,30 @@ def test_an_estimate_clearly_above_the_cap_is_still_refused_by_the_tolerance_mar
         setup.workflow.run(max_cost=2.39, unit_price=0.2)
 
     assert setup.registration.calls == []
+
+
+@pytest.mark.parametrize(
+    ("extra", "refused"),
+    [
+        (0.0, False),
+        (DOCKING_COST_TOLERANCE, False),
+        (3 * DOCKING_COST_TOLERANCE, True),
+    ],
+    ids=["at the cap", "at the tolerance", "past the tolerance"],
+)
+def test_the_estimate_gate_stops_at_the_tolerance_over_the_cap_and_not_before(
+    monkeypatch: pytest.MonkeyPatch, extra: float, refused: bool
+) -> None:
+    """An estimate exactly the tolerance over the cap passes; a little more is refused, before any registration."""
+    setup = rig(monkeypatch, n=1)
+
+    if refused:
+        with pytest.raises(ApprovalError, match="estimate"):
+            setup.workflow.run(max_cost=1.0, unit_price=1.0 + extra)
+        assert setup.registration.calls == []
+    else:
+        setup.workflow.run(max_cost=1.0, unit_price=1.0 + extra)
+        assert len(setup.registration.calls) == 1
 
 
 def test_the_amount_an_approval_stop_carries_is_the_one_held_against_the_cap(
