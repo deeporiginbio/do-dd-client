@@ -11,7 +11,7 @@ from __future__ import annotations
 import _thread
 import base64
 from collections.abc import Callable, Iterator, Sequence
-from dataclasses import FrozenInstanceError, replace
+from dataclasses import FrozenInstanceError, fields, replace
 import inspect
 import json
 import logging
@@ -678,6 +678,19 @@ def test_search_settings_refuse_bad_values(kwargs: dict[str, Any]) -> None:
     """A field that cannot be right is refused when the settings are built."""
     with pytest.raises(ValueError, match="search"):
         SearchSettings(**kwargs)
+
+
+@pytest.mark.parametrize(
+    "record", [candidate_workflow.WorkflowPlan, WorkflowStatus], ids=["plan", "status"]
+)
+def test_a_plan_and_a_status_are_equal_only_to_themselves(record: type) -> None:
+    """They hold a table, so two with the same fields are not equal and one can be kept in a set."""
+    first = record(**{field.name: None for field in fields(record)})
+    second = replace(first)
+
+    assert first == first
+    assert first != second
+    assert len({first, second}) == 2
 
 
 def test_each_search_mode_can_be_given_its_own_similarity_cutoff() -> None:
