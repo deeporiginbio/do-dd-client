@@ -4233,6 +4233,11 @@ def test_keyboard_interrupt_during_free_steps_names_the_run_id(
     def interrupt() -> None:
         entered.wait(5.0)
         slow_entered.wait(5.0)
+        # Let the calling thread settle into its wait for the workers first: an
+        # interrupt that lands while the second worker is still being registered
+        # with the pool leaves the pool unable to wait for it, whatever the
+        # shutdown does, and the test would then pass for the wrong reason.
+        time.sleep(0.1)
         _thread.interrupt_main()
 
     threading.Thread(target=interrupt, daemon=True).start()
