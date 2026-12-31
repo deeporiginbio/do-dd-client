@@ -744,7 +744,7 @@ def _flag(row: Mapping[str, Any] | pd.Series, column: str) -> bool:
         The value as a boolean, ``False`` when the row does not carry it.
     """
     value = row[column] if column in row else False
-    return bool(value) and not _is_missing(value)
+    return not _is_missing(value) and bool(value)
 
 
 def counts_toward_cost(row: Mapping[str, Any] | pd.Series) -> bool:

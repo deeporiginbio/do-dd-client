@@ -1273,6 +1273,22 @@ def test_counts_toward_cost_treats_a_missing_marker_as_a_null_start() -> None:
     assert counts_toward_cost(row) is False
 
 
+@pytest.mark.parametrize("marker", [pd.NA, float("nan"), None, pd.NaT])
+def test_counts_toward_cost_reads_a_confirmed_flag_with_no_value_as_not_confirmed(
+    marker: Any,
+) -> None:
+    """A confirmed flag that a hand-built row leaves with no value, whichever marker it uses, is not a confirmation."""
+    row = {
+        "status": CANCELLED,
+        "started_known": True,
+        "started_at": None,
+        "confirmed": marker,
+    }
+
+    assert counts_toward_cost(row) is False
+    assert counts_toward_cost({**row, "confirmed": True}) is True
+
+
 def test_list_runs_groups_by_session_and_counts_cost() -> None:
     """Runs are told apart by session; committed cost follows the confirmed docking quotes."""
     first_run = [
