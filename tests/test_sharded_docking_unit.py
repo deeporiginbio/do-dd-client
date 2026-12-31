@@ -2644,6 +2644,13 @@ def test_a_table_with_no_ligand_ids_is_returned_untouched_without_spending() -> 
     assert statuses_of(outcome) == ["skipped"] * 3
     assert set(outcome.table["dock_reason"]) == {"registration_unresolved"}
     assert outcome.stages[0].n_in == 0
+    assert outcome.stages[0].notes[:5] == (
+        "rounds:0",
+        "shards:0",
+        "free_docked:0",
+        "shard_split:0",
+        "duplicates:0",
+    ), "a call with nothing to dock did nothing, whatever its counters start at"
     assert outcome.has_gaps
     assert_stage_adds_up(outcome)
 
