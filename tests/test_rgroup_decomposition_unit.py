@@ -1107,6 +1107,30 @@ def test_distinct_attachment_labels_on_the_same_shape_are_accepted():
     assert {c for c in out.columns if _RGROUP.match(c)} == {"R5", "R6"}
 
 
+@pytest.mark.parametrize("core", ["[5*:1]c1ccc([1*:1])cc1", "[7*:1]c1ccc([3*:1])cc1"])
+def test_core_that_repeats_a_map_number_is_rejected(core):
+    # both atoms carry an isotope and a map number: RDKit labels them by the
+    # map number, so these two attachment points share the label 1
+    with pytest.raises(ValueError, match="more than one atom of the core"):
+        decompose_rgroups(_frame(["Cc1ccc(F)cc1", "Clc1ccc(Br)cc1"]), core=core)
+
+
+@pytest.mark.parametrize(
+    ("core", "columns"),
+    [
+        ("[2*:1]c1ccc([1*:2])cc1", {"R1", "R2"}),
+        ("[1*:3]c1ccc([2*:4])cc1", {"R3", "R4"}),
+        ("[100*:1]c1ccc([*:2])cc1", {"R1", "R2"}),
+    ],
+)
+def test_a_map_number_wins_over_the_isotope_on_the_same_atom(core, columns):
+    # the isotopes differ from the map numbers and may even be out of range;
+    # the map number is the label RDKit uses, so the columns follow it
+    out = decompose_rgroups(_frame(["Cc1ccc(F)cc1", "Clc1ccc(Br)cc1"]), core=core)
+    assert list(out["rgroup_status"]) == ["ok", "ok"]
+    assert {c for c in out.columns if _RGROUP.match(c)} == columns
+
+
 @pytest.mark.parametrize("core", ["c1ccc(*)cc1*", "c1ccc([*:2])cc1[*:1]"])
 def test_all_unlabelled_and_all_labelled_cores_keep_every_substituent(core):
     out = decompose_rgroups(_frame(["Cc1cccc(F)c1", "CCc1cccc(F)c1"]), core=core)

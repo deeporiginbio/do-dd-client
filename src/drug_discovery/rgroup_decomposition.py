@@ -340,7 +340,10 @@ def _check_attachment_labels(core: Chem.Mol) -> None:
 
     Finally it rejects a label used twice (`[*:5]c1cc([*:5])ccc1`): RDKit keeps
     one of them and renumbers the other to one more than the highest label, so
-    a column would be named after a label that is nowhere in the core.
+    a column would be named after a label that is nowhere in the core. The
+    label of an attachment point is its map number when it has one and its
+    isotope otherwise, which is how RDKit reads it, so `[5*:1]c1ccc([1*:1])cc1`
+    repeats the label 1 while `[2*:1]c1ccc([1*:2])cc1` does not.
 
     Args:
         core: Parsed core.
@@ -366,7 +369,10 @@ def _check_attachment_labels(core: Chem.Mol) -> None:
             "Attachment points mix isotope labels such as [1*] with map "
             "numbers such as [*:2]; use one style for all of them."
         )
-    labels = [max(a.GetAtomMapNum(), a.GetIsotope()) for a in attachments]
+    # RDKit labels an attachment point by its map number when it has one and
+    # falls back to the isotope, so an atom written with both (`[5*:1]`) is
+    # label 1 and not label 5.
+    labels = [a.GetAtomMapNum() or a.GetIsotope() for a in attachments]
     if labels and max(labels) > _MAX_ATTACHMENT_LABEL:
         raise ValueError(
             f"Attachment point label {max(labels)} is out of range; labels "
