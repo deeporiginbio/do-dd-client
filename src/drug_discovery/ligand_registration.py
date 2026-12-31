@@ -587,8 +587,9 @@ class _Registrar:
             found: One row of :func:`find_ligands`, as a dict.
             sent: Whether this run sent the candidate's row just before the
                 look-up. A found ligand that carries this run's session at a
-                version above 1 and no run name tag was then merged into by that
-                very request, and counts as overwritten.
+                version above 1 and neither the run name tag nor the parent tag
+                was then merged into by that very request, and counts as
+                overwritten.
         """
         version = found[_VERSION]
         same_run = found[_SESSION] == self.run_id

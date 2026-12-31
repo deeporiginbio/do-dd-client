@@ -2962,8 +2962,9 @@ class CandidateWorkflow:
         message says so and names ``RunLimits.max_unresolved_fraction``, which
         lets such a run go on without paying for its docking again. A smaller
         change is left to the docking step, which refuses the shards the run does
-        not hold, and any new ligands are then already registered. An interrupt while registering, ranking or annotating stops
-        with a message that names the run id, like the free steps and docking do.
+        not hold, and any new ligands are then already registered. An interrupt
+        while registering, ranking or annotating stops with a message that
+        names the run id, like the free steps and docking do.
         Keep one live call per run id. The candidate table, the dropped
         candidates and the stage counts stay on the instance after every stage,
         also when a stage raises.
