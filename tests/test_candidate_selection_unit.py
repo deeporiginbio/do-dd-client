@@ -29,6 +29,7 @@ from deeporigin.drug_discovery.candidate_selection import (
     pick_diverse,
     select_batch,
 )
+from deeporigin.drug_discovery.structures.ligand import LigandSet
 from deeporigin.utils.constants import (
     CANDIDATE_DEFAULT_BUDGET_SHARES as DEFAULT_BUDGET_SHARES,
 )
@@ -1820,8 +1821,7 @@ def test_merge_refuses_a_duplicated_label_across_different_columns_by_name() -> 
 
 def test_merge_with_smiles_column_accepts_an_empty_ligand_set() -> None:
     """The documented recipe works when nothing has been found yet."""
-    ligand_set = pytest.importorskip("deeporigin.drug_discovery.structures").LigandSet
-    nothing = ligand_set(ligands=[]).to_dataframe()
+    nothing = LigandSet(ligands=[]).to_dataframe()
     hits = _pool([_ASPIRIN, _CAFFEINE], score=[0.5, 0.6])
 
     merged = merge_candidates({"own": nothing, "search": hits}, smiles_column="smiles")
