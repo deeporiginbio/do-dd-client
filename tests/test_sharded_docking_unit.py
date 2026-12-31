@@ -49,6 +49,7 @@ from deeporigin.exceptions import (
     PlatformRestrictionError,
     StageError,
 )
+from deeporigin.platform.constants import TERMINAL_STATES
 from tests.ligand_registration_helpers import alcohols
 from tests.mock_server.faults import MockFaults
 from tests.test_docking_readback_unit import _ABSENT, FakeResults, pose_row
@@ -78,6 +79,27 @@ RESOLVE_LIGAND = (
 RESOLVE_POCKET = (
     "input_entity_resolution",
     "Failed to resolve pocket: it is not available.",
+)
+LIGAND_DISCONNECTED = (
+    "ligand_disconnected",
+    "Ligand has multiple disconnected fragments and was skipped.",
+)
+"""The check the tool makes per ligand and only blocks a request of one ligand with."""
+FILE_DOWNLOAD_LIGAND = (
+    "input_file_download",
+    "Could not access the structure file for ligand L002 (ligands[2]); it may have been deleted.",
+)
+FILE_DOWNLOAD_PROTEIN = (
+    "input_file_download",
+    "Could not access the structure file for the protein (protein); it may have been deleted.",
+)
+UNSAFE_PATH_LIGAND = (
+    "unsafe_file_path",
+    "The workspace file for ligand L002 (ligands[2]) uses a path with unsupported character '*'.",
+)
+UNSAFE_PATH_REFERENCE = (
+    "unsafe_file_path",
+    "The workspace file for the reference pose uses a path with unsupported character '*'.",
 )
 
 
@@ -143,6 +165,7 @@ class Call:
     pairs: tuple[tuple[str, str], ...] = ()
     retry: Any = None
     timeout: Any = None
+    batch_size: Any = None
 
 
 @dataclass
@@ -176,6 +199,8 @@ class FakePlatform:
         confirm_script: Actions for the next confirms, one per confirm.
         wait_script: Actions for the next waits (``"timeout"``).
         ingestion_script: Actions for the next ingestion waits (``"timeout"``).
+        slow_ingestion: Shard positions (such as ``"r0-s1"``) whose ingestion
+            wait always times out, whatever ``ingestion_script`` holds.
         publish_at: When the pose rows become readable: ``"finish"`` or ``"ingestion"``.
         max_create_ligands: A create with more ligands answers HTTP 413.
         block: A name of a call (``"create"`` or ``"wait"``) that blocks until released.
@@ -184,6 +209,10 @@ class FakePlatform:
         rejections: Ligand ids the tool's input checks reject, each with the
             ``(check name, message)`` of its problem. A create that includes one
             is stored ``Failed`` before it is quoted, with a problem for each.
+        soft_rejections: Ligand ids whose check the tool only enforces on a
+            request of exactly one ligand, as it does for a disconnected ligand.
+            A create of several ligands is accepted and the ligand is left
+            without a pose; a create of that ligand alone is rejected.
         reject_all: A ``(check name, message)`` that rejects every create.
         wait_hooks: Actions for the next waits, one per wait, consumed in order.
         list_answer: Turns the rows of a listing, the number of the listing (from
@@ -201,12 +230,14 @@ class FakePlatform:
     confirm_script: list[str] = field(default_factory=list)
     wait_script: list[str] = field(default_factory=list)
     ingestion_script: list[str] = field(default_factory=list)
+    slow_ingestion: set[str] = field(default_factory=set)
     publish_at: str = "finish"
     max_create_ligands: int | None = None
     block: str | None = None
     triggers: list[Trigger] = field(default_factory=list)
     create_hooks: list[Callable[[], None] | None] = field(default_factory=list)
     rejections: dict[str, tuple[str, str]] = field(default_factory=dict)
+    soft_rejections: dict[str, tuple[str, str]] = field(default_factory=dict)
     reject_all: tuple[str, str] | None = None
     wait_hooks: list[Callable[[], None] | None] = field(default_factory=list)
     list_answer: Callable[[list[dict[str, Any]], int], Any] | None = None
@@ -253,6 +284,10 @@ class FakePlatform:
         """Return the status reason the tool's input checks give a create, or ``None`` if they accept it."""
         problems = [self.reject_all] if self.reject_all else []
         problems += [self.rejections[x] for x in ligands if x in self.rejections]
+        if len(ligands) == 1:
+            problems += [
+                self.soft_rejections[x] for x in ligands if x in self.soft_rejections
+            ]
         return rejection_reason(*problems) if problems else None
 
     def run_triggers(self) -> None:
@@ -307,10 +342,19 @@ class FakePlatform:
         quote: float | None = None,
         started: bool = False,
     ) -> dict[str, Any]:
-        """Add an execution to the platform and return it."""
+        """Add an execution to the platform and return it.
+
+        An execution that is stored ``Failed`` with a reason was rejected when
+        it was created, so it carries no quotation, as on the platform.
+        """
         with self.lock:
             execution_id = f"exec-{next(self._ids):03d}"
             total = self.price * len(ligands) if quote is None else quote
+            quotation = (
+                None
+                if status == "Failed" and reason is not None
+                else {"successfulQuotations": [{"priceTotal": total}]}
+            )
             dto = {
                 "executionId": execution_id,
                 "name": name,
@@ -323,7 +367,7 @@ class FakePlatform:
                 "statusReason": reason,
                 "approveAmount": -1,
                 "userInputs": {"ligands": [{"id": ligand} for ligand in ligands]},
-                "quotationResult": {"successfulQuotations": [{"priceTotal": total}]},
+                "quotationResult": quotation,
             }
             self.dtos[execution_id] = dto
             return dto
@@ -340,16 +384,25 @@ class FakePlatform:
         return [row["id"] for row in dto["userInputs"]["ligands"]]
 
     def publish(self, dto: dict[str, Any], verdict: Verdict) -> None:
-        """Make the pose rows of a finished execution readable."""
+        """Make the pose rows of a finished execution readable.
+
+        Every field a result column is read from gets a value of its own, so
+        that a column filled from the wrong field holds the wrong value rather
+        than a plausible one.
+        """
         ids = self.ligands_of(dto)
         scored = ids if verdict.scored is None else verdict.scored
         for ligand in scored:
+            if ligand in self.soft_rejections:
+                continue
             score: Any = _ABSENT if ligand in verdict.no_score else score_of(ligand)
             self.rows.append(
                 pose_row(
                     ligand,
                     score,
                     execution=dto["executionId"],
+                    energy=energy_of(ligand),
+                    row_id=pose_id_of(ligand, dto["executionId"]),
                     protein=PROTEIN_ID,
                     constrained=ligand not in verdict.free,
                     version="3",
@@ -393,6 +446,20 @@ class FakePlatform:
 def score_of(ligand: str) -> float:
     """Return the score the fake gives a ligand: deterministic and above zero."""
     return 1.0 + (sum(map(ord, ligand)) % 50) / 10
+
+
+def energy_of(ligand: str) -> float:
+    """Return the binding energy the fake gives a ligand: deterministic and below zero.
+
+    It is never the score and never the negated score, so a column filled from
+    either field is told apart from one filled from this one.
+    """
+    return -10.0 - (sum(map(ord, ligand)) % 7) / 4
+
+
+def pose_id_of(ligand: str, execution: str) -> str:
+    """Return the id of the pose row the fake writes for a ligand of an execution."""
+    return f"pose-{ligand}-{execution}"
 
 
 class FakeExecutions:
@@ -458,11 +525,18 @@ class FakeExecutions:
         return copy.deepcopy(dto)
 
     def cancel(self, execution_id: str) -> dict[str, Any]:
-        """Cancel a quote; anything else is left as it is."""
+        """Cancel anything that is not already over, as the real client does.
+
+        The real client returns early only for an execution in a terminal state
+        other than ``Quoted``; everything else, a running and paid execution
+        included, is asked to stop. The fake does the same, so that a cancel
+        that should never have been sent shows up as a lost result and not only
+        as an unexpected call.
+        """
         with self.p.lock:
             self.p.calls.append(Call("cancel", execution_id))
             dto = self.p.dtos[execution_id]
-            if dto["status"] == "Quoted":
+            if dto["status"] not in TERMINAL_STATES - {"Quoted"}:
                 dto["status"] = "Cancelled"
             return copy.deepcopy(dto)
 
@@ -503,7 +577,13 @@ class FakeExecutions:
         """Make the execution's rows readable, or time out as scripted."""
         with self.p.lock:
             self.p.calls.append(Call("ingestion", execution_id, timeout=timeout))
-            action = self.p.ingestion_script.pop(0) if self.p.ingestion_script else "ok"
+            name = str(self.p.dtos[execution_id]["name"])
+            if any(f":{index}:" in name for index in self.p.slow_ingestion):
+                action = "timeout"
+            else:
+                action = (
+                    self.p.ingestion_script.pop(0) if self.p.ingestion_script else "ok"
+                )
         if action == "timeout":
             time.sleep(0.005)
             raise TimeoutError
@@ -552,6 +632,7 @@ class FakeDocking:
                     ligands=ligands,
                     pairs=pairs,
                     execution_id=None,
+                    batch_size=self.kwargs.get("batch_size"),
                 )
             )
             action = self.p.create_script.pop(0) if self.p.create_script else "ok"
@@ -856,8 +937,155 @@ def test_a_refused_round_leaves_a_paid_shard_that_does_not_finish_pending() -> N
     assert statuses_of(error.outcome) == ["pending"] * 4 + ["skipped"] * 8
 
 
+def test_a_refused_round_never_cancels_a_paid_shard_that_is_still_running() -> None:
+    """A cancel for a running, paid execution would throw away work that was paid for.
+
+    The platform stops anything that is not over yet, a running execution
+    included, so the stop may only ask it of the quotes this call parked. The
+    shard an earlier call paid for is still Running and its wait times out, which
+    is the moment the stop runs with that shard in hand.
+    """
+    platform = FakePlatform()
+    run_dock(platform, candidates_of(4), max_cost=10.0)
+    (paid,) = platform.statuses()
+    platform.dtos[paid]["status"] = "Running"
+    platform.wait_script = ["timeout"] * 5
+
+    error = raises_approval(
+        platform,
+        candidates_of(12),
+        max_cost=10.0,
+        settings=DockingSettings(shard_size=4, shard_timeout_seconds=0.05),
+    )
+
+    assert statuses_of(error.outcome) == ["pending"] * 4 + ["skipped"] * 8
+    cancelled = [call.execution_id for call in platform.of("cancel")]
+    assert paid not in cancelled, "the paid shard was asked to stop"
+    assert platform.statuses()[paid] == "Running", "and it is still running"
+
+
+def test_a_refused_round_cancels_the_quotes_it_parked_and_nothing_else() -> None:
+    """The stop asks the platform to drop exactly the two quotes of this round, not the finished shard."""
+    platform = FakePlatform()
+    run_dock(platform, candidates_of(4), max_cost=10.0)
+    (paid,) = platform.statuses()
+
+    raises_approval(platform, candidates_of(12), max_cost=10.0)
+
+    parked = [platform.exec_id("r0-s1"), platform.exec_id("r0-s2")]
+    assert [call.execution_id for call in platform.of("cancel")] == parked
+    assert platform.statuses()[paid] == "Completed"
+    assert [platform.statuses()[one] for one in parked] == ["Cancelled"] * 2
+
+
+def test_a_refused_round_leaves_a_finished_shard_whose_results_are_not_in_yet_pending() -> (
+    None
+):
+    """A paid shard that finished but is not readable yet is pending: nothing may read its silence as a failure."""
+    platform = FakePlatform(publish_at="ingestion")
+    run_dock(platform, candidates_of(4), max_cost=10.0)
+    (paid,) = platform.statuses()
+    platform.dtos[paid]["status"] = "Running"
+    platform.rows.clear()
+    platform.slow_ingestion = {"r0-s0"}
+
+    error = raises_approval(
+        platform, candidates_of(12), max_cost=10.0, ingestion_timeout=0.05
+    )
+
+    assert statuses_of(error.outcome) == ["pending"] * 4 + ["skipped"] * 8
+    assert platform.statuses()[paid] == "Completed", "it ran and was not stopped"
+    assert_stage_adds_up(error.outcome)
+
+
+def test_a_refused_round_reads_a_shard_that_was_cancelled_after_it_started() -> None:
+    """A shard stopped after it ran was paid for: the refusal reads its poses instead of hiding them."""
+    platform = FakePlatform()
+    platform.verdict = verdict_for(**{"r0-s0": Verdict("Cancelled")})
+    run_dock(platform, candidates_of(4), max_cost=10.0)
+    cancelled = platform.exec_id("r0-s0")
+    assert platform.dtos[cancelled]["startedAt"] is not None
+
+    error = raises_approval(platform, candidates_of(12), max_cost=10.0)
+
+    assert statuses_of(error.outcome) == ["scored"] * 4 + ["skipped"] * 8
+    assert set(error.outcome.table["dock_reason"].iloc[4:]) == {"cost_cap"}
+    assert platform.confirms_of(cancelled) == 1, "it was not paid for twice"
+    assert_stage_adds_up(error.outcome)
+
+
+def test_a_refused_round_docks_again_a_quote_an_earlier_call_cancelled() -> None:
+    """A quote dropped before it ran was never paid for, so the resume quotes it again and the cap skips it."""
+    platform = FakePlatform()
+    raises_approval(platform, candidates_of(4), max_cost=0.5)
+    (cancelled,) = platform.statuses()
+    assert platform.statuses()[cancelled] == "Cancelled"
+    assert platform.dtos[cancelled]["startedAt"] is None
+
+    error = raises_approval(platform, candidates_of(12), max_cost=0.5)
+
+    assert statuses_of(error.outcome) == ["skipped"] * 12
+    assert set(error.outcome.table["dock_reason"]) == {"cost_cap"}
+    assert platform.of("confirm") == [], "nothing was ever paid for"
+    assert_stage_adds_up(error.outcome)
+
+
+def shard_with(status: str, *, started: bool = False) -> sharded_docking._Shard:
+    """Return a shard that holds an execution in one status."""
+    return sharded_docking._Shard(
+        round=0,
+        base="r0-s0",
+        ligand_ids=["L000"],
+        execution_id="exec-001",
+        status=status,
+        started=started,
+    )
+
+
+def test_a_cancelled_shard_counts_as_paid_for_only_once_it_started() -> None:
+    """What was spent is read off the status and the start, so neither half may be dropped."""
+    assert sharded_docking._is_paid(shard_with("Cancelled", started=True)) is True
+    assert sharded_docking._is_paid(shard_with("Cancelled")) is False
+    assert sharded_docking._is_paid(shard_with("Running")) is True
+    assert sharded_docking._is_paid(shard_with("Completed")) is True
+    assert sharded_docking._is_paid(shard_with("Failed", started=True)) is True
+    assert sharded_docking._is_paid(shard_with("Quoted")) is False
+    assert sharded_docking._is_paid(shard_with("FailedQuotation")) is False
+    assert sharded_docking._is_paid(shard_with("InsufficientFunds")) is False
+    assert (
+        sharded_docking._is_paid(sharded_docking._Shard(0, "r0-s0", ["L000"])) is False
+    )
+
+
+def test_a_no_pose_ligand_of_a_paid_shard_in_a_refused_round_says_the_cap_stopped_it() -> (
+    None
+):
+    """Only round 0 ran, so the detail must not say that every round left the ligand without a pose."""
+    platform = FakePlatform()
+    platform.verdict = never_scored("L001")
+    run_dock(
+        platform,
+        candidates_of(4),
+        settings=DockingSettings(shard_size=4),
+        max_cost=100.0,
+    )
+
+    error = raises_approval(
+        platform,
+        candidates_of(8),
+        settings=DockingSettings(shard_size=4),
+        max_cost=5.0,
+    )
+
+    detail = [text for text in error.outcome.dropped["detail"] if "000001" in text]
+    assert len(detail) == 1
+    assert "after every round" not in detail[0]
+    assert "spending cap was reached" in detail[0]
+    assert "raise max_cost" in detail[0]
+
+
 def test_the_advice_after_a_cap_stop_is_one_that_works() -> None:
-    """The text says to raise the cap or use a new run id, and docking other candidates under the same run id is in fact refused."""
+    """The text says to raise the cap, which docks the same candidates, and other candidates are refused once a shard is paid."""
     platform = FakePlatform()
     error = raises_approval(platform, candidates_of(9), max_cost=5.0)
 
@@ -865,10 +1093,11 @@ def test_the_advice_after_a_cap_stop_is_one_that_works() -> None:
     assert "new run id" in error.footer
     assert "fewer" not in error.footer
 
-    with pytest.raises(RunMismatchError):
-        run_dock(platform, candidates_of(8), max_cost=100.0)
     outcome = run_dock(platform, candidates_of(9), max_cost=100.0)
     assert statuses_of(outcome) == ["scored"] * 9
+
+    with pytest.raises(RunMismatchError):
+        run_dock(platform, candidates_of(8), max_cost=100.0)
 
 
 def test_a_shard_quoted_at_exactly_zero_is_confirmed_like_any_other() -> None:
@@ -900,13 +1129,11 @@ def test_cap_reached_midway_skips_remaining_shards() -> None:
         FakePlatform()
     )  # three shards with quotes of 3: the total, 9, passes the gate
 
-    def spend_elsewhere() -> None:
-        # another call of the run confirms work that costs 3, before the first wave
-        name = execution_name(RUN_ID, EXECUTION_STEP_DOCK, "r0-s9", {"other": 1})
-        platform.store(name, ["X"], status="Running", quote=4.0, started=True)
-
-    # the listing just before the first wave is the second one after the creates
-    spend = platform.on_list(spend_elsewhere, when=platform.quoted(3), nth=2)
+    # another call of the run confirms work that costs 4 just before the first
+    # wave: the listing then is the second one after the creates
+    spend = platform.on_list(
+        spend_elsewhere(platform, 4.0), when=platform.quoted(3), nth=2
+    )
 
     outcome = run_dock(platform, candidates_of(9), max_cost=9.0)
 
@@ -1521,6 +1748,26 @@ def test_younger_foreign_duplicate_is_left_running_and_reported() -> None:
     )
 
 
+def test_a_duplicate_settled_in_an_early_round_is_still_counted_at_the_end() -> None:
+    """A twin that round 0 cancelled is dead by the last round, but the note still reports it."""
+    platform = FakePlatform()
+    platform.verdict = never_scored("L002")
+
+    def another_driver_confirmed_first() -> None:
+        platform.clone(platform.exec_id("r0-s1"), created_at=EARLIER, status="Running")
+
+    twin = platform.on_list(another_driver_confirmed_first, when=platform.quoted(2))
+
+    outcome = run_dock(
+        platform, candidates_of(8), settings=DockingSettings(shard_size=4)
+    )
+
+    assert twin.fired
+    assert len(platform.of("cancel")) == 1, "our younger quote was cancelled"
+    assert "rounds:3" in outcome.stages[0].notes, "later rounds ran after the settle"
+    assert "duplicates:1" in outcome.stages[0].notes
+
+
 def test_second_driver_sees_first_drivers_confirmed_quotes() -> None:
     """A second call counts what the first confirmed, adopts it, and confirms only what is missing."""
     platform = FakePlatform()
@@ -1739,10 +1986,6 @@ def test_a_score_of_zero_is_a_score() -> None:
     """A valid pose score of exactly 0.0 counts as scored, like any other number."""
     platform = FakePlatform()
 
-    def zero_for_l001(dto: dict[str, Any], ids: list[str]) -> Verdict:
-        return Verdict()
-
-    platform.verdict = zero_for_l001
     original = platform.publish
 
     def publish_with_zero(dto: dict[str, Any], verdict: Verdict) -> None:
@@ -1884,6 +2127,33 @@ def test_a_short_listing_stops_the_call_before_any_confirm() -> None:
     assert platform.of("confirm") == []
 
 
+def test_a_listing_that_lags_once_stops_the_call_and_the_next_call_pays_nothing() -> (
+    None
+):
+    """The stop is free: a listing that hides a new execution once cancels its quotes, and calling again adopts them."""
+    platform = FakePlatform()
+
+    def lags(rows: list[dict[str, Any]], number: int) -> dict[str, Any]:
+        newest = max(rows, key=lambda row: str(row["executionId"]), default=None)
+        shown = [
+            row for row in rows if number != 3 or newest is None or row is not newest
+        ]
+        return {"data": shown, "count": len(shown)}
+
+    platform.list_answer = lags
+
+    with pytest.raises(StageError, match="does not show"):
+        run_dock(platform, candidates_of(9), max_cost=1000.0)
+
+    assert platform.of("confirm") == [], "nothing was confirmed behind the blind spot"
+    platform.list_answer = None
+
+    outcome = run_dock(platform, candidates_of(9), max_cost=1000.0)
+
+    assert statuses_of(outcome) == ["scored"] * 9
+    assert outcome.committed_cost == pytest.approx(9.0), "every ligand paid for once"
+
+
 def test_a_listing_that_loses_an_execution_it_showed_before_stops_the_call() -> None:
     """Executions are not removed while a run goes on, so a missing one is a blind listing."""
     platform = FakePlatform()
@@ -1903,6 +2173,86 @@ def test_a_listing_that_loses_an_execution_it_showed_before_stops_the_call() -> 
         run_dock(platform, candidates_of(9), max_cost=1000.0)
 
     assert platform.of("confirm") == []
+
+
+def rival_shown_only_by_the_second_listing(
+    platform: FakePlatform, *, quote: float
+) -> dict[str, Any]:
+    """Make an execution of another call appear at the second listing and vanish from the third.
+
+    Returns a box that holds it under ``"dto"`` once it has appeared, so that a
+    test can name it and check that it was not what the call itself created.
+    """
+    box: dict[str, Any] = {}
+
+    def appear() -> None:
+        box["dto"] = platform.store(
+            f"cw:{RUN_ID[:8]}:dock:r1-s0:aaaaaa",
+            ["R001"],
+            status="Running",
+            quote=quote,
+        )
+
+    platform.on_list(appear, when=lambda: True, nth=2)
+
+    def hide(rows: list[dict[str, Any]], number: int) -> dict[str, Any]:
+        if number >= 3 and "dto" in box:
+            rows = [r for r in rows if r["executionId"] != box["dto"]["executionId"]]
+        return {"data": rows, "count": len(rows)}
+
+    platform.list_answer = hide
+    return box
+
+
+def committed_on(platform: FakePlatform) -> float:
+    """Return what the run has committed on the platform, every caller's quotes together."""
+    return sum(
+        dto["quotationResult"]["successfulQuotations"][0]["priceTotal"]
+        for dto in platform.dtos.values()
+        if dto["status"] not in {"Quoted", "Cancelled"}
+    )
+
+
+def test_a_listing_that_loses_an_execution_only_a_later_listing_showed_stops_the_call() -> (
+    None
+):
+    """What one listing showed binds every listing after it, not only what the opening listing showed."""
+    platform = FakePlatform()
+    box = rival_shown_only_by_the_second_listing(platform, quote=8.0)
+
+    with pytest.raises(StageError, match="saw before"):
+        run_dock(platform, candidates_of(9), max_cost=12.0)
+
+    assert box["dto"]["executionId"] not in [
+        call.execution_id for call in platform.of("create")
+    ], "it belongs to another call, so only a listing can have shown it"
+    assert platform.of("confirm") == []
+
+
+def test_the_cap_holds_when_another_call_is_first_seen_by_a_later_listing() -> None:
+    """Whatever the call makes of a listing that hides what it showed, the run stays under the cap."""
+    platform = FakePlatform()
+    rival_shown_only_by_the_second_listing(platform, quote=8.0)
+
+    with contextlib.suppress(DeepOriginException):
+        run_dock(platform, candidates_of(9), max_cost=12.0)
+
+    assert committed_on(platform) <= 12.0, "the run committed more than the cap"
+
+
+def test_an_execution_a_later_listing_shows_is_counted_against_the_cap() -> None:
+    """A quote another call confirms while this one is quoting leaves no room under the cap."""
+    platform = FakePlatform()
+    rival = platform.on_list(
+        spend_elsewhere(platform, 8.0), when=platform.quoted(3), nth=1
+    )
+
+    error = raises_approval(platform, candidates_of(9), max_cost=12.0)
+
+    assert rival.fired
+    assert error.committed == pytest.approx(8.0)
+    assert platform.of("confirm") == []
+    assert committed_on(platform) == pytest.approx(8.0)
 
 
 def test_the_ledger_keeps_what_this_call_confirmed_when_the_listing_shows_old_statuses() -> (
@@ -2027,6 +2377,60 @@ def test_zero_pose_failure_of_a_started_cancelled_shard_counts_too() -> None:
     assert [len(c.ligands) for c in platform.of("create")][:2] == [8, 4]
 
 
+def test_a_failed_part_is_docked_again_at_half_its_own_size() -> None:
+    """A shard the platform made this call split is retried at half the part's size, not half the setting."""
+    platform = FakePlatform(max_create_ligands=8)
+    platform.verdict = verdict_for(
+        **{"r0-s0-0": Verdict("Failed", scored=[], reason=FAILURE)}
+    )
+
+    outcome = run_dock(
+        platform,
+        candidates_of(32),
+        settings=DockingSettings(shard_size=16),
+        max_cost=100.0,
+    )
+
+    retried = [
+        len(call.ligands) for call in platform.of("create") if "r1-" in call.name
+    ]
+    assert retried == [4, 4], "half of the eight that failed, not half of sixteen"
+    assert statuses_of(outcome) == ["scored"] * 32
+
+
+def test_a_failed_shard_smaller_than_the_setting_is_still_halved() -> None:
+    """With a shard size above the number of candidates, the retry halves what really failed."""
+    platform = FakePlatform()
+    platform.verdict = lambda dto, ids: (
+        Verdict("Failed", scored=[], reason=FAILURE) if len(ids) == 12 else Verdict()
+    )
+
+    outcome = run_dock(
+        platform,
+        candidates_of(12),
+        settings=DockingSettings(shard_size=500),
+        max_cost=100.0,
+    )
+
+    assert [len(call.ligands) for call in platform.of("create")] == [12, 6, 6]
+    assert statuses_of(outcome) == ["scored"] * 12
+
+
+def test_a_shard_that_fails_twice_at_the_smallest_size_stops_without_claiming_a_smaller_shard() -> (
+    None
+):
+    """At the smallest shard size the retry is the same size, so the stop says only that it failed before."""
+    platform = FakePlatform()
+    platform.verdict = lambda dto, ids: Verdict("Failed", scored=[], reason=FAILURE)
+
+    with pytest.raises(StageError) as info:
+        run_dock(platform, candidates_of(4), settings=DockingSettings(shard_size=4))
+
+    assert [len(call.ligands) for call in platform.of("create")] == [4, 4]
+    assert "smaller shard" not in info.value.user_message
+    assert "had already failed this way" in info.value.user_message
+
+
 def test_zero_pose_failure_never_halves_below_the_smallest_shard() -> None:
     """Half of 7 is 3, but the second try plans shards of 4: two shards, not three."""
     platform = FakePlatform()
@@ -2038,6 +2442,39 @@ def test_zero_pose_failure_never_halves_below_the_smallest_shard() -> None:
     sizes = [len(c.ligands) for c in platform.of("create")]
     assert sizes[0] == 7
     assert sorted(sizes[1:]) == [3, 4], "two shards from a size of 4"
+
+
+def test_a_candidate_table_with_no_rows_gives_an_empty_outcome() -> None:
+    """Filtering every candidate away docks nothing and returns an empty outcome, not a pandas error."""
+    platform = FakePlatform()
+
+    outcome = run_dock(platform, candidates_of(3).iloc[0:0])
+
+    assert statuses_of(outcome) == []
+    assert len(outcome.dropped) == 0
+    assert outcome.free_docked == 0
+    assert outcome.committed_cost == 0.0
+    assert not outcome.has_gaps
+    assert platform.of("create") == [] and platform.of("confirm") == []
+    stage = outcome.stages[0]
+    assert (stage.n_in, stage.n_out, stage.n_failed, stage.n_skipped) == (0, 0, 0, 0)
+
+
+def test_a_candidate_table_of_rows_without_a_ligand_id_gives_an_empty_outcome() -> None:
+    """A table whose rows all lack a ligand id docks nothing: the masks stay boolean."""
+    platform = FakePlatform()
+    candidates = candidates_of(3).copy()
+    candidates["ligand_id"] = ""
+
+    outcome = run_dock(platform, candidates)
+
+    assert statuses_of(outcome) == ["skipped"] * 3
+    assert platform.of("create") == []
+    assert outcome.free_docked == 0
+    assert outcome.stages[0].n_in == 0
+    assert len(outcome.dropped) == 0, (
+        "a candidate with no ligand id is not dropped here"
+    )
 
 
 # -- create-time rejection: isolate, quarantine, continue --------------------------------
@@ -2144,7 +2581,7 @@ def test_rejection_not_specific_to_ligands_stops_without_bisecting() -> None:
     assert "not specific to single ligands" in message
     assert "Input Entity Resolution (input_entity_resolution)" in message
     assert "Failed to resolve pocket" in message
-    assert "Nothing was spent" in message
+    assert "The rejected request was never quoted, so it cost nothing" in message
     assert platform.of("create")[0].execution_id in message
     assert len(platform.of("create")) == 1, "nothing was split"
     assert platform.of("confirm") == []
@@ -2185,7 +2622,7 @@ def test_unknown_check_name_stops_with_the_validation_text() -> None:
     message = info.value.user_message
     assert platform.of("create")[0].execution_id in message
     assert "Valid SMILES (valid_smiles)" in message
-    assert "Nothing was spent" in message
+    assert "The rejected request was never quoted, so it cost nothing" in message
     assert len(platform.of("create")) == 1
     assert platform.of("confirm") == []
 
@@ -2203,6 +2640,195 @@ def test_input_entity_resolution_for_a_ligand_is_isolated_not_fatal() -> None:
     assert statuses_of(outcome)[2] == "failed"
     assert statuses_of(outcome).count("scored") == 7
     assert "rejected_check:input_entity_resolution=1" in outcome.stages[0].notes
+
+
+def test_a_ligand_blocked_only_when_it_is_alone_is_set_aside_in_a_gap_round() -> None:
+    """A ligand the tool skips in a batch and rejects when the request holds it alone is quarantined, not a stop."""
+    platform = FakePlatform(soft_rejections={"L000": LIGAND_DISCONNECTED})
+    settings = DockingSettings(
+        shard_size=8, max_gap_rounds=1, max_rejected_fraction=0.2
+    )
+
+    outcome = run_dock(platform, candidates_of(8), settings=settings)
+
+    assert statuses_of(outcome) == ["failed"] + ["scored"] * 7
+    assert outcome.table.loc[0, "dock_reason"] == REJECTED
+    assert "ligand_disconnected" in outcome.dropped.iloc[0]["detail"]
+    assert outcome.committed_cost == pytest.approx(8.0), "the first round, paid once"
+    assert "rejected_check:ligand_disconnected=1" in outcome.stages[0].notes
+    assert_stage_adds_up(outcome)
+
+
+def test_a_ligand_blocked_only_when_it_is_alone_is_not_docked_again_on_a_resume() -> (
+    None
+):
+    """The gap round's rejection is stored, so a call made again adds no create and reports the same thing."""
+    platform = FakePlatform(soft_rejections={"L000": LIGAND_DISCONNECTED})
+    settings = DockingSettings(
+        shard_size=8, max_gap_rounds=1, max_rejected_fraction=0.2
+    )
+    first = run_dock(platform, candidates_of(8), settings=settings)
+    creates = len(platform.of("create"))
+
+    again = run_dock(platform, candidates_of(8), settings=settings)
+
+    assert len(platform.of("create")) == creates
+    pd.testing.assert_frame_equal(first.table, again.table)
+    assert again.committed_cost == pytest.approx(first.committed_cost)
+
+
+def test_bisection_that_ends_on_a_ligand_blocked_alone_sets_it_aside() -> None:
+    """A shard split for one offender reaches a ligand the tool blocks only alone: both are set aside and the rest are docked."""
+    platform = FakePlatform(
+        rejections={"L001": UNSUPPORTED_ELEMENT},
+        soft_rejections={"L000": LIGAND_DISCONNECTED},
+    )
+    settings = DockingSettings(shard_size=8, max_rejected_fraction=0.3)
+
+    outcome = run_dock(platform, candidates_of(8), settings=settings)
+
+    assert statuses_of(outcome) == ["failed", "failed"] + ["scored"] * 6
+    assert {
+        note for note in outcome.stages[0].notes if note.startswith("rejected_check:")
+    } == {
+        "rejected_check:ligand_disconnected=1",
+        "rejected_check:ligand_pdbqt_unsupported_elements=1",
+    }
+    assert_stage_adds_up(outcome)
+
+
+@pytest.mark.parametrize(
+    "problem", [FILE_DOWNLOAD_LIGAND, UNSAFE_PATH_LIGAND], ids=["download", "path"]
+)
+def test_a_file_problem_that_names_a_ligand_is_isolated_not_fatal(
+    problem: tuple[str, str],
+) -> None:
+    """The file checks are made for every input, so one that names a ligand is isolated like any other ligand problem."""
+    platform = FakePlatform(rejections={"L002": problem})
+
+    outcome = run_dock(platform, candidates_of(8), settings=ISOLATING)
+
+    assert statuses_of(outcome)[2] == "failed"
+    assert statuses_of(outcome).count("scored") == 7
+    assert f"rejected_check:{problem[0]}=1" in outcome.stages[0].notes
+
+
+@pytest.mark.parametrize(
+    "problem",
+    [FILE_DOWNLOAD_PROTEIN, UNSAFE_PATH_REFERENCE],
+    ids=["download", "path"],
+)
+def test_a_file_problem_that_names_no_ligand_stops_the_call(
+    problem: tuple[str, str],
+) -> None:
+    """The same checks about the protein or the reference are a fault of the request: the call stops without splitting."""
+    platform = FakePlatform(reject_all=problem)
+
+    with pytest.raises(StageError) as info:
+        run_dock(platform, candidates_of(8), settings=ISOLATING)
+
+    assert "not specific to single ligands" in info.value.user_message
+    assert len(platform.of("create")) == 1
+    assert platform.of("confirm") == []
+
+
+_RESOLVE_L003 = (
+    "input_entity_resolution",
+    "Failed to resolve ligand L003: the platform did not answer.",
+)
+
+
+def test_a_stored_lookup_failure_is_tried_again_by_a_later_call() -> None:
+    """A ligand the platform could not look up is docked by the next call, once the lookup answers."""
+    platform = FakePlatform(rejections={"L003": _RESOLVE_L003})
+    first = run_dock(platform, candidates_of(8), settings=ISOLATING)
+    assert statuses_of(first)[3] == "failed"
+    assert first.committed_cost == pytest.approx(7.0)
+
+    platform.rejections.clear()
+    again = run_dock(platform, candidates_of(8), settings=ISOLATING)
+
+    assert statuses_of(again) == ["scored"] * 8
+    assert again.committed_cost == pytest.approx(8.0), "only the one that was left"
+
+
+def test_a_stored_molecular_rejection_is_not_tried_again_by_a_later_call() -> None:
+    """A check of the molecule itself gives the same answer every time, so the stored rejection stands."""
+    platform = FakePlatform(rejections={"L003": UNSUPPORTED_ELEMENT})
+    run_dock(platform, candidates_of(8), settings=ISOLATING)
+    creates = len(platform.of("create"))
+
+    platform.rejections.clear()
+    again = run_dock(platform, candidates_of(8), settings=ISOLATING)
+
+    assert len(platform.of("create")) == creates, "nothing was created again"
+    assert statuses_of(again)[3] == "failed"
+
+
+def test_a_stored_rejection_of_a_lookup_and_a_molecule_is_not_tried_again() -> None:
+    """One problem that cannot clear is enough to keep the stored rejection: the shard is not created again."""
+    platform = FakePlatform(
+        rejections={"L003": _RESOLVE_L003, "L005": UNSUPPORTED_ELEMENT}
+    )
+    run_dock(
+        platform,
+        candidates_of(8),
+        settings=DockingSettings(shard_size=8, max_rejected_fraction=0.3),
+    )
+    rejected_shards = {
+        parse_execution_name(call.name)[2]
+        for call in platform.of("create")
+        if len(call.ligands) > 1
+    }
+    assert "r0-s0" in rejected_shards
+
+    platform.rejections.clear()
+    creates = len(platform.of("create"))
+    run_dock(
+        platform,
+        candidates_of(8),
+        settings=DockingSettings(shard_size=8, max_rejected_fraction=0.3),
+    )
+
+    created_again = [
+        parse_execution_name(call.name)[2] for call in platform.of("create")[creates:]
+    ]
+    assert "r0-s0" not in created_again, "the shard held a molecular rejection too"
+
+
+_UNREADABLE = "oc1ccoc1"
+"""A structure the screen's parse accepts but the ligand class cannot read."""
+
+
+def test_a_structure_the_ligand_class_cannot_read_is_set_aside_not_fatal() -> None:
+    """A structure that no request could carry is left out of the rounds, and the rest are docked."""
+    platform = FakePlatform()
+    candidates = candidates_of(8)
+    candidates.loc[3, "structure_key"] = _UNREADABLE
+
+    outcome = run_dock(platform, candidates, settings=ISOLATING)
+
+    assert statuses_of(outcome) == ["scored"] * 3 + ["failed"] + ["scored"] * 4
+    assert outcome.table.loc[3, "dock_reason"] == REJECTED
+    assert "ligand_structure_unreadable" in outcome.dropped.iloc[0]["detail"]
+    assert "rejected_check:ligand_structure_unreadable=1" in outcome.stages[0].notes
+    assert outcome.committed_cost == pytest.approx(7.0)
+    assert all("L003" not in call.ligands for call in platform.of("create"))
+    assert_stage_adds_up(outcome)
+
+
+def test_a_call_whose_structures_are_all_unreadable_creates_nothing() -> None:
+    """Every candidate unreadable means no round at all, and an outcome that says so."""
+    platform = FakePlatform()
+    candidates = candidates_of(2)
+    candidates["structure_key"] = _UNREADABLE
+
+    outcome = run_dock(platform, candidates, settings=ISOLATING)
+
+    assert statuses_of(outcome) == ["failed"] * 2
+    assert platform.of("create") == []
+    assert outcome.committed_cost == 0.0
+    assert outcome.has_gaps
 
 
 def test_a_transient_resolution_error_is_absorbed_by_the_split() -> None:
@@ -2235,7 +2861,7 @@ def test_isolation_is_bounded() -> None:
     assert 0 < isolation_creates <= 6
     message = info.value.user_message
     assert "max_isolation_creates" in message
-    assert "Nothing was spent" in message
+    assert "nothing has been spent" in message
     assert platform.of("confirm") == []
 
 
@@ -2312,9 +2938,26 @@ def test_rejected_fraction_above_the_bound_stops(
     assert f"reject {len(rejected)} of the 8 ligands" in message
     assert "max_rejected_fraction" in message
     assert f"ligand_pdbqt_unsupported_elements={len(rejected)}" in message
-    assert "Nothing was confirmed or spent" in message
+    assert "Nothing was confirmed and nothing has been spent" in message
     assert platform.of("confirm") == []
     assert set(platform.statuses().values()) <= {"Cancelled", "Failed"}
+
+
+def test_a_fault_that_hits_the_whole_round_stops_before_every_shard_is_split() -> None:
+    """The share is read as soon as a ligand is set aside, so a round that rejects everything stops after a few splits."""
+    platform = FakePlatform(
+        rejections={f"L{i:03d}": UNSUPPORTED_ELEMENT for i in range(32)}
+    )
+    settings = DockingSettings(shard_size=8, max_rejected_fraction=0.05)
+
+    with pytest.raises(StageError) as info:
+        run_dock(platform, candidates_of(32), settings=settings)
+
+    assert "max_rejected_fraction" in info.value.user_message
+    assert len(platform.of("create")) <= 20, (
+        "the four shards are not each bisected down to their single ligands"
+    )
+    assert platform.of("confirm") == []
 
 
 def test_the_advice_after_a_rejection_stop_is_one_that_works() -> None:
@@ -2330,10 +2973,6 @@ def test_the_advice_after_a_rejection_stop_is_one_that_works() -> None:
     assert "raise max_rejected_fraction" in footer and "same run id" in footer
     assert "new run id" in footer
 
-    kept = candidates[~candidates["ligand_id"].isin(_REJECTED_OF_EIGHT)]
-    with pytest.raises(RunMismatchError):
-        run_dock(platform, kept, settings=DockingSettings(shard_size=8))
-
     outcome = run_dock(
         platform,
         candidates,
@@ -2343,6 +2982,79 @@ def test_the_advice_after_a_rejection_stop_is_one_that_works() -> None:
     assert statuses_of(outcome).count("scored") == 5
     assert create_positions(platform).count("r0-s0") == 1, (
         "the rejected shard is found by name, not made again"
+    )
+
+
+def test_the_fraction_stop_names_the_ligands_and_what_the_run_has_spent() -> None:
+    """A gate in a gap round, after a paid round, says what was spent and which ligands the checks found."""
+    platform = FakePlatform(rejections={})
+    platform.verdict = never_scored("L001", "L003", "L006")
+    platform.on_list(
+        lambda: platform.rejections.update(
+            dict.fromkeys(_REJECTED_OF_EIGHT, UNSUPPORTED_ELEMENT)
+        ),
+        when=lambda: len(platform.of("confirm")) == 1,
+    )
+    settings = DockingSettings(
+        shard_size=8, max_gap_rounds=1, max_rejected_fraction=0.2
+    )
+
+    with pytest.raises(StageError) as info:
+        run_dock(platform, candidates_of(8), settings=settings)
+
+    message = info.value.user_message
+    assert "Nothing was spent" not in message
+    assert "has committed 8.00" in message, "the first round was paid for"
+    assert all(ligand in message for ligand in _REJECTED_OF_EIGHT)
+
+
+def test_the_fraction_stop_of_a_first_round_still_says_nothing_was_spent() -> None:
+    """When no round of the run was paid for, the message says so plainly."""
+    platform = FakePlatform(
+        rejections=dict.fromkeys(_REJECTED_OF_EIGHT, UNSUPPORTED_ELEMENT)
+    )
+
+    with pytest.raises(StageError) as info:
+        run_dock(platform, candidates_of(8), settings=DockingSettings(shard_size=8))
+
+    message = info.value.user_message
+    assert "nothing has been spent" in message
+    assert all(ligand in message for ligand in _REJECTED_OF_EIGHT)
+    assert "a new run id pays for every ligand" in info.value.footer
+
+
+def test_the_budget_stop_says_what_the_run_has_spent_and_which_ligands() -> None:
+    """The isolation budget stop carries the same two facts as the fraction stop."""
+    platform = FakePlatform(
+        rejections={f"L{i:03d}": UNSUPPORTED_ELEMENT for i in range(16)}
+    )
+    settings = DockingSettings(
+        shard_size=16, max_isolation_creates=6, max_rejected_fraction=1.0
+    )
+
+    with pytest.raises(StageError) as info:
+        run_dock(platform, candidates_of(16), settings=settings)
+
+    message = info.value.user_message
+    assert "nothing has been spent" in message
+    assert "a new run id pays for every ligand" in info.value.footer
+
+
+def test_the_summary_of_a_stop_names_the_ligands_and_counts_the_checks() -> None:
+    """The ligands the bisection found are named in the stop messages, with the count left out beyond five."""
+    few = sharded_docking._checks_summary(
+        {"L001": ("ligand_smiles_embed",), "L003": ("ligand_smiles_embed",)}
+    )
+    many = sharded_docking._checks_summary(
+        {f"L{i:03d}": ("ligand_pdbqt_metal_only",) for i in range(7)}
+    )
+
+    assert few == " (ligands: L001, L003; checks: ligand_smiles_embed=2)"
+    assert many.startswith(" (ligands: L000, L001, L002, L003, L004 and 2 more;")
+    assert "ligand_pdbqt_metal_only=7" in many
+    assert sharded_docking._checks_summary({}) == ""
+    assert sharded_docking._checks_summary({"L001": ()}) == "", (
+        "a ligand with no readable check names no check to show"
     )
 
 
@@ -2593,6 +3305,28 @@ def test_stage_invariant_holds_with_quarantined_ligands() -> None:
     assert "ligand_smiles_embed" in details and "ligand_pdbqt_metal_only" in details
 
 
+def test_the_result_read_leaves_out_the_executions_that_were_never_quoted() -> None:
+    """A create-time rejection can hold no pose, so its id is left out of the filter the read sends."""
+    platform = FakePlatform(rejections={"L003": UNSUPPORTED_ELEMENT})
+
+    run_dock(platform, candidates_of(8), settings=ISOLATING)
+
+    rejected = {dto["executionId"] for dto in stored_rejections(platform)}
+    assert len(rejected) == 4, "the shard and the halves that held the ligand"
+    asked = {
+        job
+        for call in platform.results.calls
+        for job in call["filter"].get("compute_job_id", {}).get("in", [])
+    }
+    assert asked, "the read names the executions it wants"
+    assert not asked & rejected
+    assert asked <= {
+        dto["executionId"]
+        for dto in platform.dtos.values()
+        if dto["executionId"] not in rejected
+    }
+
+
 def test_rejected_rows_without_a_quote_add_nothing_to_the_committed_cost() -> None:
     """The ledger counts only quotes that were confirmed: rejected executions have none."""
     platform = FakePlatform(
@@ -2611,6 +3345,38 @@ def test_rejected_rows_without_a_quote_add_nothing_to_the_committed_cost() -> No
     )
     assert CostLedger.from_executions(rows, 100.0).committed == pytest.approx(6.0)
     assert len(outcome.executions) == len(platform.dtos)
+
+
+def test_leaving_the_rejected_ligands_out_keeps_the_same_run_id_usable() -> None:
+    """Nothing was quoted before a rejection stop, so a shorter candidate list is planned afresh under the same run id."""
+    platform = FakePlatform(
+        rejections=dict.fromkeys(_REJECTED_OF_EIGHT, UNSUPPORTED_ELEMENT)
+    )
+    candidates = candidates_of(8)
+    with pytest.raises(StageError):
+        run_dock(platform, candidates, settings=DockingSettings(shard_size=8))
+
+    kept = candidates[~candidates["ligand_id"].isin(_REJECTED_OF_EIGHT)]
+    outcome = run_dock(platform, kept, settings=DockingSettings(shard_size=8))
+
+    assert statuses_of(outcome) == ["scored"] * 5
+    assert outcome.committed_cost == pytest.approx(5.0), "only the five that are left"
+
+
+def test_a_shorter_candidate_list_is_docked_after_a_rejection_of_the_request() -> None:
+    """A create the checks rejected is paid for by no one, so dropping a ligand and calling again under the same run id docks the rest."""
+    platform = FakePlatform()
+    platform.create_script[:] = ["reject"]
+
+    with pytest.raises(StageError) as info:
+        run_dock(platform, candidates_of(8), settings=DockingSettings(shard_size=4))
+    assert "same run id" in info.value.footer
+
+    shorter = candidates_of(8).iloc[1:]
+    outcome = run_dock(platform, shorter, settings=DockingSettings(shard_size=4))
+
+    assert statuses_of(outcome) == ["scored"] * 7
+    assert outcome.committed_cost == pytest.approx(7.0)
 
 
 def test_each_ligand_is_sent_with_its_own_structure_in_every_shard_and_round() -> None:
@@ -2668,15 +3434,30 @@ def test_the_smiles_column_is_what_is_sent_when_there_is_no_structure_key() -> N
     assert sent == dict(zip(frame["ligand_id"], _TAUTOMERS, strict=True))
 
 
+def added_up(values: list[float]) -> float:
+    """Add floats one at a time, as a running total does, without any compensation.
+
+    ``sum`` compensates for the rounding of each step from CPython 3.12 on, so a
+    test that needs the same answer on every supported interpreter cannot use it
+    to say what the noise of a total is.
+    """
+    total = 0.0
+    for value in values:
+        total += value
+    return total
+
+
 def test_total_quote_a_hair_above_the_cap_by_float_rounding_is_confirmed() -> None:
-    """Six shards of 0.4 add up to just above 2.4 in floats; a cap of 2.4 still holds them."""
-    platform = FakePlatform(price=0.1)
-    assert sum([0.4] * 6) > 2.4, "the sum rounds above the cap"
+    """Three shards of 0.8 add up to just above 2.4 in floats; a cap of 2.4 still holds them."""
+    platform = FakePlatform(price=0.2)
+    quotes = [0.8] * 3
+    assert added_up(quotes) > 2.4, "the sum rounds above the cap, step by step"
+    assert sum(quotes) > 2.4, "and it rounds above the cap when it is compensated"
 
-    outcome = run_dock(platform, candidates_of(24), max_cost=2.4)
+    outcome = run_dock(platform, candidates_of(12), max_cost=2.4)
 
-    assert len(platform.of("confirm")) == 6
-    assert statuses_of(outcome) == ["scored"] * 24
+    assert len(platform.of("confirm")) == 3
+    assert statuses_of(outcome) == ["scored"] * 12
 
 
 def test_ligands_without_id_are_never_submitted() -> None:
@@ -2882,6 +3663,93 @@ def test_read_partial_keeps_what_is_readable_and_a_second_call_reads_the_rest() 
     assert len(platform.of("confirm")) == confirms
 
 
+def created(platform: FakePlatform) -> list[str]:
+    """Return the position of every shard created, in order, the ones of a round sorted."""
+    positions = [call.name.split(":")[3] for call in platform.of("create")]
+    by_round: dict[str, list[str]] = {}
+    for position in positions:
+        by_round.setdefault(position.split("-")[0], []).append(position)
+    return [position for _, group in by_round.items() for position in sorted(group)]
+
+
+def test_read_partial_holds_the_gap_round_until_every_shard_is_read() -> None:
+    """A round with an unread shard plans no gap round, so a later call plans the same one and adopts everything."""
+    platform = FakePlatform()
+    platform.verdict = never_scored("L002", "L005")
+    platform.slow_ingestion = {"r0-s1"}
+    settings = DockingSettings(shard_size=4, max_gap_rounds=2)
+    partial = dict(
+        on_ingestion_timeout="read_partial", ingestion_timeout=0.05, settings=settings
+    )
+
+    first = run_dock(platform, candidates_of(8), **partial)
+
+    assert created(platform) == ["r0-s0", "r0-s1"]
+    assert first.committed_cost == 8.0
+    blocked = [
+        detail
+        for detail in first.dropped["detail"]
+        if detail.startswith("abcdefgh-000002")
+    ]
+    assert blocked == [
+        "abcdefgh-000002: no pose came back for this ligand, and it was not docked "
+        "again because a shard of its round could not be read yet: call again with "
+        "the same run id"
+    ]
+
+    platform.slow_ingestion.clear()
+    second = run_dock(platform, candidates_of(8), **partial)
+
+    assert created(platform) == ["r0-s0", "r0-s1", "r1-s0", "r2-s0"], (
+        "the gap rounds are planned once every shard of round 0 is read"
+    )
+    assert (
+        statuses_of(second)
+        == ["scored"] * 2 + ["failed"] + ["scored"] * 2 + ["failed"] + ["scored"] * 2
+    )
+    assert second.committed_cost == 12.0
+
+
+def test_read_partial_called_again_while_a_shard_is_unread_creates_nothing() -> None:
+    """A repeat call that still cannot read the shard docks nothing again and pays nothing more."""
+    platform = FakePlatform()
+    platform.verdict = never_scored("L002", "L005")
+    platform.slow_ingestion = {"r0-s1"}
+    partial = dict(
+        on_ingestion_timeout="read_partial",
+        ingestion_timeout=0.05,
+        settings=DockingSettings(shard_size=4, max_gap_rounds=2),
+    )
+    run_dock(platform, candidates_of(8), **partial)
+    creates, confirms = len(platform.of("create")), len(platform.of("confirm"))
+
+    again = run_dock(platform, candidates_of(8), **partial)
+
+    assert len(platform.of("create")) == creates == 2
+    assert len(platform.of("confirm")) == confirms == 2
+    assert again.committed_cost == 8.0
+    assert "pending" in statuses_of(again)
+
+
+def test_a_round_whose_shards_are_all_read_still_docks_its_gaps() -> None:
+    """The hold is only for an unread shard: a round that is read through plans its gap round as before."""
+    platform = FakePlatform()
+    platform.verdict = never_scored("L002", "L005", then=Verdict())
+    platform.slow_ingestion = set()
+
+    outcome = run_dock(
+        platform,
+        candidates_of(8),
+        on_ingestion_timeout="read_partial",
+        ingestion_timeout=0.05,
+        settings=DockingSettings(shard_size=4, max_gap_rounds=1),
+    )
+
+    assert created(platform) == ["r0-s0", "r0-s1", "r1-s0"]
+    assert statuses_of(outcome).count("failed") == 2
+    assert outcome.committed_cost == 10.0
+
+
 def test_shard_wait_timeout_stops_and_resume_adopts() -> None:
     """A shard that does not finish in time stops the call; calling again adopts it without a new quote."""
     platform = FakePlatform()
@@ -3052,16 +3920,36 @@ def test_keyboard_interrupt_from_the_token_check_is_converted_too() -> None:
     assert len(platform.of("confirm")) == 1
 
 
+def module_tree() -> ast.Module:
+    """Return the parsed source of the module under test, read as UTF-8."""
+    return ast.parse(Path(sharded_docking.__file__).read_text(encoding="utf-8"))
+
+
 def test_driver_uses_an_explicit_executor_and_no_parallel_helper() -> None:
-    """The driver never uses a ``with`` block for its executor, nor the generic parallel helper."""
-    import inspect
+    """The driver never puts its executor in a ``with`` block, nor uses the generic parallel helper.
 
-    from deeporigin.drug_discovery import sharded_docking
+    Leaving the block waits for every task the executor still holds, which would
+    undo the stop the driver sends when a shard fails. The rule is read off the
+    parsed module, so a comment or a docstring that names either cannot decide
+    it.
+    """
+    tree = module_tree()
 
-    source = inspect.getsource(sharded_docking)
-    assert "with futures.ThreadPoolExecutor" not in source
-    assert "with ThreadPoolExecutor" not in source
-    assert "run_func_in_parallel" not in source
+    opened = [
+        ast.unparse(item.context_expr)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.With)
+        for item in node.items
+    ]
+    assert [text for text in opened if "ThreadPoolExecutor" in text] == []
+    used = {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
+    used |= {node.attr for node in ast.walk(tree) if isinstance(node, ast.Attribute)}
+    used |= {
+        (node.asname or node.name).split(".")[0]
+        for node in ast.walk(tree)
+        if isinstance(node, ast.alias)
+    }
+    assert "run_func_in_parallel" not in used
 
 
 # -- create paths ------------------------------------------------------------------------
@@ -3114,6 +4002,53 @@ def test_shard_too_large_at_the_floor_is_an_error() -> None:
 
     assert "too small to split" in info.value.user_message
     assert platform.of("confirm") == []
+
+
+def test_a_shard_of_seven_is_at_the_floor_and_is_not_split_into_four_and_three() -> (
+    None
+):
+    """Seven is one below twice the smallest shard: splitting it would make a part under the floor."""
+    platform = FakePlatform(max_create_ligands=6)
+
+    with pytest.raises(StageError) as info:
+        run_dock(platform, candidates_of(7), settings=DockingSettings(shard_size=7))
+
+    assert "too small to split" in info.value.user_message
+    assert [len(call.ligands) for call in platform.of("create")] == [7]
+    assert platform.of("confirm") == []
+
+
+def test_a_shard_of_eight_is_the_smallest_one_that_is_split() -> None:
+    """One ligand more and the same refusal gives two parts of exactly the smallest size."""
+    platform = FakePlatform(max_create_ligands=6)
+
+    outcome = run_dock(
+        platform,
+        candidates_of(8),
+        settings=DockingSettings(shard_size=8),
+        max_cost=100.0,
+    )
+
+    assert [len(call.ligands) for call in platform.of("create")] == [8, 4, 4]
+    assert statuses_of(outcome) == ["scored"] * 8
+
+
+def test_the_first_half_of_an_odd_split_gets_the_extra_ligand() -> None:
+    """Which half an odd shard's extra ligand goes to fixes the parts' names, so it is pinned by membership."""
+    platform = FakePlatform(max_create_ligands=8)
+
+    outcome = run_dock(
+        platform,
+        candidates_of(9),
+        settings=DockingSettings(shard_size=9),
+        max_cost=100.0,
+    )
+
+    creates = platform.of("create")
+    assert [len(call.ligands) for call in creates] == [9, 5, 4]
+    assert creates[1].ligands == tuple(f"L{i:03d}" for i in range(5))
+    assert creates[2].ligands == tuple(f"L{i:03d}" for i in range(5, 9))
+    assert statuses_of(outcome) == ["scored"] * 9
 
 
 def test_create_timeout_adopts_the_execution_that_landed() -> None:
@@ -3229,7 +4164,12 @@ def test_a_create_timeout_at_one_hundred_and_one_ligands_is_split() -> None:
         platform, candidates_of(101), settings=DockingSettings(shard_size=101)
     )
 
-    assert sorted(len(c.ligands) for c in platform.of("create")) == [50, 51, 101]
+    halves = [c for c in platform.of("create") if len(c.ligands) < 101]
+    assert [len(c.ligands) for c in halves] == [51, 50]
+    assert halves[0].ligands == tuple(f"L{i:03d}" for i in range(51)), (
+        "the first half holds the extra ligand, which fixes the parts' names"
+    )
+    assert halves[1].ligands == tuple(f"L{i:03d}" for i in range(51, 101))
     assert statuses_of(outcome) == ["scored"] * 101
 
 
@@ -3588,6 +4528,9 @@ def pose_entity(path: str, result_id: str | None) -> SimpleNamespace:
 
 
 CHANGED_INPUTS = {
+    # Every setting that is handed to the docking tool and is part of a shard's
+    # identity, plus the entities and the pocket. ``batch_size`` is handed over
+    # too and is deliberately absent; the test below keeps that in step.
     "effort": {"settings": DockingSettings(shard_size=4, effort=3)},
     "constraint_energy": {
         "settings": DockingSettings(shard_size=4, constraint_energy=9.0)
@@ -3607,6 +4550,53 @@ CHANGED_INPUTS = {
     "pocket_centre": {"pocket": moved_pocket()},
     "pocket_box": {"pocket": resized_pocket()},
 }
+
+
+def test_a_resume_with_another_batch_size_adopts_what_exists() -> None:
+    """batch_size is not part of a shard's identity: the resume adopts, and the shard keeps the value it was made with."""
+    platform = FakePlatform()
+    raises_approval(
+        platform,
+        candidates_of(4),
+        max_cost=1.0,
+        cancel_quoted_on_stop=False,
+        settings=DockingSettings(shard_size=4, batch_size=8),
+    )
+    sent = [call.batch_size for call in platform.of("create")]
+
+    outcome = run_dock(
+        platform,
+        candidates_of(4),
+        settings=DockingSettings(shard_size=4, batch_size=32),
+        max_cost=100.0,
+    )
+
+    assert sent == [8]
+    assert len(platform.of("create")) == 1, "the quote that exists is adopted"
+    assert statuses_of(outcome) == ["scored"] * 4
+
+
+def test_the_batch_size_is_the_one_passed_setting_outside_a_shard_s_identity() -> None:
+    """Adding a passed setting to the name, or leaving one out, has to be a deliberate act.
+
+    The cases above refuse a resume for every input a name records. This keeps
+    them in step with the settings the tool is handed, so that a setting added
+    to either side without the other fails here rather than silently refusing,
+    or silently adopting, every resume in flight.
+    """
+    passed = set(sharded_docking._PASSED_SETTINGS)
+
+    assert passed - set(CHANGED_INPUTS) == {"batch_size"}
+    assert "batch_size" not in sharded_docking._DEFAULTED_SETTINGS
+    params = sharded_docking._fixed_params(
+        entity(PROTEIN_ID),
+        POCKET,
+        entity(REFERENCE_ID),
+        pose_entity("files/x", None),
+        DockingSettings(shard_size=4, batch_size=16),
+    )
+    assert "batch_size" not in params
+    assert passed - {"batch_size"} <= set(params)
 
 
 @pytest.mark.parametrize("name", list(CHANGED_INPUTS))
@@ -3687,6 +4677,87 @@ def test_a_smaller_shard_size_after_a_split_adopts_the_parts_and_pays_nothing_tw
     assert set(platform.statuses().values()) == {"Completed"}
 
 
+def paid_parts_of_eight() -> FakePlatform:
+    """Dock 32 ligands in shards of 16 on a platform that refuses a create above 8 ligands.
+
+    Every shard is split in two parts of 8, so four executions are paid for.
+    """
+    platform = FakePlatform(max_create_ligands=8)
+    outcome = run_dock(
+        platform,
+        candidates_of(32),
+        settings=DockingSettings(shard_size=16),
+        max_cost=100.0,
+    )
+    assert counts(platform) == (6, 4)
+    assert outcome.committed_cost == pytest.approx(32.0)
+    return platform
+
+
+def test_a_shard_size_equal_to_the_part_size_adopts_the_parts() -> None:
+    """Shards of 8 are exactly the parts a split made, so they are adopted although no shard sits at their position."""
+    platform = paid_parts_of_eight()
+
+    again = run_dock(
+        platform,
+        candidates_of(32),
+        settings=DockingSettings(shard_size=8),
+        max_cost=100.0,
+    )
+
+    assert counts(platform) == (6, 4), "no create and no confirm"
+    assert again.committed_cost == pytest.approx(32.0)
+    assert statuses_of(again) == ["scored"] * 32
+
+
+def test_a_resume_at_another_shard_size_says_which_setting_to_restore() -> None:
+    """Shards of another size hold other ligands at a position that exists: the advice names shard_size."""
+    platform = FakePlatform()
+    run_dock(
+        platform,
+        candidates_of(8),
+        settings=DockingSettings(shard_size=4),
+        max_cost=100.0,
+    )
+    before = counts(platform)
+
+    with pytest.raises(RunMismatchError) as caught:
+        run_dock(
+            platform,
+            candidates_of(8),
+            settings=DockingSettings(shard_size=8),
+            max_cost=100.0,
+        )
+
+    assert counts(platform) == before, "nothing was created or confirmed"
+    assert "shard_size" in caught.value.footer
+    assert "new run id" in caught.value.footer
+    assert caught.value.step == "dock"
+
+
+def test_a_resume_at_a_smaller_shard_size_says_which_setting_to_restore() -> None:
+    """The same advice when the second call plans smaller shards than the first."""
+    platform = FakePlatform()
+    run_dock(
+        platform,
+        candidates_of(8),
+        settings=DockingSettings(shard_size=8),
+        max_cost=100.0,
+    )
+    before = counts(platform)
+
+    with pytest.raises(RunMismatchError) as caught:
+        run_dock(
+            platform,
+            candidates_of(8),
+            settings=DockingSettings(shard_size=4),
+            max_cost=100.0,
+        )
+
+    assert counts(platform) == before
+    assert "shard_size" in caught.value.footer
+
+
 def test_a_shard_size_that_matches_no_part_of_a_split_is_refused_before_any_create() -> (
     None
 ):
@@ -3706,6 +4777,164 @@ def test_a_shard_size_that_matches_no_part_of_a_split_is_refused_before_any_crea
     assert "r0-s0-0" in message and "up to 6 ligands" in message
     assert "Nothing was created or confirmed" in message
     assert caught.value.step == "dock"
+
+
+def test_a_call_that_only_adopts_the_parts_of_a_split_is_not_refused() -> None:
+    """With nothing to create, paid executions that this layout does not cover do not stop the call."""
+    platform, _ = paid_parts_run()
+    before = counts(platform)
+
+    outcome = run_dock(
+        platform,
+        candidates_of(8),
+        settings=DockingSettings(shard_size=4),
+        max_cost=100.0,
+    )
+
+    assert counts(platform) == before, "nothing created and nothing confirmed"
+    assert statuses_of(outcome) == ["scored"] * 8
+
+
+def test_a_call_that_only_adopts_the_quotes_it_left_parked_is_not_refused() -> None:
+    """Adopting a parked quote creates nothing, so another call's paid execution does not stop the resume.
+
+    The first call leaves both quotes parked when the cap refuses the round, and
+    another call of the run has paid for work of its own in the meantime. The
+    resume has only quotes to adopt, so there is nothing it could dock twice.
+    """
+    platform = FakePlatform()
+    spend = platform.on_list(
+        spend_elsewhere(platform, 4.0), when=platform.quoted(2), nth=1
+    )
+    raises_approval(
+        platform, candidates_of(8), max_cost=5.0, cancel_quoted_on_stop=False
+    )
+    assert spend.fired
+    assert set(platform.statuses().values()) == {"Quoted", "Running"}
+    before = counts(platform)
+
+    outcome = run_dock(platform, candidates_of(8), max_cost=100.0)
+
+    assert len(platform.of("create")) == before[0], "the parked quotes were adopted"
+    assert len(platform.of("confirm")) == before[1] + 2
+    assert statuses_of(outcome) == ["scored"] * 8
+
+
+def two_level_split_run() -> FakePlatform:
+    """Dock 16 ligands as one shard that has to be split twice, down to four parts of 4."""
+    platform = FakePlatform(max_create_ligands=4)
+    run_dock(
+        platform,
+        candidates_of(16),
+        settings=DockingSettings(shard_size=16),
+        max_cost=100.0,
+    )
+    assert counts(platform) == (7, 4), counts(platform)
+    return platform
+
+
+def test_a_resume_after_a_two_level_split_adopts_the_parts_and_creates_only_the_rest() -> (
+    None
+):
+    """The parts of a part belong to a shard's layout too, so a resume that grows the run adopts them."""
+    platform = two_level_split_run()
+    made = len(platform.of("create"))
+
+    outcome = run_dock(
+        platform,
+        candidates_of(32),
+        settings=DockingSettings(shard_size=16),
+        max_cost=100.0,
+    )
+
+    assert statuses_of(outcome) == ["scored"] * 32
+    docked = {f"L{i:03d}" for i in range(16)}
+    again = [
+        call
+        for call in platform.of("create")[made:]
+        if docked.intersection(call.ligands)
+    ]
+    assert again == [], "no ligand of the adopted parts was created again"
+
+
+def test_a_resume_at_the_size_of_the_parts_creates_only_what_is_new() -> None:
+    """A shard whose ligands an earlier layout docked at another position is adopted, so only the new shard is created."""
+    platform = two_level_split_run()
+    made = len(platform.of("create"))
+
+    outcome = run_dock(
+        platform,
+        candidates_of(20),
+        settings=DockingSettings(shard_size=4),
+        max_cost=100.0,
+    )
+
+    assert statuses_of(outcome) == ["scored"] * 20
+    later = platform.of("create")[made:]
+    assert [set(call.ligands) for call in later] == [
+        {f"L{i:03d}" for i in range(16, 20)}
+    ], "the sixteen that were docked are adopted where the earlier layout put them"
+
+
+def test_a_shorter_list_at_the_size_of_the_parts_is_not_refused() -> None:
+    """A round holds a paid shard this call does not reach, but every shard it plans was docked under another layout, so nothing is created and nothing is refused."""
+    platform = two_level_split_run()
+    run_dock(
+        platform,
+        candidates_of(20),
+        settings=DockingSettings(shard_size=4),
+        max_cost=100.0,
+    )
+    before = counts(platform)
+
+    outcome = run_dock(
+        platform,
+        candidates_of(16),
+        settings=DockingSettings(shard_size=4),
+        max_cost=100.0,
+    )
+
+    assert counts(platform) == before, "nothing was created or confirmed again"
+    assert statuses_of(outcome) == ["scored"] * 16
+
+
+def test_a_shorter_list_after_an_isolation_is_not_refused() -> None:
+    """The round paid for a shard this call no longer reaches, but the shard it plans is found by its stored rejection and its paid parts, so nothing is created."""
+    platform = FakePlatform(rejections={"L003": UNSUPPORTED_ELEMENT})
+    run_dock(platform, candidates_of(16), settings=ISOLATING)
+    before = counts(platform)
+
+    outcome = run_dock(platform, candidates_of(8), settings=ISOLATING)
+
+    assert counts(platform) == before, "nothing was created or confirmed again"
+    assert statuses_of(outcome).count("scored") == 7
+    assert statuses_of(outcome)[3] == "failed"
+
+
+def test_a_run_that_grows_after_an_isolation_knows_the_parts_it_paid_for() -> None:
+    """The halves the isolation paid for go down to one ligand, and a later call's layout has to contain them."""
+    platform = FakePlatform(rejections={"L003": UNSUPPORTED_ELEMENT})
+    first = run_dock(platform, candidates_of(8), settings=ISOLATING)
+    assert first.committed_cost == pytest.approx(7.0)
+    sizes = sorted(
+        len(platform.ligands_of(platform.dtos[call.execution_id]))
+        for call in platform.of("confirm")
+    )
+    assert sizes == [1, 2, 4], "the parts that were paid for go below the shard floor"
+    made = len(platform.of("create"))
+
+    outcome = run_dock(platform, candidates_of(16), settings=ISOLATING)
+
+    assert statuses_of(outcome).count("scored") == 15
+    assert statuses_of(outcome)[3] == "failed"
+    docked = {f"L{i:03d}" for i in range(8)}
+    again = [
+        call
+        for call in platform.of("create")[made:]
+        if docked.intersection(call.ligands)
+    ]
+    assert again == [], "nothing of the first eight was created again"
+    assert outcome.committed_cost == pytest.approx(15.0)
 
 
 def test_a_larger_shard_size_after_a_split_is_refused_before_any_create() -> None:
@@ -3770,19 +4999,44 @@ def halved_run() -> tuple[FakePlatform, DockOutcome]:
     return platform, outcome
 
 
-def test_a_shard_size_that_changes_the_halves_of_a_failed_shard_is_refused() -> None:
-    """Halving depends on the shard size, so another size would make other second tries."""
-    platform, _ = halved_run()
+def test_a_shard_size_that_plans_the_same_shards_adopts_the_halves_too() -> None:
+    """The halves follow the shard that failed, so a size that plans the same round adopts them and pays nothing."""
+    platform, first = halved_run()
+
+    again = run_dock(
+        platform,
+        candidates_of(8),
+        settings=DockingSettings(shard_size=16),
+        max_cost=100.0,
+    )
+
+    assert counts(platform) == (3, 3), "no create and no confirm"
+    assert again.committed_cost == first.committed_cost
+
+
+def test_a_shard_size_that_plans_another_round_zero_is_still_refused() -> None:
+    """A size that splits round 0 differently holds other ligands at a position that exists."""
+    platform = FakePlatform()
+    platform.verdict = lambda dto, ids: (
+        Verdict("Failed", scored=[], reason=FAILURE) if len(ids) == 16 else Verdict()
+    )
+    run_dock(
+        platform,
+        candidates_of(16),
+        settings=DockingSettings(shard_size=16),
+        max_cost=100.0,
+    )
+    before = counts(platform)
 
     with pytest.raises(RunMismatchError):
         run_dock(
             platform,
-            candidates_of(8),
-            settings=DockingSettings(shard_size=16),
+            candidates_of(16),
+            settings=DockingSettings(shard_size=8),
             max_cost=100.0,
         )
 
-    assert counts(platform) == (3, 3)
+    assert counts(platform) == before
 
 
 def test_another_shard_size_that_halves_the_failed_shard_the_same_way_pays_nothing_twice() -> (
@@ -3940,10 +5194,50 @@ def test_the_docking_columns_have_the_documented_types() -> None:
 
     for column, dtype in CANDIDATE_DOCK_TABLE_DTYPES.items():
         assert str(outcome.table[column].dtype) == dtype, column
+    documented = [
+        "dock_status",
+        "dock_reason",
+        "pose_score",
+        "binding_energy",
+        "pose_id",
+        "dock_constrained",
+        "dock_execution_id",
+        "dock_tool_version",
+        "dock_round",
+    ]
+    assert list(CANDIDATE_DOCK_TABLE_DTYPES) == documented
+    assert list(outcome.table.columns)[-len(documented) :] == documented, (
+        "the mapping's order is the order of the columns it adds to the table"
+    )
     row = outcome.table.set_index("ligand_id").loc["L000"]
     assert row["dock_tool_version"] == "3"
     assert row["pose_id"]
     assert row["binding_energy"] is not None
+
+
+def test_every_result_column_is_read_from_its_own_field() -> None:
+    """Each result column holds the value of the field it names, not of a neighbouring one.
+
+    Every field the reader looks at carries a value of its own here, so swapping
+    two of them in the mapping cannot leave the table unchanged.
+    """
+    platform = FakePlatform()
+
+    outcome = run_dock(platform, candidates_of(4), settings=DockingSettings())
+
+    execution = platform.exec_id("r0-s0")
+    table = outcome.table.set_index("ligand_id")
+    for ligand in (f"L{i:03d}" for i in range(4)):
+        row = table.loc[ligand]
+        assert row["pose_score"] == pytest.approx(score_of(ligand)), ligand
+        assert row["binding_energy"] == pytest.approx(energy_of(ligand)), ligand
+        assert row["pose_id"] == pose_id_of(ligand, execution), ligand
+        assert row["dock_execution_id"] == execution, ligand
+        assert row["dock_tool_version"] == "3", ligand
+        assert bool(row["dock_constrained"]) is True, ligand
+        assert row["dock_round"] == 0, ligand
+    assert table["binding_energy"].nunique() > 1, "the energies tell the ligands apart"
+    assert not table["binding_energy"].equals(-table["pose_score"])
 
 
 def test_the_executions_frame_lists_the_run_s_docking_executions() -> None:
@@ -4188,6 +5482,37 @@ def test_a_started_cancelled_shard_is_read_on_resume_and_not_created_again() -> 
     assert statuses_of(outcome) == ["scored"] * 4
 
 
+def test_a_resumed_started_cancelled_shard_without_a_pose_is_docked_again_at_half_its_size() -> (
+    None
+):
+    """Adopting a shard carries the start it is known to have had, which makes a pose-less shard a whole-run failure.
+
+    The first call leaves one started, cancelled shard of eight with no pose at
+    all and is allowed no gap round. The resume adopts it, so it must read that
+    the shard ran, and dock its ligands again in two shards of four, not in one
+    shard of eight that would fail the same way.
+    """
+    platform = FakePlatform()
+    platform.verdict = lambda dto, ids: Verdict("Cancelled", scored=[])
+    settings = DockingSettings(shard_size=8, max_gap_rounds=0)
+    run_dock(platform, candidates_of(8), settings=settings, max_cost=100.0)
+    assert [len(call.ligands) for call in platform.of("create")] == [8]
+    made = len(platform.of("create"))
+    platform.verdict = lambda dto, ids: (
+        Verdict() if len(ids) == 4 else Verdict("Cancelled", scored=[])
+    )
+
+    again = run_dock(
+        platform,
+        candidates_of(8),
+        settings=DockingSettings(shard_size=8),
+        max_cost=100.0,
+    )
+
+    assert [len(call.ligands) for call in platform.of("create")[made:]] == [4, 4]
+    assert statuses_of(again) == ["scored"] * 8
+
+
 def test_a_ligand_not_docked_again_because_the_cap_was_reached_says_so() -> None:
     """A ligand without a pose whose gap round never ran is not reported as docked again after every round."""
     platform = FakePlatform()
@@ -4271,11 +5596,8 @@ def case_gap_never_scored() -> DockOutcome:
 def case_cap_stop_midway() -> DockOutcome:
     """The cap runs out between waves."""
     platform = FakePlatform()
-    name = execution_name(RUN_ID, EXECUTION_STEP_DOCK, "r0-s9", {"other": 1})
     spend = platform.on_list(
-        lambda: platform.store(name, ["X"], status="Running", quote=4.0, started=True),
-        when=platform.quoted(3),
-        nth=2,
+        spend_elsewhere(platform, 4.0), when=platform.quoted(3), nth=2
     )
     outcome = run_dock(platform, candidates_of(9), max_cost=9.0)
     assert spend.fired
@@ -4528,7 +5850,7 @@ def test_the_mock_faults_for_sharded_docking_default_to_nothing_and_reset_to_it(
 
 def test_the_module_names_a_text_it_repeats_once() -> None:
     """A text of five characters or more that the code uses three times is a constant, not a repeated literal."""
-    tree = ast.parse(Path(sharded_docking.__file__).read_text())
+    tree = module_tree()
     docstrings = {
         id(node.value) for node in ast.walk(tree) if isinstance(node, ast.Expr)
     }

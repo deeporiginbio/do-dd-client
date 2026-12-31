@@ -155,6 +155,12 @@ def test_dock_round_trip_on_mock(
     assert (outcome.table["dock_status"] == "scored").all()
     assert outcome.table["pose_score"].between(5.0, 15.0).all()
     assert outcome.table["pose_score"].nunique() == 8, "the score depends on the ligand"
+    assert outcome.table["binding_energy"].equals(-outcome.table["pose_score"]), (
+        "the energy column is filled from the energy of the pose that was read"
+    )
+    assert outcome.table["pose_id"].nunique() == 8, "each row names its own pose"
+    assert outcome.table["pose_id"].map(type).eq(str).all()
+    assert not outcome.table["pose_id"].isin(outcome.table["dock_execution_id"]).any()
     assert outcome.table["dock_constrained"].astype(bool).all()
     assert (outcome.table["dock_round"] == 0).all()
     assert outcome.stages[0].n_in == 8 and outcome.stages[0].n_out == 8
@@ -572,7 +578,7 @@ def test_dock_ingestion_timeout_modes_on_mock(
 def test_mock_refuses_to_confirm_an_execution_that_is_not_quoted(
     client, registered_protein, unregistered_pocket, run
 ) -> None:
-    """Like the platform, the mock confirms a docking quote once: a second confirm is refused."""
+    """The mock confirms a docking quote once: a second confirm is refused, as the platform is assumed to do."""
     dock_with(client, registered_protein, unregistered_pocket, run, candidates_of(4))
     execution_id = docking_executions(client, run)[0]["executionId"]
 
@@ -798,6 +804,36 @@ def test_create_time_rejection_isolates_the_offender_on_mock(
     assert stage.reasons == {"dock_preflight_rejected": 1}
     assert "rejected_check:ligand_pdbqt_unsupported_elements=1" in stage.notes
     assert outcome.has_gaps
+
+
+def test_a_ligand_blocked_only_when_alone_is_set_aside_on_mock(
+    client, registered_protein, unregistered_pocket, run, mock_faults: MockFaults
+) -> None:
+    """A ligand the tool skips in a batch and rejects alone is quarantined in the gap round, after the first round was paid for."""
+    candidates = candidates_of(8)
+    skipped = candidates.loc[4, "ligand_id"]
+    mock_faults.docking_preflight_skip_ligands = {skipped}
+
+    outcome = dock_with(
+        client,
+        registered_protein,
+        unregistered_pocket,
+        run,
+        candidates,
+        settings=DockingSettings(
+            shard_size=8, max_gap_rounds=1, max_rejected_fraction=0.2
+        ),
+    )
+
+    statuses = list(outcome.table["dock_status"])
+    assert statuses == ["scored"] * 4 + ["failed"] + ["scored"] * 3
+    assert outcome.table.loc[4, "dock_reason"] == "dock_preflight_rejected"
+    assert "rejected_check:ligand_disconnected=1" in outcome.stages[0].notes
+    assert outcome.committed_cost == pytest.approx(8 * _QUOTE_PER_LIGAND), (
+        "the first round is paid for once, and the gap round's create is not quoted"
+    )
+    detail = outcome.dropped.iloc[0]["detail"]
+    assert "ligand_disconnected" in detail
 
 
 def test_global_rejection_stops_on_mock(

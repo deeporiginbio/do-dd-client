@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 import uuid
 
 import pandas as pd
@@ -272,6 +273,51 @@ def test_mock_quoted_shard_publishes_nothing_until_it_is_confirmed(
         list(read(client, registered_protein, ligands, [execution_id])["ligand_id"])
         == ligands
     )
+
+
+def test_mock_poses_are_not_readable_until_they_are_ingested(
+    client, registered_protein, unregistered_pocket
+) -> None:
+    """A run that has just finished has no readable rows until the results are ingested."""
+    ligands = new_ligand_ids(2)
+    execution_id = quote(client, registered_protein, unregistered_pocket, ligands)
+    client.executions.confirm(execution_id, retry=False)
+    client.executions.wait([execution_id], **_WAIT)
+
+    before = read(client, registered_protein, ligands, [execution_id])
+    client.executions.wait_for_ingestion(execution_id, timeout=60)
+    after = read(client, registered_protein, ligands, [execution_id])
+
+    assert before.empty, "a read before the results are ingested finds nothing"
+    assert list(after["ligand_id"]) == ligands
+
+
+def test_mock_every_pose_names_a_file_of_its_own(
+    client, registered_protein, unregistered_pocket, tmp_path
+) -> None:
+    """Each pose row carries its own file, which the mock serves, so a mis-keyed read shows up."""
+    ligands = new_ligand_ids(3)
+    first = dock(client, registered_protein, unregistered_pocket, ligands)
+    second = dock(client, registered_protein, unregistered_pocket, ligands)
+
+    def pose_files(run: str) -> list[str]:
+        rows = client.results.get(
+            filter_dict={"compute_job_id": {"eq": run}, "ligand_id": {"in": ligands}},
+            result_type="pose",
+            limit=None,
+            page_size=1000,
+        )["data"]
+        return [row["data"]["file_path"] for row in rows]
+
+    paths = pose_files(first)
+    assert len(paths) == 2 * len(ligands)
+    assert len(set(paths)) == len(paths), "one file per pose, not one for all of them"
+    assert not set(paths) & set(pose_files(second)), (
+        "a ligand docked again in another execution gets another file"
+    )
+    for index, path in enumerate(paths):
+        local = client.files.download(path, local_path=tmp_path / f"{index}.sdf")
+        assert Path(local).read_bytes(), "the mock serves the file the row names"
 
 
 def test_mock_reference_pose_row_is_not_scored(

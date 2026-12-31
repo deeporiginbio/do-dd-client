@@ -82,6 +82,11 @@ class MockFaults:
             create is stored ``Failed`` before it is quoted, with a problem that
             is not about a ligand (the pocket cannot be resolved). This
             simulates a rejection that splitting the request cannot help.
+        docking_preflight_skip_ligands: Ligand ids. A create of several ligands
+            that includes one of them is accepted and the ligand gets no pose; a
+            create that holds one of them alone is stored ``Failed`` before it
+            is quoted, with a ``ligand_disconnected`` problem naming it. This
+            simulates a check the tool only enforces on a request of one ligand.
         search_empty_modes: Similarity modes (``ECFP4``, ``MCS``) for which a
             ligand search of the REAL library returns no hit at all: a search that
             completes with an empty result.
@@ -109,6 +114,7 @@ class MockFaults:
     docking_zero_pose_fail: int = 0
     docking_preflight_reject_ligands: set[str] = field(default_factory=set)
     docking_preflight_reject_pocket: bool = False
+    docking_preflight_skip_ligands: set[str] = field(default_factory=set)
     search_empty_modes: set[str] = field(default_factory=set)
     listing_hidden_name_parts: set[str] = field(default_factory=set)
 
@@ -132,6 +138,7 @@ class MockFaults:
         self.docking_zero_pose_fail = 0
         self.docking_preflight_reject_ligands = set()
         self.docking_preflight_reject_pocket = False
+        self.docking_preflight_skip_ligands = set()
         self.search_empty_modes = set()
         self.listing_hidden_name_parts = set()
 
