@@ -834,6 +834,14 @@ def test_mixed_isotope_and_map_number_labels_are_rejected(core_format, smiles, c
         decompose_rgroups(_frame(smiles), core=core, core_format=core_format)
 
 
+@pytest.mark.parametrize("core", ["[1*]c1ccc([1*:2])cc1", "[1*]c1ccc([5*:2])cc1"])
+def test_the_refusal_of_mixed_label_styles_says_an_atom_with_both_is_a_map_number(core):
+    """The isotope on the second atom is not what mixes the styles: its map number is."""
+    with pytest.raises(ValueError, match=r"counts as a map number") as raised:
+        decompose_rgroups(_frame([]), core=core)
+    assert "use one style" in str(raised.value)
+
+
 @pytest.mark.parametrize(
     "core",
     [

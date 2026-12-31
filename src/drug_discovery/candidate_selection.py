@@ -929,9 +929,9 @@ def _warn_key_overwritten(work: pd.DataFrame, keys: Sequence[str | None]) -> Non
 def _held_something_else(was: Any, now: str | None) -> bool:
     """Return whether a key cell held a value other than the key now written.
 
-    A cell that is not a scalar (a list, an array, a mapping) is never a
-    normalized structure, and asking whether it is missing would raise instead
-    of answer, which an advisory warning must not do.
+    A cell that is not a scalar (a list, an array, a series, a mapping) is never
+    a normalized structure. Asking whether a list, an array or a series is
+    missing raises instead of answering, which an advisory warning must not do.
     """
     if not pd.api.types.is_scalar(was):
         return True
