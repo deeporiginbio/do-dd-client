@@ -1208,7 +1208,12 @@ def test_a_failed_attempt_of_one_step_leaves_the_other_steps_attempts_alone() ->
 
 
 def test_a_failed_attempt_under_other_inputs_leaves_this_steps_attempts_alone() -> None:
-    """A failed execution of the same step under an older hash was another request, so it is not one of this step's attempts."""
+    """A failed execution of the same step under an older hash was another request, so it is not one of this step's attempts.
+
+    The older one is a create the tool rejected, the one kind of failed
+    execution that can sit beside attempts of other inputs: any other kind of
+    older execution that ran would have stopped the call as a change of inputs.
+    """
     platform = FakePlatform()
     step = step_of(EXECUTION_STEP_SEARCH, "ecfp4")
     other_inputs = make_dto(
@@ -1217,6 +1222,11 @@ def test_a_failed_attempt_under_other_inputs_leaves_this_steps_attempts_alone() 
         index="ecfp4",
         params={"hit": OTHER_HIT, "mode": "ECFP4"},
         status=FAILED,
+        reason={
+            "code": "SubmissionFailed",
+            "message": "the inputs were rejected",
+            "detail": [{"title": "Ligand Smiles Embed", "check_name": "x"}],
+        },
         session=RUN_ID,
         project=PROJECT,
     )
