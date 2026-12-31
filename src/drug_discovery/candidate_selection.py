@@ -912,7 +912,7 @@ def _warn_key_overwritten(work: pd.DataFrame, keys: Sequence[str | None]) -> Non
     replaced = sum(
         1
         for was, now in zip(existing, keys, strict=True)
-        if not pd.isna(was) and was != now
+        if _held_something_else(was, now)
     )
     if replaced:
         warnings.warn(
@@ -923,6 +923,18 @@ def _warn_key_overwritten(work: pd.DataFrame, keys: Sequence[str | None]) -> Non
             UserWarning,
             stacklevel=_caller_stacklevel(),
         )
+
+
+def _held_something_else(was: Any, now: str | None) -> bool:
+    """Return whether a key cell held a value other than the key now written.
+
+    A cell that is not a scalar (a list, an array, a mapping) is never a
+    normalized structure, and asking whether it is missing would raise instead
+    of answer, which an advisory warning must not do.
+    """
+    if not pd.api.types.is_scalar(was):
+        return True
+    return not pd.isna(was) and was != now
 
 
 def _structure_keys(values: Iterable[Any], **options: bool) -> list[str | None]:

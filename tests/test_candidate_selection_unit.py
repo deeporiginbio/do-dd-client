@@ -3421,7 +3421,7 @@ def test_a_second_diversity_pass_extends_the_first_one() -> None:
     """A score share that runs out mid-way reaches diversity twice over.
 
     Score takes the four rows that carry a score, hands six slots on to
-    diversity, and the ten coverage cannot use come back to diversity as a
+    diversity, and the four coverage cannot use come back to diversity as a
     second pass. The rows diversity takes must still all be different
     structures.
     """
@@ -3616,6 +3616,18 @@ def test_rewriting_the_same_structure_key_is_not_worth_a_warning() -> None:
         deduplicate(once, smiles_column=STRUCTURE_KEY_COLUMN)
     assert caught == []
     assert twice[STRUCTURE_KEY_COLUMN].tolist() == once[STRUCTURE_KEY_COLUMN].tolist()
+
+
+@pytest.mark.parametrize(
+    "cell", [[1, 2], np.array([1, 2]), {"a": 1}], ids=["list", "array", "mapping"]
+)
+def test_a_container_in_the_key_column_is_replaced_and_said_so(cell: object) -> None:
+    """A cell that is not a scalar is no structure key, and must not fail the step."""
+    pool = _pool(["CCO", "CCN"])
+    pool[STRUCTURE_KEY_COLUMN] = pd.Series([cell, "CCN"], dtype="object")
+    with pytest.warns(UserWarning, match="already held a value for 1 of 2 rows"):
+        out = deduplicate(pool)
+    assert out[STRUCTURE_KEY_COLUMN].tolist() == ["CCO", "CCN"]
 
 
 def test_a_key_column_of_nulls_is_not_a_key_that_was_overwritten() -> None:
