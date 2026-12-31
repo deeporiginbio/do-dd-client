@@ -6599,6 +6599,34 @@ def test_a_malformed_rejection_detail_is_paired_without_raising(
     assert [check for check, _ in pairs] == checks
 
 
+@pytest.mark.parametrize(
+    ("problem", "text"),
+    [
+        ({"title": "Bad Thing", "detail": "it broke"}, "Bad Thing (check): it broke"),
+        ({"title": "Bad Thing"}, "Bad Thing (check)"),
+        ({"detail": "it broke"}, "check: it broke"),
+        ({"title": "", "detail": ""}, "check"),
+        ({"title": 5, "detail": ["it broke"]}, "check"),
+        ({"title": None, "detail": 7}, "check"),
+        ({}, "check"),
+    ],
+    ids=[
+        "title-and-message",
+        "title-only",
+        "message-only",
+        "both-empty",
+        "neither-is-text",
+        "neither-is-text-either",
+        "nothing",
+    ],
+)
+def test_a_problem_of_a_rejection_is_told_with_the_title_and_the_message_it_has(
+    problem: dict, text: str
+) -> None:
+    """The check is always named, with the title and the message when they are text, and never with a value that is not."""
+    assert sharded_docking._problem_text("check", problem) == text
+
+
 def test_a_stored_rejection_naming_every_check_that_can_clear_is_tried_again(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
