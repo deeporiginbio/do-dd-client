@@ -108,6 +108,12 @@ def stored(run: tuple[str, str]) -> list[dict[str, Any]]:
     return [dto for dto in response["data"] if dto.get("session") == run[0]]
 
 
+def tool_key_of(dto: dict[str, Any]) -> str:
+    """Return the tool key of a stored execution, which the platform nests under ``tool``."""
+    tool = dto.get("tool") or {}
+    return str(tool.get("key", "")) if isinstance(tool, dict) else ""
+
+
 def steps_of(rows: pd.DataFrame) -> list[str]:
     """Return the sorted step and index of every execution of a run listing."""
     return sorted(f"{row['step']}:{row['index']}" for _, row in rows.iterrows())
@@ -215,7 +221,11 @@ def test_session_is_stamped_on_every_execution_on_mock(
         if parse_execution_name(dto["name"])[1] == EXECUTION_STEP_SEARCH
     ]
     assert len(searches) == 2
-    assert {dto["approveAmount"] for dto in searches} == {0}
+    assert {dto["approveAmount"] for dto in searches} == {0}, (
+        "no free step may run under a cap above zero; the platform stores an "
+        "absent cap as zero too, so that the cap of zero was sent at all is "
+        "pinned on the create body in the unit tests"
+    )
 
 
 @pytest.mark.parametrize(
@@ -762,11 +772,9 @@ def test_probe_price_quotes_the_registered_hit_and_never_confirms_it(
     assert len(probes) == 1
     assert probes[0]["status"] == "Cancelled"
     assert probes[0]["approveAmount"] == -1
-    assert not any(
-        dto["status"] in {"Running", "Completed"}
-        and "constrained" in dto.get("toolKey", "")
-        for dto in stored(run)
-    )
+    docked = [dto for dto in stored(run) if "constrained" in tool_key_of(dto)]
+    assert len(docked) == 1
+    assert not any(dto["status"] in {"Running", "Completed"} for dto in docked)
     status = workflow.status()
     assert status.committed_cost == 0.0
     assert not status.executions["name"].str.startswith("quote-probe-").any()

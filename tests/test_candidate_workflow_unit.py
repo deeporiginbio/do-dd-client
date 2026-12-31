@@ -46,6 +46,8 @@ from deeporigin.drug_discovery.candidate_workflow import (
     _Stopped,
     _TokenGuard,
 )
+from deeporigin.drug_discovery.enumerator import Enumerator
+from deeporigin.drug_discovery.ligand_search import LigandSearch
 from deeporigin.drug_discovery.run_identity import (
     EXECUTION_STEP_DOCK,
     EXECUTION_STEP_ENUM,
@@ -1651,6 +1653,54 @@ def test_search_is_created_under_its_name_with_an_approval_of_zero(
     assert fake.name == step.name
     assert dto["executionId"] == "exec-3"
     assert read is None
+
+
+def bodies_sent(monkeypatch: pytest.MonkeyPatch, cls: type) -> list[dict[str, Any]]:
+    """Record the create body of a tool class and stop the create there.
+
+    The platform stores an absent spend cap and a cap of zero the same way, so
+    what was sent can only be seen on the body itself.
+    """
+    sent: list[dict[str, Any]] = []
+
+    def record(self: Any, *, data: dict[str, Any]) -> dict[str, Any]:
+        sent.append(data)
+        raise DeepOriginException(message="the body is all this test wants")
+
+    monkeypatch.setattr(cls, "_create_execution", record)
+    return sent
+
+
+def test_an_enumeration_is_created_without_a_spending_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """No cap is sent with an enumeration, so a priced enumerator parks as a quote the run refuses instead of running under a cap of its own."""
+    sent = bodies_sent(monkeypatch, Enumerator)
+    client = base_client()
+    client.project_id = PROJECT
+    step = factory_of(client).enumeration_step("s1", (0, 1, 2, 3))
+
+    with pytest.raises(DeepOriginException):
+        step.create()
+
+    assert len(sent) == 1
+    assert "approveAmount" not in sent[0]
+
+
+def test_a_search_is_created_with_a_spending_cap_of_zero_on_the_wire(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The search's cap of zero is sent, not left out: an absent cap and a cap of zero look the same once the platform has stored them."""
+    sent = bodies_sent(monkeypatch, LigandSearch)
+    client = base_client()
+    client.project_id = PROJECT
+    step = factory_of(client).search_step("MCS")
+
+    with pytest.raises(DeepOriginException):
+        step.create()
+
+    assert len(sent) == 1
+    assert sent[0]["approveAmount"] == 0
 
 
 def test_search_object_gets_the_settings_and_only_the_tool_version_that_was_set() -> (
