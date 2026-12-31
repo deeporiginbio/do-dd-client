@@ -2302,8 +2302,11 @@ class CandidateWorkflow:
         stage removed the row, so it can be matched against the candidate
         table's ``smiles``. Candidates merged into another of the same
         structure are counted in the stage counts and not listed. A candidate
-        that could not be registered is listed here; one that was registered and
-        ended without a docking score is not: it stays in :attr:`candidates`.
+        that could not be registered is listed here, and so is one that was
+        registered and ended without a docking score, whose ``detail`` says what
+        happened to it and names the checks of the docking tool that rejected
+        it; that one is also in :attr:`candidates`, with its ``dock_status`` and
+        ``dock_reason``.
         """
         return self._dropped.copy()
 
@@ -3352,13 +3355,19 @@ class CandidateWorkflow:
         """Keep what docking produced on the instance.
 
         The candidates that ended without a score stay in the table with their
-        docking status and reason: they are not removed from it.
+        docking status and reason: they are not removed from it. They are listed
+        in the dropped candidates as well, because only that listing carries the
+        detail of what happened to each of them, the checks of the docking tool
+        that rejected a ligand included.
 
         Args:
             outcome: The result of docking.
         """
         table = outcome.table
         self._table = table
+        self._dropped = _join_dropped(
+            self._dropped, _as_written(outcome.dropped, table)
+        )
         self._record(outcome.stages[0])
         self._has_gaps = outcome.has_gaps
         self._free_docked = int((_scored_mask(table) & _free_docked_mask(table)).sum())

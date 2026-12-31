@@ -5087,6 +5087,30 @@ def dock_table(
     return table
 
 
+def dropped_frame(rows: pd.DataFrame) -> pd.DataFrame:
+    """Build the dropped rows of a docking, as the real one lists them.
+
+    Every candidate that has a ligand and ended without a score is listed, with
+    the structure under the key the docking stage reads and a detail that names
+    the candidate.
+    """
+    return pd.DataFrame(
+        {
+            "smiles": rows["structure_key"],
+            "source": rows["source"],
+            "stage": "dock",
+            "reason": rows["dock_reason"],
+            "detail": [
+                f"{candidate}: {reason}"
+                for candidate, reason in zip(
+                    rows["candidate_id"], rows["dock_reason"], strict=True
+                )
+            ],
+        },
+        columns=["smiles", "source", "stage", "reason", "detail"],
+    ).astype(object)
+
+
 class ScriptedDocking:
     """Stands in for ``dock_in_shards``: it scores rows by position and records its calls."""
 
@@ -5137,7 +5161,7 @@ class ScriptedDocking:
         )
         return DockOutcome(
             table=table,
-            dropped=table[status != "scored"].iloc[:, :0],
+            dropped=dropped_frame(table[status != "scored"]),
             stages=(stage,),
             committed_cost=1.5,
             executions=pd.DataFrame(),
@@ -6765,6 +6789,44 @@ def test_the_deep_status_keeps_what_the_run_found_when_it_cannot_read(
 
     assert status.has_gaps is False and status.free_docked == 0
     assert any("not final" in note for note in status.notes)
+
+
+def test_a_candidate_that_ends_without_a_score_is_listed_with_its_detail(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The docking stage's own listing reaches the dropped candidates: it is the only place with the detail."""
+    docking = ScriptedDocking(
+        [{"status": "failed", "reason": "dock_preflight_rejected"}]
+    )
+    setup = rig(monkeypatch, n=3, fake_docking=docking)
+
+    setup.workflow.run(max_cost=100.0)
+
+    dropped = setup.workflow.dropped
+    dock_rows = dropped[dropped["stage"] == "dock"]
+    assert len(dock_rows) == 1
+    assert dock_rows["reason"].tolist() == ["dock_preflight_rejected"]
+    assert dock_rows["detail"].str.contains("dock_preflight_rejected").all()
+    table = setup.workflow.candidates
+    assert dock_rows["smiles"].isin(table["smiles"]).all(), (
+        "the structure is spelled as its source wrote it"
+    )
+    kept = table[table["dock_status"] == "failed"]
+    assert len(kept) == 1, "the candidate stays in the table too"
+    assert_nothing_is_lost(setup.workflow)
+
+
+def test_a_second_call_lists_the_candidates_that_failed_once_each(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The listing of a call is the state of that call, not of every call before it."""
+    setup = rig(monkeypatch, n=3, fake_docking=ScriptedDocking([{"status": "failed"}]))
+    setup.workflow.run(max_cost=100.0)
+
+    setup.workflow.run(max_cost=100.0)
+
+    dropped = setup.workflow.dropped
+    assert len(dropped[dropped["stage"] == "dock"]) == 1
 
 
 # -- running: annotation ----------------------------------------------------------

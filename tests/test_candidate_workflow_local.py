@@ -1324,6 +1324,41 @@ def test_a_resume_refused_because_candidates_share_a_ligand_names_the_way_out_on
     assert third.status().committed_cost == pytest.approx(spent)
 
 
+def test_a_ligand_the_docking_checks_reject_is_listed_with_the_check_on_mock(
+    run: tuple[str, str],
+    base: DeepOriginClient,
+    registered_protein: Protein,
+    unregistered_pocket: Any,
+    mock_faults: MockFaults,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A candidate the local screen lets through and the tool rejects at create time is listed with the check that failed."""
+    rejected: list[str] = []
+
+    def reject_one(outcome: Any) -> None:
+        rejected.append(outcome.table["ligand_id"].tolist()[-1])
+        mock_faults.docking_preflight_reject_ligands = {rejected[0]}
+
+    after_registration(monkeypatch, reject_one)
+    workflow = docking_workflow(run, base, registered_protein, unregistered_pocket)
+
+    workflow.run(max_cost=CAP)
+
+    dropped = workflow.dropped
+    dock_rows = dropped[dropped["stage"] == "dock"]
+    assert len(dock_rows) == 1
+    row = dock_rows.iloc[0]
+    assert row["reason"] == "dock_preflight_rejected"
+    assert "rejected this ligand" in row["detail"]
+    assert row["smiles"] in set(workflow.candidates["smiles"])
+    table = workflow.candidates
+    mine = table[table["ligand_id"] == rejected[0]]
+    assert mine["dock_status"].tolist() == ["failed"]
+    prescreen = next(s for s in workflow._stages if s.stage == "prescreen")
+    assert prescreen.n_dropped == 0, "the local screen let it through"
+    assert_run_invariant(workflow)
+
+
 def test_run_prescreen_removes_a_boronic_acid_on_mock(
     run: tuple[str, str],
     base: DeepOriginClient,
