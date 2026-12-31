@@ -92,7 +92,8 @@ def _has_another_offset_page(
     """
     if not page_count:
         return False
-    has_more = response.get("meta", {}).get("hasMore")
+    meta = response.get("meta")
+    has_more = meta.get("hasMore") if isinstance(meta, dict) else None
     if isinstance(has_more, bool):
         return has_more
     return page_count >= page_size
