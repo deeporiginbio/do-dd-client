@@ -4866,7 +4866,7 @@ def test_cancel_cancels_an_enumeration_that_is_parked_as_a_quote() -> None:
     assert not any("finishes by itself" in note for note in status.notes)
 
 
-@pytest.mark.parametrize("status", [RUNNING, QUEUED, CREATED])
+@pytest.mark.parametrize("status", [RUNNING, QUEUED, CREATED, "Suspended", "Finishing"])
 def test_cancel_leaves_an_enumeration_that_has_not_been_quoted(status: str) -> None:
     """An enumeration that the service has taken is not cancelled, and the note says so."""
     started = enum_dto(status)
@@ -4877,6 +4877,39 @@ def test_cancel_leaves_an_enumeration_that_has_not_been_quoted(status: str) -> N
 
     assert "cancel" not in workflow._client.executions.kinds()
     assert any("finishes by itself" in note for note in status_after.notes)
+
+
+@pytest.mark.parametrize("status", ["Suspended", "Finishing", "PendingCallback"])
+def test_cancel_cancels_a_docking_execution_the_platform_still_accepts_a_cancel_for(
+    status: str,
+) -> None:
+    """An execution that is suspended, finishing or waiting for a callback is live too: cancel() must not leave it running unmentioned."""
+    live = dock_dto(status, index="r0-s0")
+    workflow = make_workflow()
+    workflow._client = FakePlatform([live])
+
+    status_after = workflow.cancel()
+
+    cancelled = [
+        target for kind, target in workflow._client.executions.calls if kind == "cancel"
+    ]
+    assert cancelled == [live["executionId"]]
+    assert not status_after.notes
+
+
+@pytest.mark.parametrize(
+    "status", [COMPLETED, "Succeeded", FAILED, CANCELLED, "FailedQuotation"]
+)
+def test_cancel_leaves_a_docking_execution_that_has_ended(status: str) -> None:
+    """An execution that ended is not asked to cancel again, and nothing is said about it."""
+    ended = dock_dto(status, index="r0-s0")
+    workflow = make_workflow()
+    workflow._client = FakePlatform([ended])
+
+    status_after = workflow.cancel()
+
+    assert "cancel" not in workflow._client.executions.kinds()
+    assert not status_after.notes
 
 
 def test_cancel_rereads_on_conflict() -> None:
