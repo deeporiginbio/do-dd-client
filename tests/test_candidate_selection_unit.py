@@ -1429,6 +1429,24 @@ def test_enol_geometries_stay_distinct_under_tautomer_canonicalization() -> None
 
 
 @pytest.mark.parametrize(
+    ("trans", "cis"),
+    [
+        ("C/C=N/O", "C/C=N\\O"),
+        ("O/N=C/c1ccccn1", "O/N=C\\c1ccccn1"),
+        ("C/C=C/C(C)=O", "C/C=C\\C(C)=O"),
+    ],
+)
+def test_the_geometry_of_a_double_bond_that_can_tautomerize_is_kept(
+    trans: str, cis: str
+) -> None:
+    """An oxime or an enone can move a hydrogen along its chain; its two geometries stay two compounds."""
+    keys = [normalize_structure(s, canonical_tautomer=True) for s in (trans, cis)]
+    assert keys[0] != keys[1]
+    assert all("/" in key or "\\" in key for key in keys)
+    assert len(deduplicate(_pool([trans, cis]), canonical_tautomer=True)) == 2
+
+
+@pytest.mark.parametrize(
     ("keto", "enol"),
     [
         ("C[C@H](F)C(=O)C", "C[C@H](F)C(O)=C"),
