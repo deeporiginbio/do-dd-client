@@ -915,6 +915,8 @@ def test_free_step_in_quoted_state_is_refused() -> None:
     assert platform.executions.kinds().count("cancel") == 1
     assert platform.executions.rows[0]["status"] == CANCELLED
     assert raised.value.stage == "search"
+    assert "not confirmed" in str(raised.value)
+    assert "was cancelled" in str(raised.value)
 
 
 def test_runner_refuses_a_step_that_parks_while_it_is_waited_for() -> None:
@@ -933,16 +935,20 @@ def test_runner_refuses_a_step_that_parks_while_it_is_waited_for() -> None:
 def test_runner_still_refuses_when_the_cancel_of_the_quote_fails(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """A cancel that fails is logged, and the refusal is raised all the same."""
+    """A cancel that fails is logged, the refusal is raised all the same, and the message does not claim the quote is gone."""
     step = step_of(EXECUTION_STEP_SEARCH, "ecfp4")
     platform = FakePlatform([dto_of(step, status=QUOTED)])
     platform.executions.cancel_errors = [DeepOriginException(message="cannot cancel")]
 
     with caplog.at_level(logging.WARNING, logger=candidate_workflow.logger.name):
-        with pytest.raises(ApprovalError):
+        with pytest.raises(ApprovalError) as raised:
             runner_of(platform).run([step])
 
     assert "could not cancel the parked quote" in caplog.text
+    assert "not confirmed" in str(raised.value)
+    assert "was cancelled" not in str(raised.value)
+    assert "could not be cancelled" in str(raised.value)
+    assert platform.executions.rows[0]["status"] == QUOTED
 
 
 def create_that_adds(

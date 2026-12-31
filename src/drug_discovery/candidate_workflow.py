@@ -1240,18 +1240,46 @@ class _StepRunner:
         """
         if dto.get(_COL_STATUS) != _QUOTED:
             return
-        try:
-            self._client.executions.cancel(str(dto[_EXECUTION_ID]))
-        except (DeepOriginException, httpx.TransportError) as error:
-            logger.warning("could not cancel the parked quote %s: %s", step.name, error)
+        cancelled = self._cancel_quote(step, str(dto[_EXECUTION_ID]))
         raise ApprovalError(
             f"The {step.kind} step {step.name!r} was parked as a quote, which "
-            "means its tool is no longer free. It was cancelled and not confirmed.",
+            "means its tool is no longer free. It was not confirmed, so nothing "
+            + (
+                "was spent and the quote was cancelled."
+                if cancelled
+                else "has been spent, but the quote could not be cancelled and "
+                "is still parked. It costs nothing while nothing confirms it."
+            ),
             stage=_STAGE_SEARCH
             if step.kind == EXECUTION_STEP_SEARCH
             else _STAGE_ENUMERATE,
-            fix="Check what the tool costs before running the workflow again.",
+            fix=(
+                "Check what the tool costs before running the workflow again."
+                if cancelled
+                else "Cancel the parked execution, with cancel() or in the "
+                "platform, and check what the tool costs before running the "
+                "workflow again."
+            ),
         )
+
+    def _cancel_quote(self, step: _FreeStep, execution_id: str) -> bool:
+        """Cancel an execution that is parked as a quote.
+
+        Args:
+            step: The step, for the log line.
+            execution_id: The execution to cancel.
+
+        Returns:
+            Whether the platform cancelled it. A cancel that fails is logged and
+            not raised: the quote costs nothing while nothing confirms it, and
+            the refusal that follows is what the caller has to hear.
+        """
+        try:
+            self._client.executions.cancel(execution_id)
+        except (DeepOriginException, httpx.TransportError) as error:
+            logger.warning("could not cancel the parked quote %s: %s", step.name, error)
+            return False
+        return True
 
     def _wait(self, step: _FreeStep, execution_id: str) -> dict[str, Any]:
         """Wait for an execution to reach a terminal state, in short slices.

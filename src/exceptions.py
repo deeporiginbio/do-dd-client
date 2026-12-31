@@ -309,9 +309,15 @@ class ApprovalError(WorkflowError):
     caller gave. Nothing was spent by the stop. Quotes are free, so raising the
     cap and calling again quotes the work again at no cost.
 
+    It is also raised when a step that was expected to cost nothing is found
+    parked as a quote, which no cap would have let through: the message names
+    the step, and ``quoted``, ``committed`` and ``cap`` are then the defaults
+    below, because no cap was being applied.
+
     Attributes:
         quoted: The total of the quotes that were refused, or ``None`` when it
-            is not known (an estimate stopped before any quote).
+            is not known (an estimate stopped before any quote, or a step that
+            was never meant to be quoted at all).
         committed: What the run had already committed when it stopped.
         cap: The spending cap that applied, or ``None`` when there was none.
         outcome: The partial result when the stop came after some work had been
