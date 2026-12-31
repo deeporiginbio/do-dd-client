@@ -1,6 +1,7 @@
 from datetime import datetime, timezone
 from typing import Any, cast
 from unittest.mock import MagicMock
+import warnings
 
 import pandas as pd
 import pytest
@@ -207,6 +208,44 @@ def test_wait_for_result_ingestion_warns_on_failed_ingestion() -> None:
 
     with pytest.warns(UserWarning, match="ended with status 'Failed'"):
         job._wait_for_result_ingestion()
+
+
+@pytest.mark.parametrize(
+    ("ingestion", "outcome"),
+    [
+        ({"status": "Completed"}, "confirmed"),
+        (TimeoutError("stuck"), "unconfirmed"),
+        (
+            DeepOriginException(
+                title="Data platform unavailable",
+                message="executions search failed with 503",
+            ),
+            "unconfirmed",
+        ),
+        ({"status": "Failed"}, "failed"),
+    ],
+    ids=["completed", "timeout", "wait-failed", "failed"],
+)
+def test_wait_for_result_ingestion_reports_whether_waiting_again_can_help(
+    ingestion: Any, outcome: str
+) -> None:
+    """The outcome tells a wait worth repeating from an ingestion that ended.
+
+    Callers with no other source for their results word their error from it, so
+    reporting a timed-out wait as an ended ingestion would tell a user not to
+    retry exactly when retrying works.
+    """
+    client = MagicMock()
+    if isinstance(ingestion, Exception):
+        client.executions.wait_for_ingestion.side_effect = ingestion
+    else:
+        client.executions.wait_for_ingestion.return_value = ingestion
+    job: Any = _TestToolExecution(client=client)
+    job._id = "exec-99"
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        assert job._wait_for_result_ingestion() == outcome
 
 
 def test_execution_from_id_requires_tool_key() -> None:
