@@ -2268,8 +2268,9 @@ class CandidateWorkflow:
                 "probe_price needs the structure file of the hit to be on the "
                 "platform already (reference_ligand.remote_path is not set): a "
                 "plan uploads and registers nothing, and docking the hit needs "
-                "its file. A hit made from a SMILES string alone has none even "
-                "once it is registered. Sync the hit first, or give unit_price."
+                "its file. A hit made from a SMILES string alone has no file even "
+                "once it is registered: give unit_price. A hit read from a "
+                "structure file can be synced first."
             )
         if not getattr(self._protein, "id", None):
             raise ValueError(

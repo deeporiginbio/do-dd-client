@@ -3483,6 +3483,10 @@ def test_plan_probe_refuses_a_hit_that_has_no_structure_file(
         workflow.plan(probe_price=True)
 
     assert "reference_ligand.remote_path" in str(raised.value)
+    assert "give unit_price" in str(raised.value), (
+        "a hit with no file is told what helps"
+    )
+    assert "can be synced first" in str(raised.value)
     assert calls == []
 
     hit.remote_path = "ligands/hit.sdf"
