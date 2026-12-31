@@ -117,6 +117,8 @@ from deeporigin.utils.constants import (
     DATA_PLATFORM_INGESTION_TIMEOUT_SECONDS,
     ENUMERATOR_MMP_JOB_TYPES,
     ENUMERATOR_RADIUS_MIN,
+    LIGAND_SEARCH_CAPPED_LIBRARIES,
+    LIGAND_SEARCH_CAPPED_LIMIT_MAX,
     LIGAND_SEARCH_DEFAULT_LIBRARIES,
     LIGAND_SEARCH_DEFAULT_LIMIT,
     LIGAND_SEARCH_DEFAULT_THRESHOLD,
@@ -376,16 +378,21 @@ def _text_tuple(name: str, value: Any) -> tuple[str, ...]:
 class SearchSettings:
     """How the hit is searched for in the compound libraries.
 
-    One search is made per mode, and the results are merged and de-duplicated
-    when the candidates are assembled.
+    One search is made per mode over the libraries that score by fingerprint,
+    and one more over the libraries that search by their own method, which take
+    neither a mode nor a cutoff. The results are merged and de-duplicated when
+    the candidates are assembled.
 
     Attributes:
         modes: The similarity methods to search with, a non-empty subset of
-            ``ECFP4`` and ``MCS``. One execution per mode.
+            ``ECFP4`` and ``MCS``. One execution per mode, for the libraries
+            that are scored by a fingerprint.
         libraries: The libraries to search. Including ``onepot`` sends the
-            structure of the hit to a third party, so it is never added for you.
-        limit: The most hits one search returns, from 1 to 100,000 (1,000 when
-            only ``onepot`` is searched).
+            structure of the hit to a third party, so it is never added for
+            you; it is searched once, whatever the modes are, and its rows are
+            labelled with the library rather than with a mode.
+        limit: The most hits one search returns, from 1 to 100,000. The search
+            of ``onepot`` is held to 1,000, the most it accepts on its own.
         threshold: The lowest similarity score a hit may have, from 0 to 1. One
             number holds for every mode; a mapping of mode to number gives each
             mode its own cutoff and must name every mode of ``modes``, because
@@ -1313,74 +1320,147 @@ class _StepFactory:
             finally:
                 self._client.project_id = self._project_id
 
-    def search_step(self, mode: str) -> _FreeStep:
-        """Make the search step of one mode.
+    def search_modes(self) -> list[str | None]:
+        """Return what the run searches with, one entry per search execution.
 
-        Args:
-            mode: ``ECFP4`` or ``MCS``.
+        A library that scores by fingerprint is searched once per mode. A
+        catalogue library runs its own similarity search and takes neither the
+        mode nor the cutoff, so it is searched once, as ``None``, however many
+        modes are asked for: repeating it per mode would send the hit to the
+        third party again for the same rows.
 
         Returns:
-            The step.
+            The modes of the scored libraries, then ``None`` when a catalogue
+            library was asked for.
         """
         settings = self._search
-        params = {
+        modes: list[str | None] = []
+        if any(
+            library not in LIGAND_SEARCH_CAPPED_LIBRARIES
+            for library in settings.libraries
+        ):
+            modes.extend(settings.modes)
+        if self._catalog_libraries():
+            modes.append(None)
+        return modes
+
+    def _catalog_libraries(self) -> tuple[str, ...]:
+        """Return the chosen libraries that run their own similarity search.
+
+        Returns:
+            The libraries, in the order they were given.
+        """
+        return tuple(
+            library
+            for library in self._search.libraries
+            if library in LIGAND_SEARCH_CAPPED_LIBRARIES
+        )
+
+    def _libraries_for(self, mode: str | None) -> tuple[str, ...]:
+        """Return the libraries one search execution covers.
+
+        Args:
+            mode: The similarity method, or ``None`` for the catalogue search.
+
+        Returns:
+            The catalogue libraries for ``None``, the rest otherwise.
+        """
+        if mode is None:
+            return self._catalog_libraries()
+        return tuple(
+            library
+            for library in self._search.libraries
+            if library not in LIGAND_SEARCH_CAPPED_LIBRARIES
+        )
+
+    def search_step(self, mode: str | None) -> _FreeStep:
+        """Make the search step of one mode, or the catalogue search step.
+
+        Args:
+            mode: ``ECFP4``, ``MCS``, or ``None`` for the libraries that search
+                by their own method.
+
+        Returns:
+            The step. The catalogue step is named after its libraries and its
+            rows are labelled with them, because no fingerprint produced them.
+        """
+        settings = self._search
+        libraries = self._libraries_for(mode)
+        params: dict[str, Any] = {
             "hit": self._hit.smiles,
             "mode": mode,
-            "libraries": sorted(settings.libraries),
-            "limit": settings.limit,
-            "threshold": settings.threshold_for(mode),
+            "libraries": sorted(libraries),
+            "limit": self._limit_for(mode),
             _TOOL_VERSION: settings.tool_version or _LIGAND_SEARCH_VERSION,
         }
-        index = mode.lower()
+        if mode is not None:
+            params["threshold"] = settings.threshold_for(mode)
+        index = "-".join(libraries) if mode is None else mode.lower()
         name = execution_name(self._run_id, EXECUTION_STEP_SEARCH, index, params)
         return _FreeStep(
             kind=EXECUTION_STEP_SEARCH,
             index=index,
-            label=mode,
+            label=index.upper() if mode is None else mode,
             name=name,
             digest=name.rsplit(":", 1)[1],
             create=lambda: self._create_search(mode, name),
             read=self._read_search,
         )
 
-    def make_search(self, mode: str) -> LigandSearch:
-        """Make a search object for one mode.
-
-        Only the tool version that was set is passed, so the SDK's pin applies
-        otherwise.
+    def _limit_for(self, mode: str | None) -> int:
+        """Return the most hits one search execution asks for.
 
         Args:
-            mode: The similarity method.
+            mode: The similarity method, or ``None`` for the catalogue search.
+
+        Returns:
+            The limit of the settings, held to what a catalogue-only search
+            accepts for the catalogue step.
+        """
+        if mode is not None:
+            return self._search.limit
+        return min(self._search.limit, LIGAND_SEARCH_CAPPED_LIMIT_MAX)
+
+    def make_search(self, mode: str | None) -> LigandSearch:
+        """Make a search object for one mode, or for the catalogue libraries.
+
+        Only the tool version that was set is passed, so the SDK's pin applies
+        otherwise. The catalogue search is sent neither a mode nor a cutoff,
+        because its libraries use neither.
+
+        Args:
+            mode: The similarity method, or ``None`` for the catalogue search.
 
         Returns:
             The search, which has not been started.
         """
         settings = self._search
-        extra = (
+        extra: dict[str, Any] = (
             {}
             if settings.tool_version is None
             else {_TOOL_VERSION: settings.tool_version}
         )
+        if mode is not None:
+            extra["fingerprint"] = mode
+            extra["threshold"] = settings.threshold_for(mode)
         return LigandSearch(
             query=self._hit,
-            libraries=list(settings.libraries),
-            fingerprint=mode,
-            threshold=settings.threshold_for(mode),
-            limit=settings.limit,
+            libraries=list(self._libraries_for(mode)),
+            limit=self._limit_for(mode),
             client=self._client,
             **extra,
         )
 
     def _create_search(
-        self, mode: str, name: str
+        self, mode: str | None, name: str
     ) -> tuple[dict[str, Any], _Read | None]:
-        """Create the search of one mode, with an approval of zero.
+        """Create one search, with an approval of zero.
 
         An approval of zero is the seatbelt: a tool that has become a priced one
         parks as a quote instead of running.
 
         Args:
-            mode: The similarity method.
+            mode: The similarity method, or ``None`` for the catalogue search.
             name: The execution name.
 
         Returns:
@@ -1845,7 +1925,7 @@ class CandidateWorkflow:
         """
         factory = self._factory()
         try:
-            for mode in self._search.modes:
+            for mode in factory.search_modes():
                 factory.make_search(mode)
             if self._enumeration.enabled:
                 for atoms in self._sites.values():
@@ -2257,7 +2337,9 @@ class CandidateWorkflow:
         Returns:
             One outcome per mode.
         """
-        return runner.run([factory.search_step(mode) for mode in self._search.modes])
+        return runner.run(
+            [factory.search_step(mode) for mode in factory.search_modes()]
+        )
 
     def _enumeration_stage(
         self, runner: _StepRunner, factory: _StepFactory

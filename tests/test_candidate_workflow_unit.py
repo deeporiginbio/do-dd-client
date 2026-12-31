@@ -66,6 +66,7 @@ from deeporigin.platform import DeepOriginClient
 from deeporigin.utils.constants import (
     CANDIDATE_BUDGET_MAX,
     DOCKING_SUPPORTED_ELEMENTS,
+    LIGAND_SEARCH_CAPPED_LIMIT_MAX,
 )
 from tests.test_run_identity_unit import (
     CANCELLED,
@@ -1559,7 +1560,9 @@ def test_search_object_gets_the_settings_and_only_the_tool_version_that_was_set(
     """The search is built from the settings, and the SDK's pin applies unless a version was chosen."""
     client = base_client()
     client.project_id = PROJECT
-    settings = SearchSettings(libraries=("onepot",), limit=40, threshold=0.55)
+    settings = SearchSettings(
+        libraries=("enamine_real_synthons",), limit=40, threshold=0.55
+    )
 
     plain = factory_of(client, search=settings).make_search("ECFP4")
     pinned = factory_of(
@@ -1573,7 +1576,7 @@ def test_search_object_gets_the_settings_and_only_the_tool_version_that_was_set(
 
 
 def test_search_object_searches_the_hit_in_the_libraries_that_were_chosen() -> None:
-    """The query is the hit and the libraries are the chosen ones, in the order given: they decide who receives the hit."""
+    """The query is the hit, and a library that scores by fingerprint is searched apart from one that does not."""
     client = base_client()
     client.project_id = PROJECT
     libraries = ("onepot", "enamine_real_synthons")
@@ -1581,13 +1584,75 @@ def test_search_object_searches_the_hit_in_the_libraries_that_were_chosen() -> N
     chosen = factory_of(client, search=SearchSettings(libraries=libraries)).make_search(
         "MCS"
     )
+    catalog = factory_of(
+        client, search=SearchSettings(libraries=libraries)
+    ).make_search(None)
     default = factory_of(client).make_search("MCS")
 
-    assert chosen.libraries == list(libraries)
+    assert chosen.libraries == ["enamine_real_synthons"]
+    assert catalog.libraries == ["onepot"]
     assert chosen.query.smiles == HIT
+    assert catalog.query.smiles == HIT
     assert chosen.fingerprint == "MCS"
     assert default.libraries == list(SearchSettings().libraries)
-    assert default.libraries != chosen.libraries
+
+
+def test_a_library_that_ignores_the_mode_is_searched_once_whatever_the_modes_are() -> (
+    None
+):
+    """A catalogue library runs its own similarity search, so repeating it per mode would send the hit to the third party twice for nothing."""
+    client = base_client()
+    client.project_id = PROJECT
+
+    both = factory_of(
+        client,
+        search=SearchSettings(libraries=("enamine_real_synthons", "onepot")),
+    )
+    catalog_only = factory_of(client, search=SearchSettings(libraries=("onepot",)))
+    one_mode = factory_of(
+        client,
+        search=SearchSettings(
+            modes=("MCS",), libraries=("enamine_real_synthons", "onepot")
+        ),
+    )
+
+    assert both.search_modes() == ["ECFP4", "MCS", None]
+    assert catalog_only.search_modes() == [None]
+    assert one_mode.search_modes() == ["MCS", None]
+    assert factory_of(client).search_modes() == ["ECFP4", "MCS"]
+
+
+def test_the_catalogue_step_is_named_and_labelled_by_its_library_not_by_a_mode() -> (
+    None
+):
+    """Its rows are not scored by a fingerprint, so the step that holds them does not claim one."""
+    client = base_client()
+    client.project_id = PROJECT
+    factory = factory_of(
+        client, search=SearchSettings(libraries=("enamine_real_synthons", "onepot"))
+    )
+
+    step = factory.search_step(None)
+
+    assert parse_execution_name(step.name)[1:3] == (EXECUTION_STEP_SEARCH, "onepot")
+    assert step.label == "ONEPOT"
+    assert step.digest != factory.search_step("ECFP4").digest
+    assert step.digest != factory.search_step("MCS").digest
+
+
+def test_the_catalogue_step_keeps_the_limit_its_library_accepts() -> None:
+    """A limit that only the scored library can fill is cut to what a catalogue-only search takes."""
+    client = base_client()
+    client.project_id = PROJECT
+    settings = SearchSettings(
+        libraries=("enamine_real_synthons", "onepot"), limit=5_000
+    )
+
+    scored = factory_of(client, search=settings).make_search("MCS")
+    catalog = factory_of(client, search=settings).make_search(None)
+
+    assert scored.limit == 5_000
+    assert catalog.limit == LIGAND_SEARCH_CAPPED_LIMIT_MAX
 
 
 def test_enumerator_gets_only_the_settings_that_were_set() -> None:

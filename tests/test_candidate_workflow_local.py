@@ -253,10 +253,14 @@ def test_the_stored_executions_carry_the_inputs_the_settings_ask_for(
     assert plan.sites == sites
     for mode in ("ECFP4", "MCS"):
         sent = by_step[(EXECUTION_STEP_SEARCH, mode.lower())]
-        assert sent["libraries"] == list(libraries)
+        assert sent["libraries"] == ["enamine_real_synthons"]
         assert sent["fingerprint"] == mode
         assert (sent["limit"], sent["threshold"]) == (40, 0.4)
         assert sent["query"]["smiles"] == hit
+    catalog = by_step[(EXECUTION_STEP_SEARCH, "onepot")]
+    assert catalog["libraries"] == ["onepot"]
+    assert catalog["limit"] == 40
+    assert catalog["query"]["smiles"] == hit
     for site, atoms in plan.sites.items():
         sent = by_step[(EXECUTION_STEP_ENUM, site)]
         assert sent["replace_ix"] == list(atoms)
@@ -264,6 +268,32 @@ def test_the_stored_executions_carry_the_inputs_the_settings_ask_for(
         assert (sent["radius"], sent["max_fragment_size"]) == (2, 6)
         assert (sent["target_count"], sent["seed"]) == (50, 3)
         assert sent["ligand"]["smiles"] == hit
+
+
+def test_a_library_that_runs_its_own_search_is_queried_once_for_the_whole_run(
+    run: tuple[str, str], base: DeepOriginClient
+) -> None:
+    """The hit leaves for the third party once, not once per similarity mode, and resuming adopts that one execution."""
+    settings = {"search": SearchSettings(libraries=("enamine_real_synthons", "onepot"))}
+    workflow_for(run, base, **settings).plan()
+
+    searches = [
+        dto
+        for dto in stored(run)
+        if parse_execution_name(dto["name"])[1] == EXECUTION_STEP_SEARCH
+    ]
+    created = {dto["executionId"] for dto in stored(run)}
+    workflow_for(run, base, **settings).plan()
+
+    assert sorted(parse_execution_name(dto["name"])[2] for dto in searches) == [
+        "ecfp4",
+        "mcs",
+        "onepot",
+    ]
+    sent = [dto["userInputs"]["libraries"] for dto in searches]
+    assert sent.count(["onepot"]) == 1
+    assert sent.count(["enamine_real_synthons"]) == 2
+    assert {dto["executionId"] for dto in stored(run)} == created
 
 
 def test_plan_then_plan_again_creates_no_new_execution(
