@@ -79,9 +79,10 @@ workflow = CandidateWorkflow(
 The hit needs a structure file on the platform, as it does for constrained
 docking (the [docking page](docking.md#constrained-docking) builds it with
 `Ligand.from_id(pocket.ligand_id)` when the pocket comes from a crystal
-ligand). A ligand made from a SMILES string alone may have none. The docking
-step refuses a reference ligand without one, and by then the candidates have
-been registered as ligands of the project.
+ligand). A ligand made from a SMILES string alone may have none. `run()` checks
+the hit and the reference pose before it does anything, so a run that could
+never dock stops with a `ValueError` that names the argument, and no ligand is
+registered.
 
 The id has 8 to 64 letters, digits and hyphens, and its first 8 characters are
 letters or digits (a `str(uuid.uuid4())` qualifies). It is required on purpose:
@@ -255,10 +256,12 @@ docking executions are found by name and adopted, the ligands are found again
 and nothing is created twice, and only docking that has no result is quoted
 again. A run that is fully docked spends nothing, also under a lower cap. If an
 input changed, the names no longer match and the call raises `RunMismatchError`.
-The shard size is the exception: it is not part of the names. A call with another
-`shard_size` adopts the shards that cover the same ligands, and raises
-`RunMismatchError` when paid shards exist that the new layout does not account
-for and the call would create something.
+The shard size is not part of the names, so a call whose layout plans the same
+shards (the parts of an earlier split included) adopts them and pays nothing
+twice. A size that plans different shards finds another shard at the same
+position and raises `RunMismatchError` before anything is created; the message
+names `shard_size`, because restoring it costs nothing while a new run id pays
+for every shard again.
 
 The settings that define the pool (`budget`, `shares`, `exclude`, the property
 filters and the fixed core) are checked too. Once the run has docked, a call
@@ -361,10 +364,14 @@ create, one structure that the project is known to hold is looked up as a check,
 unless an earlier look-up already found a ligand, the project holds none or
 there is nothing to create, and a look-up that does not find it stops the call
 the same way. When no ligand has been found yet and merges are not allowed
-(`RunLimits.allow_ligand_merges` is false, the default), the first request
-creates one ligand only (the first chunk is a single row), and that ligand is
-looked up before the next chunk is sent: a look-up that cannot see it stops the
-call with at most one ligand written. If a create merges into a ligand the call
+(`RunLimits.allow_ligand_merges` is false, the default), the first chunk is a
+single row, and the requests go on carrying one row at a time until one of them
+proves that the look-up sees what was written: each row's ligand is looked up
+before the next request is sent. A look-up that cannot find a ligand the call
+has just created stops it at once; a row that leaves no ligand at all proves
+nothing, so the next row goes out on its own as well, and three such rows in a
+row stop the call too. At most those few single-row writes are at risk. If a
+create merges into a ligand the call
 did not know about, registration stops after the chunk that did it (unless
 merges are allowed), with the partial result, so one chunk is the most that can
 be affected. Find out why the look-up missed the structure before calling again:

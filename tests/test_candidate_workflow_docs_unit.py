@@ -34,6 +34,7 @@ from deeporigin.utils.constants import (
     CANDIDATE_TABLE_DTYPES,
     DOCKING_REJECTED_TOLERATED,
     LIGAND_REGISTRATION_FIRST_CHUNK_ROWS,
+    LIGAND_REGISTRATION_PROBE_ROWS,
     LIGAND_REGISTRATION_UNRESOLVED_TOLERATED,
     LIGAND_SEARCH_CAPPED_LIBRARIES,
     LIGAND_SEARCH_CAPPED_LIMIT_MAX,
@@ -101,7 +102,7 @@ def test_settings_tables_list_every_field_with_its_default(settings):
 
 def test_the_page_names_the_tolerances_and_the_first_chunk_the_code_applies():
     """The sentences about how many rejections, unresolved candidates and rows start a stop match the constants."""
-    text = PAGE.read_text(encoding="utf-8")
+    text = _unwrapped_page()
 
     assert DOCKING_REJECTED_TOLERATED == 2
     assert "Up to two rejected ligands in a round never stop it" in text
@@ -109,6 +110,8 @@ def test_the_page_names_the_tolerances_and_the_first_chunk_the_code_applies():
     assert "two never do and 0 allows none" in text
     assert LIGAND_REGISTRATION_FIRST_CHUNK_ROWS == 1
     assert "the first chunk is a single row" in text
+    assert LIGAND_REGISTRATION_PROBE_ROWS == 3
+    assert "three such rows in a row stop the call too" in text
 
 
 def _table_row(table: str, field: str) -> str:
