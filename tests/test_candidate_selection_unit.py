@@ -1429,6 +1429,24 @@ def test_enol_geometries_stay_distinct_under_tautomer_canonicalization() -> None
 
 
 @pytest.mark.parametrize(
+    ("trans", "cis"),
+    [
+        ("C/C=N/O", "C/C=N\\O"),
+        ("O/N=C/c1ccccn1", "O/N=C\\c1ccccn1"),
+        ("C/C=C/C(C)=O", "C/C=C\\C(C)=O"),
+    ],
+)
+def test_the_geometry_of_a_double_bond_that_can_tautomerize_is_kept(
+    trans: str, cis: str
+) -> None:
+    """An oxime or an enone can move a hydrogen along its chain; its two geometries stay two compounds."""
+    keys = [normalize_structure(s, canonical_tautomer=True) for s in (trans, cis)]
+    assert keys[0] != keys[1]
+    assert all("/" in key or "\\" in key for key in keys)
+    assert len(deduplicate(_pool([trans, cis]), canonical_tautomer=True)) == 2
+
+
+@pytest.mark.parametrize(
     ("keto", "enol"),
     [
         ("C[C@H](F)C(=O)C", "C[C@H](F)C(O)=C"),
@@ -3028,6 +3046,246 @@ def test_a_bound_far_outside_a_whole_number_column_is_not_an_error() -> None:
     )
 
 
+@pytest.mark.parametrize("dtype", ["int64", "uint64"])
+def test_a_bound_far_below_a_whole_number_column_is_below_every_value(
+    dtype: str,
+) -> None:
+    """A bound beyond the type's floor compares with the sign it was written with."""
+    df = _pool(["C", "CC"], count=np.array([1, 2], dtype=dtype))
+    for bound_name, kept in (
+        ("minimum", ["C", "CC"]),
+        ("exclusive_minimum", ["C", "CC"]),
+        ("maximum", []),
+        ("exclusive_maximum", []),
+    ):
+        out = filter_by_properties(
+            df, [PropertyFilter("count", **{bound_name: -1e300})], on_missing="keep"
+        )
+        assert out["smiles"].tolist() == kept, bound_name
+
+
+@pytest.mark.parametrize("dtype", ["int64", "uint64", "Int64"])
+def test_a_strict_bound_with_a_fraction_rounds_the_right_way_on_whole_numbers(
+    dtype: str,
+) -> None:
+    """Above 4.5 is 5 and up; below 5.5 is 5 and down."""
+    values = (
+        pd.array([4, 5, 6], dtype=dtype)
+        if dtype == "Int64"
+        else np.array([4, 5, 6], dtype=dtype)
+    )
+    df = _pool(["C", "CC", "CCC"], count=values)
+
+    def kept(**bound: float) -> list[str]:
+        return filter_by_properties(
+            df, [PropertyFilter("count", **bound)], on_missing="keep"
+        )["smiles"].tolist()
+
+    assert kept(exclusive_minimum=4.5) == ["CC", "CCC"]
+    assert kept(exclusive_maximum=5.5) == ["C", "CC"]
+    assert kept(exclusive_minimum=4.5, exclusive_maximum=5.5) == ["CC"]
+
+
+def test_a_nullable_float_column_is_compared_at_its_own_width() -> None:
+    """A column read as a nullable float keeps the rows sitting on its bounds."""
+    df = _pool(["C", "CC", "CCC"], logp=np.array([4.2, 0.1, 500.1], dtype="float32"))
+    df["logp"] = df["logp"].astype("Float32")
+
+    at_the_minimum = filter_by_properties(
+        df, [PropertyFilter("logp", minimum=4.2)], on_missing="keep"
+    )
+    assert at_the_minimum["smiles"].tolist() == ["C", "CCC"]
+
+    at_the_maximum = filter_by_properties(
+        df,
+        [PropertyFilter("logp", maximum=500.1)],
+        on_missing="keep",
+        reason_column="why",
+    )
+    assert at_the_maximum["why"].tolist() == ["", "", ""]
+
+
+def test_a_nullable_whole_number_column_is_compared_exactly() -> None:
+    """Above 2**53 a nullable column of whole numbers is still exact."""
+    limit = 2**53
+    df = _pool(["C", "CC"], count=pd.array([limit, limit + 1], dtype="Int64"))
+    out = filter_by_properties(
+        df, [PropertyFilter("count", maximum=limit)], on_missing="keep"
+    )
+    assert out["smiles"].tolist() == ["C"]
+
+
+def test_a_missing_value_in_a_nullable_column_is_still_missing() -> None:
+    """Keeping the column's own width does not lose the missing-value marker."""
+    df = _pool(["C", "CC"], logp=pd.array([4.2, None], dtype="Float32"))
+    assert filter_by_properties(
+        df, [PropertyFilter("logp", minimum=4.2)], on_missing="drop"
+    )["smiles"].tolist() == ["C"]
+    with pytest.raises(ValueError, match="'logp' is missing"):
+        filter_by_properties(
+            df, [PropertyFilter("logp", minimum=4.2)], on_missing="error"
+        )
+
+
+@pytest.mark.parametrize("dtype", ["float16", "float32"])
+@pytest.mark.parametrize("bound", [1e39, 1e300])
+def test_a_bound_too_large_for_a_float_column_compares_quietly(
+    dtype: str, bound: float
+) -> None:
+    """A bound no narrow float can hold is a window, not a numeric warning."""
+    df = _pool(["C", "CC"], logp=np.array([1.0, 2.0], dtype=dtype))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        below = filter_by_properties(
+            df, [PropertyFilter("logp", maximum=bound)], on_missing="keep"
+        )
+        above = filter_by_properties(
+            df, [PropertyFilter("logp", minimum=bound)], on_missing="keep"
+        )
+    assert below["smiles"].tolist() == ["C", "CC"]
+    assert above["smiles"].tolist() == []
+
+
+@pytest.mark.parametrize("dtype", ["float16", "float32"])
+@pytest.mark.parametrize("bound", [-1e39, -1e300])
+def test_a_bound_far_below_a_float_column_compares_quietly(
+    dtype: str, bound: float
+) -> None:
+    """A bound no narrow float can hold, written below the column, is a window."""
+    df = _pool(["C", "CC"], logp=np.array([1.0, 2.0], dtype=dtype))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        above = filter_by_properties(
+            df, [PropertyFilter("logp", minimum=bound)], on_missing="keep"
+        )
+        below = filter_by_properties(
+            df, [PropertyFilter("logp", maximum=bound)], on_missing="keep"
+        )
+    assert above["smiles"].tolist() == ["C", "CC"]
+    assert below["smiles"].tolist() == []
+
+
+@pytest.mark.parametrize(
+    ("dtype", "edge"),
+    [("int64", float(2**63)), ("uint64", float(2**64))],
+)
+def test_a_bound_on_the_edge_of_a_whole_number_column_compares_exactly(
+    dtype: str, edge: float
+) -> None:
+    """A bound one past the largest value the column can hold is above them all."""
+    top = int(edge)
+    df = _pool(["C", "CC"], count=np.array([top - 2, top - 1], dtype=dtype))
+    assert (
+        filter_by_properties(
+            df, [PropertyFilter("count", minimum=edge)], on_missing="keep"
+        )["smiles"].tolist()
+        == []
+    )
+    assert filter_by_properties(
+        df, [PropertyFilter("count", exclusive_maximum=edge)], on_missing="keep"
+    )["smiles"].tolist() == ["C", "CC"]
+
+
+def test_a_wider_bound_is_still_read_at_the_width_of_the_column() -> None:
+    """A float64 bound on a float32 column is rounded like a plain float one."""
+    df = _pool(["C", "CC", "CCC"], logp=np.array([4.2, 0.1, 500.1], dtype="float32"))
+    assert filter_by_properties(
+        df, [PropertyFilter("logp", minimum=np.float64(4.2))], on_missing="keep"
+    )["smiles"].tolist() == ["C", "CCC"]
+    assert filter_by_properties(
+        df, [PropertyFilter("logp", maximum=np.float64(500.1))], on_missing="keep"
+    )["smiles"].tolist() == ["C", "CC", "CCC"]
+
+
+def test_a_float_bound_on_a_large_whole_number_column_is_rounded_first() -> None:
+    """A bound written as a float still separates two neighbouring whole numbers."""
+    limit = 2**53
+    df = _pool(["C", "CC"], count=np.array([limit, limit + 1], dtype="int64"))
+    assert filter_by_properties(
+        df, [PropertyFilter("count", maximum=float(limit))], on_missing="keep"
+    )["smiles"].tolist() == ["C"]
+    assert filter_by_properties(
+        df, [PropertyFilter("count", exclusive_minimum=float(limit))], on_missing="keep"
+    )["smiles"].tolist() == ["CC"]
+
+
+def test_a_missing_whole_number_in_a_nullable_column_is_not_an_error() -> None:
+    """A column of whole numbers with a gap in it is read as floats, not refused."""
+    df = _pool(["C", "CC", "CCC"], count=pd.array([4, None, 6], dtype="Int64"))
+    assert filter_by_properties(
+        df, [PropertyFilter("count", minimum=4, maximum=5)], on_missing="drop"
+    )["smiles"].tolist() == ["C"]
+    assert filter_by_properties(
+        df, [PropertyFilter("count", minimum=4, maximum=5)], on_missing="keep"
+    )["smiles"].tolist() == ["C", "CC"]
+
+
+def test_a_column_of_whole_numbers_read_as_objects_is_still_a_window() -> None:
+    """Numbers too large for any column type are compared as floats."""
+    df = _pool(["C", "CC"], count=pd.Series([1, 2**70], dtype=object))
+    assert filter_by_properties(
+        df, [PropertyFilter("count", maximum=10)], on_missing="keep"
+    )["smiles"].tolist() == ["C"]
+    assert filter_by_properties(
+        df, [PropertyFilter("count", minimum=10)], on_missing="keep"
+    )["smiles"].tolist() == ["CC"]
+
+
+@pytest.mark.parametrize("dtype", ["int64", "uint64", "Int64", "UInt64"])
+@pytest.mark.parametrize("numpy_type", [np.int64, np.uint64])
+@pytest.mark.parametrize(
+    ("bound_name", "kept"),
+    [
+        ("minimum", ["CCC", "CCCC"]),
+        ("exclusive_minimum", ["CCCC"]),
+        ("maximum", ["C", "CC", "CCC"]),
+        ("exclusive_maximum", ["C", "CC"]),
+    ],
+)
+def test_a_numpy_whole_number_bound_above_a_float_is_still_exact(
+    dtype: str,
+    numpy_type: type,
+    bound_name: str,
+    kept: list[str],
+) -> None:
+    """A bound handed back by numpy is read at its own width, not through a float."""
+    first = 2**54 - 1
+    smiles = ["C", "CC", "CCC", "CCCC"]
+    df = _pool(smiles, count=pd.array([first + step for step in range(4)], dtype=dtype))
+    out = filter_by_properties(
+        df,
+        [PropertyFilter("count", **{bound_name: numpy_type(first + 2)})],
+        on_missing="keep",
+    )
+    assert out["smiles"].tolist() == kept
+
+
+@pytest.mark.parametrize("dtype", ["int64", "uint64"])
+def test_a_bound_on_the_largest_value_a_column_can_hold_keeps_it(dtype: str) -> None:
+    """A bound equal to the column's own ceiling is a bound, not past the type."""
+    top = int(np.iinfo(dtype).max)
+    df = _pool(["C", "CC"], count=np.array([top - 1, top], dtype=dtype))
+    assert filter_by_properties(
+        df, [PropertyFilter("count", minimum=top)], on_missing="keep"
+    )["smiles"].tolist() == ["CC"]
+    assert filter_by_properties(
+        df, [PropertyFilter("count", exclusive_maximum=top)], on_missing="keep"
+    )["smiles"].tolist() == ["C"]
+
+
+@pytest.mark.parametrize("dtype", ["int64", "uint64"])
+def test_a_bound_on_the_smallest_value_a_column_can_hold_keeps_it(dtype: str) -> None:
+    """A bound equal to the column's own floor is a bound, not past the type."""
+    bottom = int(np.iinfo(dtype).min)
+    df = _pool(["C", "CC"], count=np.array([bottom, bottom + 1], dtype=dtype))
+    assert filter_by_properties(
+        df, [PropertyFilter("count", maximum=bottom)], on_missing="keep"
+    )["smiles"].tolist() == ["C"]
+    assert filter_by_properties(
+        df, [PropertyFilter("count", exclusive_minimum=bottom)], on_missing="keep"
+    )["smiles"].tolist() == ["CC"]
+
+
 # -- dates are not property values --------------------------------------------
 
 
@@ -3240,7 +3498,7 @@ def test_a_second_diversity_pass_extends_the_first_one() -> None:
     """A score share that runs out mid-way reaches diversity twice over.
 
     Score takes the four rows that carry a score, hands six slots on to
-    diversity, and the ten coverage cannot use come back to diversity as a
+    diversity, and the four coverage cannot use come back to diversity as a
     second pass. The rows diversity takes must still all be different
     structures.
     """
@@ -3435,6 +3693,18 @@ def test_rewriting_the_same_structure_key_is_not_worth_a_warning() -> None:
         deduplicate(once, smiles_column=STRUCTURE_KEY_COLUMN)
     assert caught == []
     assert twice[STRUCTURE_KEY_COLUMN].tolist() == once[STRUCTURE_KEY_COLUMN].tolist()
+
+
+@pytest.mark.parametrize(
+    "cell", [[1, 2], np.array([1, 2]), {"a": 1}], ids=["list", "array", "mapping"]
+)
+def test_a_container_in_the_key_column_is_replaced_and_said_so(cell: object) -> None:
+    """A cell that is not a scalar is no structure key, and must not fail the step."""
+    pool = _pool(["CCO", "CCN"])
+    pool[STRUCTURE_KEY_COLUMN] = pd.Series([cell, "CCN"], dtype="object")
+    with pytest.warns(UserWarning, match="already held a value for 1 of 2 rows"):
+        out = deduplicate(pool)
+    assert out[STRUCTURE_KEY_COLUMN].tolist() == ["CCO", "CCN"]
 
 
 def test_a_key_column_of_nulls_is_not_a_key_that_was_overwritten() -> None:

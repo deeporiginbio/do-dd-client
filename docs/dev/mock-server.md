@@ -12,7 +12,7 @@ The mock server is organized into routers, each handling a group of related endp
 
 | Router | File | Responsibilities |
 |---|---|---|
-| **data_platform** | `routers/data_platform.py` | Entity CRUD (proteins, ligands, including a batch create that follows the platform: see [Ligand batch create and search](#ligand-batch-create-and-search)), entity search (`offset` or `cursor`, with `meta.nextCursor` while more rows remain), result-explorer search |
+| **data_platform** | `routers/data_platform.py` | Entity CRUD (proteins, ligands, including a batch create that models the platform's endpoint as the SDK understands it: see [Ligand batch create and search](#ligand-batch-create-and-search)), entity search (`offset` or `cursor`, with `meta.nextCursor` while more rows remain), result-explorer search |
 | **tools** | `routers/tools.py` | Tool executions (list/get/cancel/confirm/run), clusters |
 | **files** | `routers/files.py` | File upload/download |
 | **entities** | `routers/entities.py` | Entity management |
@@ -244,7 +244,7 @@ An asynchronous `deeporigin.constrained-docking` execution is created `Quoted` w
 - **Quote.** The quotation is the price of one ligand times the number of ligands in the request (`qty` follows the count, as do the pricing records). The default price is the one of the quote fixture (`tests/fixtures/deeporigin.constrained-docking/quotation-result.json`), so a quote for one ligand is what the fixture holds. `MockFaults.docking_price_per_ligand` replaces the price of one ligand.
 - **Duration.** A confirmed run completes 0.2 seconds after the confirm (the `deeporigin.constrained-docking` entry of the durations in `MockServer.__init__`), on the first read of the execution after that, so a test can wait for a batch.
 - **Poses.** On completion the run publishes pose rows for the ligand ids of its own inputs (`userInputs.ligands`), not for one fixed ligand. Each ligand gets its best pose (`best_pose: true`) and one other pose. The `pose_score` of the best pose is a stable function of the ligand id between 5 and 15 (higher is better), the other pose scores 1.5 less, and `binding_energy` is the negative of the score (lower is better). Each row carries `ligand_id`, `protein_id`, `constrained: true`, `effort` and `ligand_smiles` when the input gave one, besides the fields of the fixture pose it copies. Every pose also names a `file_path` of its own, `docking/<protein>/<execution>/<ligand>-best.sdf` (or `-alt.sdf`), and the mock serves each of those paths with the bytes of the recorded pose, so a caller that downloads the chosen pose of each ligand cannot pass by reading one file for all of them. The run also publishes one reference-pose row, which has no `pose_score`, as a real run does, when its inputs name a reference pose file. The synchronous single-ligand path publishes its rows the same way.
-- **Confirm.** A confirm moves a quoted run to `Running`, stores its `startedAt` and answers with the new status. It acts only on an execution that is still `Quoted`, so a confirm of an execution that is already running, finished or cancelled is refused with HTTP 409; the real platform is assumed to do the same, which no run against it has confirmed. The mock reads the status and then changes it without a lock, so two confirms that arrive at the very same moment could both pass. A quote that is cancelled before it is confirmed keeps its `startedAt` key, with the value `null`; whether the real platform does the same is not confirmed, so code that must tell a cancelled quote from a cancelled run should not rely on the key alone. The faults `docking_confirm_status_once` and `docking_confirm_noop_once` make one confirm go wrong, see below.
+- **Confirm.** A confirm moves a quoted run to `Running`, stores its `startedAt` and answers with the new status. It acts only on an execution that is still `Quoted`, so a confirm of an execution that is already running, finished or cancelled is refused with HTTP 403, the status the platform is expected to answer with; no run against it has confirmed this. The mock reads the status and then changes it without a lock, so two confirms that arrive at the very same moment could both pass. A quote that is cancelled before it is confirmed keeps its `startedAt` key, with the value `null`; whether the real platform does the same is not confirmed, so code that must tell a cancelled quote from a cancelled run should not rely on the key alone. The faults `docking_confirm_status_once` and `docking_confirm_noop_once` make one confirm go wrong, see below.
 - **Create.** `docking_create_413_above` answers HTTP 413 to a create with more ligands than the limit, before anything is stored. `docking_create_timeout_once` stores the execution and then answers HTTP 504, once.
 - **Input checks.** The tool checks every ligand when a request is created and rejects the whole request if one fails. The platform then stores the execution `Failed` before it is quoted, so it has no quotation, with a `statusReason` of the form `{code: "SubmissionFailed", message, detail: [problems]}`, and answers the create with it like any other create. Each problem has `type`, `title`, `status`, `detail` and `check_name`. `docking_preflight_reject_ligands` lists ligand ids or SMILES: a create that includes one of them is stored that way, with one `ligand_pdbqt_unsupported_elements` problem per listed ligand. As with the tool's own message for an unsupported element, the problem does not name the ligand, so a caller has to split the request to find it. `docking_preflight_reject_pocket` rejects every create with a problem that is not about a ligand (`input_entity_resolution`, whose message names the pocket), which splitting cannot help. `docking_preflight_skip_ligands` models a check the tool only enforces on a request of one ligand: a create of several ligands that holds a listed one is accepted and that ligand gets no pose, while a create of it alone is rejected with a `ligand_disconnected` problem whose message names it.
 - **Ingestion.** As on the synchronous paths, the rows of a completed run are hidden until the data platform reports them ingested: the execution's data-platform row reads `DataIngesting` once and `Completed` after that, and the result search answers nothing for the run until a read has returned `Completed`. A caller that reads scores after `executions.wait` but without `executions.wait_for_ingestion` therefore finds no rows, as on dev, instead of finding them straight away. With `docking_ingestion_delay_s` above zero the window is that many seconds after the run's `completedAt` instead of one read, so a run that has ended is reported `DataIngesting` and its pose rows stay hidden for the whole delay.
@@ -276,8 +276,9 @@ Ligand IDs are **deterministic** — derived from a SHA-256 hash of the canonica
 - A structure the project does not have yet is inserted with a new id (13 characters of the Crockford base32 alphabet), unless the row carries its own `id`. The row's `name`, `tags` and `project_id` are stored; a row without a `project_id` lands in the default mock project.
 - A structure the project already has is merged. When the row changes the name or the tags, the ligand gets a new `version` with the new values (its id stays); when the row changes neither, the ligand is returned as it is.
 - The answer lists the inserted records, then the updated ones, then the unchanged ones, each group in reverse input order, and `meta` counts `inserted`, `updated` and `already_existed`. It matches the rows neither in length nor in order, so code that binds ids by position or by count fails against the mock too. Rows are matched by the echoed `name`.
+- The batch path is scoped by project. The single create and the update path share one index keyed only on the structure and the variant, and the batch create registers its inserts in it, so a single create or an update that collides with a batch-created ligand gets HTTP 409 even in another project. That asymmetry is the mock's, not a platform behaviour that was checked.
 
-A ligand search with a `project_id` filter matches only the ligands of exactly that project. The pre-loaded ligands belong to the default mock project, so a project of your own starts empty. A `props` entry with the operator `in` can filter on the stored `smiles` column as well as on `canonical_smiles`. `select` is honoured for ligands, and `meta.nextCursor` pages through larger results. The mock clamps a page to 1 to 1,000 rows, which is the limit the SDK assumes the platform has; call sites that ask for more rows than that therefore get them page by page here, which is the point of the clamp, but the real page limit was not measured.
+A ligand search with a `project_id` filter matches only the ligands of exactly that project. The pre-loaded ligands belong to the default mock project, so a project of your own starts empty. A `props` entry with the operator `in` can filter on the stored `smiles` column as well as on `canonical_smiles`. `select` is honoured for ligands, and `meta.nextCursor` pages through larger results. The mock clamps a page to 1 to 1,000 rows: a search that asks for more rows than that gets the first 1,000 of them and a `meta.nextCursor`. `search_ligands` follows that cursor, a plain `search` call does not, so a test whose call site asks for one large page sees only the first 1,000 rows here. The 1,000 is the limit the SDK assumes the platform has; the real one was not measured.
 
 ### Faults
 
@@ -377,27 +378,37 @@ The executions list always sorts by `createdAt` descending and ignores the
 `order` query parameter, so a test cannot show on the mock what a client's
 explicit order buys it. It also fills in `startedAt`, `completedAt`,
 `billingTransaction` and `quotationResult` as `null` when a recorded fixture
-lacks them (`_normalize_execution`), while the platform leaves a null field out
-of the DTO altogether: code that reads those fields has to treat a missing key
-and a null the same way, and a unit test is the place to cover the shape the
-mock does not produce.
+lacks them (`_normalize_execution`). The recorded DTOs are not uniform: the two
+`Quoted` captures
+(`tests/fixtures/executions/abfe9819-4204-474e-af9f-c92a7f20a9cc.json` and
+`tests/fixtures/tool-runs/deeporigin.bulk-docking/quote.json`) carry no
+`startedAt`, `completedAt` or `billingTransaction` key at all, while other
+recorded DTOs carry a field with an explicit `null` (`completedAt` in
+`tests/fixtures/execution_example.json`, `quotationResult` in the two
+protein-prep execution fixtures). No capture of a cancelled execution exists, so
+what the platform sends for one is not shown here. Code that reads those fields
+therefore has to treat a missing key and a null the same way, and a unit test is
+the place to cover the shape the mock does not produce.
 
 ### Enumerator simplifications
 
 The enumerator mock reproduces the shape of the served tool, not its chemistry.
 It follows the tool where a test could otherwise pin a promise the tool does not
-make: `cap_hit` is true only when a run returned as many products as
-`target_count` asked for, an `ANALOGUE` run deliberately delivers fewer products
-than requested while more remain reachable, a `REACTION` run on a single site
-keeps its partners in a fixed order whatever the seed, and an unset seed is
+make: a run returns `target_count` products whenever the parent has that many,
+and all of them when it has fewer, `cap_hit` is true only when more products
+were reachable than were asked for and the surplus was dropped (an exact fit and
+a run that used up the products are both false), a `REACTION` run on a single
+site keeps its partners in a fixed order whatever the seed, and an unset seed is
 derived from the execution id rather than collapsed into seed 0. It still
 differs from the tool in these ways:
 
 - Products are fragments bolted onto the parent, not CReM matched molecular
   pairs or catalogue building blocks, and the pool is capped at
-  `MOCK_ENUMERATOR_AVAILABLE_PRODUCTS`
-- The short delivery of `ANALOGUE` is a fixed fraction
-  (`MOCK_ENUMERATOR_ANALOGUE_DELIVERY`), not the outcome of de-duplication
+  `MOCK_ENUMERATOR_AVAILABLE_PRODUCTS`, so a request for more than that is how a
+  test gets a short result
+- The served tool can fall short of the count even when its library holds more,
+  because it draws a bounded number of candidates before it removes duplicates;
+  the mock never falls short while its pool lasts
 - `AVAILABLE_REACTIONS` sites are synthesized from the parent SMILES, and a
   `REACTION` request is not checked against them
 

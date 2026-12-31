@@ -212,8 +212,9 @@ def _json_default(value: Any) -> Any:
     Returns:
         A dictionary for a mapping, a sorted list for a set, the plain Python
         value for a NumPy scalar or array (so ``numpy.int64(3)`` hashes as
-        ``3``), the ISO form of a date or a time, and the text of a path or a
-        UUID.
+        ``3``), the value of an enum member, the ISO form of a date or a time,
+        a path in its POSIX form (so one path hashes alike on every system)
+        and the text of a UUID.
 
     Raises:
         TypeError: For anything else, because its text is not its content: an
@@ -234,14 +235,16 @@ def _json_default(value: Any) -> Any:
         return value.value
     if isinstance(value, datetime | date | time):
         return value.isoformat()
-    if isinstance(value, PurePath | UUID):
+    if isinstance(value, PurePath):
+        return value.as_posix()
+    if isinstance(value, UUID):
         return str(value)
     raise TypeError(
         f"a step's inputs cannot hold a value of type {type(value).__name__!r}: "
         "its text is not its content, so two different values could be given "
         "the same name and one value two names. Pass what defines the step as "
         "text, numbers, booleans, None, lists, mappings, sets, NumPy values, "
-        "dates, paths or UUIDs."
+        "enum members, dates, paths or UUIDs."
     )
 
 
@@ -252,8 +255,9 @@ def param_hash(params: Mapping[str, Any]) -> str:
     JSON with sorted keys and no spaces, so the same mapping in another key
     order gives the same hash and any changed value gives another one. Besides
     the JSON types it holds sets (as sorted lists), mappings, NumPy values (as
-    their plain Python equivalents), dates and times (ISO), paths and UUIDs (as
-    text). A value of any other type is refused rather than written as text,
+    their plain Python equivalents), enum members (as their values), dates and
+    times (ISO), paths (in their POSIX form) and UUIDs (as text). A value of
+    any other type is refused rather than written as text,
     because the text of an object is not its content.
 
     Args:
@@ -552,12 +556,15 @@ def _short_listing(seen: int, count: int) -> StageError:
 def _list_pages(client: DeepOriginClient, **filters: Any) -> list[Mapping[str, Any]]:
     """Read every page of an executions listing.
 
-    The pages are asked for in an explicit order, so that a row cannot move
-    from one page to another between two requests and be served twice, or never.
-    What came back is counted by distinct execution id, so that a row served
-    twice can no longer stand in for one that was never served, and a listing
-    that ends before the platform's own count is refused instead of being read
-    as a shorter one.
+    The pages are asked for in an explicit order, so that a row whose data
+    changes between two requests does not move from one page to another. A row
+    created in the meantime still shifts the later pages by one, and two rows
+    created in the same millisecond have no fixed order between them: either
+    shows as a listing that falls short of the platform's count, which stops the
+    call. What came back is counted by distinct execution id, so that a row
+    served twice can no longer stand in for one that was never served, and a
+    listing that ends before the platform's own count is refused instead of
+    being read as a shorter one.
 
     Args:
         client: A client of the platform.
@@ -725,9 +732,10 @@ def _started(row: Mapping[str, Any]) -> bool:
         row: An execution row with ``started_at``.
 
     Returns:
-        ``True`` when the listing carried a ``startedAt`` that is not empty. The
-        platform leaves the key out of a row whose start is null, so a row
-        without it did not start.
+        ``True`` when the listing carried a ``startedAt`` that is not empty. A
+        listing may carry no ``startedAt`` key (as the recorded quote captures
+        do) or a null one; either way the row did not start, and a missing key
+        is read as a null.
     """
     return not _is_missing(row[_STARTED_AT])
 
@@ -743,7 +751,7 @@ def _flag(row: Mapping[str, Any] | pd.Series, column: str) -> bool:
         The value as a boolean, ``False`` when the row does not carry it.
     """
     value = row[column] if column in row else False
-    return bool(value) and not _is_missing(value)
+    return not _is_missing(value) and bool(value)
 
 
 def counts_toward_cost(row: Mapping[str, Any] | pd.Series) -> bool:
@@ -754,8 +762,8 @@ def counts_toward_cost(row: Mapping[str, Any] | pd.Series) -> bool:
     ``Cancelled`` execution counts only when the listing shows that it ran (a
     ``startedAt``) or that it was confirmed (a billing transaction). One that
     shows neither is a quote that was cancelled before it ran, which costs
-    nothing: the platform leaves ``startedAt`` out of such a row altogether, so
-    a missing key is a start that never happened and not an unknown one.
+    nothing: a listing may carry no ``startedAt`` key (as the recorded quote
+    captures do) or a null one, and either way the row did not start.
 
     Args:
         row: An execution row with ``status``, ``started_at`` and, when it was
@@ -982,23 +990,28 @@ def select_execution(
 
     The matches are the rows of ``rows`` with this ``step`` and ``index``.
 
-    - If no match has this hash and at least one of the matches is still worth
-      something to the run (it can be adopted, or its quote was confirmed), the
-      inputs changed since the run id was first used:
-      :class:`RunMismatchError`.
-    - If no match has this hash and every match is a dead attempt (one the tool
-      rejected at create time, a quote that failed or could not be paid for, or
-      one cancelled before it ran), there is nothing to protect: ``None``, and
-      the caller creates the step with the inputs it has now. This is how a
-      step whose inputs the tool refused is corrected without a new run id.
-    - Otherwise the OLDEST match with this hash whose status is not ``Failed``,
-      ``Cancelled``, ``FailedQuotation`` or ``InsufficientFunds`` is adopted.
+    - The OLDEST match with this hash whose status is not ``Failed``,
+      ``Cancelled``, ``FailedQuotation`` or ``InsufficientFunds`` is adopted,
+      whatever else the position holds.
     - With ``adopt_failed`` and no such match, a ``Failed`` match is returned
       for reading back (never re-creating it), except one that is a create-time
       rejection, which holds no result. A ``Cancelled`` match is returned only
       when the listing proves that it started (a ``started_at``); one that
       never started (for example a quote that was cancelled),
       ``FailedQuotation`` and ``InsufficientFunds`` are ignored.
+    - If nothing is adopted and at least one match with another hash is still
+      worth something to the run (it can be adopted, or its quote was
+      confirmed), the inputs changed since the run id was first used:
+      :class:`RunMismatchError`. A dead attempt of this very hash does not
+      excuse it: a run that docked under other inputs, was called again with
+      the ones it has now and found only cancelled quotes of its own, would
+      otherwise create the step again and pay a second time for what the other
+      inputs already paid for.
+    - If every match with another hash is a dead attempt (one the tool
+      rejected at create time, a quote that failed or could not be paid for, or
+      one cancelled before it ran), there is nothing to protect: ``None``, and
+      the caller creates the step with the inputs it has now. This is how a
+      step whose inputs the tool refused is corrected without a new run id.
     - Otherwise ``None``. Without ``adopt_failed`` a failed or cancelled match
       is ignored too, and the caller creates the step again.
 
@@ -1015,8 +1028,9 @@ def select_execution(
         The chosen row, or ``None``.
 
     Raises:
-        RunMismatchError: If the step exists under another hash only, and at
-            least one of those executions is still worth something to the run.
+        RunMismatchError: If nothing of this hash can be adopted and at least
+            one execution of the step under another hash is still worth
+            something to the run.
     """
     if rows.empty:
         return None
@@ -1024,22 +1038,6 @@ def select_execution(
     if matches.empty:
         return None
     same = order_executions(matches[matches[_HASH_COLUMN] == hash])
-    if same.empty:
-        if all(_is_dead_attempt(row) for _, row in matches.iterrows()):
-            logger.debug(
-                "step %s (%s): %d dead attempt(s) under other inputs, creating it again",
-                step,
-                index,
-                len(matches),
-            )
-            return None
-        raise RunMismatchError(
-            f"step {step!r} ({index!r}) already exists in this run with other "
-            "inputs: the inputs changed since this run id was first used.",
-            stage=step,
-            step=step,
-            index=index,
-        )
     live = same[~same[_STATUS].isin(_NEVER_ADOPTED)]
     if not live.empty:
         return live.iloc[0]
@@ -1047,4 +1045,20 @@ def select_execution(
         for _, row in same.iterrows():
             if _adoptable_failure(row):
                 return row
+    other = matches[matches[_HASH_COLUMN] != hash]
+    if not all(_is_dead_attempt(row) for _, row in other.iterrows()):
+        raise RunMismatchError(
+            f"step {step!r} ({index!r}) already exists in this run with other "
+            "inputs: the inputs changed since this run id was first used.",
+            stage=step,
+            step=step,
+            index=index,
+        )
+    if same.empty:
+        logger.debug(
+            "step %s (%s): %d dead attempt(s) under other inputs, creating it again",
+            step,
+            index,
+            len(other),
+        )
     return None

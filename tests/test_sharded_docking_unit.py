@@ -14,6 +14,7 @@ from collections import Counter
 from collections.abc import Callable, Iterator
 import contextlib
 import copy
+import dataclasses
 from dataclasses import dataclass, field
 import itertools
 from pathlib import Path
@@ -515,13 +516,13 @@ class FakeExecutions:
             dto["status"] = "FailedQuotation"
             return copy.deepcopy(dto)
         if dto["status"] != "Quoted":
-            raise DeepOriginException(message="not quoted", http_status=409)
+            raise DeepOriginException(message="not quoted", http_status=403)
         dto["status"] = "Running"
         dto["startedAt"] = "2026-01-01T09:30:00.000Z"
         if action == "lost_response":
             raise httpx.ReadTimeout("the answer was lost")
         if action == "lost_race":
-            raise DeepOriginException(message="already confirmed", http_status=409)
+            raise DeepOriginException(message="already confirmed", http_status=403)
         return copy.deepcopy(dto)
 
     def cancel(self, execution_id: str) -> dict[str, Any]:
@@ -1395,6 +1396,62 @@ def test_failed_quotation_answer_to_a_confirm_stops_the_round() -> None:
     assert "FailedQuotation" in info.value.user_message
     assert ledger.reserved == 0.0
     assert platform.of("wait") == []
+
+
+class _LedgerThatNamesWhoAsked(CostLedger):
+    """A ledger that lists the calls it was given with the key each one carried."""
+
+    def __init__(self, cap: float | None = None) -> None:
+        """Create the ledger with an empty list of calls."""
+        super().__init__(cap)
+        self.calls: list[tuple[str, Any]] = []
+
+    def reserve(self, amount: float, *, key: Any = None) -> bool:
+        """Note the call and set the room aside."""
+        self.calls.append(("reserve", key))
+        return super().reserve(amount, key=key)
+
+    def release(self, amount: float, *, key: Any = None) -> None:
+        """Note the call and give the room back."""
+        self.calls.append(("release", key))
+        super().release(amount, key=key)
+
+    def confirm(self, amount: float, *, key: Any = None) -> None:
+        """Note the call and record the confirmed quote."""
+        self.calls.append(("confirm", key))
+        super().confirm(amount, key=key)
+
+
+def test_a_shard_is_set_aside_and_confirmed_under_its_execution_id() -> None:
+    """Each shard names itself to the ledger, so another shard's room cannot be taken by mistake."""
+    platform = FakePlatform()
+    ledger = _LedgerThatNamesWhoAsked(1000.0)
+
+    run_dock(platform, candidates_of(5), ledger=ledger)
+
+    first, second = platform.exec_id("r0-s0"), platform.exec_id("r0-s1")
+    assert ledger.calls == [
+        ("reserve", first),
+        ("confirm", first),
+        ("reserve", second),
+        ("confirm", second),
+    ]
+
+
+def test_a_refused_confirm_gives_the_room_back_under_the_id_it_was_set_aside_under() -> (
+    None
+):
+    """The shard whose confirm is refused is the one whose room is given back."""
+    platform = FakePlatform()
+    platform.confirm_script[:] = ["failed_quotation"]
+    ledger = _LedgerThatNamesWhoAsked(1000.0)
+
+    with pytest.raises(StageError):
+        run_dock(platform, candidates_of(5), ledger=ledger)
+
+    first = platform.exec_id("r0-s0")
+    assert ledger.calls == [("reserve", first), ("release", first)]
+    assert ledger.reserved == 0.0
 
 
 def test_platform_restriction_stops_the_run() -> None:
@@ -3710,6 +3767,29 @@ def test_read_partial_holds_the_gap_round_until_every_shard_is_read() -> None:
     assert second.committed_cost == 12.0
 
 
+def test_a_round_that_cannot_be_read_in_the_last_round_does_not_promise_another_one() -> (
+    None
+):
+    """A ligand left without a pose in the last allowed round is not told to call again for another round."""
+    platform = FakePlatform()
+    platform.verdict = never_scored("L002", "L005")
+    platform.slow_ingestion = {"r0-s1"}
+
+    outcome = run_dock(
+        platform,
+        candidates_of(8),
+        on_ingestion_timeout="read_partial",
+        ingestion_timeout=0.05,
+        settings=DockingSettings(shard_size=4, max_gap_rounds=0),
+    )
+
+    assert statuses_of(outcome)[5] == "pending"
+    details = [d for d in outcome.dropped["detail"] if d.startswith("abcdefgh-000002")]
+    assert details == [
+        "abcdefgh-000002: no pose came back for this ligand after every round"
+    ]
+
+
 def test_read_partial_called_again_while_a_shard_is_unread_creates_nothing() -> None:
     """A repeat call that still cannot read the shard docks nothing again and pays nothing more."""
     platform = FakePlatform()
@@ -4777,6 +4857,51 @@ def test_a_shard_size_that_matches_no_part_of_a_split_is_refused_before_any_crea
     assert "r0-s0-0" in message and "up to 6 ligands" in message
     assert "Nothing was created or confirmed" in message
     assert caught.value.step == "dock"
+
+
+def test_a_resume_with_fewer_candidates_adopts_the_parts_of_an_earlier_split() -> None:
+    """Fewer candidates at a smaller shard size still find the parts a split left, and pay nothing twice."""
+    platform = FakePlatform(max_create_ligands=8)
+    run_dock(
+        platform,
+        candidates_of(32),
+        settings=DockingSettings(shard_size=16),
+        max_cost=100.0,
+    )
+    before = counts(platform)
+
+    outcome = run_dock(
+        platform,
+        candidates_of(32).iloc[:24],
+        settings=DockingSettings(shard_size=8),
+        max_cost=100.0,
+    )
+
+    assert counts(platform) == before
+    assert statuses_of(outcome) == ["scored"] * 24
+
+
+def test_a_resume_whose_first_half_changed_names_the_setting_to_restore() -> None:
+    """Changing the ligands of the first half of a shard is refused with the setting to restore, and nothing is sent."""
+    platform = FakePlatform(max_create_ligands=8)
+    first = candidates_of(16)
+    run_dock(platform, first, settings=DockingSettings(shard_size=16), max_cost=100.0)
+    before = counts(platform)
+    changed = first.copy()
+    changed["ligand_id"] = [
+        f"X{i:03d}" if i < 8 else v for i, v in enumerate(first["ligand_id"])
+    ]
+
+    with pytest.raises(RunMismatchError) as info:
+        run_dock(
+            platform,
+            changed,
+            settings=DockingSettings(shard_size=16),
+            max_cost=100.0,
+        )
+
+    assert "shard_size" in info.value.footer
+    assert counts(platform) == before
 
 
 def test_a_call_that_only_adopts_the_parts_of_a_split_is_not_refused() -> None:
@@ -5864,6 +5989,223 @@ def test_the_module_names_a_text_it_repeats_once() -> None:
     )
 
     assert {text: n for text, n in counts.items() if n >= 3} == {}
+
+
+# -- reading a quote and a reason off an execution ------------------------------------
+
+
+@pytest.mark.parametrize(
+    "dto",
+    [
+        {"quotationResult": ["not", "a", "mapping"]},
+        {"quotationResult": {"successfulQuotations": [{"priceTotal": "free"}]}},
+        {"quotationResult": {"successfulQuotations": [{"priceTotal": [1.0]}]}},
+    ],
+    ids=["a list for the result", "a price in words", "a price that is a list"],
+)
+def test_a_quotation_that_cannot_be_read_is_no_quote(dto: dict[str, Any]) -> None:
+    """An unreadable quotation is no quote: nothing is confirmed on a price that is not known."""
+    assert sharded_docking._quote_of_dto(dto) is None
+
+
+def test_the_quote_of_an_execution_is_the_sum_of_its_quotations() -> None:
+    """Each quotation the platform made adds its price to the quote of the execution."""
+    dto = {
+        "quotationResult": {
+            "successfulQuotations": [{"priceTotal": 1.5}, {"priceTotal": 2.0}]
+        }
+    }
+
+    assert sharded_docking._quote_of_dto(dto) == pytest.approx(3.5)
+
+
+@pytest.mark.parametrize(
+    ("reason", "text"),
+    [
+        ({"message": "no capacity"}, "no capacity"),
+        ("plain reason", "plain reason"),
+        ({"message": ""}, "no reason was given"),
+        ({"title": "only a title"}, "no reason was given"),
+        ("", "no reason was given"),
+        (None, "no reason was given"),
+        (7, "no reason was given"),
+    ],
+)
+def test_the_reason_of_a_failed_execution_is_its_message_or_its_text(
+    reason: Any, text: str
+) -> None:
+    """A reason given as a mapping with a message or as plain text is shown; any other says none was given."""
+    assert sharded_docking._reason_text(reason) == text
+
+
+def test_the_outcome_of_docking_cannot_be_changed_by_the_caller() -> None:
+    """What docking produced is a report of one call: its fields are not reassigned."""
+    outcome = run_dock(FakePlatform(), candidates_of(2))
+
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        outcome.committed_cost = 0.0  # type: ignore[misc]
+
+
+@pytest.mark.parametrize(
+    ("name", "execution_id", "label"),
+    [
+        ("", None, "r0-s1"),
+        ("shard-name", None, "shard-name"),
+        ("shard-name", "exec-9", "shard-name (exec-9)"),
+        ("", "exec-9", " (exec-9)"),
+    ],
+)
+def test_a_shard_is_named_by_its_name_and_its_execution_when_it_has_them(
+    name: str, execution_id: str | None, label: str
+) -> None:
+    """A message names a shard by its name, by its position when it has no name, and by its id once it has one."""
+    shard = sharded_docking._Shard(
+        round=0, base="r0-s1", ligand_ids=["L1"], name=name, execution_id=execution_id
+    )
+
+    assert shard.label == label
+
+
+@pytest.mark.parametrize(
+    ("known", "started_at", "started"),
+    [
+        (True, pd.Timestamp("2026-01-01T00:00:00Z"), True),
+        (True, pd.NaT, False),
+        (False, pd.Timestamp("2026-01-01T00:00:00Z"), False),
+        (False, pd.NaT, False),
+    ],
+)
+def test_an_adopted_execution_has_started_only_when_the_listing_knows_it_and_shows_when(
+    known: bool, started_at: Any, started: bool
+) -> None:
+    """A start time with no way to know it was read, or a read with no start time, is not a start."""
+    shard = sharded_docking._Shard(round=0, base="r0-s0", ligand_ids=["L1"])
+    row = pd.Series(
+        {
+            "quote": 2.0,
+            "execution_id": "exec-1",
+            "status": "Running",
+            "status_reason": None,
+            "started_known": known,
+            "started_at": started_at,
+        }
+    )
+
+    sharded_docking._adopt(shard, row)
+
+    assert shard.started is started
+    assert (shard.execution_id, shard.status, shard.quote) == ("exec-1", "Running", 2.0)
+
+
+def test_an_adopted_execution_with_no_quote_keeps_the_quote_the_shard_had() -> None:
+    """A listing that shows no quote does not erase one that was already read."""
+    shard = sharded_docking._Shard(round=0, base="r0-s0", ligand_ids=["L1"], quote=3.0)
+    row = pd.Series(
+        {
+            "quote": float("nan"),
+            "execution_id": "exec-1",
+            "status": "Quoted",
+            "status_reason": None,
+            "started_known": False,
+            "started_at": pd.NaT,
+        }
+    )
+
+    sharded_docking._adopt(shard, row)
+
+    assert shard.quote == 3.0
+
+
+class _RecordingEntity:
+    """An entity that records how it was synced and has the id it is given."""
+
+    def __init__(self, entity_id: Any, remote_path: str | None = "remote") -> None:
+        """Say what id it has and whether it is already on the platform."""
+        self.id = entity_id
+        self.remote_path = remote_path
+        self.synced: list[dict[str, Any]] = []
+
+    def sync(self, **kwargs: Any) -> None:
+        """Record the call."""
+        self.synced.append(kwargs)
+
+
+def test_the_inputs_are_synced_lazily_and_the_pose_only_when_it_is_not_on_the_platform() -> (
+    None
+):
+    """An input that is already there is not sent again, and a pose with a remote path is not synced at all."""
+    client = SimpleNamespace()
+    protein = _RecordingEntity("P1")
+    ligand = _RecordingEntity("L1")
+    placed = _RecordingEntity("X", remote_path="remote")
+    unplaced = _RecordingEntity("Y", remote_path=None)
+
+    sharded_docking.sync_inputs(client, protein, ligand, placed)
+    sharded_docking.sync_inputs(client, protein, ligand, unplaced)
+
+    assert protein.synced == [{"lazy": True, "client": client}] * 2
+    assert ligand.synced == [{"lazy": True, "client": client}] * 2
+    assert placed.synced == []
+    assert unplaced.synced == [{"lazy": True, "client": client}]
+
+
+@pytest.mark.parametrize("bad_id", [None, "", 7, ["P1"]])
+@pytest.mark.parametrize("which", ["protein", "reference_ligand"])
+def test_inputs_without_a_platform_id_after_syncing_are_refused_by_name(
+    which: str, bad_id: Any
+) -> None:
+    """An input that has no text id once synced cannot be docked, and the error says which one."""
+    entities = {
+        "protein": _RecordingEntity("P1"),
+        "reference_ligand": _RecordingEntity("L1"),
+    }
+    entities[which] = _RecordingEntity(bad_id)
+
+    with pytest.raises(ValueError, match=f"{which} must have a platform id"):
+        sharded_docking.sync_inputs(
+            SimpleNamespace(),
+            entities["protein"],
+            entities["reference_ligand"],
+            _RecordingEntity("X"),
+        )
+
+
+def test_a_listing_that_hides_many_executions_names_the_first_few_and_counts_the_rest() -> (
+    None
+):
+    """Five ids are named and the rest only counted, and exactly five need no "more"."""
+    driver = SimpleNamespace(
+        _seen_lock=threading.Lock(), _seen=set(), _ctx=SimpleNamespace(run_id="run-1")
+    )
+
+    with pytest.raises(StageError) as many:
+        sharded_docking._Driver._require_visible(
+            driver, pd.DataFrame(), {f"e{n}" for n in range(8)}
+        )
+    with pytest.raises(StageError) as five:
+        sharded_docking._Driver._require_visible(
+            driver, pd.DataFrame(), {f"e{n}" for n in range(5)}
+        )
+
+    assert "does not show 8 execution(s)" in str(many.value)
+    assert "e0, e1, e2, e3, e4 and 3 more." in str(many.value)
+    assert "e5" not in str(many.value)
+    assert "e0, e1, e2, e3, e4." in str(five.value)
+
+
+def test_the_round_of_a_docking_execution_is_read_from_its_name_when_it_has_one() -> (
+    None
+):
+    """Only a docking execution whose name says a round and whose id is text is listed with that round."""
+    rows = pd.DataFrame(
+        {
+            "step": [EXECUTION_STEP_DOCK] * 4 + ["search"],
+            "index": ["r0-s0", "unreadable", "r2-s1", "r12-s0", "r1-s0"],
+            "execution_id": ["e0", "e1", None, "e3", "e4"],
+        }
+    )
+
+    assert sharded_docking._execution_rounds(rows) == {"e0": 0, "e3": 12}
 
 
 @pytest.mark.parametrize(

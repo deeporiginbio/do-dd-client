@@ -281,6 +281,70 @@ def test_get_hands_back_a_body_that_is_not_a_mapping() -> None:
     assert results.get(result_type="pose", limit=None) == {"data": None}
 
 
+def test_get_cursor_paging_stops_at_a_body_that_is_not_a_page_that_names_a_next_cursor() -> (
+    None
+):
+    """A body that is not a page ends the run however it is labelled, and is handed back."""
+    envelope = {"error": "boom", "meta": {"nextCursor": "cursor-page-3"}}
+    fake_client = _RecordingResultsClient(
+        [
+            {"data": [{"id": "1"}], "meta": {"nextCursor": "cursor-page-2"}},
+            envelope,
+            {"data": [{"id": "never-asked-for"}], "meta": {}},
+        ]
+    )
+    results = Results(fake_client)  # type: ignore[arg-type]
+
+    response = results.get(sort={"measured_at": "desc"}, limit=None)
+
+    assert response == envelope
+    assert [body.get("cursor") for body in fake_client.post_json_bodies] == [
+        None,
+        "cursor-page-2",
+    ]
+
+
+def test_get_offset_paging_stops_at_a_body_that_is_not_a_page_that_says_there_is_more() -> (
+    None
+):
+    """The same holds for offset paging: a body that is not a page ends the run."""
+    envelope = {"error": "boom", "meta": {"hasMore": True}}
+    fake_client = _RecordingResultsClient(
+        [
+            {"data": [{"id": "1"}, {"id": "2"}], "meta": {"hasMore": True}},
+            envelope,
+            {"data": [{"id": "never-asked-for"}], "meta": {}},
+        ]
+    )
+    results = Results(fake_client)  # type: ignore[arg-type]
+
+    response = results.get(
+        result_type="pose", sort={"pose_score": "desc"}, limit=None, page_size=2
+    )
+
+    assert response == envelope
+    assert [body["offset"] for body in fake_client.post_json_bodies] == [0, 2]
+
+
+def test_get_offset_paging_stops_at_an_empty_page_that_says_there_is_more() -> None:
+    """An empty page is the end of the run, even when it says that more pages follow."""
+    fake_client = _RecordingResultsClient(
+        [
+            {"data": [{"id": "1"}], "meta": {"hasMore": True}},
+            {"data": [], "meta": {"hasMore": True}},
+            {"data": [{"id": "never-asked-for"}], "meta": {}},
+        ]
+    )
+    results = Results(fake_client)  # type: ignore[arg-type]
+
+    response = results.get(
+        result_type="pose", sort={"pose_score": "desc"}, limit=None, page_size=1
+    )
+
+    assert [row["id"] for row in response["data"]] == ["1"]
+    assert [body["offset"] for body in fake_client.post_json_bodies] == [0, 1]
+
+
 def test_get_canonical_sort_uses_cursor_pagination():
     """Canonical sort keys continue to paginate with cursor tokens."""
     fake_client = _RecordingResultsClient(
