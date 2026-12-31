@@ -2885,7 +2885,7 @@ class CandidateWorkflow:
             0,
             {CANDIDATE_REASON_NO_POSE: missing} if missing else {},
         )
-        constrained = scores[_COL_CONSTRAINED].fillna(True).astype(bool)
+        constrained = _constrained_mask(scores)
         return missing > 0, int((~constrained).sum()), (stage,), []
 
     def cancel(self) -> WorkflowStatus:
@@ -3240,6 +3240,27 @@ def _libraries_without_rows(
     if not named:
         return ()
     return tuple(library for library in requested if library not in answered)
+
+
+def _constrained_mask(scores: pd.DataFrame) -> pd.Series:
+    """Say for each score whether its docking was constrained.
+
+    A score that does not say counts as constrained: only a docking that is known
+    to have run without the constraint is counted as free. The values are read one
+    by one, so no version of pandas has to guess a type for a column that holds
+    truth values and missing ones together.
+
+    Args:
+        scores: The scores read back, with a ``constrained`` column.
+
+    Returns:
+        A boolean series on the index of ``scores``.
+    """
+    return pd.Series(
+        [True if pd.isna(value) else bool(value) for value in scores[_COL_CONSTRAINED]],
+        index=scores.index,
+        dtype=bool,
+    )
 
 
 def _below_target(result: _Read, asked_for: int | None) -> bool:
