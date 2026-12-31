@@ -237,7 +237,8 @@ def _heavy_atom_count(mol: Chem.Mol) -> int:
     return mol.GetNumHeavyAtoms()
 
 
-# Descriptors completed with RDKit where a source did not supply them.
+# Descriptors completed with RDKit where a source did not supply them, and
+# recomputed for a row whose key is another compound than the one supplied.
 _DESCRIPTORS: dict[str, Callable[[Chem.Mol], float | int]] = {
     _MOLECULAR_WEIGHT: Descriptors.MolWt,
     _LOGP: Crippen.MolLogP,
@@ -1047,7 +1048,8 @@ def assemble_candidates(
        collapsed. Native scores are compared as the sources wrote them, so a
        structure two libraries or two search modes returned keeps the row with
        the larger number even though the two scales are not the same, and the
-       property values of that row are the ones the windows below see.
+       property values of that row are the ones the windows below see, unless
+       step 7 recomputes them.
     3. A structure whose key still carries a SMILES extension block is removed
        (``unsupported_notation``): stripping the block would change what the
        structure means. Keying a row already drops the blocks that say nothing
