@@ -1180,6 +1180,9 @@ def test_unconfirmed_ingestion_with_no_row_does_not_claim_nothing_was_published(
     assert "no results file" not in message
     assert "ingest" in message
     assert "get_results()" in message
+    # An unconfirmed wait is worth repeating; the terminal wording is not used.
+    assert "again in a moment" in message
+    assert "will not change" not in message
 
 
 def test_confirmed_ingestion_with_no_row_says_no_results_file() -> None:
@@ -1530,21 +1533,58 @@ def test_get_results_accepts_a_payload_that_names_no_execution() -> None:
 # -- duplicate() leaves no trace of the source run ----------------------------
 
 
+# Every instance field a source execution's payload sets, with the value the
+# payload below carries, so an assertion on the copy cannot pass vacuously.
+_SOURCE_RUN_FIELDS = {
+    "progress": {"percent": 100},
+    "app": "some-app",
+    "approve_amount": 25,
+    "created_at": "2026-01-02T03:04:05Z",
+    "created_by": "user-7",
+    "started_at": "2026-01-02T03:04:06Z",
+    "completed_at": "2026-01-02T03:09:06Z",
+    "session": "session-9",
+}
+
+
+def _populated_dto() -> dict:
+    """A finished execution payload carrying every lifecycle field the SDK reads."""
+    return {
+        **_completed_dto(),
+        "progressReport": _SOURCE_RUN_FIELDS["progress"],
+        "app": _SOURCE_RUN_FIELDS["app"],
+        "approveAmount": _SOURCE_RUN_FIELDS["approve_amount"],
+        "createdAt": _SOURCE_RUN_FIELDS["created_at"],
+        "createdBy": _SOURCE_RUN_FIELDS["created_by"],
+        "startedAt": _SOURCE_RUN_FIELDS["started_at"],
+        "completedAt": _SOURCE_RUN_FIELDS["completed_at"],
+        "session": _SOURCE_RUN_FIELDS["session"],
+    }
+
+
 def test_duplicate_of_a_finished_search_has_no_execution_data() -> None:
     """Reading lifecycle fields on a copy reports no data instead of raising."""
-    client = _recording_client()
+    client = _recording_client(created=_populated_dto())
     search = _search(client)
     search.run()
+    assert search.dto is not None
+    assert search.runtime == 300.0
 
     copy = search.duplicate()
 
     assert copy.dto is None
-    assert copy.progress is None
     assert copy.runtime is None
-    assert copy.created_at is None
-    assert copy.started_at is None
-    assert copy.completed_at is None
-    assert copy.session is None
+
+
+@pytest.mark.parametrize("field", sorted(_SOURCE_RUN_FIELDS))
+def test_duplicate_keeps_no_field_of_the_source_run(field: str) -> None:
+    """Every value the source execution left on the instance is cleared on the copy."""
+    client = _recording_client(created=_populated_dto())
+    search = _search(client)
+    search.run()
+    assert getattr(search, field) == _SOURCE_RUN_FIELDS[field]
+
+    assert getattr(search.duplicate(), field) is None
 
 
 def test_duplicate_does_not_share_the_sources_watch_task() -> None:
@@ -1691,6 +1731,7 @@ def test_a_failed_ingestion_is_not_reported_as_try_again_later() -> None:
     assert "again in a moment" not in message
     assert "exec-1" in message
     assert "ingest" in message
+    assert "no results file" not in message
 
 
 def test_a_failed_ingestion_that_still_published_a_row_is_read() -> None:
@@ -1721,16 +1762,24 @@ def test_run_does_not_wait_when_the_create_already_finished() -> None:
 def test_run_falls_back_to_the_create_payload_when_the_wait_returns_nothing() -> None:
     """A wait that reports no payload must not lose the one the create returned.
 
-    Without the fallback the run reports an attribute error on ``None`` instead
-    of saying which execution is still going.
+    Without the fallback the run hands the results step nothing, and it fetches
+    the execution again to learn what the create call had already said.
     """
 
     class _EmptyWait(_RecordingExecutions):
-        """Executions double whose wait returns no payload at all."""
+        """Executions double whose wait returns no payload, and that counts gets."""
+
+        def __init__(self, *, created: dict, finished: dict | None = None) -> None:
+            super().__init__(created=created, finished=finished)
+            self.get_calls: list[str] = []
 
         def wait(self, executions: str, *, poll_interval: float, timeout) -> list[dict]:
             self.wait_calls.append({"poll_interval": poll_interval, "timeout": timeout})
             return []
+
+        def get(self, execution_id: str) -> dict:
+            self.get_calls.append(execution_id)
+            return self.finished
 
     created = {**_completed_dto(), "status": "Running"}
     client = _RecordingClient(_EmptyWait(created=created))
@@ -1739,6 +1788,7 @@ def test_run_falls_back_to_the_create_payload_when_the_wait_returns_nothing() ->
         _search(client).run()
 
     assert client.executions.wait_calls != []
+    assert client.executions.get_calls == []
     assert "exec-1" in str(caught.value)
 
 
@@ -1764,12 +1814,17 @@ def _rejecting(error: Exception) -> _RecordingClient:
     return _RecordingClient(_RejectingExecutions(error=error))
 
 
+_PLATFORM_REJECTION = "limit: 50000 is greater than the maximum of 1000"
+_PLATFORM_REJECTION_DATA = {"message": _PLATFORM_REJECTION, "code": "BAD_REQUEST"}
+
+
 def _bad_request() -> DeepOriginException:
     """The platform's own rejection of a limit the registered tool will not take."""
     return DeepOriginException(
         title="Bad request",
-        message="limit: 50000 is greater than the maximum of 1000",
+        message=_PLATFORM_REJECTION,
         http_status=400,
+        response_data=_PLATFORM_REJECTION_DATA,
     )
 
 
@@ -1785,6 +1840,11 @@ def test_a_rejected_large_limit_names_the_version_that_accepts_it() -> None:
     message = str(caught.value)
     assert LIGAND_SEARCH_LARGE_LIMIT_MIN_VERSION in message
     assert "50000" in message
+    # The platform's own words and its machine-readable evidence survive the
+    # rewrite, so a caller that parsed either still can.
+    assert _PLATFORM_REJECTION in caught.value.user_message
+    assert caught.value.http_status == 400
+    assert caught.value.response_data == _PLATFORM_REJECTION_DATA
     assert caught.value.__cause__ is error
 
 
@@ -1823,9 +1883,15 @@ def test_the_first_limit_above_the_old_ceiling_gets_the_hint() -> None:
 
 
 def test_a_restriction_is_not_rewritten_as_a_tool_version_problem() -> None:
-    """A licensing or billing rejection keeps its own type and message."""
+    """A licensing or billing rejection keeps its own type and message.
+
+    Restrictions arrive as HTTP 400, the same status a refused limit has, so
+    only the type tells them apart.
+    """
     error = PlatformRestrictionError(
-        "This organization may not run this tool", action="Ask an administrator"
+        "This organization may not run this tool",
+        action="Ask an administrator",
+        http_status=400,
     )
     client = _rejecting(error)
     search = _search(client, limit=50_000)

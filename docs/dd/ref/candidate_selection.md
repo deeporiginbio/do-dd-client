@@ -184,9 +184,14 @@ It favours outliers, so filter the pool for drug-likeness first.
   `exclusive_minimum` for `>`. One side cannot be given both ways. A bound is
   compared in the precision of the column it is applied to, so a `float32`
   column keeps the rows written exactly on either bound, and a column of whole
-  numbers is compared exactly however large the numbers are. Timestamps and
-  durations are not property values: a column of them is a `TypeError` rather
-  than a window on nanoseconds.
+  numbers is compared exactly however large the numbers are; a nullable or
+  arrow-backed column is read at its own width like any other. Two kinds of
+  column fall back to `float64`, where values above 2**53 compare
+  approximately: a column of whole numbers that also has a missing value, and
+  a column that pandas leaves as objects, such as whole numbers beyond what 64
+  bits can hold. Timestamps
+  and durations are not property values: a column of them is a `TypeError`
+  rather than a window on nanoseconds.
 - **A missing value under `on_missing="drop"` is one failure.** It is counted
   like a value outside its window, so `max_failures` can absorb it: with
   `max_failures=1` a compound missing one value is kept if every other window

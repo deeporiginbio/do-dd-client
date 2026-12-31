@@ -819,14 +819,32 @@ def test_padding_around_the_core_is_tolerated():
 
 @pytest.mark.parametrize("core_format", ["smarts", "smiles"])
 @pytest.mark.parametrize("smiles", [[], ["Cc1ccc(F)cc1"]])
-def test_mixed_isotope_and_map_number_labels_are_rejected(core_format, smiles):
+@pytest.mark.parametrize(
+    "core",
+    [
+        "[1*]c1ccc([*:2])cc1",
+        # an atom written with both is labelled by its map number, so this is
+        # the same mix: RDKit matches no structure against either spelling
+        "[1*]c1ccc([1*:2])cc1",
+        "[1*]c1ccc([5*:2])cc1",
+    ],
+)
+def test_mixed_isotope_and_map_number_labels_are_rejected(core_format, smiles, core):
     with pytest.raises(ValueError, match="mix"):
-        decompose_rgroups(
-            _frame(smiles), core="[1*]c1ccc([*:2])cc1", core_format=core_format
-        )
+        decompose_rgroups(_frame(smiles), core=core, core_format=core_format)
 
 
-@pytest.mark.parametrize("core", ["[1*]c1ccc([2*])cc1", "[*:1]c1ccc([*:2])cc1"])
+@pytest.mark.parametrize(
+    "core",
+    [
+        "[1*]c1ccc([2*])cc1",
+        "[*:1]c1ccc([*:2])cc1",
+        # atoms written with both an isotope and a map number are labelled by
+        # the map number, in one style or the other
+        "[*:1]c1ccc([5*:2])cc1",
+        "[5*:1]c1ccc([6*:2])cc1",
+    ],
+)
 def test_uniform_label_styles_work(core):
     out = decompose_rgroups(_frame(["Cc1ccc(F)cc1"]), core=core)
     assert out.loc[0, "rgroup_status"] == "ok"
@@ -1105,6 +1123,30 @@ def test_distinct_attachment_labels_on_the_same_shape_are_accepted():
     out = decompose_rgroups(_frame(["Cc1cc(F)ccc1"]), core="[*:5]c1cc([*:6])ccc1")
     assert list(out["rgroup_status"]) == ["ok"]
     assert {c for c in out.columns if _RGROUP.match(c)} == {"R5", "R6"}
+
+
+@pytest.mark.parametrize("core", ["[5*:1]c1ccc([1*:1])cc1", "[7*:1]c1ccc([3*:1])cc1"])
+def test_core_that_repeats_a_map_number_is_rejected(core):
+    # both atoms carry an isotope and a map number: RDKit labels them by the
+    # map number, so these two attachment points share the label 1
+    with pytest.raises(ValueError, match="more than one atom of the core"):
+        decompose_rgroups(_frame(["Cc1ccc(F)cc1", "Clc1ccc(Br)cc1"]), core=core)
+
+
+@pytest.mark.parametrize(
+    ("core", "columns"),
+    [
+        ("[2*:1]c1ccc([1*:2])cc1", {"R1", "R2"}),
+        ("[1*:3]c1ccc([2*:4])cc1", {"R3", "R4"}),
+        ("[100*:1]c1ccc([*:2])cc1", {"R1", "R2"}),
+    ],
+)
+def test_a_map_number_wins_over_the_isotope_on_the_same_atom(core, columns):
+    # the isotopes differ from the map numbers and may even be out of range;
+    # the map number is the label RDKit uses, so the columns follow it
+    out = decompose_rgroups(_frame(["Cc1ccc(F)cc1", "Clc1ccc(Br)cc1"]), core=core)
+    assert list(out["rgroup_status"]) == ["ok", "ok"]
+    assert {c for c in out.columns if _RGROUP.match(c)} == columns
 
 
 @pytest.mark.parametrize("core", ["c1ccc(*)cc1*", "c1ccc([*:2])cc1[*:1]"])
@@ -1787,6 +1829,17 @@ def test_large_set_against_an_unlabelled_core_warns_with_the_remedies(monkeypatc
     assert "[*:1]" in message and "chunks" in message
     # the warning points at the caller, not at a frame inside the package
     assert warned[0].filename == __file__
+
+
+def test_the_costly_set_warning_starts_above_two_hundred_structures():
+    """The real threshold, not the lowered one: 200 distinct structures run quietly."""
+    rows = ["C" * length for length in range(1, 202)]
+    assert len(set(rows)) == 201
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        decompose_rgroups(_frame(rows[:200]), core="c1ccccc1")
+    with pytest.warns(UserWarning, match="201 distinct structures"):
+        decompose_rgroups(_frame(rows), core="c1ccccc1")
 
 
 def test_a_labelled_core_and_a_small_set_do_not_warn(monkeypatch):

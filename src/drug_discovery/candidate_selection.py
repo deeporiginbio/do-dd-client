@@ -155,7 +155,12 @@ class PropertyFilter:
 
     A bound is compared in the precision of the column it is applied to: on a
     ``float32`` column a bound is rounded to the nearest value that column can
-    hold, since a finer one is not a boundary any of its values could fall on.
+    hold, since a finer one is not a boundary any of its values could fall on,
+    and a column of whole numbers is compared exactly however large they are.
+    Two kinds of column fall back to ``float64``, where values above 2**53
+    compare approximately: a column of whole numbers that also has a missing
+    value, since no whole number stands for one, and a column that pandas
+    leaves as objects, such as whole numbers beyond what 64 bits can hold.
 
     Attributes:
         column: Name of the DataFrame column to test.
@@ -907,7 +912,7 @@ def _warn_key_overwritten(work: pd.DataFrame, keys: Sequence[str | None]) -> Non
     replaced = sum(
         1
         for was, now in zip(existing, keys, strict=True)
-        if not pd.isna(was) and was != now
+        if _held_something_else(was, now)
     )
     if replaced:
         warnings.warn(
@@ -918,6 +923,18 @@ def _warn_key_overwritten(work: pd.DataFrame, keys: Sequence[str | None]) -> Non
             UserWarning,
             stacklevel=_caller_stacklevel(),
         )
+
+
+def _held_something_else(was: Any, now: str | None) -> bool:
+    """Return whether a key cell held a value other than the key now written.
+
+    A cell that is not a scalar (a list, an array, a mapping) is never a
+    normalized structure, and asking whether it is missing would raise instead
+    of answer, which an advisory warning must not do.
+    """
+    if not pd.api.types.is_scalar(was):
+        return True
+    return not pd.isna(was) and was != now
 
 
 def _structure_keys(values: Iterable[Any], **options: bool) -> list[str | None]:
@@ -1201,13 +1218,23 @@ def _column_values(converted: pd.Series) -> np.ndarray:
     Widening every column to ``float64`` changes the numbers it holds: a
     ``float32`` 4.2 becomes 4.199999809, just below a bound of 4.2 written as an
     ordinary float, and a whole number above 2**53 cannot be held at all. The
-    column's own dtype is kept where it can carry the values and the
-    missing-value marker; anything else, a nullable extension dtype included,
-    falls back to ``float64``.
+    column's own precision is kept wherever it can carry the values and the
+    missing-value marker, for a nullable or arrow-backed column as much as for a
+    plain one. Only two kinds of column still widen to ``float64``: a column of
+    whole numbers that has a missing value, since no whole number stands for
+    one, and a column numbers were read into as objects.
     """
     dtype = converted.dtype
-    if isinstance(dtype, np.dtype) and dtype.kind in "fiu":
-        return converted.to_numpy(dtype=dtype)
+    if isinstance(dtype, np.dtype):
+        if dtype.kind in "fiu":
+            return converted.to_numpy(dtype=dtype)
+        return converted.to_numpy(dtype="float64", na_value=np.nan)
+    width = getattr(dtype, "numpy_dtype", None)
+    if isinstance(width, np.dtype):
+        if width.kind == "f":
+            return converted.to_numpy(dtype=width, na_value=np.nan)
+        if width.kind in "iu" and not converted.isna().any():
+            return converted.to_numpy(dtype=width)
     return converted.to_numpy(dtype="float64", na_value=np.nan)
 
 
@@ -1242,22 +1269,40 @@ def _comparable_bound(
     ordinary float, and a whole number above 2**53 cannot be widened at all. So
     a bound is cast to the column's own float type instead, and on a column of
     whole numbers it is rounded in the direction that leaves the comparison
-    unchanged. A bound that is infinite, or outside the range the column's type
-    can hold, is left as it is: widening then cannot change the outcome.
+    unchanged. An infinite bound is already a boundary every type shares. A
+    finite bound no whole-number column can hold is replaced by an infinity of
+    the same sign, which every value of the column falls on the same side of,
+    since casting it to the column's type would wrap it round. A finite bound
+    too large for a narrow float column is widened to ``float64`` instead, which
+    holds it and holds every value of the column exactly.
     """
-    kind = values.dtype.kind
     if not math.isfinite(bound):
         return bound
-    # Every bound is a number a float can hold: PropertyFilter checked that.
-    size = abs(float(bound))
-    if kind == "f" and size <= float(np.finfo(values.dtype).max):
-        return values.dtype.type(bound)
-    if kind in "iu":
-        whole = round_to_whole(bound)
+    if values.dtype.kind in "iu":
+        whole = _as_whole(bound, round_to_whole)
         limits = np.iinfo(values.dtype)
         if limits.min <= whole <= limits.max:
             return whole
-    return bound
+        return math.copysign(math.inf, whole)
+    # What is left is a float column, the only other kind a column is read as,
+    # and a bound a float can hold: PropertyFilter checked that.
+    if abs(float(bound)) <= float(np.finfo(values.dtype).max):
+        return values.dtype.type(bound)
+    return np.float64(bound)
+
+
+def _as_whole(bound: Any, round_to_whole: Callable[[float], int]) -> int:
+    """Return a bound as the whole number it is compared against.
+
+    A bound that is already a whole number is taken as it stands: rounding it
+    would not move it, and a numpy integer has no rounding of its own, so
+    rounding it goes through a float and loses every digit past the 53rd.
+    Anything else is rounded in the direction that leaves the comparison
+    unchanged.
+    """
+    if isinstance(bound, (int, np.integer)):
+        return int(bound)
+    return round_to_whole(bound)
 
 
 def _require_no_missing(numeric: Mapping[str, np.ndarray]) -> None:
