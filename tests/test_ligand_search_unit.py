@@ -1180,6 +1180,8 @@ def test_unconfirmed_ingestion_with_no_row_does_not_claim_nothing_was_published(
     assert "no results file" not in message
     assert "ingest" in message
     assert "get_results()" in message
+    assert "again in a moment" in message, "an unconfirmed ingestion invites a retry"
+    assert "will not change that" not in message, "and is not reported as failed"
     # An unconfirmed wait is worth repeating; the terminal wording is not used.
     assert "again in a moment" in message
     assert "will not change" not in message
