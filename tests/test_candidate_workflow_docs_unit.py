@@ -320,6 +320,38 @@ def test_the_result_table_names_real_columns_and_the_ones_the_text_uses():
     } <= documented
 
 
+NOTE_PREFIXES = (
+    "capped",
+    "truncated",
+    "below_target",
+    "empty_result",
+    "no_rows",
+    "adopted",
+    "check",
+    "retracted",
+)
+SOURCES = (
+    PAGE.parent.parent.parent.parent
+    / "src"
+    / "drug_discovery"
+    / "candidate_workflow.py",
+    PAGE.parent.parent.parent.parent
+    / "src"
+    / "drug_discovery"
+    / "docking_prescreen.py",
+)
+
+
+@pytest.mark.parametrize("prefix", NOTE_PREFIXES)
+def test_every_stage_note_the_page_names_is_one_the_code_writes(prefix):
+    """The examples of stage notes are the note names the run really records."""
+    page = PAGE.read_text(encoding="utf-8")
+    code = "".join(source.read_text(encoding="utf-8") for source in SOURCES)
+
+    assert f"`{prefix}:" in page, "the page gives this note as an example"
+    assert f'"{prefix}' in code, "the code writes a note of this name"
+
+
 REFERENCE_PAGES = (
     PAGE.parent.parent / "ref" / "candidate_helpers.md",
     PAGE.parent.parent / "ref" / "candidate_workflow.md",

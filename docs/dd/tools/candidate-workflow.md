@@ -186,7 +186,7 @@ pd.DataFrame([dataclasses.asdict(stage) for stage in plan.stages])
 | `n_failed` | Rows that were tried and could not be done |
 | `n_skipped` | Rows deliberately not attempted, for example because of the cost cap |
 | `reasons` | Reason code to number of rows. The counts add up: `n_in = n_out + n_dropped + n_failed + n_skipped`, and the reasons add up to the rows that did not come out |
-| `notes` | Remarks that are not row counts, for example `capped:s1` (an enumeration reached its target count), `adopted:2` (executions found on the platform instead of created) or `check:unsupported_element=1` (how many structures failed that check) |
+| `notes` | Remarks that are not row counts, for example `capped:s1` (an enumeration returned as many products as it was asked for, and more exist), `truncated:ECFP4` (a search the tool cut short), `below_target:s1` (an enumeration returned fewer products than it was asked for without saying it was cut short), `empty_result:MCS` and `no_rows:<library>` (a step or a library that returned nothing), `adopted:2` (executions found on the platform instead of created), `check:unsupported_element=1` (how many structures failed that check) or `retracted:3` (ligands that left the final batch of an earlier call) |
 
 The reasons you will meet:
 
@@ -260,17 +260,27 @@ The shard size is the exception: it is not part of the names. A call with anothe
 `RunMismatchError` when paid shards exist that the new layout does not account
 for and the call would create something.
 
-The settings that define the pool (`budget`, `seed`, `shares`, `exclude`, the
-property filters and the fixed core) are checked too. Once the run has docked, a
-call raises `RunMismatchError` before anything is registered when more of its
+The settings that define the pool (`budget`, `shares`, `exclude`, the property
+filters and the fixed core) are checked too. Once the run has docked, a call
+raises `RunMismatchError` before anything is registered when more of its
 candidates than the registration tolerates (more than two, and more than
 `max_unresolved_fraction` of all candidates; with a fraction of 0, any) have no
 ligand in the project, and the error lists those settings, because the platform
-keeps a hash of the inputs and not their values. A smaller change is not caught
+keeps a hash of the inputs and not their values. The other cause it names is a
+look-up that cannot match a candidate the project does hold, which happens when
+the platform treats two candidates of the pool as one molecule; if the settings
+are unchanged, that is what it is, and raising `max_unresolved_fraction` above
+the share the message gives lets the call go on. A smaller change is not caught
 there: any new ligands are registered and the docking step then refuses the
 shards the run does not hold. Restore the
 input, or start a new run with a new run id (the ligands the first run
 registered are then found as ligands the project already has).
+
+`seed` is not among them. It only varies a diversity pick that has no score to
+start from, and every candidate here is scored by its similarity to the hit, so
+changing it does not change the pool. Change `budget`, `shares`, `exclude` or
+the property windows for another selection, and `enumeration.seed` to have a
+site sample other products.
 
 **A lost run id.** `CandidateWorkflow.find_runs` is read-only and lists the runs
 of a project with their state and committed cost:
@@ -287,12 +297,16 @@ derives its state from them without creating anything: `not_started`,
 `running`, `awaiting_approval` (a docking execution is parked as a quote) or
 `finished`. `finished` covers completed, failed and cancelled executions alike,
 because the executions alone cannot say why a run ended: read `has_gaps` and the
-stage counts. It also carries `committed_cost`, `quoted_cost`, `free_docked`
+stage counts. The `has_gaps` a run establishes covers the candidates that ended
+`failed` or `skipped`, and not one whose result is only not readable yet
+(`pending`), because calling again reads it; a deep status cannot tell the two
+apart, so it counts that one too. It also carries `committed_cost`, `quoted_cost`, `free_docked`
 and the executions. `workflow.status(deep=True)` reads the docking results too
 and is slower. `workflow.cancel()` cancels every execution of the run that can
-still be cancelled, parked quotes included. An enumeration cannot be cancelled
-and finishes by itself, and an execution that was already confirmed may still be
-charged for what it used. `cancel()` does not stop a `run()` that is still going:
+still be cancelled, parked quotes included. An enumeration the service has taken
+cannot be cancelled and finishes by itself, which the notes say; one that is
+parked as a quote has not been taken and is cancelled like any other quote, and
+an execution that was already confirmed may still be charged for what it used. `cancel()` does not stop a `run()` that is still going:
 that call reads a cancelled shard as a gap and may quote and confirm it again
 under the cap, so interrupt the call first and then cancel. These three calls
 take the platform's listing at face
@@ -452,6 +466,13 @@ the hit they were derived from and the rank. A ligand that the project already h
 returned table. The run name defaults to `run-` and the first 8 characters of
 the run id, and the tag also tells a later call that the run annotated the
 ligand.
+
+A later call settles on the final batch of the last call: a ligand of the run
+that left the batch is given its candidate id back as a name and loses the run
+and rank tags, keeping the tag that says what it was derived from, and the
+annotate stage notes how many were taken back (`retracted:<n>`, and
+`retraction_failed:<n>` for the ones the platform refused). A ligand the project
+already had is left alone here too.
 
 ## Settings
 
