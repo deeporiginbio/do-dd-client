@@ -1810,12 +1810,17 @@ def _rejecting(error: Exception) -> _RecordingClient:
     return _RecordingClient(_RejectingExecutions(error=error))
 
 
+_PLATFORM_REJECTION = "limit: 50000 is greater than the maximum of 1000"
+_PLATFORM_REJECTION_DATA = {"message": _PLATFORM_REJECTION, "code": "BAD_REQUEST"}
+
+
 def _bad_request() -> DeepOriginException:
     """The platform's own rejection of a limit the registered tool will not take."""
     return DeepOriginException(
         title="Bad request",
-        message="limit: 50000 is greater than the maximum of 1000",
+        message=_PLATFORM_REJECTION,
         http_status=400,
+        response_data=_PLATFORM_REJECTION_DATA,
     )
 
 
@@ -1831,6 +1836,11 @@ def test_a_rejected_large_limit_names_the_version_that_accepts_it() -> None:
     message = str(caught.value)
     assert LIGAND_SEARCH_LARGE_LIMIT_MIN_VERSION in message
     assert "50000" in message
+    # The platform's own words and its machine-readable evidence survive the
+    # rewrite, so a caller that parsed either still can.
+    assert _PLATFORM_REJECTION in caught.value.user_message
+    assert caught.value.http_status == 400
+    assert caught.value.response_data == _PLATFORM_REJECTION_DATA
     assert caught.value.__cause__ is error
 
 
@@ -1869,9 +1879,15 @@ def test_the_first_limit_above_the_old_ceiling_gets_the_hint() -> None:
 
 
 def test_a_restriction_is_not_rewritten_as_a_tool_version_problem() -> None:
-    """A licensing or billing rejection keeps its own type and message."""
+    """A licensing or billing rejection keeps its own type and message.
+
+    Restrictions arrive as HTTP 400, the same status a refused limit has, so
+    only the type tells them apart.
+    """
     error = PlatformRestrictionError(
-        "This organization may not run this tool", action="Ask an administrator"
+        "This organization may not run this tool",
+        action="Ask an administrator",
+        http_status=400,
     )
     client = _rejecting(error)
     search = _search(client, limit=50_000)
