@@ -137,9 +137,7 @@ def test_prescreen_strips_the_text_the_way_the_tool_does() -> None:
     padded_wide = ["CC(=O)Nc1ccc(O)cc1\u00a0", "\u3000C1CCNCC1"]
     blank = ["   ", "", "\u00a0"]
 
-    result = screen_for_docking(
-        frame_of([*plain, *padded_ascii, *padded_wide, *blank])
-    )
+    result = screen_for_docking(frame_of([*plain, *padded_ascii, *padded_wide, *blank]))
 
     assert result.candidates["structure_key"].tolist() == [
         *plain,

@@ -1311,8 +1311,8 @@ _STARTED_AT = "started_at"
 _STARTED_KNOWN = "started_known"
 _HASH = "hash"
 _LAYOUT_NAMES_LISTED = 5
-_COUNT_SLACK = 1e-9
-"""Slack on the ligand count a share allows, for the error of the multiplication.
+_COUNT_EPSILON = 1e-9
+"""Room allowed on the ligand count a share gives, for the error of the product.
 
 It is about counts, not about money, so it is not the cost tolerance: retuning
 that one must not change how many rejected ligands a round tolerates."""
@@ -3350,7 +3350,7 @@ class _Driver:
             self.n_isolation - self._round_mark,
         )
         tolerated = DOCKING_REJECTED_TOLERATED if allowed > 0 else 0
-        if len(found) <= max(allowed * len(in_round) + _COUNT_SLACK, tolerated):
+        if len(found) <= max(allowed * len(in_round) + _COUNT_EPSILON, tolerated):
             return
         always = (
             f" and than the {tolerated} that are always allowed" if tolerated else ""
