@@ -120,6 +120,17 @@ def test_every_name_a_row_can_be_dropped_with_is_a_documented_check() -> None:
     )
 
 
+def test_a_molecule_with_no_heavy_atom_is_not_taken_for_a_metal() -> None:
+    """A metal-only molecule has heavy atoms and all of them metals: hydrogen alone has none, so it is not one."""
+    hydrogen_only = ["[H][H]", "[H]", "[2H][2H]"]
+
+    result = screen_for_docking(frame_of([*hydrogen_only, ZINC_ION]))
+
+    assert details_of(result) == ["metal_only"], "only the zinc ion is metal-only"
+    assert result.dropped["smiles"].tolist() == [ZINC_ION]
+    assert result.candidates["structure_key"].tolist() == hydrogen_only
+
+
 def test_prescreen_passes_drug_like_molecules() -> None:
     """Ordinary drug-like structures pass every check, including the embedding."""
     result = screen_for_docking(frame_of(DRUG_LIKE))

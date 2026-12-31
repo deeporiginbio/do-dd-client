@@ -3822,12 +3822,30 @@ def test_a_ligand_id_that_is_not_text_is_refused() -> None:
         run_dock(FakePlatform(), frame)
 
 
-def test_a_candidate_with_an_id_but_no_structure_is_refused() -> None:
-    """A row with an id and nothing to build the ligand from cannot be docked."""
+@pytest.mark.parametrize(
+    ("structures", "row"),
+    [
+        pytest.param(["CCO", None], 1, id="a missing structure"),
+        pytest.param(["CCO", ""], 1, id="an empty structure"),
+        pytest.param(["CCO", 5], 1, id="a structure that is not text"),
+        pytest.param(None, 0, id="no structure column at all"),
+    ],
+)
+def test_a_candidate_with_an_id_but_no_structure_is_refused(
+    structures: list[object] | None, row: int
+) -> None:
+    """A row with an id and nothing to build the ligand from cannot be docked, and the error names the row."""
     frame = candidates_of(2)
-    frame["structure_key"] = ["CCO", None]
+    if structures is None:
+        frame = frame.drop(
+            columns=[name for name in ("structure_key", "smiles") if name in frame]
+        )
+    else:
+        frame["structure_key"] = structures
 
-    with pytest.raises(ValueError, match="no structure_key or smiles"):
+    with pytest.raises(
+        ValueError, match=f"row {row} has a ligand id but no structure_key or smiles"
+    ):
         run_dock(FakePlatform(), frame)
 
 
@@ -5222,6 +5240,38 @@ def test_a_shard_size_that_matches_no_part_of_a_split_is_refused_before_any_crea
     assert "r0-s0-0" in message and "up to 6 ligands" in message
     assert "Nothing was created or confirmed" in message
     assert caught.value.step == "dock"
+
+
+def test_a_resume_that_regroups_the_ligands_is_refused_before_any_create_although_one_shard_matches() -> (
+    None
+):
+    """Ten ligands in shards of 4 plan 4, 3 and 3: the first shard is the one the run paid for.
+
+    The second shard sits at a position the run holds with other ligands, and the
+    third is new. The call is refused as a whole, before the third is created or
+    confirmed, and not after it has created the shard that does not match.
+    """
+    platform = FakePlatform()
+    run_dock(
+        platform,
+        candidates_of(8),
+        settings=DockingSettings(shard_size=4),
+        max_cost=100.0,
+    )
+    before = counts(platform)
+    assert before == (2, 2)
+
+    with pytest.raises(
+        RunMismatchError, match=r"\('r0-s1'\) already exists in this run with other"
+    ):
+        run_dock(
+            platform,
+            candidates_of(10),
+            settings=DockingSettings(shard_size=4),
+            max_cost=100.0,
+        )
+
+    assert counts(platform) == before, "nothing was created or confirmed"
 
 
 def test_a_resume_with_fewer_candidates_adopts_the_parts_of_an_earlier_split() -> None:
