@@ -900,11 +900,13 @@ LIGAND_REGISTRATION_MAX_CHUNK_SIZE = 1000
 """Largest number of ligands one registration request may carry."""
 
 LIGAND_REGISTRATION_FIRST_CHUNK_ROWS = 1
-"""Rows in the first create request of a registration that stops on a merge.
+"""Rows in each create request of the careful start of a registration.
 
 A look-up that cannot see the project's ligands cannot be told from an empty
-project, so the first create is the first chance to see a merge. It carries
-this many rows, so such a look-up puts at most this many ligands at risk.
+project, so a create is the first chance to see a merge. Every request of the
+careful start carries this many rows, so one such request puts at most this
+many ligands at risk; how many requests the careful start may make before it
+stops is ``LIGAND_REGISTRATION_PROBE_ROWS``.
 """
 
 LIGAND_REGISTRATION_PROBE_ROWS = 3
