@@ -609,6 +609,52 @@ def test_search_settings_refuse_bad_values(kwargs: dict[str, Any]) -> None:
         SearchSettings(**kwargs)
 
 
+def test_each_search_mode_can_be_given_its_own_similarity_cutoff() -> None:
+    """A mapping gives every mode its own cutoff; a plain number applies to all of them."""
+    shared = SearchSettings()
+    per_mode = SearchSettings(threshold={"ECFP4": 0.4, "MCS": 0.7})
+
+    assert shared.threshold_for("ECFP4") == shared.threshold_for("MCS")
+    assert per_mode.threshold_for("ECFP4") == 0.4
+    assert per_mode.threshold_for("MCS") == 0.7
+    assert dict(per_mode.threshold) == {"ECFP4": 0.4, "MCS": 0.7}
+
+
+def test_a_cutoff_per_mode_reaches_the_search_object_and_only_its_own_step() -> None:
+    """Each search is built and named with its own cutoff, so one mode's change leaves the other's step alone."""
+    client = base_client()
+    client.project_id = PROJECT
+    shared = SearchSettings(threshold=0.4)
+    per_mode = SearchSettings(threshold={"ECFP4": 0.4, "MCS": 0.7})
+
+    searches = {
+        mode: factory_of(client, search=per_mode).make_search(mode)
+        for mode in ("ECFP4", "MCS")
+    }
+
+    assert (searches["ECFP4"].threshold, searches["MCS"].threshold) == (0.4, 0.7)
+    for mode, same in (("ECFP4", True), ("MCS", False)):
+        changed = factory_of(client, search=per_mode).search_step(mode).digest
+        assert (
+            changed == factory_of(client, search=shared).search_step(mode).digest
+        ) is same
+
+
+@pytest.mark.parametrize(
+    "threshold",
+    [
+        {"ECFP4": 0.4},
+        {"ECFP4": 0.4, "MCS": 0.7, "TANIMOTO": 0.5},
+        {"ECFP4": 0.4, "MCS": float("inf")},
+        {"ECFP4": 0.4, "MCS": None},
+    ],
+)
+def test_a_cutoff_mapping_must_name_every_mode_with_a_number(threshold: Any) -> None:
+    """A mapping that leaves a mode out, names an unknown one or holds a value that is not a number is refused."""
+    with pytest.raises(ValueError, match="search.threshold"):
+        SearchSettings(threshold=threshold)
+
+
 def test_numpy_whole_numbers_are_made_plain_ints() -> None:
     """The tool classes refuse NumPy integers, so the settings convert them."""
     search = SearchSettings(limit=np.int64(50))

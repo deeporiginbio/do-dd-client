@@ -42,6 +42,7 @@ import logging
 import math
 import threading
 import time
+from types import MappingProxyType
 from typing import Any, Literal, get_args
 
 from beartype.roar import BeartypeException
@@ -299,6 +300,35 @@ def _finite_number(name: str, value: Any, *, positive: bool = False) -> float:
     return number
 
 
+def _mode_numbers(
+    name: str, value: Any, modes: Sequence[str]
+) -> float | Mapping[str, float]:
+    """Return a cutoff that holds for every mode, or one cutoff per mode.
+
+    Args:
+        name: The argument name, for the error message.
+        value: A number, or a mapping of mode to number.
+        modes: The modes the mapping must name, each exactly once.
+
+    Returns:
+        The number, or a read-only mapping of every mode to its number.
+
+    Raises:
+        ValueError: If a value is not a finite number, or the mapping does not
+            name every mode.
+    """
+    if not isinstance(value, Mapping):
+        return _finite_number(name, value)
+    if set(value) != set(modes):
+        raise ValueError(
+            f"{name} as a mapping must name every mode of search.modes once, "
+            f"{sorted(modes)}{_GOT}{sorted(value)}"
+        )
+    return MappingProxyType(
+        {mode: _finite_number(f"{name}[{mode!r}]", value[mode]) for mode in modes}
+    )
+
+
 def _optional_text(name: str, value: Any) -> str | None:
     """Return ``value`` when it is ``None`` or a non-empty string.
 
@@ -355,7 +385,10 @@ class SearchSettings:
             structure of the hit to a third party, so it is never added for you.
         limit: The most hits one search returns, from 1 to 100,000 (1,000 when
             only ``onepot`` is searched).
-        threshold: The lowest similarity score a hit may have, from 0 to 1.
+        threshold: The lowest similarity score a hit may have, from 0 to 1. One
+            number holds for every mode; a mapping of mode to number gives each
+            mode its own cutoff and must name every mode of ``modes``, because
+            what counts as similar differs between the methods.
         tool_version: The search tool version, or ``None`` for the SDK's pin.
         timeout_seconds: How long to wait for one search to finish. It keeps
             running on the platform when this runs out.
@@ -364,7 +397,7 @@ class SearchSettings:
     modes: tuple[str, ...] = ("ECFP4", "MCS")
     libraries: tuple[str, ...] = LIGAND_SEARCH_DEFAULT_LIBRARIES
     limit: int = LIGAND_SEARCH_DEFAULT_LIMIT
-    threshold: float = LIGAND_SEARCH_DEFAULT_THRESHOLD
+    threshold: float | Mapping[str, float] = LIGAND_SEARCH_DEFAULT_THRESHOLD
     tool_version: str | None = None
     timeout_seconds: float = 3600.0
 
@@ -392,7 +425,7 @@ class SearchSettings:
         object.__setattr__(
             self,
             "threshold",
-            _finite_number("search.threshold", self.threshold),
+            _mode_numbers("search.threshold", self.threshold, modes),
         )
         _optional_text("search.tool_version", self.tool_version)
         object.__setattr__(
@@ -402,6 +435,20 @@ class SearchSettings:
                 "search.timeout_seconds", self.timeout_seconds, positive=True
             ),
         )
+
+    def threshold_for(self, mode: str) -> float:
+        """Return the lowest similarity score a hit of one mode may have.
+
+        Args:
+            mode: One of ``modes``.
+
+        Returns:
+            The cutoff of that mode, which is ``threshold`` itself unless a
+            cutoff per mode was given.
+        """
+        if isinstance(self.threshold, Mapping):
+            return self.threshold[mode]
+        return self.threshold
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -1219,7 +1266,7 @@ class _StepFactory:
             "mode": mode,
             "libraries": sorted(settings.libraries),
             "limit": settings.limit,
-            "threshold": settings.threshold,
+            "threshold": settings.threshold_for(mode),
             _TOOL_VERSION: settings.tool_version or _LIGAND_SEARCH_VERSION,
         }
         index = mode.lower()
@@ -1256,7 +1303,7 @@ class _StepFactory:
             query=self._hit,
             libraries=list(settings.libraries),
             fingerprint=mode,
-            threshold=settings.threshold,
+            threshold=settings.threshold_for(mode),
             limit=settings.limit,
             client=self._client,
             **extra,
