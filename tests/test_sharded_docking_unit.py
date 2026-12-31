@@ -281,7 +281,12 @@ class FakePlatform:
         return [row["id"] for row in dto["userInputs"]["ligands"]]
 
     def publish(self, dto: dict[str, Any], verdict: Verdict) -> None:
-        """Make the pose rows of a finished execution readable."""
+        """Make the pose rows of a finished execution readable.
+
+        Every field a result column is read from gets a value of its own, so
+        that a column filled from the wrong field holds the wrong value rather
+        than a plausible one.
+        """
         ids = self.ligands_of(dto)
         scored = ids if verdict.scored is None else verdict.scored
         for ligand in scored:
@@ -291,6 +296,8 @@ class FakePlatform:
                     ligand,
                     score,
                     execution=dto["executionId"],
+                    energy=energy_of(ligand),
+                    row_id=pose_id_of(ligand, dto["executionId"]),
                     protein=PROTEIN_ID,
                     constrained=ligand not in verdict.free,
                     version="3",
@@ -334,6 +341,20 @@ class FakePlatform:
 def score_of(ligand: str) -> float:
     """Return the score the fake gives a ligand: deterministic and above zero."""
     return 1.0 + (sum(map(ord, ligand)) % 50) / 10
+
+
+def energy_of(ligand: str) -> float:
+    """Return the binding energy the fake gives a ligand: deterministic and below zero.
+
+    It is never the score and never the negated score, so a column filled from
+    either field is told apart from one filled from this one.
+    """
+    return -10.0 - (sum(map(ord, ligand)) % 7) / 4
+
+
+def pose_id_of(ligand: str, execution: str) -> str:
+    """Return the id of the pose row the fake writes for a ligand of an execution."""
+    return f"pose-{ligand}-{execution}"
 
 
 class FakeExecutions:
@@ -4079,10 +4100,38 @@ def test_the_docking_columns_have_the_documented_types() -> None:
 
     for column, dtype in CANDIDATE_DOCK_TABLE_DTYPES.items():
         assert str(outcome.table[column].dtype) == dtype, column
+    assert list(outcome.table.columns)[-len(CANDIDATE_DOCK_TABLE_DTYPES) :] == list(
+        CANDIDATE_DOCK_TABLE_DTYPES
+    ), "the mapping's order is the order of the columns it adds"
     row = outcome.table.set_index("ligand_id").loc["L000"]
     assert row["dock_tool_version"] == "3"
     assert row["pose_id"]
     assert row["binding_energy"] is not None
+
+
+def test_every_result_column_is_read_from_its_own_field() -> None:
+    """Each result column holds the value of the field it names, not of a neighbouring one.
+
+    Every field the reader looks at carries a value of its own here, so swapping
+    two of them in the mapping cannot leave the table unchanged.
+    """
+    platform = FakePlatform()
+
+    outcome = run_dock(platform, candidates_of(4), settings=DockingSettings())
+
+    execution = platform.exec_id("r0-s0")
+    table = outcome.table.set_index("ligand_id")
+    for ligand in (f"L{i:03d}" for i in range(4)):
+        row = table.loc[ligand]
+        assert row["pose_score"] == pytest.approx(score_of(ligand)), ligand
+        assert row["binding_energy"] == pytest.approx(energy_of(ligand)), ligand
+        assert row["pose_id"] == pose_id_of(ligand, execution), ligand
+        assert row["dock_execution_id"] == execution, ligand
+        assert row["dock_tool_version"] == "3", ligand
+        assert bool(row["dock_constrained"]) is True, ligand
+        assert row["dock_round"] == 0, ligand
+    assert table["binding_energy"].nunique() > 1, "the energies tell the ligands apart"
+    assert not table["binding_energy"].equals(-table["pose_score"])
 
 
 def test_the_executions_frame_lists_the_run_s_docking_executions() -> None:

@@ -150,6 +150,12 @@ def test_dock_round_trip_on_mock(
     assert (outcome.table["dock_status"] == "scored").all()
     assert outcome.table["pose_score"].between(5.0, 15.0).all()
     assert outcome.table["pose_score"].nunique() == 8, "the score depends on the ligand"
+    assert outcome.table["binding_energy"].equals(-outcome.table["pose_score"]), (
+        "the energy column is filled from the energy of the pose that was read"
+    )
+    assert outcome.table["pose_id"].nunique() == 8, "each row names its own pose"
+    assert outcome.table["pose_id"].map(type).eq(str).all()
+    assert not outcome.table["pose_id"].isin(outcome.table["dock_execution_id"]).any()
     assert outcome.table["dock_constrained"].astype(bool).all()
     assert (outcome.table["dock_round"] == 0).all()
     assert outcome.stages[0].n_in == 8 and outcome.stages[0].n_out == 8
