@@ -806,6 +806,36 @@ def test_create_time_rejection_isolates_the_offender_on_mock(
     assert outcome.has_gaps
 
 
+def test_a_ligand_blocked_only_when_alone_is_set_aside_on_mock(
+    client, registered_protein, unregistered_pocket, run, mock_faults: MockFaults
+) -> None:
+    """A ligand the tool skips in a batch and rejects alone is quarantined in the gap round, after the first round was paid for."""
+    candidates = candidates_of(8)
+    skipped = candidates.loc[4, "ligand_id"]
+    mock_faults.docking_preflight_skip_ligands = {skipped}
+
+    outcome = dock_with(
+        client,
+        registered_protein,
+        unregistered_pocket,
+        run,
+        candidates,
+        settings=DockingSettings(
+            shard_size=8, max_gap_rounds=1, max_rejected_fraction=0.2
+        ),
+    )
+
+    statuses = list(outcome.table["dock_status"])
+    assert statuses == ["scored"] * 4 + ["failed"] + ["scored"] * 3
+    assert outcome.table.loc[4, "dock_reason"] == "dock_preflight_rejected"
+    assert "rejected_check:ligand_disconnected=1" in outcome.stages[0].notes
+    assert outcome.committed_cost == pytest.approx(8 * _QUOTE_PER_LIGAND), (
+        "the first round is paid for once, and the gap round's create is not quoted"
+    )
+    detail = outcome.dropped.iloc[0]["detail"]
+    assert "ligand_disconnected" in detail
+
+
 def test_global_rejection_stops_on_mock(
     client, registered_protein, unregistered_pocket, run, mock_faults: MockFaults
 ) -> None:

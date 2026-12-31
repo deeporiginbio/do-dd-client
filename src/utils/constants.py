@@ -905,6 +905,27 @@ or the reference pose) can be looked up on the platform.
 
 It counts as specific to one ligand only when its message names a ligand."""
 
+DOCKING_FILE_DOWNLOAD_CHECK = "input_file_download"
+"""Name of the docking tool's check that an input's structure file can be read.
+
+Like :data:`DOCKING_ENTITY_RESOLUTION_CHECK` it is made for the protein and the
+reference pose as well, so it counts as specific to one ligand only when its
+message names a ligand."""
+
+DOCKING_UNSAFE_PATH_CHECK = "unsafe_file_path"
+"""Name of the docking tool's check that an input's workspace path is usable.
+
+It is made for every input, so it counts as specific to one ligand only when its
+message names a ligand."""
+
+DOCKING_DISCONNECTED_CHECK = "ligand_disconnected"
+"""Name of the docking tool's check that a ligand is one connected fragment.
+
+The tool skips a disconnected ligand when the request holds more than one
+ligand, and rejects the request when it holds that ligand alone. So the check is
+only ever reported for a request of one ligand, where its message names that
+ligand."""
+
 DOCKING_PER_LIGAND_CHECKS: frozenset[str] = frozenset(
     {
         "ligand_smiles_parseable",
@@ -914,7 +935,10 @@ DOCKING_PER_LIGAND_CHECKS: frozenset[str] = frozenset(
         "ligand_smiles_embed",
         "ligand_input_required",
         "constrained_ligand_structure_3d",
+        DOCKING_DISCONNECTED_CHECK,
         DOCKING_ENTITY_RESOLUTION_CHECK,
+        DOCKING_FILE_DOWNLOAD_CHECK,
+        DOCKING_UNSAFE_PATH_CHECK,
     }
 )
 """Names of the docking tool's input checks that can fail for one ligand.
@@ -922,8 +946,14 @@ DOCKING_PER_LIGAND_CHECKS: frozenset[str] = frozenset(
 A docking request that fails any of these when it is created is rejected as a
 whole, before it is quoted, so nothing is spent. A rejection whose checks are
 all in this set can be isolated by splitting the request. A check that is not in
-it, or :data:`DOCKING_ENTITY_RESOLUTION_CHECK` for something other than a
-ligand, says that the request itself is wrong, and splitting it would not help."""
+it says that the request itself is wrong, and splitting it would not help; so
+does one of the three that are made for the other inputs too
+(:data:`DOCKING_ENTITY_RESOLUTION_CHECK`, :data:`DOCKING_FILE_DOWNLOAD_CHECK`
+and :data:`DOCKING_UNSAFE_PATH_CHECK`) when its message does not name a ligand.
+
+This is a copy of the tool's rules: a check the tool adds is unknown here until
+this package is released again, and a request rejected for it stops the call
+instead of setting one ligand aside."""
 
 DOCKING_REJECTED_TOLERATED = 2
 """Ligands per round that the tool's input checks may reject without stopping it.

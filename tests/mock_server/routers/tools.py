@@ -824,6 +824,7 @@ _PREFLIGHT_LIGAND_CHECK = "ligand_pdbqt_unsupported_elements"
 _PREFLIGHT_LIGAND_DETAIL = "Ligand contains unsupported element for PDBQT docking."
 _PREFLIGHT_POCKET_CHECK = "input_entity_resolution"
 _PREFLIGHT_POCKET_DETAIL = "Failed to resolve pocket: it is not available."
+_PREFLIGHT_DISCONNECTED_CHECK = "ligand_disconnected"
 
 
 def _preflight_problem(check_name: str, detail: str) -> dict[str, Any]:
@@ -857,7 +858,10 @@ def _docking_preflight_problems(body: dict[str, Any]) -> list[dict[str, Any]]:
         ``docking_preflight_reject_ligands`` (by id or by SMILES), and one about
         the pocket when ``docking_preflight_reject_pocket`` is set. Like the
         tool's own message for an unsupported element, the ligand's problem does
-        not name the ligand. Empty when no fault applies.
+        not name the ligand. A request of exactly one ligand that is listed in
+        ``docking_preflight_skip_ligands`` adds a problem that does name it, as
+        the tool's check for a disconnected ligand does. Empty when no fault
+        applies.
     """
     problems: list[dict[str, Any]] = []
     if MOCK_FAULTS.docking_preflight_reject_pocket:
@@ -865,13 +869,27 @@ def _docking_preflight_problems(body: dict[str, Any]) -> list[dict[str, Any]]:
             _preflight_problem(_PREFLIGHT_POCKET_CHECK, _PREFLIGHT_POCKET_DETAIL)
         )
     listed = MOCK_FAULTS.docking_preflight_reject_ligands
-    for row in (body.get("inputs") or {}).get("ligands") or []:
-        if isinstance(row, dict) and (
-            row.get("id") in listed or row.get("smiles") in listed
-        ):
+    rows = [
+        row
+        for row in (body.get("inputs") or {}).get("ligands") or []
+        if isinstance(row, dict)
+    ]
+    for row in rows:
+        if row.get("id") in listed or row.get("smiles") in listed:
             problems.append(
                 _preflight_problem(_PREFLIGHT_LIGAND_CHECK, _PREFLIGHT_LIGAND_DETAIL)
             )
+    if (
+        len(rows) == 1
+        and rows[0].get("id") in MOCK_FAULTS.docking_preflight_skip_ligands
+    ):
+        problems.append(
+            _preflight_problem(
+                _PREFLIGHT_DISCONNECTED_CHECK,
+                f"Ligand {rows[0]['id']} has multiple disconnected fragments "
+                "and was skipped.",
+            )
+        )
     return problems
 
 
@@ -1011,6 +1029,7 @@ def _constrained_docking_pose_rows(
         if isinstance(row, dict)
         and isinstance(row.get("id"), str)
         and row["id"] not in MOCK_FAULTS.docking_fail_ligands
+        and row["id"] not in MOCK_FAULTS.docking_preflight_skip_ligands
     ]
     smiles = {
         row["id"]: row.get("smiles")

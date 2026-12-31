@@ -116,8 +116,10 @@ from deeporigin.utils.constants import (
     DATA_PLATFORM_INGESTION_TIMEOUT_SECONDS,
     DOCKING_COST_TOLERANCE,
     DOCKING_ENTITY_RESOLUTION_CHECK,
+    DOCKING_FILE_DOWNLOAD_CHECK,
     DOCKING_PER_LIGAND_CHECKS,
     DOCKING_REJECTED_TOLERATED,
+    DOCKING_UNSAFE_PATH_CHECK,
     EXECUTION_ID_QUERY_BATCH_SIZE,
     LIGAND_ID_QUERY_BATCH_SIZE,
 )
@@ -1360,10 +1362,21 @@ _SHARD_OF_INDEX = re.compile(r"^r\d+-(.+)$")
 _ROUND = "round"
 _SHARD = "shard"
 _DETAIL = "detail"
-_HASH = "hash"
+"""Column of the dropped table that says why a candidate is in it."""
+_PROBLEM_DETAIL = "detail"
+"""Key of one problem of a rejection that holds the message the tool wrote."""
 _TITLE = "title"
-_LIGAND_RESOLUTION_PREFIX = "Failed to resolve ligand"
-"""Start of the message of the resolution check when it is about a ligand."""
+_LIGAND_MESSAGE_PREFIXES: dict[str, str] = {
+    DOCKING_ENTITY_RESOLUTION_CHECK: "Failed to resolve ligand",
+    DOCKING_FILE_DOWNLOAD_CHECK: "Could not access the structure file for ligand ",
+    DOCKING_UNSAFE_PATH_CHECK: "The workspace file for ligand ",
+}
+"""Start of the message of each check that is made for the other inputs too.
+
+These checks are made for the protein, the pocket and the reference pose as well
+as for every ligand, and the problem does not say which input it is about except
+in its message. One of them counts as a ligand's only when its message starts
+this way."""
 _SOURCE = "source"
 _SMILES = "smiles"
 _CANDIDATE_ID = "candidate_id"
@@ -2037,7 +2050,11 @@ def _problems(status_reason: Any) -> list[tuple[str, Mapping[str, Any]]]:
         ``(check name, problem)`` for each problem in its ``detail`` list that is
         a mapping. Empty when there is no such list.
     """
-    detail = status_reason.get(_DETAIL) if isinstance(status_reason, Mapping) else None
+    detail = (
+        status_reason.get(_PROBLEM_DETAIL)
+        if isinstance(status_reason, Mapping)
+        else None
+    )
     listed = detail if isinstance(detail, list) else []
     found = [problem for problem in listed if isinstance(problem, Mapping)]
     return list(zip(rejection_check_names(status_reason), found, strict=True))
@@ -2051,16 +2068,17 @@ def _is_ligand_problem(check: str, problem: Mapping[str, Any]) -> bool:
         problem: The problem, as the platform stores it.
 
     Returns:
-        ``True`` for a check that is on the list of per-ligand checks. The
-        resolution check is also used for the pocket and the reference, so it
-        counts only when its message says that a ligand could not be resolved.
+        ``True`` for a check that is on the list of per-ligand checks. A check
+        that is made for the other inputs as well counts only when its message
+        names a ligand (see :data:`_LIGAND_MESSAGE_PREFIXES`).
     """
     if check not in DOCKING_PER_LIGAND_CHECKS:
         return False
-    if check != DOCKING_ENTITY_RESOLUTION_CHECK:
+    prefix = _LIGAND_MESSAGE_PREFIXES.get(check)
+    if prefix is None:
         return True
-    text = problem.get(_DETAIL)
-    return isinstance(text, str) and text.startswith(_LIGAND_RESOLUTION_PREFIX)
+    text = problem.get(_PROBLEM_DETAIL)
+    return isinstance(text, str) and text.startswith(prefix)
 
 
 def _ligand_checks(status_reason: Any) -> tuple[str, ...] | None:
@@ -2125,7 +2143,7 @@ def _problem_text(check: str, problem: Mapping[str, Any]) -> str:
     """
     title = problem.get(_TITLE)
     label = f"{title} ({check})" if isinstance(title, str) and title else check
-    text = problem.get(_DETAIL)
+    text = problem.get(_PROBLEM_DETAIL)
     return f"{label}: {text}" if isinstance(text, str) and text else label
 
 
@@ -2152,9 +2170,11 @@ def _rejection_error(shard: _Shard, status_reason: Any) -> StageError:
         "Nothing was spent.",
         stage=_DOCK_STAGE,
         fix=(
-            "Correct what the message names (the protein, the pocket or the "
-            "reference) and call again with the same run id: the request is made "
-            "again at no cost."
+            "Correct the input the message names, or leave the ligand it names "
+            "out of the candidates, and call again with the same run id: this "
+            "request was never quoted, so it is made again at no cost. A shorter "
+            "candidate list is only refused once a round of this run has been "
+            "paid for; a new run id then creates and pays for every shard again."
         ),
     )
 

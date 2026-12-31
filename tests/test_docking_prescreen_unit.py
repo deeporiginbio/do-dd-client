@@ -380,8 +380,8 @@ def test_the_element_list_has_the_tools_thirty_symbols() -> None:
     assert DOCKING_METAL_ELEMENTS < DOCKING_SUPPORTED_ELEMENTS
 
 
-def test_the_per_ligand_checks_are_the_eight_the_isolation_may_split_on() -> None:
-    """The set of checks that can fail for one ligand is fixed and holds eight names."""
+def test_the_per_ligand_checks_are_the_eleven_the_isolation_may_split_on() -> None:
+    """The set of checks that can fail for one ligand is fixed and holds eleven names."""
     assert DOCKING_PER_LIGAND_CHECKS == {
         "ligand_smiles_parseable",
         "ligand_pdbqt_unsupported_elements",
@@ -389,9 +389,18 @@ def test_the_per_ligand_checks_are_the_eight_the_isolation_may_split_on() -> Non
         "ligand_smiles_kekulize",
         "ligand_smiles_embed",
         "ligand_input_required",
+        "ligand_disconnected",
         "constrained_ligand_structure_3d",
         "input_entity_resolution",
+        "input_file_download",
+        "unsafe_file_path",
     }
+
+
+def test_the_screens_fragment_check_has_a_tool_check_the_isolation_knows() -> None:
+    """The screen removes a disconnected structure, and the check the tool names for it can be isolated."""
+    assert "multiple_fragments" in SCREEN_CHECKS
+    assert "ligand_disconnected" in DOCKING_PER_LIGAND_CHECKS
 
 
 # -- the settings that go with it -------------------------------------------------------

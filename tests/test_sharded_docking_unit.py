@@ -80,6 +80,27 @@ RESOLVE_POCKET = (
     "input_entity_resolution",
     "Failed to resolve pocket: it is not available.",
 )
+LIGAND_DISCONNECTED = (
+    "ligand_disconnected",
+    "Ligand has multiple disconnected fragments and was skipped.",
+)
+"""The check the tool makes per ligand and only blocks a request of one ligand with."""
+FILE_DOWNLOAD_LIGAND = (
+    "input_file_download",
+    "Could not access the structure file for ligand L002 (ligands[2]); it may have been deleted.",
+)
+FILE_DOWNLOAD_PROTEIN = (
+    "input_file_download",
+    "Could not access the structure file for the protein (protein); it may have been deleted.",
+)
+UNSAFE_PATH_LIGAND = (
+    "unsafe_file_path",
+    "The workspace file for ligand L002 (ligands[2]) uses a path with unsupported character '*'.",
+)
+UNSAFE_PATH_REFERENCE = (
+    "unsafe_file_path",
+    "The workspace file for the reference pose uses a path with unsupported character '*'.",
+)
 
 
 def rejection_reason(*problems: tuple[str, str | None]) -> dict[str, Any]:
@@ -188,6 +209,10 @@ class FakePlatform:
         rejections: Ligand ids the tool's input checks reject, each with the
             ``(check name, message)`` of its problem. A create that includes one
             is stored ``Failed`` before it is quoted, with a problem for each.
+        soft_rejections: Ligand ids whose check the tool only enforces on a
+            request of exactly one ligand, as it does for a disconnected ligand.
+            A create of several ligands is accepted and the ligand is left
+            without a pose; a create of that ligand alone is rejected.
         reject_all: A ``(check name, message)`` that rejects every create.
         wait_hooks: Actions for the next waits, one per wait, consumed in order.
         list_answer: Turns the rows of a listing, the number of the listing (from
@@ -212,6 +237,7 @@ class FakePlatform:
     triggers: list[Trigger] = field(default_factory=list)
     create_hooks: list[Callable[[], None] | None] = field(default_factory=list)
     rejections: dict[str, tuple[str, str]] = field(default_factory=dict)
+    soft_rejections: dict[str, tuple[str, str]] = field(default_factory=dict)
     reject_all: tuple[str, str] | None = None
     wait_hooks: list[Callable[[], None] | None] = field(default_factory=list)
     list_answer: Callable[[list[dict[str, Any]], int], Any] | None = None
@@ -258,6 +284,10 @@ class FakePlatform:
         """Return the status reason the tool's input checks give a create, or ``None`` if they accept it."""
         problems = [self.reject_all] if self.reject_all else []
         problems += [self.rejections[x] for x in ligands if x in self.rejections]
+        if len(ligands) == 1:
+            problems += [
+                self.soft_rejections[x] for x in ligands if x in self.soft_rejections
+            ]
         return rejection_reason(*problems) if problems else None
 
     def run_triggers(self) -> None:
@@ -354,6 +384,8 @@ class FakePlatform:
         ids = self.ligands_of(dto)
         scored = ids if verdict.scored is None else verdict.scored
         for ligand in scored:
+            if ligand in self.soft_rejections:
+                continue
             score: Any = _ABSENT if ligand in verdict.no_score else score_of(ligand)
             self.rows.append(
                 pose_row(
@@ -2599,6 +2631,96 @@ def test_input_entity_resolution_for_a_ligand_is_isolated_not_fatal() -> None:
     assert statuses_of(outcome)[2] == "failed"
     assert statuses_of(outcome).count("scored") == 7
     assert "rejected_check:input_entity_resolution=1" in outcome.stages[0].notes
+
+
+def test_a_ligand_blocked_only_when_it_is_alone_is_set_aside_in_a_gap_round() -> None:
+    """A ligand the tool skips in a batch and rejects when the request holds it alone is quarantined, not a stop."""
+    platform = FakePlatform(soft_rejections={"L000": LIGAND_DISCONNECTED})
+    settings = DockingSettings(
+        shard_size=8, max_gap_rounds=1, max_rejected_fraction=0.2
+    )
+
+    outcome = run_dock(platform, candidates_of(8), settings=settings)
+
+    assert statuses_of(outcome) == ["failed"] + ["scored"] * 7
+    assert outcome.table.loc[0, "dock_reason"] == REJECTED
+    assert "ligand_disconnected" in outcome.dropped.iloc[0]["detail"]
+    assert outcome.committed_cost == pytest.approx(8.0), "the first round, paid once"
+    assert "rejected_check:ligand_disconnected=1" in outcome.stages[0].notes
+    assert_stage_adds_up(outcome)
+
+
+def test_a_ligand_blocked_only_when_it_is_alone_is_not_docked_again_on_a_resume() -> (
+    None
+):
+    """The gap round's rejection is stored, so a call made again adds no create and reports the same thing."""
+    platform = FakePlatform(soft_rejections={"L000": LIGAND_DISCONNECTED})
+    settings = DockingSettings(
+        shard_size=8, max_gap_rounds=1, max_rejected_fraction=0.2
+    )
+    first = run_dock(platform, candidates_of(8), settings=settings)
+    creates = len(platform.of("create"))
+
+    again = run_dock(platform, candidates_of(8), settings=settings)
+
+    assert len(platform.of("create")) == creates
+    pd.testing.assert_frame_equal(first.table, again.table)
+    assert again.committed_cost == pytest.approx(first.committed_cost)
+
+
+def test_bisection_that_ends_on_a_ligand_blocked_alone_sets_it_aside() -> None:
+    """A shard split for one offender reaches a ligand the tool blocks only alone: both are set aside and the rest are docked."""
+    platform = FakePlatform(
+        rejections={"L001": UNSUPPORTED_ELEMENT},
+        soft_rejections={"L000": LIGAND_DISCONNECTED},
+    )
+    settings = DockingSettings(shard_size=8, max_rejected_fraction=0.3)
+
+    outcome = run_dock(platform, candidates_of(8), settings=settings)
+
+    assert statuses_of(outcome) == ["failed", "failed"] + ["scored"] * 6
+    assert {
+        note for note in outcome.stages[0].notes if note.startswith("rejected_check:")
+    } == {
+        "rejected_check:ligand_disconnected=1",
+        "rejected_check:ligand_pdbqt_unsupported_elements=1",
+    }
+    assert_stage_adds_up(outcome)
+
+
+@pytest.mark.parametrize(
+    "problem", [FILE_DOWNLOAD_LIGAND, UNSAFE_PATH_LIGAND], ids=["download", "path"]
+)
+def test_a_file_problem_that_names_a_ligand_is_isolated_not_fatal(
+    problem: tuple[str, str],
+) -> None:
+    """The file checks are made for every input, so one that names a ligand is isolated like any other ligand problem."""
+    platform = FakePlatform(rejections={"L002": problem})
+
+    outcome = run_dock(platform, candidates_of(8), settings=ISOLATING)
+
+    assert statuses_of(outcome)[2] == "failed"
+    assert statuses_of(outcome).count("scored") == 7
+    assert f"rejected_check:{problem[0]}=1" in outcome.stages[0].notes
+
+
+@pytest.mark.parametrize(
+    "problem",
+    [FILE_DOWNLOAD_PROTEIN, UNSAFE_PATH_REFERENCE],
+    ids=["download", "path"],
+)
+def test_a_file_problem_that_names_no_ligand_stops_the_call(
+    problem: tuple[str, str],
+) -> None:
+    """The same checks about the protein or the reference are a fault of the request: the call stops without splitting."""
+    platform = FakePlatform(reject_all=problem)
+
+    with pytest.raises(StageError) as info:
+        run_dock(platform, candidates_of(8), settings=ISOLATING)
+
+    assert "not specific to single ligands" in info.value.user_message
+    assert len(platform.of("create")) == 1
+    assert platform.of("confirm") == []
 
 
 def test_a_transient_resolution_error_is_absorbed_by_the_split() -> None:
