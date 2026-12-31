@@ -342,10 +342,19 @@ class FakePlatform:
         quote: float | None = None,
         started: bool = False,
     ) -> dict[str, Any]:
-        """Add an execution to the platform and return it."""
+        """Add an execution to the platform and return it.
+
+        An execution that is stored ``Failed`` with a reason was rejected when
+        it was created, so it carries no quotation, as on the platform.
+        """
         with self.lock:
             execution_id = f"exec-{next(self._ids):03d}"
             total = self.price * len(ligands) if quote is None else quote
+            quotation = (
+                None
+                if status == "Failed" and reason is not None
+                else {"successfulQuotations": [{"priceTotal": total}]}
+            )
             dto = {
                 "executionId": execution_id,
                 "name": name,
@@ -358,7 +367,7 @@ class FakePlatform:
                 "statusReason": reason,
                 "approveAmount": -1,
                 "userInputs": {"ligands": [{"id": ligand} for ligand in ligands]},
-                "quotationResult": {"successfulQuotations": [{"priceTotal": total}]},
+                "quotationResult": quotation,
             }
             self.dtos[execution_id] = dto
             return dto
@@ -2572,7 +2581,7 @@ def test_rejection_not_specific_to_ligands_stops_without_bisecting() -> None:
     assert "not specific to single ligands" in message
     assert "Input Entity Resolution (input_entity_resolution)" in message
     assert "Failed to resolve pocket" in message
-    assert "Nothing was spent" in message
+    assert "The rejected request was never quoted, so it cost nothing" in message
     assert platform.of("create")[0].execution_id in message
     assert len(platform.of("create")) == 1, "nothing was split"
     assert platform.of("confirm") == []
@@ -2613,7 +2622,7 @@ def test_unknown_check_name_stops_with_the_validation_text() -> None:
     message = info.value.user_message
     assert platform.of("create")[0].execution_id in message
     assert "Valid SMILES (valid_smiles)" in message
-    assert "Nothing was spent" in message
+    assert "The rejected request was never quoted, so it cost nothing" in message
     assert len(platform.of("create")) == 1
     assert platform.of("confirm") == []
 
@@ -2852,7 +2861,7 @@ def test_isolation_is_bounded() -> None:
     assert 0 < isolation_creates <= 6
     message = info.value.user_message
     assert "max_isolation_creates" in message
-    assert "Nothing was spent" in message
+    assert "nothing has been spent" in message
     assert platform.of("confirm") == []
 
 
@@ -2929,9 +2938,26 @@ def test_rejected_fraction_above_the_bound_stops(
     assert f"reject {len(rejected)} of the 8 ligands" in message
     assert "max_rejected_fraction" in message
     assert f"ligand_pdbqt_unsupported_elements={len(rejected)}" in message
-    assert "Nothing was confirmed or spent" in message
+    assert "Nothing was confirmed and nothing has been spent" in message
     assert platform.of("confirm") == []
     assert set(platform.statuses().values()) <= {"Cancelled", "Failed"}
+
+
+def test_a_fault_that_hits_the_whole_round_stops_before_every_shard_is_split() -> None:
+    """The share is read as soon as a ligand is set aside, so a round that rejects everything stops after a few splits."""
+    platform = FakePlatform(
+        rejections={f"L{i:03d}": UNSUPPORTED_ELEMENT for i in range(32)}
+    )
+    settings = DockingSettings(shard_size=8, max_rejected_fraction=0.05)
+
+    with pytest.raises(StageError) as info:
+        run_dock(platform, candidates_of(32), settings=settings)
+
+    assert "max_rejected_fraction" in info.value.user_message
+    assert len(platform.of("create")) <= 20, (
+        "the four shards are not each bisected down to their single ligands"
+    )
+    assert platform.of("confirm") == []
 
 
 def test_the_advice_after_a_rejection_stop_is_one_that_works() -> None:
@@ -2956,6 +2982,79 @@ def test_the_advice_after_a_rejection_stop_is_one_that_works() -> None:
     assert statuses_of(outcome).count("scored") == 5
     assert create_positions(platform).count("r0-s0") == 1, (
         "the rejected shard is found by name, not made again"
+    )
+
+
+def test_the_fraction_stop_names_the_ligands_and_what_the_run_has_spent() -> None:
+    """A gate in a gap round, after a paid round, says what was spent and which ligands the checks found."""
+    platform = FakePlatform(rejections={})
+    platform.verdict = never_scored("L001", "L003", "L006")
+    platform.on_list(
+        lambda: platform.rejections.update(
+            dict.fromkeys(_REJECTED_OF_EIGHT, UNSUPPORTED_ELEMENT)
+        ),
+        when=lambda: len(platform.of("confirm")) == 1,
+    )
+    settings = DockingSettings(
+        shard_size=8, max_gap_rounds=1, max_rejected_fraction=0.2
+    )
+
+    with pytest.raises(StageError) as info:
+        run_dock(platform, candidates_of(8), settings=settings)
+
+    message = info.value.user_message
+    assert "Nothing was spent" not in message
+    assert "has committed 8.00" in message, "the first round was paid for"
+    assert all(ligand in message for ligand in _REJECTED_OF_EIGHT)
+
+
+def test_the_fraction_stop_of_a_first_round_still_says_nothing_was_spent() -> None:
+    """When no round of the run was paid for, the message says so plainly."""
+    platform = FakePlatform(
+        rejections=dict.fromkeys(_REJECTED_OF_EIGHT, UNSUPPORTED_ELEMENT)
+    )
+
+    with pytest.raises(StageError) as info:
+        run_dock(platform, candidates_of(8), settings=DockingSettings(shard_size=8))
+
+    message = info.value.user_message
+    assert "nothing has been spent" in message
+    assert all(ligand in message for ligand in _REJECTED_OF_EIGHT)
+    assert "a new run id pays for every ligand" in info.value.footer
+
+
+def test_the_budget_stop_says_what_the_run_has_spent_and_which_ligands() -> None:
+    """The isolation budget stop carries the same two facts as the fraction stop."""
+    platform = FakePlatform(
+        rejections={f"L{i:03d}": UNSUPPORTED_ELEMENT for i in range(16)}
+    )
+    settings = DockingSettings(
+        shard_size=16, max_isolation_creates=6, max_rejected_fraction=1.0
+    )
+
+    with pytest.raises(StageError) as info:
+        run_dock(platform, candidates_of(16), settings=settings)
+
+    message = info.value.user_message
+    assert "nothing has been spent" in message
+    assert "a new run id pays for every ligand" in info.value.footer
+
+
+def test_the_summary_of_a_stop_names_the_ligands_and_counts_the_checks() -> None:
+    """The ligands the bisection found are named in the stop messages, with the count left out beyond five."""
+    few = sharded_docking._checks_summary(
+        {"L001": ("ligand_smiles_embed",), "L003": ("ligand_smiles_embed",)}
+    )
+    many = sharded_docking._checks_summary(
+        {f"L{i:03d}": ("ligand_pdbqt_metal_only",) for i in range(7)}
+    )
+
+    assert few == " (ligands: L001, L003; checks: ligand_smiles_embed=2)"
+    assert many.startswith(" (ligands: L000, L001, L002, L003, L004 and 2 more;")
+    assert "ligand_pdbqt_metal_only=7" in many
+    assert sharded_docking._checks_summary({}) == ""
+    assert sharded_docking._checks_summary({"L001": ()}) == "", (
+        "a ligand with no readable check names no check to show"
     )
 
 

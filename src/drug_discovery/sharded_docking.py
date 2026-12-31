@@ -383,11 +383,16 @@ class DockingSettings:
             again. 0 means never.
         shard_timeout_seconds: How long to wait for one execution to finish,
             greater than zero.
-        max_isolation_creates: The most executions that may be created, for each
-            shard of a round, to find out which of its ligands the tool
-            rejected. Each one is rejected or quoted without cost, but a fault
-            that hits every shard must not turn into one create per ligand. 0
-            allows no isolation at all.
+        max_isolation_creates: How many executions a round may plan to find out
+            which of its ligands the tool rejected. The round's budget is this
+            number for each of its shards, and it is pooled: a shard may use
+            more than its own share while another shard uses less. Each create
+            is rejected or quoted without cost, but a fault that hits every
+            shard must not turn into one create per ligand. What is counted is
+            the splits a round plans, so a call that finds the splits an earlier
+            call made counts them again. 0 allows no splitting; a shard of one
+            ligand that the tool rejects is still set aside, which takes no
+            create.
         max_rejected_fraction: The largest share of a round's ligands that may
             end rejected by the tool's input checks, from 0 to 1. A round with
             more is stopped before anything is confirmed, because that many
@@ -812,6 +817,11 @@ def _never_quoted(row: pd.Series) -> bool:
     ``Created`` without a billing transaction, which has not been quoted yet.
     Both cost nothing, so a missing quote on them is no sign of hidden spending.
 
+    The rejection reason alone is not enough: the shape of the stored row is
+    read from the platform's code and from the mock, never from a run against
+    the platform, so a row that carries that reason and is past the quote is
+    treated as quoted rather than as free.
+
     Args:
         row: An execution row, with or without the ``status_reason`` and
             ``confirmed`` columns.
@@ -819,7 +829,12 @@ def _never_quoted(row: pd.Series) -> bool:
     Returns:
         ``True`` when the execution has no quote to read because it never had one.
     """
-    if _STATUS_REASON in row.index and is_create_rejection(row[_STATUS_REASON]):
+    if (
+        _STATUS_REASON in row.index
+        and is_create_rejection(row[_STATUS_REASON])
+        and row[_STATUS] == _FAILED
+        and bool(pd.isna(row[_QUOTE]) if _QUOTE in row.index else True)
+    ):
         return True
     if row[_STATUS] != _CREATED:
         return False
@@ -1296,6 +1311,11 @@ _STARTED_AT = "started_at"
 _STARTED_KNOWN = "started_known"
 _HASH = "hash"
 _LAYOUT_NAMES_LISTED = 5
+_COUNT_SLACK = 1e-9
+"""Slack on the ligand count a share allows, for the error of the multiplication.
+
+It is about counts, not about money, so it is not the cost tolerance: retuning
+that one must not change how many rejected ligands a round tolerates."""
 
 _QUOTED = "Quoted"
 _COMPLETED = "Completed"
@@ -1426,8 +1446,10 @@ class DockOutcome:
             that were not docked because of the spending cap or are only not
             readable yet (``ingestion_pending``). The notes are ``rounds``,
             ``shards``, ``free_docked``, ``shard_split``, ``duplicates`` and
-            ``isolation_creates`` (the creates that finding the rejected ligands
-            took), then ``rejected_check:<name>=<count>`` for every check that
+            ``isolation_creates`` (the creates that splitting the rejected
+            shards plans; ``shard_split`` does not count those, and a call that
+            finds the splits an earlier call made counts them again), then
+            ``rejected_check:<name>=<count>`` for every check that
             rejected a ligand. One of those names,
             :data:`~deeporigin.utils.constants.DOCKING_UNREADABLE_STRUCTURE_CHECK`,
             is not the tool's: it counts the candidates whose structure this
@@ -2190,7 +2212,8 @@ def _rejection_error(shard: _Shard, status_reason: Any) -> StageError:
     return StageError(
         f"The docking tool rejected {shard.label} for a reason that is not "
         f"specific to single ligands, so splitting it would not help: {said}. "
-        "Nothing was spent.",
+        "The rejected request was never quoted, so it cost nothing; what the "
+        "run had committed before it stands.",
         stage=_DOCK_STAGE,
         fix=(
             "Correct the input the message names, or leave the ligand it names "
@@ -2215,19 +2238,39 @@ def _check_counts(failed: Iterable[tuple[str, ...]]) -> dict[str, int]:
     return dict(sorted(counts.items()))
 
 
+def _listed(names: list[str]) -> str:
+    """Join names for a message, saying how many are left out.
+
+    Args:
+        names: The names, in the order to show them.
+
+    Returns:
+        The first few, then ``" and N more"`` when there are more.
+    """
+    shown = ", ".join(names[:_LAYOUT_NAMES_LISTED])
+    if len(names) <= _LAYOUT_NAMES_LISTED:
+        return shown
+    return f"{shown} and {len(names) - _LAYOUT_NAMES_LISTED} more"
+
+
 def _checks_summary(rejected: Mapping[str, tuple[str, ...]]) -> str:
-    """Name the checks that rejected ligands failed, for an error message.
+    """Name the rejected ligands and the checks they failed, for an error message.
+
+    The checks' own messages do not name the ligand they are about, which is why
+    the ligands the bisection found are named here.
 
     Args:
         rejected: For each rejected ligand, the checks it failed.
 
     Returns:
-        ``" (checks: name=count, ...)"``, or an empty string when none is known.
+        ``" (ligands: a, b and N more; checks: name=count, ...)"``, or an empty
+        string when no check is known.
     """
     counts = _check_counts(rejected.values())
     if not counts:
         return ""
-    return " (checks: " + ", ".join(f"{k}={v}" for k, v in counts.items()) + ")"
+    checks = ", ".join(f"{k}={v}" for k, v in counts.items())
+    return f" (ligands: {_listed(list(rejected))}; checks: {checks})"
 
 
 # -- docking in shards: the driver -----------------------------------------------
@@ -2265,6 +2308,7 @@ class _Driver:
         self._cap_reached = False
         self._round_mark = 0
         self._round_shards = 1
+        self._round_ligands: set[str] = set()
         self.scores: dict[str, dict[str, Any]] = {}
         self.unread: set[str] = set()
         self.capped: set[str] = set()
@@ -2629,10 +2673,13 @@ class _Driver:
         rows = self._list()
         self._ledger.rederive(rows)
         self._require_known_layout(shards, rows)
+        self._round_ligands = {
+            ligand for shard in shards for ligand in shard.ligand_ids
+        }
         self._collect(
             [self._pool.submit(self._prepare, shard, rows) for shard in shards]
         )
-        self._check_rejected_fraction(shards)
+        self._check_rejected_fraction()
         leaves = _leaves(shards)
         self.n_shards += len(leaves)
         rows = self._list()
@@ -2808,16 +2855,10 @@ class _Driver:
         if not unknown or not any(self._needs_create(s, rows) for s in shards):
             return
         names = [str(row[_NAME]) for row in unknown]
-        listed = ", ".join(names[:_LAYOUT_NAMES_LISTED])
-        more = (
-            f" and {len(names) - _LAYOUT_NAMES_LISTED} more"
-            if len(names) > _LAYOUT_NAMES_LISTED
-            else ""
-        )
         raise RunMismatchError(
             f"Round {round_no} of run {self._ctx.run_id} already has {len(names)} "
             f"paid docking execution(s) that the shards of this call do not "
-            f"contain: {listed}{more}. This call plans shards of up to "
+            f"contain: {_listed(names)}. This call plans shards of up to "
             f"{self._ctx.settings.shard_size} ligands, and the ligands of those "
             "executions may be docked again in a shard that does not exist yet. "
             "Nothing was created or confirmed.",
@@ -3209,6 +3250,7 @@ class _Driver:
             ligand,
             ", ".join(checks),
         )
+        self._check_rejected_fraction()
 
     def _count_isolation(self, shard: _Shard) -> None:
         """Count the two creates that splitting a rejected shard takes, against the round's limit.
@@ -3237,33 +3279,54 @@ class _Driver:
             f"{limit} creates that max_isolation_creates allows in this round "
             f"({per_shard} for each of its {self._round_shards} shard(s); stopped "
             f"at {shard.label}); {len(found)} ligand(s) are found so far"
-            f"{_checks_summary(found)}. Nothing was spent.",
+            f"{_checks_summary(found)}.{self._spent_so_far()}",
             stage=_DOCK_STAGE,
             fix=(
-                "If many ligands fail the same check, remove them from the "
-                "candidates and use a new run id: the shards change, and this run "
-                "id refuses them. Otherwise raise max_isolation_creates and call "
-                "again with the same run id: the limit counts the splits found "
-                "from earlier calls too, and shards that were rejected are not "
-                "created again."
+                "Raise max_isolation_creates and call again with the same run "
+                "id: the limit counts the splits found from earlier calls too, "
+                "and shards that were rejected are not created again. If many "
+                "ligands fail the same check, leaving them out of the candidates "
+                "is cheaper, and the same run id takes the shorter list as long "
+                "as no round of this run has been paid for; after that a new run "
+                "id pays for every ligand again, this run's scored ones included."
             ),
         )
 
-    def _check_rejected_fraction(self, shards: list[_Shard]) -> None:
+    def _spent_so_far(self) -> str:
+        """Say what the run has committed, to end a stop message with.
+
+        A stop that no request of the round was confirmed for spends nothing of
+        its own, but a round this call ran before it, or an earlier call under
+        the same run id, may have been paid for.
+
+        Returns:
+            The sentence to append to the message.
+        """
+        committed = self._ledger.committed
+        if committed <= DOCKING_COST_TOLERANCE:
+            return " Nothing was confirmed and nothing has been spent."
+        return (
+            f" Nothing was confirmed in this round; the run has committed "
+            f"{committed:.2f} so far, which stands."
+        )
+
+    def _check_rejected_fraction(self) -> None:
         """Stop the round if the tool's input checks rejected more of it than allowed.
 
-        Done once all shards are created and nothing is confirmed, so a stop here
-        spends nothing. That many rejections point at a fault, not at a few
-        molecules.
-
-        Args:
-            shards: The shards of the round, as planned.
+        Made as soon as a ligand is set aside, and again once every shard of the
+        round is created, so that a fault which hits the whole round stops it
+        after a few splits rather than after every shard has been bisected to
+        its single ligands. Nothing of the round is confirmed before this, so a
+        stop here spends nothing of its own. That many rejections point at a
+        fault, not at a few molecules.
 
         Raises:
             StageError: If the rejected ligands are more than
                 ``max_rejected_fraction`` of the round's ligands.
         """
-        in_round = {ligand for shard in shards for ligand in shard.ligand_ids}
+        in_round = self._round_ligands
+        if not in_round:
+            return
         with self._lock:
             found = {
                 ligand: checks
@@ -3281,9 +3344,7 @@ class _Driver:
             self.n_isolation - self._round_mark,
         )
         tolerated = DOCKING_REJECTED_TOLERATED if allowed > 0 else 0
-        if len(found) <= max(
-            allowed * len(in_round) + DOCKING_COST_TOLERANCE, tolerated
-        ):
+        if len(found) <= max(allowed * len(in_round) + _COUNT_SLACK, tolerated):
             return
         always = (
             f" and than the {tolerated} that are always allowed" if tolerated else ""
@@ -3292,15 +3353,17 @@ class _Driver:
             f"The docking tool's input checks reject {len(found)} of the "
             f"{len(in_round)} ligands of this round ({len(found) / len(in_round):.1%}),"
             f" more than the {allowed:.1%} that max_rejected_fraction allows"
-            f"{always}{_checks_summary(found)}. Nothing was confirmed or spent.",
+            f"{always}{_checks_summary(found)}.{self._spent_so_far()}",
             stage=_DOCK_STAGE,
             fix=(
                 "That many rejections point at a fault. If they are only a few "
                 "molecules, raise max_rejected_fraction and call again with the "
                 "same run id: rejected shards are found by name and are not "
-                "created again. To remove the ligands the checks name from the "
-                "candidates, use a new run id: the shards change, and this run id "
-                "refuses them."
+                "created again. Leaving the named ligands out of the candidates "
+                "is cheaper still, and the same run id takes the shorter list as "
+                "long as no round of this run has been paid for; after that a "
+                "new run id pays for every ligand again, this run's scored ones "
+                "included."
             ),
         )
 
