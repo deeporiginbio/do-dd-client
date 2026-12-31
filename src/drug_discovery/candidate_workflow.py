@@ -1680,6 +1680,10 @@ class _StepFactory:
     ) -> tuple[dict[str, Any], _Read | None]:
         """Run the enumeration of one site, which returns when it is done.
 
+        The run is made with an approval of zero, as a search is: a tool that has
+        become a priced one parks as a quote, which the run then refuses, instead
+        of running under the approval rules of the organization.
+
         Args:
             indices: The atom indices of the site.
             name: The execution name.
@@ -1694,7 +1698,7 @@ class _StepFactory:
         enumerator = self.make_enumerator(indices)
         enumerator.name = name
         try:
-            frame = enumerator.run()
+            frame = enumerator.run(approve_amount=0)
         except PlatformRestrictionError:
             raise
         except DeepOriginException:

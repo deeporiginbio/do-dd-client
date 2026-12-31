@@ -2089,10 +2089,10 @@ def bodies_sent(monkeypatch: pytest.MonkeyPatch, cls: type) -> list[dict[str, An
     return sent
 
 
-def test_an_enumeration_is_created_without_a_spending_cap(
+def test_an_enumeration_is_created_with_a_spending_cap_of_zero_on_the_wire(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """No cap is sent with an enumeration, so a priced enumerator parks as a quote the run refuses instead of running under a cap of its own."""
+    """The enumeration's cap of zero is sent, not left out: without one the platform applies the organization's own approval rules, so a priced enumerator could run and be billed outside the run's cost limit."""
     sent = bodies_sent(monkeypatch, Enumerator)
     client = base_client()
     client.project_id = PROJECT
@@ -2102,7 +2102,7 @@ def test_an_enumeration_is_created_without_a_spending_cap(
         step.create()
 
     assert len(sent) == 1
-    assert "approveAmount" not in sent[0]
+    assert sent[0]["approveAmount"] == 0
 
 
 def test_a_search_is_created_with_a_spending_cap_of_zero_on_the_wire(
@@ -2413,9 +2413,11 @@ class FakeEnumerator:
         self.dto = {"executionId": execution_id, "status": "Failed"}
         self.cap_hit = True
         self.name: str | None = None
+        self.caps: list[int | None] = []
 
-    def run(self) -> pd.DataFrame:
+    def run(self, *, approve_amount: int | None = None) -> pd.DataFrame:
         """Return products, or raise as scripted."""
+        self.caps.append(approve_amount)
         if self.error is not None:
             raise self.error
         return pd.DataFrame({"smiles": ["CCO"]})
@@ -2441,6 +2443,7 @@ def test_enumeration_create_returns_the_products_it_read_while_running(
     assert read.frame["smiles"].tolist() == ["CCO"]
     assert read.cap_hit is True
     assert parse_execution_name(enumerator.name) is not None
+    assert enumerator.caps == [0]
 
 
 def test_enumeration_that_failed_after_it_was_created_returns_its_dto_to_be_judged(
