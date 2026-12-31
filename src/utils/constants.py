@@ -832,6 +832,7 @@ CANDIDATE_STAGES: tuple[str, ...] = (
 _TEXT_DTYPE = "object"
 _FLOAT_DTYPE = "float64"
 _NULLABLE_INT_DTYPE = "Int64"
+_BOOL_DTYPE = "boolean"
 
 # The structure column and the descriptor columns of the table carry the names
 # the tool results give them. They are spelled here rather than taken from the
@@ -857,7 +858,7 @@ CANDIDATE_TABLE_DTYPES = MappingProxyType(
         "replace_ix": _TEXT_DTYPE,
         "similarity": _FLOAT_DTYPE,
         "source_score": _FLOAT_DTYPE,
-        "score_is_lower_bound": "boolean",
+        "score_is_lower_bound": _BOOL_DTYPE,
         "molecular_weight": _FLOAT_DTYPE,
         "logp": _FLOAT_DTYPE,
         "tpsa": _FLOAT_DTYPE,
@@ -936,7 +937,7 @@ CANDIDATE_DOCK_TABLE_DTYPES = MappingProxyType(
         CANDIDATE_POSE_SCORE_COLUMN: _FLOAT_DTYPE,
         CANDIDATE_BINDING_ENERGY_COLUMN: _FLOAT_DTYPE,
         CANDIDATE_POSE_ID_COLUMN: _TEXT_DTYPE,
-        CANDIDATE_DOCK_CONSTRAINED_COLUMN: "boolean",
+        CANDIDATE_DOCK_CONSTRAINED_COLUMN: _BOOL_DTYPE,
         CANDIDATE_DOCK_EXECUTION_COLUMN: _TEXT_DTYPE,
         CANDIDATE_DOCK_TOOL_VERSION_COLUMN: _TEXT_DTYPE,
         CANDIDATE_DOCK_ROUND_COLUMN: _NULLABLE_INT_DTYPE,
@@ -944,8 +945,12 @@ CANDIDATE_DOCK_TABLE_DTYPES = MappingProxyType(
 )
 """Columns that docking adds to a candidate table, with their pandas dtypes (read-only).
 
-``float64`` columns use NaN for a missing value; ``boolean`` and ``Int64`` are the
-nullable pandas types."""
+The order is the column order: docking appends these columns to the table in
+the order they are written here, so moving one moves the column. ``object``
+columns hold text (``dock_status``, ``dock_reason``, ``pose_id``,
+``dock_execution_id`` and ``dock_tool_version``), with ``None`` for a missing
+value. ``float64`` columns use NaN for a missing value; ``boolean`` and
+``Int64`` are the nullable pandas types, whose missing value is ``<NA>``."""
 
 CANDIDATE_REGISTRATION_CREATED = "created"
 """Registration of a candidate: the run made the platform ligand, so it owns it."""

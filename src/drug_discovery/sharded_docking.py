@@ -3536,7 +3536,8 @@ def _dock_columns(candidates: pd.DataFrame, verdicts: _Verdicts) -> pd.DataFrame
 
     Returns:
         A frame on the candidates' index with the columns and dtypes of
-        :data:`~deeporigin.utils.constants.CANDIDATE_DOCK_TABLE_DTYPES`. A
+        :data:`~deeporigin.utils.constants.CANDIDATE_DOCK_TABLE_DTYPES`, in
+        that mapping's order. A
         candidate without a ligand id keeps what the table already held in those
         columns; when it held no status it is ``skipped`` with the reason
         ``registration_unresolved``, because it has no ligand to dock.

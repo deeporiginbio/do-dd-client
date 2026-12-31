@@ -3540,6 +3540,9 @@ def pose_entity(path: str, result_id: str | None) -> SimpleNamespace:
 
 
 CHANGED_INPUTS = {
+    # Every setting that is handed to the docking tool and is part of a shard's
+    # identity, plus the entities and the pocket. ``batch_size`` is handed over
+    # too and is deliberately absent; the test below keeps that in step.
     "effort": {"settings": DockingSettings(shard_size=4, effort=3)},
     "constraint_energy": {
         "settings": DockingSettings(shard_size=4, constraint_energy=9.0)
@@ -3583,6 +3586,29 @@ def test_a_resume_with_another_batch_size_adopts_what_exists() -> None:
     assert sent == [8]
     assert len(platform.of("create")) == 1, "the quote that exists is adopted"
     assert statuses_of(outcome) == ["scored"] * 4
+
+
+def test_the_batch_size_is_the_one_passed_setting_outside_a_shard_s_identity() -> None:
+    """Adding a passed setting to the name, or leaving one out, has to be a deliberate act.
+
+    The cases above refuse a resume for every input a name records. This keeps
+    them in step with the settings the tool is handed, so that a setting added
+    to either side without the other fails here rather than silently refusing,
+    or silently adopting, every resume in flight.
+    """
+    passed = set(sharded_docking._PASSED_SETTINGS)
+
+    assert passed - set(CHANGED_INPUTS) == {"batch_size"}
+    assert "batch_size" not in sharded_docking._DEFAULTED_SETTINGS
+    params = sharded_docking._fixed_params(
+        entity(PROTEIN_ID),
+        POCKET,
+        entity(REFERENCE_ID),
+        pose_entity("files/x", None),
+        DockingSettings(shard_size=4, batch_size=16),
+    )
+    assert "batch_size" not in params
+    assert passed - {"batch_size"} <= set(params)
 
 
 @pytest.mark.parametrize("name", list(CHANGED_INPUTS))
@@ -4100,9 +4126,21 @@ def test_the_docking_columns_have_the_documented_types() -> None:
 
     for column, dtype in CANDIDATE_DOCK_TABLE_DTYPES.items():
         assert str(outcome.table[column].dtype) == dtype, column
-    assert list(outcome.table.columns)[-len(CANDIDATE_DOCK_TABLE_DTYPES) :] == list(
-        CANDIDATE_DOCK_TABLE_DTYPES
-    ), "the mapping's order is the order of the columns it adds"
+    documented = [
+        "dock_status",
+        "dock_reason",
+        "pose_score",
+        "binding_energy",
+        "pose_id",
+        "dock_constrained",
+        "dock_execution_id",
+        "dock_tool_version",
+        "dock_round",
+    ]
+    assert list(CANDIDATE_DOCK_TABLE_DTYPES) == documented
+    assert list(outcome.table.columns)[-len(documented) :] == documented, (
+        "the mapping's order is the order of the columns it adds to the table"
+    )
     row = outcome.table.set_index("ligand_id").loc["L000"]
     assert row["dock_tool_version"] == "3"
     assert row["pose_id"]
