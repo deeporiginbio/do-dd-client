@@ -1041,6 +1041,45 @@ def test_exclude_entry_that_cannot_be_read_is_refused_with_its_position(
     assert shown in str(excinfo.value)
 
 
+@pytest.mark.parametrize(
+    "entry",
+    [
+        "x" * 10_000,
+        list(range(10_000)),
+        {n: "x" * 100 for n in range(1_000)},
+        [[["x" * 500] * 10] * 10] * 10,
+    ],
+    ids=["long string", "long list", "large mapping", "nested lists"],
+)
+def test_an_unreadable_exclude_entry_is_named_in_a_short_message(entry: object) -> None:
+    """The error gives the position and the start of the entry, not all of it."""
+    with pytest.raises(ValueError, match=r"exclude\[1\] is not a structure") as excinfo:
+        candidate_pool.checked_exclude(["CCO", entry])  # type: ignore[list-item]
+
+    assert len(str(excinfo.value)) < 400
+
+
+def test_an_unreadable_exclude_entry_is_quoted_up_to_a_limit_and_cut_beyond_it() -> (
+    None
+):
+    """An entry is shown as written up to the limit; past it the start is shown and the rest is cut."""
+    limit = candidate_pool._ENTRY_SHOWN
+
+    def message(entry: object) -> str:
+        """Return the error that checking ``entry`` gives."""
+        with pytest.raises(ValueError) as excinfo:
+            candidate_pool.checked_exclude([entry])  # type: ignore[list-item]
+        return str(excinfo.value)
+
+    at_the_limit = "x" * (limit - 2)  # its repr is exactly ``limit`` characters
+    assert repr(at_the_limit) in message(at_the_limit)
+
+    just_over = message("x" * (limit - 1))
+    nested = message([[["x" * 500] * 10] * 10] * 10)
+    assert "..." in just_over
+    assert len(just_over) == len(nested) == len(message(at_the_limit))
+
+
 def test_exclude_entry_that_is_a_structure_object_is_refused() -> None:
     """An object carrying a structure is not a SMILES string, so it is refused."""
     sources = {ENUM_S1: _enum([_para("Cl"), _para("Br")])}

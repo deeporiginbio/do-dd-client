@@ -25,6 +25,7 @@ from dataclasses import dataclass, field
 from functools import partial
 import logging
 import re
+import reprlib
 import time
 from typing import Any
 import warnings
@@ -1348,6 +1349,20 @@ def checked_filters(
     return filters
 
 
+# How much of an unreadable entry the error shows: a structure is rarely longer,
+# and a large string or object is cut instead of being echoed whole.
+_ENTRY_SHOWN = 100
+_ENTRY_REPR = reprlib.Repr()
+_ENTRY_REPR.maxstring = _ENTRY_SHOWN
+_ENTRY_REPR.maxother = _ENTRY_SHOWN
+
+
+def _shown(entry: object) -> str:
+    """Return how an entry is written in an error: its repr, cut to a short length."""
+    text = _ENTRY_REPR.repr(entry)
+    return text if len(text) <= _ENTRY_SHOWN else text[: _ENTRY_SHOWN - 3] + "..."
+
+
 def checked_exclude(exclude: Iterable[str] | None) -> tuple[str, ...]:
     """Return the structures to exclude as a tuple, each one readable.
 
@@ -1377,7 +1392,7 @@ def checked_exclude(exclude: Iterable[str] | None) -> tuple[str, ...]:
         if not isinstance(entry, str) or normalize_structure(entry) is None:
             raise ValueError(
                 f"exclude[{position}] is not a structure that can be read, got "
-                f"{entry!r}. Every entry must be a SMILES string; pass the "
+                f"{_shown(entry)}. Every entry must be a SMILES string; pass the "
                 "structure of an object such as a ligand, not the object."
             )
     return entries
