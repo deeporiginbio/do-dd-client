@@ -6,7 +6,7 @@ from typing import Any
 
 import pytest
 
-from deeporigin.drug_discovery import Enumerator, Ligand, LigandSearch
+from deeporigin.drug_discovery import Enumerator, Ligand, LigandSearch, run_identity
 from deeporigin.drug_discovery.run_identity import (
     EXECUTION_STEP_DOCK,
     EXECUTION_STEP_ENUM,
@@ -201,3 +201,28 @@ def test_list_runs_on_mock_finds_both_runs_of_a_project() -> None:
     assert runs.loc[run_id, "run8"] == run_id[:8]
     # Quotes are not committed cost, whatever the mock quotes them at.
     assert runs["committed_cost"].tolist() == [0.0, 0.0]
+
+
+def test_a_run_whose_executions_span_pages_is_listed_whole(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With one execution a page the listing still returns every one of them.
+
+    The platform serves a listing in pages; a run that saw only the first page
+    would create and confirm the work of the others a second time.
+    """
+    run_id, project = new_run_id(), new_project_id()
+    rc = run_client(run_id, project)
+    names = [
+        execution_name(run_id, EXECUTION_STEP_DOCK, f"r0-s{position}", {"n": position})
+        for position in range(3)
+    ]
+    created = [_create_quote(rc, name)["executionId"] for name in names]
+    monkeypatch.setattr(run_identity, "_PAGE_SIZE", 1)
+
+    rows = list_run_executions(rc, run_id=run_id, project_id=project)
+    runs = list_runs(rc, project_id=project).set_index("run_id")
+
+    assert sorted(rows["execution_id"]) == sorted(created)
+    assert sorted(rows["name"]) == sorted(names)
+    assert runs.loc[run_id, "n_executions"] == 3

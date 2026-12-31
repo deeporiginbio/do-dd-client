@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import datetime
+import enum
 import hashlib
 import itertools
 import json
 import logging
+import pathlib
 import random
 from types import MappingProxyType, SimpleNamespace
 from typing import Any
@@ -15,16 +18,19 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from deeporigin.drug_discovery import run_identity
 from deeporigin.drug_discovery.run_identity import (
     EXECUTION_STEP_DOCK,
     EXECUTION_STEP_ENUM,
     EXECUTION_STEP_SEARCH,
     EXECUTION_STEPS,
+    committed_cost,
     counts_toward_cost,
     execution_name,
     is_create_rejection,
     list_run_executions,
     list_runs,
+    order_executions,
     param_hash,
     parse_execution_name,
     rejection_check_names,
@@ -62,6 +68,15 @@ REJECTION = {
     "message": "the inputs were rejected",
     "detail": [{"title": "Ligand Smiles Embed", "check_name": "ligand_smiles_embed"}],
 }
+
+
+class Flavour(enum.Enum):
+    """An enumeration a caller might pass as a step input."""
+
+    ONE = "one"
+    TWO = "two"
+
+
 ABSENT = object()
 """Marks a field the listing does not carry at all (as opposed to one that is null)."""
 _IDS = itertools.count(1)
@@ -82,6 +97,7 @@ def make_dto(
     quote: float | None = None,
     project: Any = PROJECT,
     name: Any = ABSENT,
+    billing: Any = ABSENT,
 ) -> dict[str, Any]:
     """Return an execution as the platform lists it (fields are left out on request)."""
     dto: dict[str, Any] = {
@@ -105,10 +121,28 @@ def make_dto(
         ("session", session),
         ("startedAt", started),
         ("projectId", project),
+        ("billingTransaction", billing),
     ):
         if value is not ABSENT:
             dto[key] = value
     return dto
+
+
+def distinct_executions(rows: list[Any]) -> int:
+    """Count the executions a listing holds, as the platform counts them.
+
+    A row the listing serves twice is one execution, and a row without an id
+    cannot be told from a repeat, so it counts on its own.
+    """
+    with_id = {
+        row["executionId"]
+        for row in rows
+        if isinstance(row, dict) and row.get("executionId") is not None
+    }
+    without_id = [
+        row for row in rows if isinstance(row, dict) and row.get("executionId") is None
+    ]
+    return len(with_id) + len(without_id)
 
 
 class FakeExecutions:
@@ -122,7 +156,7 @@ class FakeExecutions:
     def list(self, **kwargs: Any) -> dict[str, Any]:
         """Record the call and return the rows in the shape of the SDK."""
         self.calls.append(kwargs)
-        return {"data": list(self.rows), "count": len(self.rows)}
+        return {"data": list(self.rows), "count": distinct_executions(self.rows)}
 
 
 class FakeClient:
@@ -306,8 +340,15 @@ def test_hash_is_stable_for_values_json_cannot_hold() -> None:
     ) == (param_hash({"n": 3, "x": 1.5, "b": True}))
     assert param_hash({"v": np.array([1, 2])}) == param_hash({"v": [1, 2]})
     assert param_hash({"v": np.int64(3)}) != param_hash({"v": 4})
-    assert param_hash({"v": range(3)}) == param_hash({"v": range(3)})
     assert param_hash({"v": 1.5}) != param_hash({"v": 2.5})
+    assert param_hash({"v": uuid.UUID(int=1)}) == param_hash(
+        {"v": "00000000-0000-0000-0000-000000000001"}
+    )
+    assert param_hash({"v": pathlib.PurePosixPath("a/b")}) == param_hash({"v": "a/b"})
+    assert param_hash({"v": datetime.date(2026, 1, 2)}) == param_hash(
+        {"v": "2026-01-02"}
+    )
+    assert param_hash({"v": Flavour.ONE}) == param_hash({"v": "one"})
 
 
 def test_parse_rejects_foreign_names() -> None:
@@ -333,6 +374,9 @@ def test_parse_rejects_foreign_names() -> None:
         f"cw:abcd1234:dock:{INDEX}:ABCDEF",
         f"cw:abcd1234:dock:{INDEX}:abcde",
         f"cw:abcd1234:dock:{INDEX}:abcdeg",
+        f"cw:abcd12345:dock:{INDEX}:{HASH}",
+        f"cw:abcd1234:dock:{INDEX}:{HASH}0",
+        f"cw:abcd1234:dock:{INDEX}:{HASH}f",
     ):
         assert parse_execution_name(foreign) is None, foreign
 
@@ -361,10 +405,11 @@ def test_list_run_executions_filters_by_session_project_and_prefix() -> None:
 
     assert client.executions.calls == [
         {
+            "page": 0,
+            "page_size": 1000,
+            "order": "createdAt desc",
             "session": RUN_ID,
             "project_id": PROJECT,
-            "fetch_all_pages": True,
-            "page_size": 1000,
         }
     ]
     assert sorted(ids_of(listed)) == ["no-project-field", "null-project", "ours"]
@@ -471,6 +516,7 @@ def test_list_run_executions_columns_values_and_dtypes() -> None:
         "created_at",
         "started_at",
         "started_known",
+        "confirmed",
         "quote",
         "step",
         "index",
@@ -602,15 +648,16 @@ class CappedPlatform:
     """The transport of the real executions endpoint, with a page cap of its own.
 
     It serves at most ``cap`` rows of a page whatever page size is asked for, and
-    reports how many rows exist in all, as the platform's list does.
+    reports how many executions exist in all, as the platform's list does.
     """
 
     org_key = "org"
 
-    def __init__(self, rows: list[Any], cap: int) -> None:
-        """Keep the rows and the cap, and a record of the requests."""
+    def __init__(self, rows: list[Any], cap: int, count: int | None = None) -> None:
+        """Keep the rows, the cap and the count to report, and record requests."""
         self.rows = rows
         self.cap = cap
+        self.count = len(rows) if count is None else count
         self.requests: list[dict[str, Any]] = []
 
     def get_json(
@@ -621,7 +668,29 @@ class CappedPlatform:
         self.requests.append(dict(params))
         size = min(int(params.get("pageSize", self.cap)), self.cap)
         start = int(params.get("page", 0)) * size
-        return {"data": self.rows[start : start + size], "count": len(self.rows)}
+        return {"data": self.rows[start : start + size], "count": self.count}
+
+
+class PagingPlatform:
+    """The transport of the real executions endpoint that serves scripted pages."""
+
+    org_key = "org"
+
+    def __init__(self, pages: list[list[Any]], count: int) -> None:
+        """Keep the pages to serve and the count the platform reports."""
+        self.pages = pages
+        self.count = count
+        self.requests: list[dict[str, Any]] = []
+
+    def get_json(
+        self, path: str, params: dict[str, Any] | None = None, **_: Any
+    ) -> Any:
+        """Answer the page that was asked for, empty past the last one."""
+        params = params or {}
+        self.requests.append(dict(params))
+        page = int(params.get("page", 0))
+        rows = self.pages[page] if page < len(self.pages) else []
+        return {"data": rows, "count": self.count}
 
 
 @pytest.mark.parametrize("answer", UNUSABLE_ANSWERS)
@@ -677,24 +746,41 @@ def test_a_short_listing_stops_the_run_listing_and_the_listing_of_runs() -> None
         list_runs(ScriptedClient(answer), project_id=PROJECT)
 
 
-def test_a_platform_that_caps_the_page_below_the_page_size_asked_for_is_caught() -> (
+def test_a_platform_that_caps_the_page_below_the_page_size_asked_for_is_read_whole() -> (
     None
 ):
-    """The fetch-all helper stops after a short first page; the count says it was short.
+    """Five executions exist and the platform serves two a page: all five are read.
 
-    Five executions exist, the platform serves two a page whatever the page size
-    asked for, and the helper takes a count below the page size for "all of it".
-    Without the check the run would see two of its five executions.
+    The page size asked for is not a promise: the listing asks for the next page
+    until the platform has served every execution it counts.
     """
     rows = [make_dto(execution_id=f"e-{i}", created=T0) for i in range(5)]
     platform = CappedPlatform(rows, cap=2)
     client = SimpleNamespace(executions=Executions(platform))  # type: ignore[arg-type]
 
-    with pytest.raises(StageError, match=r"holds 2 of the 5 executions") as caught:
+    listed = list_run_executions(client, run_id=RUN_ID, project_id=PROJECT)
+
+    assert sorted(ids_of(listed)) == [f"e-{i}" for i in range(5)]
+    assert [request["page"] for request in platform.requests] == [0, 1, 2]
+    assert platform.requests[0]["pageSize"] == 1000
+    assert platform.requests[0]["order"] == "createdAt desc"
+
+
+def test_a_platform_whose_pages_run_out_before_its_count_stops_the_listing() -> None:
+    """Two executions are served for the three the platform counts: the run stops.
+
+    A run that cannot see all of its executions cannot count what it has spent,
+    so the missing one must not be read as "it does not exist".
+    """
+    rows = [make_dto(execution_id=f"e-{i}", created=T0) for i in range(2)]
+    platform = CappedPlatform(rows, cap=2, count=3)
+    client = SimpleNamespace(executions=Executions(platform))  # type: ignore[arg-type]
+
+    with pytest.raises(StageError, match=r"holds 2 of the 3 executions") as caught:
         list_run_executions(client, run_id=RUN_ID, project_id=PROJECT)
 
-    assert "page size" in (caught.value.footer or "")
-    assert platform.requests[0]["pageSize"] == 1000
+    assert "nothing was started or confirmed" in str(caught.value)
+    assert "same run id" in (caught.value.footer or "")
 
 
 def test_a_platform_that_serves_every_row_is_read_whole_through_the_real_helper() -> (
@@ -825,14 +911,73 @@ def test_select_ignores_cancelled_quote_with_null_started_at() -> None:
     assert pick(rows) is None
 
 
-def test_select_ignores_cancelled_match_with_unknown_started_at_but_counts_it_in_the_cost_predicate() -> (
-    None
-):
-    """An unknown start is not proof of a run (not adopted) but is counted in the cost."""
-    rows = frame(make_dto(execution_id="unknown", status=CANCELLED, started=ABSENT))
+def test_select_ignores_a_cancelled_match_whose_listing_shows_no_start() -> None:
+    """A listing without the start key is a cancelled quote: not adopted, and free.
+
+    The platform leaves ``startedAt`` out of a row whose start is null, so a
+    cancelled execution that carries neither a start nor a billing transaction
+    never ran and never cost anything.
+    """
+    rows = frame(make_dto(execution_id="no-start", status=CANCELLED, started=ABSENT))
 
     assert pick(rows, adopt_failed=True) is None
+    assert counts_toward_cost(rows.iloc[0]) is False
+
+
+def test_a_cancelled_execution_that_was_confirmed_counts_even_without_a_start() -> None:
+    """A cancelled execution with a billing transaction was paid for, so it counts.
+
+    It is still not adopted: nothing proves that it ran, so its result cannot be
+    read back.
+    """
+    rows = frame(
+        make_dto(
+            execution_id="paid",
+            status=CANCELLED,
+            started=ABSENT,
+            billing={"transactionId": "t-1", "totalCost": 7.0},
+            quote=7.0,
+        )
+    )
+
     assert counts_toward_cost(rows.iloc[0]) is True
+    assert bool(rows.iloc[0]["confirmed"]) is True
+    assert pick(rows, adopt_failed=True) is None
+    assert committed_cost(rows) == 7.0
+
+
+def test_a_cancelled_quote_of_a_run_that_paid_for_one_batch_costs_what_it_paid() -> (
+    None
+):
+    """Quotes cancelled before they ran leave the ledger at what was really spent.
+
+    A run that paid for one batch and cancelled three quotes to stay under a cap
+    must not read those quotes back as spending: it would stop again at every
+    call, with nothing left to reserve.
+    """
+    rows = frame(
+        make_dto(
+            execution_id="paid",
+            index="r0-s0",
+            status=COMPLETED,
+            started=STARTED,
+            quote=0.1,
+        ),
+        *(
+            make_dto(
+                execution_id=f"cancelled-{position}",
+                index=f"r0-s{position}",
+                status=CANCELLED,
+                started=ABSENT,
+                quote=0.1,
+            )
+            for position in (1, 2, 3)
+        ),
+    )
+
+    assert committed_cost(rows) == pytest.approx(0.1)
+    # The next call lists the same executions again and reads the same ledger.
+    assert committed_cost(rows.sample(frac=1.0, random_state=11)) == pytest.approx(0.1)
 
 
 @pytest.mark.parametrize("status", [FAILED_QUOTATION, INSUFFICIENT_FUNDS])
@@ -906,7 +1051,8 @@ def test_select_returns_the_row_with_every_column() -> None:
     assert list(chosen.index) == list(rows.columns)
     assert chosen["status"] == QUOTED
     assert chosen["quote"] == 500.0
-    assert chosen["started_known"] in (False, True)
+    assert bool(chosen["started_known"]) is False  # the listing carried no start
+    assert bool(chosen["confirmed"]) is False
 
 
 def test_every_step_constant_is_a_known_step() -> None:
@@ -999,7 +1145,7 @@ def test_rejection_check_names_is_empty_without_a_detail_list() -> None:
         (FAILED_QUOTATION, STARTED, False),
         (INSUFFICIENT_FUNDS, ABSENT, False),
         (CANCELLED, STARTED, True),
-        (CANCELLED, ABSENT, True),
+        (CANCELLED, ABSENT, False),
         (CANCELLED, None, False),
     ],
 )
@@ -1090,6 +1236,14 @@ def test_list_runs_groups_by_session_and_counts_cost() -> None:
             created=T2,
         ),
         make_dto(execution_id="a-no-quote", index="r0-s9", status=RUNNING, created=T2),
+        make_dto(
+            execution_id="a-paid-cancel",
+            index="r0-s10",
+            status=CANCELLED,
+            billing={"transactionId": "t-1"},
+            quote=25600.0,
+            created=T2,
+        ),
     ]
     second_run = [
         make_dto(
@@ -1112,10 +1266,11 @@ def test_list_runs_groups_by_session_and_counts_cost() -> None:
 
     assert client.executions.calls == [
         {
+            "page": 0,
+            "page_size": 1000,
+            "order": "createdAt desc",
             "project_id": PROJECT,
             "created_after": None,
-            "fetch_all_pages": True,
-            "page_size": 1000,
         }
     ]
     assert list(runs.columns) == [
@@ -1139,7 +1294,7 @@ def test_list_runs_groups_by_session_and_counts_cost() -> None:
     assert ours["n_executions"] == len(first_run)
     assert ours["first_created"] == T0
     assert ours["states"] == {
-        CANCELLED: 3,
+        CANCELLED: 4,
         COMPLETED: 3,  # the search, the enumeration and one batch
         FAILED: 1,
         FAILED_QUOTATION: 1,
@@ -1147,9 +1302,11 @@ def test_list_runs_groups_by_session_and_counts_cost() -> None:
         QUOTED: 1,
         RUNNING: 1,
     }
-    assert ours["n_docking"] == 9
-    # confirmed: done 100 + started 200 + unknown start 400 + failed 12800; the search quote is not docking
-    assert ours["committed_cost"] == 100.0 + 200.0 + 400.0 + 12800.0
+    assert ours["n_docking"] == 10
+    # confirmed: done 100 + started 200 + failed 12800 + the cancelled one that was
+    # billed 25600; the cancelled quotes that never ran cost nothing, and the
+    # search quote is not docking
+    assert ours["committed_cost"] == 100.0 + 200.0 + 12800.0 + 25600.0
     assert runs["n_executions"].dtype == "int64"
     assert runs["committed_cost"].dtype == "float64"
     assert runs["n_docking"].dtype == "int64"
@@ -1193,3 +1350,427 @@ def test_list_runs_orders_runs_by_their_oldest_execution_and_ignores_input_order
         "mnop5555-0000-4000-8000-000000000003",
     ]
     assert runs["n_executions"].tolist() == [2, 2, 2]
+
+
+# -- reading the listing page by page -------------------------------------------
+
+
+class FixedBodyPlatform:
+    """The transport of the real executions endpoint, answering one body always."""
+
+    org_key = "org"
+
+    def __init__(self, body: Any) -> None:
+        """Keep the body to answer with, and a record of the requests."""
+        self.body = body
+        self.requests: list[dict[str, Any]] = []
+
+    def get_json(
+        self, path: str, params: dict[str, Any] | None = None, **_: Any
+    ) -> Any:
+        """Answer the body, whatever was asked."""
+        self.requests.append(dict(params or {}))
+        return self.body
+
+
+UNUSABLE_BODIES = [
+    *UNUSABLE_ANSWERS,
+    pytest.param({"statusCode": 500, "message": "boom"}, id="an-error-object"),
+    pytest.param({"items": [{"a": 1}], "total": 7}, id="another-shape"),
+]
+
+
+@pytest.mark.parametrize("body", UNUSABLE_BODIES)
+def test_an_unusable_answer_stops_the_listing_through_the_real_endpoint(
+    body: Any,
+) -> None:
+    """The guard sits on the path the run really takes, not only on a scripted one.
+
+    The platform endpoint merges pages and fills in defaults, so an answer that
+    is not a listing has to be refused where the run reads it, or a run would
+    take "the platform answered with something else" for "this run has no
+    executions" and pay for its finished work again.
+    """
+    for read in (
+        lambda client: list_run_executions(client, run_id=RUN_ID, project_id=PROJECT),
+        lambda client: list_runs(client, project_id=PROJECT),
+    ):
+        platform = FixedBodyPlatform(body)
+        client = SimpleNamespace(executions=Executions(platform))  # type: ignore[arg-type]
+
+        with pytest.raises(StageError, match="did not come back as a list") as caught:
+            read(client)
+
+        assert "nothing was started or confirmed" in str(caught.value)
+
+
+def test_a_row_served_twice_cannot_stand_in_for_one_never_served(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pages that overlap hide a gap unless the rows are counted one id at a time.
+
+    Three executions exist; the pages serve one of them twice and another never.
+    Counting the rows as served would reach the platform's own count and read
+    the listing as whole, and the missing docking batch would be created and
+    confirmed a second time.
+    """
+    monkeypatch.setattr(run_identity, "_PAGE_SIZE", 2)
+    first = [
+        make_dto(execution_id="e-0", created=T0),
+        make_dto(execution_id="e-1", created=T1),
+    ]
+    platform = PagingPlatform([first, [dict(first[1])]], count=3)
+    client = SimpleNamespace(executions=Executions(platform))  # type: ignore[arg-type]
+
+    with pytest.raises(StageError, match=r"holds 2 of the 3 executions") as caught:
+        list_run_executions(client, run_id=RUN_ID, project_id=PROJECT)
+
+    assert "nothing was started or confirmed" in str(caught.value)
+    assert [request["page"] for request in platform.requests] == [0, 1]
+
+
+def test_executions_that_span_pages_are_all_listed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A run whose executions do not fit one page is read to the end, in order."""
+    monkeypatch.setattr(run_identity, "_PAGE_SIZE", 2)
+    pages = [
+        [
+            make_dto(execution_id="e-0", created=T0),
+            make_dto(execution_id="e-1", created=T1),
+        ],
+        [make_dto(execution_id="e-2", created=T2)],
+    ]
+    platform = PagingPlatform(pages, count=3)
+    client = SimpleNamespace(executions=Executions(platform))  # type: ignore[arg-type]
+
+    listed = list_run_executions(client, run_id=RUN_ID, project_id=PROJECT)
+
+    assert ids_of(listed) == ["e-0", "e-1", "e-2"]
+    assert [request["order"] for request in platform.requests] == [
+        "createdAt desc",
+        "createdAt desc",
+    ]
+
+
+def test_a_boolean_count_is_not_a_number_of_executions() -> None:
+    """``count: true`` says nothing: an empty listing is still an empty listing."""
+    client = ScriptedClient({"data": [], "count": True})
+
+    assert list_run_executions(client, run_id=RUN_ID, project_id=PROJECT).empty
+    assert list_runs(client, project_id=PROJECT).empty
+
+
+# -- the listing of runs of a project -------------------------------------------
+
+
+def test_list_runs_drops_rows_the_run_listing_would_drop_too() -> None:
+    """A row wearing another run's name, or of another project, is no run of its own.
+
+    Both listings answer for the same executions, so a run cannot be shown a
+    committed cost that the executions of the run itself do not add up to.
+    """
+    ours = make_dto(
+        execution_id="ours", status=COMPLETED, started=STARTED, quote=100.0, created=T1
+    )
+    foreign_name = make_dto(
+        execution_id="foreign-name",
+        run_id=OTHER_RUN_ID,
+        session=RUN_ID,
+        status=COMPLETED,
+        started=STARTED,
+        quote=500.0,
+        created=T0,
+    )
+    foreign_project = make_dto(
+        execution_id="foreign-project",
+        project=OTHER_PROJECT,
+        status=COMPLETED,
+        started=STARTED,
+        quote=900.0,
+        created=T0,
+    )
+    client = FakeClient([foreign_name, foreign_project, ours])
+
+    runs = list_runs(client, project_id=PROJECT)
+
+    assert runs["run_id"].tolist() == [RUN_ID]
+    assert runs["run8"].tolist() == [RUN_ID[:8]]
+    assert runs["n_executions"].tolist() == [1]
+    assert runs["committed_cost"].tolist() == [100.0]
+    assert ids_of(list_run_executions(client, run_id=RUN_ID, project_id=PROJECT)) == [
+        "ours"
+    ]
+
+
+def test_list_runs_counts_a_repeated_row_once() -> None:
+    """A row the paged listing served twice is one execution, with one quote."""
+    first = make_dto(
+        execution_id="e1", status=COMPLETED, started=STARTED, quote=100.0, created=T0
+    )
+    second = make_dto(
+        execution_id="e2",
+        index="r0-s2",
+        status=COMPLETED,
+        started=STARTED,
+        quote=200.0,
+        created=T1,
+    )
+
+    runs = list_runs(FakeClient([first, second, dict(second)]), project_id=PROJECT)
+
+    assert runs["n_executions"].tolist() == [2]
+    assert runs["n_docking"].tolist() == [2]
+    assert runs["committed_cost"].tolist() == [300.0]
+
+
+# -- ordering, hashing and the cost of a frame ----------------------------------
+
+
+def test_order_executions_orders_a_frame_whose_index_labels_repeat() -> None:
+    """Rows are taken by position: a concatenated frame is ordered, not multiplied."""
+    later = frame(make_dto(execution_id="later", created=T2))
+    older = frame(make_dto(execution_id="older", created=T0))
+    middle = frame(make_dto(execution_id="middle", created=T1))
+    mixed = pd.concat([later, older, middle])
+    assert list(mixed.index) == [0, 0, 0]
+
+    ordered = order_executions(mixed)
+
+    assert ids_of(ordered) == ["older", "middle", "later"]
+    assert list(ordered.index) == [0, 1, 2]
+    # Rows that each kept their own label behave the same way.
+    from_rows = pd.DataFrame([later.iloc[0], older.iloc[0]])
+    assert ids_of(order_executions(from_rows)) == ["older", "later"]
+    # A frame with a fresh index is unchanged.
+    assert ids_of(order_executions(ordered)) == ["older", "middle", "later"]
+
+
+def test_committed_cost_sums_the_docking_quotes_that_count() -> None:
+    """Only confirmed docking quotes that carry a number are added up."""
+    rows = frame(
+        make_dto(
+            execution_id="search",
+            step=EXECUTION_STEP_SEARCH,
+            index="ecfp4",
+            status=COMPLETED,
+            started=STARTED,
+            quote=999.0,
+        ),
+        make_dto(
+            execution_id="done",
+            index="r0-s1",
+            status=COMPLETED,
+            started=STARTED,
+            quote=100.0,
+            created=T1,
+        ),
+        make_dto(
+            execution_id="quoted", index="r0-s2", status=QUOTED, quote=50.0, created=T1
+        ),
+        make_dto(execution_id="no-quote", index="r0-s3", status=COMPLETED, created=T2),
+    )
+
+    assert committed_cost(rows) == 100.0
+    assert committed_cost(rows.iloc[0:0]) == 0.0
+    assert (
+        committed_cost(
+            list_run_executions(FakeClient([]), run_id=RUN_ID, project_id=PROJECT)
+        )
+        == 0.0
+    )
+
+
+class Summarised:
+    """A value whose text says how big it is, not what it holds."""
+
+    def __init__(self, items: list[str]) -> None:
+        """Keep the items the text does not show."""
+        self.items = items
+
+    def __str__(self) -> str:
+        """Return a summary, as a structure collection of the library does."""
+        return f"Summarised({len(self.items)} items)"
+
+
+def test_param_hash_refuses_a_value_whose_text_is_not_its_content() -> None:
+    """Two values that read alike must not be given one name, nor one value two.
+
+    A step named after such a value would adopt an execution built from other
+    inputs and read its results as its own, or never find its own execution
+    again and pay for it a second time.
+    """
+    looks_the_same = (Summarised(["CCO", "CCN"]), Summarised(["c1ccccc1", "CC(=O)O"]))
+    assert str(looks_the_same[0]) == str(looks_the_same[1])
+
+    for value in looks_the_same:
+        with pytest.raises(TypeError, match="Summarised"):
+            param_hash({"ligands": value})
+    with pytest.raises(TypeError, match="Series"):
+        param_hash({"values": pd.Series(range(200))})
+    with pytest.raises(TypeError, match="object"):
+        param_hash({"v": object()})
+    # Nested values are refused too, wherever they sit.
+    with pytest.raises(TypeError, match="Summarised"):
+        param_hash({"outer": {"inner": [Summarised([])]}})
+
+
+# -- a step that was only ever rejected -----------------------------------------
+
+
+OTHER_PARAMS = {"ligands": ["z"], "round": 0}
+OTHER_HASH = param_hash(OTHER_PARAMS)
+
+
+def test_select_lets_a_corrected_input_through_a_step_that_was_only_rejected() -> None:
+    """A create-time rejection holds no result and cost nothing: it blocks nothing.
+
+    The user corrects the inputs the tool refused and calls again with the same
+    run id. Refusing would leave no way on: the earlier inputs are the ones the
+    tool rejected, so the run would have to be started again under a new id,
+    abandoning the executions it has already paid for.
+    """
+    rejected = frame(
+        make_dto(
+            execution_id="rejected",
+            params=OTHER_PARAMS,
+            status=FAILED,
+            reason=REJECTION,
+        )
+    )
+
+    assert pick(rejected) is None
+    assert pick(rejected, adopt_failed=True) is None
+
+
+@pytest.mark.parametrize(
+    ("status", "started", "billing"),
+    [
+        (FAILED_QUOTATION, ABSENT, ABSENT),
+        (INSUFFICIENT_FUNDS, ABSENT, ABSENT),
+        (CANCELLED, ABSENT, ABSENT),
+        (CANCELLED, None, ABSENT),
+    ],
+)
+def test_select_lets_a_corrected_input_through_other_dead_attempts(
+    status: str, started: Any, billing: Any
+) -> None:
+    """A quote that failed, could not be paid for or was cancelled before it ran."""
+    rows = frame(
+        make_dto(
+            execution_id="dead",
+            params=OTHER_PARAMS,
+            status=status,
+            started=started,
+            billing=billing,
+            quote=100.0,
+        )
+    )
+
+    assert pick(rows) is None
+    assert pick(rows, adopt_failed=True) is None
+
+
+@pytest.mark.parametrize(
+    ("status", "started", "billing", "reason"),
+    [
+        (QUOTED, ABSENT, ABSENT, None),
+        (RUNNING, STARTED, ABSENT, None),
+        (COMPLETED, STARTED, ABSENT, None),
+        (FAILED, STARTED, ABSENT, "a pod died"),
+        (CANCELLED, STARTED, ABSENT, None),
+        (CANCELLED, ABSENT, {"transactionId": "t-1"}, None),
+    ],
+)
+def test_select_still_refuses_a_step_whose_other_attempt_is_worth_something(
+    status: str, started: Any, billing: Any, reason: Any
+) -> None:
+    """A match under other inputs that can be adopted, or was paid for, still stops the call."""
+    rows = frame(
+        make_dto(
+            execution_id="other-inputs",
+            params=OTHER_PARAMS,
+            status=status,
+            started=started,
+            billing=billing,
+            reason=reason,
+            quote=100.0,
+        )
+    )
+
+    with pytest.raises(RunMismatchError) as caught:
+        pick(rows)
+
+    assert (caught.value.step, caught.value.index) == (EXECUTION_STEP_DOCK, INDEX)
+    assert caught.value.stage == EXECUTION_STEP_DOCK
+
+
+def test_select_refuses_when_one_of_several_other_attempts_is_still_worth_something() -> (
+    None
+):
+    """One dead attempt does not excuse the one beside it that the run could adopt."""
+    rows = frame(
+        make_dto(
+            execution_id="rejected",
+            params=OTHER_PARAMS,
+            status=FAILED,
+            reason=REJECTION,
+            created=T0,
+        ),
+        make_dto(
+            execution_id="running",
+            params=OTHER_PARAMS,
+            status=RUNNING,
+            started=STARTED,
+            created=T1,
+        ),
+    )
+
+    with pytest.raises(RunMismatchError):
+        pick(rows)
+
+
+def test_select_adopts_its_own_hash_beside_a_rejected_attempt() -> None:
+    """The corrected step adopts its own execution once it has one."""
+    rows = frame(
+        make_dto(
+            execution_id="rejected",
+            params=OTHER_PARAMS,
+            status=FAILED,
+            reason=REJECTION,
+            created=T0,
+        ),
+        make_dto(execution_id="corrected", status=RUNNING, created=T1),
+    )
+
+    assert pick(rows)["execution_id"] == "corrected"
+
+
+# -- what the first 8 characters of a run id decide -----------------------------
+
+
+def test_two_run_ids_that_share_their_first_eight_characters_share_their_names() -> (
+    None
+):
+    """Documented: run ids of one project must differ within their first 8 characters.
+
+    The names are built from those 8 characters, so two ids that share them
+    cannot be told apart by what a person reads; the run's own bookkeeping goes
+    by the session and is not affected.
+    """
+    first = "9258ba96-0000-4000-8000-000000000001"
+    second = "9258ba96-0000-4000-8000-000000000002"
+
+    assert execution_name(first, EXECUTION_STEP_DOCK, INDEX, PARAMS) == execution_name(
+        second, EXECUTION_STEP_DOCK, INDEX, PARAMS
+    )
+    client = FakeClient(
+        [
+            make_dto(run_id=second, session=second, execution_id="theirs", created=T0),
+            make_dto(run_id=first, session=first, execution_id="ours", created=T1),
+        ]
+    )
+
+    assert ids_of(list_run_executions(client, run_id=first, project_id=PROJECT)) == [
+        "ours"
+    ]
