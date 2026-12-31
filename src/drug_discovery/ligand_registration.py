@@ -169,6 +169,16 @@ _LOOKUP_FIX = (
     "search for this project before calling again: ligands that were created "
     "stay, and calling again finds them."
 )
+_BLIND_FIX = (
+    f"Up to {LIGAND_REGISTRATION_PROBE_ROWS} ligand(s) the project already had "
+    "may have been merged into by the rows that were sent, with their names and "
+    "tags overwritten, without this call being able to see it: n_overwritten "
+    "does not count those. Ligands that were created stay. Find out why the "
+    "look-up cannot see what was written, or why the platform stored none of "
+    "these structures, before calling again: while the same rows leave no "
+    "ligand the call stops in the same place. Take those candidates out, or "
+    "pass allow_merges=True to send without this check."
+)
 
 
 @dataclass(frozen=True, eq=False)
@@ -682,9 +692,10 @@ class _Registrar:
 
         A row that produced no ligand says nothing about the look-up: the
         database may have skipped its structure, or the look-up may be blind.
-        The next row is then sent on its own too, so that a blind look-up still
-        puts at most one ligand at a time at risk; a run of such rows is itself
-        treated as a blind look-up.
+        The next row is then sent on its own too, so that a blind look-up puts
+        one ligand at a time at risk, and a whole run of such rows at most
+        ``LIGAND_REGISTRATION_PROBE_ROWS`` of them; a run of such rows is
+        itself treated as a blind look-up.
 
         Args:
             row: The row that was sent on its own.
@@ -927,7 +938,9 @@ class _Registrar:
                 rows (:data:`~deeporigin.utils.constants.LIGAND_REGISTRATION_FIRST_CHUNK_ROWS`)
                 until one of them has shown that the look-up sees what was
                 written, so that a look-up that cannot see the project's
-                ligands costs at most one merge.
+                ligands costs one merge when the platform echoes it and at most
+                :data:`~deeporigin.utils.constants.LIGAND_REGISTRATION_PROBE_ROWS`
+                merges when it does not.
         """
         probing = stop_on_merge and not self.lookup_proven
         sent = 0
@@ -1308,7 +1321,7 @@ def _blind_error(
         unresolved=stage.n_failed,
         remaining=registrar.n_unsent,
         outcome=outcome,
-        fix=_LOOKUP_FIX,
+        fix=_BLIND_FIX,
     )
 
 
@@ -1366,7 +1379,13 @@ def register_ligands(
     looked up afterwards) only means that the next row goes out on its own too.
     A run of
     :data:`~deeporigin.utils.constants.LIGAND_REGISTRATION_PROBE_ROWS` such rows
-    stops the call as well, so a look-up that sees nothing costs one ligand.
+    stops the call as well. A look-up that sees nothing therefore costs one
+    ligand of the project when the platform echoes what a row created or merged
+    into, because that row is seen for what it is; when the creates are stored
+    but not echoed (or echoed without a version) every row of the careful start
+    looks as if it left no ligand, so the cost is up to
+    :data:`~deeporigin.utils.constants.LIGAND_REGISTRATION_PROBE_ROWS` ligands,
+    which the call cannot see and does not count in ``n_overwritten``.
 
     Args:
         client: The run's client. Its session must be ``run_id``.

@@ -2490,6 +2490,71 @@ def test_rows_that_leave_no_ligand_stop_the_call_after_the_third_one() -> None:
 
 
 @pytest.mark.usefixtures("single_row_first_chunk")
+@pytest.mark.parametrize("fault", ["unechoed", "no-version"])
+def test_a_blind_look_up_behind_creates_it_cannot_bind_costs_the_probe_rows(
+    fault: str,
+) -> None:
+    """Creates that land without a usable answer bound what a blind look-up costs.
+
+    Every candidate is a structure the project's user already has, every create
+    merges into one of them, and neither the answer nor the look-up lets the
+    call see it. Each row still goes out on its own, so the run of rows that
+    left no ligand stops the call after
+    :data:`~deeporigin.utils.constants.LIGAND_REGISTRATION_PROBE_ROWS` of them:
+    that many of the user's ligands are overwritten, and the call cannot count
+    them.
+    """
+    fake = FakeEntities()
+    candidates = make_candidates(8)
+    theirs = [seeded_user_ligand(fake, key) for key in candidates["structure_key"]]
+    if fault == "unechoed":
+        fake.unechoed = set(candidates["candidate_id"])
+    else:
+        fake.echo_versions = False
+    blind_to_everything(fake)
+
+    with pytest.raises(RegistrationError, match="left no ligand") as caught:
+        register(fake, candidates, chunk_size=500)
+
+    assert [len(call) for call in fake.creates] == [1, 1, 1]
+    damaged = [not keeps_its_name_and_tags(record) for record in theirs]
+    assert sum(damaged) == LIGAND_REGISTRATION_PROBE_ROWS
+    assert damaged == [True, True, True, False, False, False, False, False]
+    assert caught.value.outcome is not None
+    assert caught.value.outcome.n_overwritten == 0
+
+
+@pytest.mark.usefixtures("single_row_first_chunk")
+def test_a_repeat_call_stops_in_the_same_place_while_the_rows_leave_no_ligand() -> None:
+    """The same rows leave no ligand again, so an identical call stops again.
+
+    The way past it is to take the candidates out or to accept merges, which
+    is what the remedy of the error says.
+    """
+    fake = FakeEntities()
+    candidates = make_candidates(8)
+    fake.skip = {candidates.loc[i, "structure_key"] for i in range(3)}
+
+    with pytest.raises(RegistrationError, match="left no ligand") as first:
+        register(fake, candidates, chunk_size=500)
+    with pytest.raises(RegistrationError, match="left no ligand") as again:
+        register(fake, candidates, chunk_size=500)
+
+    assert again.value.remaining == first.value.remaining == 5
+    assert "allow_merges=True" in str(first.value)
+
+    outcome = register(
+        fake,
+        candidates,
+        chunk_size=500,
+        allow_merges=True,
+        max_unresolved_fraction=1.0,
+    )
+
+    assert (outcome.table["registration"] == CREATED).sum() == 5
+
+
+@pytest.mark.usefixtures("single_row_first_chunk")
 def test_two_rows_without_a_ligand_do_not_stop_the_call() -> None:
     """One row below the limit the call goes on, so a skipped structure is tolerated."""
     fake = FakeEntities()
