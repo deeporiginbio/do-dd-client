@@ -4810,3 +4810,50 @@ def test_the_module_names_a_text_it_repeats_once() -> None:
     )
 
     assert {text: n for text, n in counts.items() if n >= 3} == {}
+
+
+# -- reading a quote and a reason off an execution ------------------------------------
+
+
+@pytest.mark.parametrize(
+    "dto",
+    [
+        {"quotationResult": ["not", "a", "mapping"]},
+        {"quotationResult": {"successfulQuotations": [{"priceTotal": "free"}]}},
+        {"quotationResult": {"successfulQuotations": [{"priceTotal": [1.0]}]}},
+    ],
+    ids=["a list for the result", "a price in words", "a price that is a list"],
+)
+def test_a_quotation_that_cannot_be_read_is_no_quote(dto: dict[str, Any]) -> None:
+    """An unreadable quotation is no quote: nothing is confirmed on a price that is not known."""
+    assert sharded_docking._quote_of_dto(dto) is None
+
+
+def test_the_quote_of_an_execution_is_the_sum_of_its_quotations() -> None:
+    """Each quotation the platform made adds its price to the quote of the execution."""
+    dto = {
+        "quotationResult": {
+            "successfulQuotations": [{"priceTotal": 1.5}, {"priceTotal": 2.0}]
+        }
+    }
+
+    assert sharded_docking._quote_of_dto(dto) == pytest.approx(3.5)
+
+
+@pytest.mark.parametrize(
+    ("reason", "text"),
+    [
+        ({"message": "no capacity"}, "no capacity"),
+        ("plain reason", "plain reason"),
+        ({"message": ""}, "no reason was given"),
+        ({"title": "only a title"}, "no reason was given"),
+        ("", "no reason was given"),
+        (None, "no reason was given"),
+        (7, "no reason was given"),
+    ],
+)
+def test_the_reason_of_a_failed_execution_is_its_message_or_its_text(
+    reason: Any, text: str
+) -> None:
+    """A reason given as a mapping with a message or as plain text is shown; any other says none was given."""
+    assert sharded_docking._reason_text(reason) == text
