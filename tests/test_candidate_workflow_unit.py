@@ -4584,6 +4584,28 @@ def test_deep_status_counts_gaps_and_free_docked_poses(
     assert seen["execution_ids"] == [rows[0]["executionId"]]
 
 
+def test_status_reads_no_results_unless_asked_to(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A status without ``deep`` is the listing alone; the scores are read only when ``deep`` is true."""
+    scores = pd.DataFrame(
+        {
+            "ligand_id": ["L1", "L2"],
+            "pose_score": [0.0, 1.5],
+            "constrained": [True, False],
+        }
+    )
+    workflow, seen = deep_workflow(monkeypatch, scores)
+    workflow._client = FakePlatform([dock_dto(COMPLETED, quote=1.0)])
+
+    plain = workflow.status()
+
+    assert seen == {}, "nothing was read from the results"
+    assert plain.has_gaps is None and plain.free_docked is None
+    deep = workflow.status(deep=True)
+    assert seen and deep.free_docked == 1, "the same instance reads them when asked"
+
+
 def test_deep_status_with_every_candidate_scored_has_no_gap(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
