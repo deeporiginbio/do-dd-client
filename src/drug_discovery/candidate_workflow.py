@@ -130,6 +130,7 @@ from deeporigin.utils.constants import (
     CANDIDATE_BUDGET_MAX,
     CANDIDATE_DOCK_CONSTRAINED_COLUMN,
     CANDIDATE_DOCK_STATUS_COLUMN,
+    CANDIDATE_DOCK_STATUS_PENDING,
     CANDIDATE_DOCK_STATUS_SCORED,
     CANDIDATE_DOCK_TABLE_DTYPES,
     CANDIDATE_DOCK_TOOL_VERSION_COLUMN,
@@ -860,8 +861,16 @@ class WorkflowStatus:
             confirmed.
         max_cost: The spending cap of the last run started on this instance, or
             ``None``.
-        has_gaps: Whether any candidate ended without a docking score, or
-            ``None`` until a deep status or a run established it.
+        has_gaps: Whether any candidate the run docked ended ``failed`` or
+            ``skipped``: it has no pose after every round, or the spending cap
+            left it undocked. ``None`` until a deep status or a run established
+            it. A candidate whose result is only not readable yet (``pending``)
+            is not one of them in the value a :meth:`CandidateWorkflow.run`
+            established, because calling again reads it; a deep status reads the
+            results and cannot tell such a candidate from one without a pose, so
+            it counts it. Either way the candidates are in
+            :attr:`CandidateWorkflow.candidates` with their ``dock_status``, and
+            in :attr:`CandidateWorkflow.dropped` with the reason.
         free_docked: How many scored candidates the tool docked without the
             constraint, or ``None`` until known.
         executions: The run's executions as the platform lists them.
@@ -3376,6 +3385,18 @@ class CandidateWorkflow:
             logger.warning(
                 "docking left candidates without a score: %s",
                 ", ".join(f"{status}: {count}" for status, count in gaps.items()),
+            )
+        pending = int(
+            (table[CANDIDATE_DOCK_STATUS_COLUMN] == CANDIDATE_DOCK_STATUS_PENDING).sum()
+        )
+        if pending:
+            logger.warning(
+                "%d candidate(s) have no readable result yet, so they are not "
+                "ranked and the final batch may be smaller than final_size; "
+                "they are not counted as gaps, because calling run() again with "
+                "run %s reads them",
+                pending,
+                self._run_id,
             )
 
     def _rank(self) -> None:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import logging
 import time
 from typing import Any
 
@@ -1322,6 +1323,70 @@ def test_a_resume_refused_because_candidates_share_a_ligand_names_the_way_out_on
     assert len(final) == FINAL_SIZE
     assert len(docking_rows(run)) == executions, "the resume docked nothing again"
     assert third.status().committed_cost == pytest.approx(spent)
+
+
+def ingest_only_the_first_shard(
+    monkeypatch: pytest.MonkeyPatch, faults: MockFaults
+) -> None:
+    """Let the first docking shard see its rows and leave the later ones unread.
+
+    Every execution's rows reach storage well after it ends, and only the wait
+    of the first shard is given the time to see them, so the other shards end
+    with results that are not readable yet.
+    """
+    faults.docking_ingestion_delay_s = 1.5
+    real = Executions.wait_for_ingestion
+    seen = {"shards": 0}
+
+    def wait(self: Any, execution_id: str, **kwargs: Any) -> Any:
+        if ":dock:" in str(self.get(execution_id).get("name")):
+            seen["shards"] += 1
+            if seen["shards"] == 1:
+                kwargs["timeout"] = 10.0
+        return real(self, execution_id, **kwargs)
+
+    monkeypatch.setattr(Executions, "wait_for_ingestion", wait)
+
+
+def test_candidates_whose_results_are_not_readable_yet_are_named_on_mock(
+    run: tuple[str, str],
+    base: DeepOriginClient,
+    registered_protein: Protein,
+    unregistered_pocket: Any,
+    mock_faults: MockFaults,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Reading a partly stored run gives a smaller final batch, and the run says why and where to look."""
+    ingest_only_the_first_shard(monkeypatch, mock_faults)
+    workflow = docking_workflow(
+        run,
+        base,
+        registered_protein,
+        unregistered_pocket,
+        final_size=RUN_BUDGET,
+        docking=DockingSettings(shard_size=SHARD_SIZE, max_parallel_shards=1),
+        limits=RunLimits(
+            poll_interval_seconds=0.1,
+            ingestion_timeout_seconds=0.5,
+            on_ingestion_timeout="read_partial",
+        ),
+    )
+
+    with caplog.at_level(logging.WARNING, logger=candidate_workflow.logger.name):
+        final = workflow.run(max_cost=CAP)
+
+    table = workflow.candidates
+    pending = table[table["dock_status"] == "pending"]
+    assert len(pending) > 0 and len(final) == len(table) - len(pending)
+    said = [
+        r.getMessage() for r in caplog.records if "no readable result" in r.getMessage()
+    ]
+    assert len(said) == 1 and f"{len(pending)} candidate(s)" in said[0]
+    listed = workflow.dropped.query("reason == 'ingestion_pending'")
+    assert len(listed) == len(pending)
+    assert workflow.status().has_gaps is False, "calling again reads them"
+    assert_run_invariant(workflow)
 
 
 def test_a_ligand_the_docking_checks_reject_is_listed_with_the_check_on_mock(

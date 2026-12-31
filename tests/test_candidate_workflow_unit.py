@@ -6674,6 +6674,38 @@ def test_ingestion_pending_rows_are_not_gaps_and_not_ranked(
     }
 
 
+def test_a_run_that_leaves_candidates_pending_says_so(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A final batch smaller than final_size because results are not readable yet is not silent."""
+    specs = [{"status": "pending", "reason": "ingestion_pending"}] * 5
+    setup = rig(monkeypatch, n=6, final_size=3, fake_docking=ScriptedDocking(specs))
+
+    with caplog.at_level(logging.WARNING, logger=candidate_workflow.logger.name):
+        final = setup.workflow.run(max_cost=100.0)
+
+    assert len(final) == 1, "only the one readable candidate is ranked"
+    assert setup.workflow.status().has_gaps is False
+    said = [
+        r.getMessage() for r in caplog.records if "no readable result" in r.getMessage()
+    ]
+    assert len(said) == 1 and "5 candidate(s)" in said[0] and RUN_ID in said[0]
+    pending = setup.workflow.dropped.query("reason == 'ingestion_pending'")
+    assert len(pending) == 5, "they are listed with the reason as well"
+
+
+def test_a_run_without_pending_candidates_says_nothing_about_them(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The remark is about the state it describes, not about every run."""
+    setup = rig(monkeypatch, n=3)
+
+    with caplog.at_level(logging.WARNING, logger=candidate_workflow.logger.name):
+        setup.workflow.run(max_cost=100.0)
+
+    assert not [r for r in caplog.records if "no readable result" in r.getMessage()]
+
+
 def test_has_gaps_reflects_failed_and_skipped_rows(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
