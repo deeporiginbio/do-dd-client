@@ -6,12 +6,13 @@ one of the checks that cannot be skipped: a structure it cannot read, an element
 it has no atom type for, an ion, or a molecule that cannot be given 3D
 coordinates. One such ligand among hundreds would otherwise cost a whole batch.
 
-:func:`screen_for_docking` repeats those checks on the structure text alone, with
-RDKit, so that the ligands that would be rejected are removed (and counted, never
-dropped silently) before they are registered and docked. It is an optimisation
-and not the authority: the tool's own check decides, its element list can change,
-and a ligand that this screen lets through but the tool rejects is isolated when
-the batch is created (see :mod:`deeporigin.drug_discovery.sharded_docking`).
+``screen_for_docking`` repeats those checks on the structure text alone, with
+RDKit, so that the ligands that would be rejected are removed (and counted,
+never dropped silently) before they are registered and docked. It is an
+optimisation
+and not the authority: the tool's own check decides, its element list can
+change, and a ligand that this screen lets through but the tool rejects is isolated when
+the batch is created (see ``deeporigin.drug_discovery.sharded_docking``).
 
 Nothing here touches the platform, so it can be used on its own in a notebook.
 """

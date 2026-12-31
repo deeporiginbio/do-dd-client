@@ -5,22 +5,22 @@ execution. Three small pieces decide whether that is safe. The planner and the
 read-back hold no state of their own; the ledger holds a little, in memory, on
 top of what the platform already holds:
 
-- :func:`plan_shards` splits the ligands into balanced batches.
-- :func:`read_scores` reads what the batches produced, by ligand and only from
-  the executions of the run. An execution that failed is not read as "no
-  results": whether a ligand has a score is decided by the rows found for it,
+- ``plan_shards`` splits the ligands into balanced batches.
+- ``read_scores`` reads what the batches produced, by ligand and only from the
+  executions of the run. An execution that failed is not read as "no results":
+  whether a ligand has a score is decided by the rows found for it,
   never by the status of the execution that was meant to produce them. Another
   run's results for the same ligand never count.
-- :class:`CostLedger` is the running total of quotes that were confirmed. It is
-  re-derived from the executions the platform lists, so a run that is resumed
-  cannot spend its cap twice. On top of that listing it keeps, in memory, the
+- ``CostLedger`` is the running total of quotes that were confirmed. It is
+  re-derived from the executions the platform lists, so a resumed run cannot
+  spend its cap twice. On top of that listing it keeps, in memory, the
   quotes of the shards about to be confirmed and a floor under the total: what
   it confirmed itself, which a listing that is blind to those cannot undo.
 
 Scores here are ``pose_score``: higher is better. They must not be mixed with
 ``binding_energy``, which the same rows carry and where lower is better.
 
-:func:`dock_in_shards` puts the three together into the driver that spends money,
+``dock_in_shards`` puts the three together into the driver that spends money,
 and its rules are the reason this module exists:
 
 - Every shard is first created as a quote (no money moves). Nothing is confirmed

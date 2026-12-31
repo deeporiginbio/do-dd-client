@@ -1,25 +1,25 @@
 """Find and prepare analogue candidates of a hit, with every step counted.
 
-:class:`CandidateWorkflow` is the one object a scientist calls. It chains tools
+``CandidateWorkflow`` is the one object a scientist calls. It chains tools
 that already exist (library search, analogue enumeration, local property and
 docking-input checks) so that everything that can be settled without paying for
 it is settled first, every
 candidate that leaves the chain is counted with a reason, and what a run would
 do and cost can be read before anything is registered or paid for:
 
-- :meth:`CandidateWorkflow.plan` runs the free steps (the library searches and
-  the enumerations, in parallel), assembles the candidates, screens them locally
+- ``CandidateWorkflow.plan`` runs the free steps (the library searches and the
+  enumerations, in parallel), assembles the candidates, screens them locally
   for what the docking tool would reject and returns the candidates that would
   be docked, the stage counts and, when asked, a price estimate. It creates no
   ligand and no paid execution.
-- :meth:`CandidateWorkflow.run` registers the candidates as ligands of the
-  project, docks them in shards within a spending cap that the caller gives,
+- ``CandidateWorkflow.run`` registers the candidates as ligands of the project,
+  docks them in shards within a spending cap that the caller gives,
   ranks them on the docking pose score and annotates the final batch. Only
   docking costs money, and only what fits under the cap is confirmed.
-- :meth:`CandidateWorkflow.status` and :meth:`CandidateWorkflow.cancel` read and
-  stop what the run has on the platform.
-- :meth:`CandidateWorkflow.find_runs` lists the runs of a project, which is the
-  way back to a run id that was not written down.
+- ``CandidateWorkflow.status`` and ``CandidateWorkflow.cancel`` read and stop
+  what the run has on the platform.
+- ``CandidateWorkflow.find_runs`` lists the runs of a project, which is the way
+  back to a run id that was not written down.
 
 The run id is the one thing to keep. It is required, it is the session of the
 client every step uses, and every platform step carries a name derived from it

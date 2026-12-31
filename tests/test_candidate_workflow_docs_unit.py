@@ -3,6 +3,7 @@
 import ast
 import builtins
 import dataclasses
+import importlib
 import inspect
 import json
 from pathlib import Path
@@ -317,6 +318,29 @@ def test_the_result_table_names_real_columns_and_the_ones_the_text_uses():
         "duplicate_count",
         "sources",
     } <= documented
+
+
+REFERENCE_PAGES = (
+    PAGE.parent.parent / "ref" / "candidate_helpers.md",
+    PAGE.parent.parent / "ref" / "candidate_workflow.md",
+)
+RENDERED = re.compile(r"^::: src\.(\S+)", re.MULTILINE)
+SPHINX_ROLE = re.compile(r":(?:func|class|data|meth|mod|attr|exc|obj):`")
+
+
+def test_the_module_overviews_of_the_reference_pages_are_written_in_markdown():
+    """The paragraph each reference page renders first carries no markup the site would show as text."""
+    rendered = [
+        name
+        for page in REFERENCE_PAGES
+        for name in RENDERED.findall(page.read_text(encoding="utf-8"))
+    ]
+
+    assert len(rendered) == 6, rendered
+    for name in rendered:
+        module = importlib.import_module(f"deeporigin.{name}")
+        assert module.__doc__ is not None, name
+        assert not SPHINX_ROLE.search(module.__doc__), name
 
 
 UUID_LITERAL = re.compile(
