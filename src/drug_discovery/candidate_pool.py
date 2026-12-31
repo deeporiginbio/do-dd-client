@@ -26,6 +26,7 @@ from functools import partial
 import logging
 import re
 import time
+from types import MappingProxyType
 from typing import Any
 import warnings
 
@@ -52,8 +53,8 @@ from deeporigin.drug_discovery.candidate_selection import (
 from deeporigin.drug_discovery.rgroup_decomposition import (
     REASON_COLUMN,
     STATUS_COLUMN,
+    _checked_core,
     _core_without_attachments,
-    _parse_core,
     decompose_rgroups,
 )
 from deeporigin.exceptions import StageError
@@ -71,10 +72,12 @@ from deeporigin.utils.constants import (
     CANDIDATE_REASON_MISSING_PROPERTY,
     CANDIDATE_REASON_UNPARSABLE_STRUCTURE,
     CANDIDATE_REASON_UNSUPPORTED_NOTATION,
+    CANDIDATE_REASONS,
     CANDIDATE_SELECTED_BY_COLUMN,
     CANDIDATE_SELECTION_STRATEGIES,
     CANDIDATE_SITE_SEARCH_LABEL,
     CANDIDATE_SOURCES_COLUMN,
+    CANDIDATE_STAGES,
     CANDIDATE_STRUCTURE_KEY_COLUMN,
     CANDIDATE_TABLE_DTYPES,
 )
@@ -257,15 +260,23 @@ class StageCount:
     add up to the rows that were not kept; both are checked when the object is
     created.
 
+    The stage and the reason codes come from the fixed vocabularies
+    :data:`~deeporigin.utils.constants.CANDIDATE_STAGES` and
+    :data:`~deeporigin.utils.constants.CANDIDATE_REASONS` (a property window
+    adds its own code, written with the
+    :data:`~deeporigin.utils.constants.CANDIDATE_PROPERTY_REASON_PREFIX`
+    prefix), and a word outside them is refused: a reader of the counts can
+    only add up the codes it knows.
+
     Attributes:
-        stage: Name of the stage.
+        stage: Name of the stage, one of ``CANDIDATE_STAGES``.
         n_in: Rows (or units of work) that entered the stage.
         n_out: Rows that left it.
         n_dropped: Rows removed by a rule, each with a reason.
         n_failed: Rows that were tried and could not be done.
         n_skipped: Rows that were deliberately not attempted.
-        reasons: Reason code to number of rows. Sums to ``n_dropped + n_failed
-            + n_skipped``.
+        reasons: Reason code to number of rows, read-only once checked. Sums to
+            ``n_dropped + n_failed + n_skipped``.
         notes: Free-text remarks that are not row counts.
     """
 
@@ -275,24 +286,29 @@ class StageCount:
     n_dropped: int
     n_failed: int
     n_skipped: int
-    reasons: dict[str, int]
+    reasons: Mapping[str, int]
     notes: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
-        """Convert the counts to ``int`` and check that they add up.
+        """Convert the counts to ``int`` and check the words and the sums.
 
         Raises:
-            ValueError: If a count is not a whole number of at least 0, the
-                rows in do not equal the rows out plus the rows removed, or the
-                reasons do not add up to the rows removed.
+            ValueError: If the stage or a reason code is not one of the
+                documented words, a count is not a whole number of at least 0,
+                the rows in do not equal the rows out plus the rows removed, or
+                the reasons do not add up to the rows removed.
         """
+        if self.stage not in CANDIDATE_STAGES:
+            raise ValueError(
+                f"stage must be one of {list(CANDIDATE_STAGES)}{_GOT}{self.stage!r}."
+            )
         for name in ("n_in", "n_out", "n_dropped", "n_failed", "n_skipped"):
             object.__setattr__(self, name, _as_count(getattr(self, name), name))
         reasons = {
-            str(reason): _as_count(number, f"reasons[{reason!r}]")
+            _checked_reason(reason): _as_count(number, f"reasons[{reason!r}]")
             for reason, number in self.reasons.items()
         }
-        object.__setattr__(self, "reasons", reasons)
+        object.__setattr__(self, "reasons", MappingProxyType(reasons))
         object.__setattr__(self, "notes", tuple(self.notes))
 
         removed = self.n_dropped + self.n_failed + self.n_skipped
@@ -307,6 +323,22 @@ class StageCount:
                 f"stage {self.stage!r}: the reasons {reasons} add up to "
                 f"{sum(reasons.values())}, but {removed} rows were removed."
             )
+
+
+def _checked_reason(reason: object) -> str:
+    """Return a reason code of the vocabulary, or raise.
+
+    Raises:
+        ValueError: If it is neither one of the documented codes nor a property
+            window, which is written with the property prefix.
+    """
+    code = str(reason)
+    if code in CANDIDATE_REASONS or code.startswith(CANDIDATE_PROPERTY_REASON_PREFIX):
+        return code
+    raise ValueError(
+        f"reason must be one of {list(CANDIDATE_REASONS)} or start with "
+        f"{CANDIDATE_PROPERTY_REASON_PREFIX!r}{_GOT}{code!r}."
+    )
 
 
 def _as_count(value: object, name: str) -> int:
@@ -430,17 +462,20 @@ def _parse_flag(value: object, name: str) -> object:
 def _convert(series: pd.Series, dtype: str, name: str) -> pd.Series:
     """Convert a column to a table dtype.
 
+    A text column takes what the source wrote as text, because the table says
+    its text columns hold text and callers read them that way.
+
     Raises:
         ValueError: If a value cannot be represented in that dtype.
     """
     if dtype == "object":
-        return series.astype(object)
+        return series.map(_text_or_missing).astype(object)
     if dtype == "boolean":
         values = [_parse_flag(value, name) for value in series]
         return pd.Series(pd.array(values, dtype="boolean"))
     try:
         return pd.to_numeric(series, errors="raise").astype(dtype)
-    except (ValueError, TypeError) as error:
+    except (ValueError, TypeError, OverflowError) as error:
         raise _column_error(
             name, f"must hold numbers that fit {dtype}: {error}"
         ) from error
@@ -625,7 +660,6 @@ def enumeration_to_candidates(
     }
     adapted = _adapt(rows, {_SMILES: _SMILES, **_ENUMERATION_COLUMNS}, constants)
     adapted[_PARENT_SMILES] = _fill_parent(adapted[_PARENT_SMILES], parent_smiles)
-    adapted[_REPLACE_IX] = adapted[_REPLACE_IX].map(_text_or_missing).astype(object)
     return adapted
 
 
@@ -666,6 +700,13 @@ def attachment_sites(
     ``s2``, ... in order of the lowest atom index in them. A position where the
     core carries only a hydrogen is not a site, and neither is a group of
     hydrogen atoms.
+
+    A group bonded to the core at more than one atom, such as a fused ring or a
+    bridge, is one site like any other and its atoms are returned together; the
+    decomposition reports such a group in the same way. Replacing it opens the
+    ring it closes, so an enumeration grown at that site answers with a
+    different kind of product than at a site held by a single bond. Leave the
+    site out of the enumeration if that is not wanted.
 
     Args:
         hit_smiles: The hit, a single component, as it will be sent.
@@ -709,19 +750,32 @@ def _parse_single_component(hit_smiles: str) -> Chem.Mol:
     return mol
 
 
-def _core_query(core: str, core_format: str) -> Chem.Mol:
-    """Parse a core and remove its attachment points, leaving the atoms to match.
+def _checked_core_format(core_format: str) -> None:
+    """Raise unless the core is written in one of the formats that can be read.
 
     Raises:
-        ValueError: If the format is unknown, the core cannot be parsed, or
-            nothing is left once the attachment points are removed.
+        ValueError: If the format is not one of them.
     """
     if core_format not in _CORE_FORMATS:
         raise ValueError(
             f"core_format must be one of {_CORE_FORMATS}{_GOT}{core_format!r}."
         )
+
+
+def _core_query(core: str, core_format: str) -> Chem.Mol:
+    """Check a core and remove its attachment points, leaving the atoms to match.
+
+    The core goes through the same checks as a decomposition applies to it, so
+    that a core which cannot be decomposed with is refused here too instead of
+    being reduced to something that matches more than it says.
+
+    Raises:
+        ValueError: If the format is unknown, the core cannot be parsed or
+            used, or nothing is left once the attachment points are removed.
+    """
+    _checked_core_format(core_format)
     _require_text(core, "core")
-    reduced = _core_without_attachments(_parse_core(core, core_format))
+    reduced = _core_without_attachments(_checked_core(core, core_format))
     if reduced is None:
         raise ValueError(
             f"the core {core!r} has no atoms besides its attachment points"
@@ -850,7 +904,7 @@ class _Request:
     filters: tuple[PropertyFilter, ...]
     core_query: Chem.Mol | None
     core_scope: str
-    exclude: tuple[Any, ...]
+    exclude: tuple[str, ...]
 
 
 @dataclass
@@ -945,9 +999,10 @@ def assemble_candidates(
     structure is normalised):
 
     1. The tables are merged in sorted label order and sorted again by
-       ``source``, ``smiles`` and ``source_row_id`` (missing ids last), so the
-       row that survives a tie, and with it the selection, does not depend on
-       the order of the mapping or of the rows. The label of each entry of
+       ``source``, ``smiles`` and ``source_row_id`` (missing ids last), then by
+       the remaining columns of the table as text, so the row that survives a
+       tie, and with it the selection, does not depend on the order of the
+       mapping or of the rows. The label of each entry of
        ``sources`` is written to the ``source`` column, replacing any value
        there; columns that are not part of the table are not carried.
     2. Rows are keyed on their normalised structure (``structure_key``). Rows
@@ -955,10 +1010,17 @@ def assemble_candidates(
        (``unparsable_structure``); rows of the same structure are collapsed into
        one (``duplicate``: counted, not listed), keeping the best native score and,
        on a tie, the first row. ``duplicate_count`` and ``sources`` record what
-       collapsed.
-    3. A structure whose key carries a SMILES extension block, such as enhanced
-       stereo, is removed (``unsupported_notation``): stripping the block would
-       change what the stereo means.
+       collapsed. Native scores are compared as the sources wrote them, so a
+       structure two libraries or two search modes returned keeps the row with
+       the larger number even though the two scales are not the same, and the
+       property values of that row are the ones the windows below see.
+    3. A structure whose key still carries a SMILES extension block is removed
+       (``unsupported_notation``): stripping the block would change what the
+       structure means. Keying a row already drops the blocks that say nothing
+       about the compound (coordinates, atom labels and values, absolute stereo
+       and double-bond configurations), so in practice this removes the rows
+       that carry enhanced stereo, a racemate or a relative configuration,
+       which no tool downstream reads.
     4. ``origin`` and ``site`` are recomputed from ``sources``: ``origin`` is
        ``search`` if any source label starts with ``search:`` and ``enumeration``
        otherwise; ``site`` is the lexicographically first label of the form
@@ -967,28 +1029,48 @@ def assemble_candidates(
     5. ``similarity`` is the Tanimoto similarity of each ``structure_key`` to the
        hit's normalised structure (Morgan fingerprints), computed for every row.
     6. The hit and the structures in ``exclude`` are removed
-       (``excluded_known``). Entries of ``exclude`` that cannot be read are
-       ignored and noted.
+       (``excluded_known``), each matched on its normalised structure.
     7. Descriptors that a row lacks are computed with RDKit from its
-       ``structure_key``; a value that is present is never overwritten.
+       ``structure_key``. A value the source supplied is kept, unless keying
+       the row gave another compound than the source sent (a salt or solvent
+       component removed, a charge neutralised): the supplied value is then
+       about a structure that is not the one proposed, so every descriptor of
+       that row is computed from the key instead.
     8. Property windows are applied. A row that fails one is removed under the
        first window it fails, in the order of the windows
        (``property:<window>``), and ``detail`` lists every window it fails; a
        missing value is ``missing_property``. The stage notes give the number of
        rows that fail each window when rows fail several.
     9. With ``fixed_core``, the rows in scope must contain it
-       (``fixed_core_lost``). The core is matched without its attachment points.
-    10. ``select_batch`` cuts the rows to ``budget`` on ``similarity``, with the
-        coverage groups taken from ``site`` (``below_budget`` for the rest).
+       (``fixed_core_lost``). The core is matched without its attachment points,
+       so a position the core writes as an attachment point may carry anything,
+       a hydrogen included.
+    10. ``select_batch`` cuts the rows to ``budget`` on ``similarity``
+        (``below_budget`` for the rest) and records in ``selected_by`` which
+        share took each row: ``score`` takes the most similar rows,
+        ``diversity`` spreads its picks over the structures already chosen, and
+        ``coverage`` takes rows from each value of ``site`` in turn so that
+        every enumeration site is represented. Coverage groups on that label
+        and not on a decomposition of the pool, and every row that no
+        enumeration produced carries the one label ``search``, so in a pool of
+        library hits alone the coverage share is filled from a single group and
+        comes down to the next most similar rows, still labelled ``coverage``.
     11. ``candidate_id`` is ``<first 8 characters of run_id>-<ordinal>``, the
         ordinal being the 1-based position of the ``structure_key`` among the
         selected ones in sorted order, and ``dock_order`` is the priority in
         which to dock: ``selected_by`` ``score`` or ``all`` first, then
         ``diversity``, ``coverage`` and ``fill``, then higher ``similarity``,
-        then ``candidate_id``.
+        then ``candidate_id``. An id is a readable name for a row of the table
+        it comes with, and nothing more: because the ordinal is a position
+        among the chosen structures, a pool that differs by one row renumbers
+        the rows after it, and two run ids that begin with the same 8
+        characters give the same ids. What identifies a candidate between two
+        assemblies, or against anything built from an earlier one, is its
+        ``structure_key``.
 
-    The result is the same for the same sources, hit, budget, shares and seed,
-    whatever the order of the rows and of the entries of ``sources``. The single
+    The result is the same for the same sources, hit, budget and shares,
+    whatever the order of the rows and of the entries of ``sources``, and
+    whatever the seed. The single
     :class:`StageCount` has ``n_in`` equal to the total number of source rows.
 
     Args:
@@ -1001,19 +1083,35 @@ def assemble_candidates(
         hit_smiles: The hit the candidates are compared with.
         budget: Most candidates to return, at least 1.
         run_id: Identifier of the run, 8 to 64 characters of letters, digits and
-            hyphens, the first 8 of them letters or digits.
-        seed: Seed of the selection, from 0 to ``CANDIDATE_MAX_SEED``.
+            hyphens, the first 8 of them letters or digits. Only those first 8
+            characters are carried into the candidate ids, so two runs whose
+            ids differ only after them write the same ids; a uuid4, or any
+            identifier that differs from the start, keeps them apart.
+        seed: Seed of the selection, from 0 to ``CANDIDATE_MAX_SEED``. It is
+            passed to the batch selection so that a resume repeats the same
+            call, but it cannot change which candidates come back: the
+            diversity pick starts from the most similar row and is then
+            determined, and the other shares are ordered by similarity. Pass a
+            different budget or different shares to get a different set.
         shares: Split of the budget between ``score``, ``diversity`` and
             ``coverage``; ``None`` gives 0.5, 0.3 and 0.2.
         property_filters: Property windows; ``None`` gives
             :data:`DEFAULT_PROPERTY_FILTERS` and an empty sequence applies none.
         fixed_core: A core every row in scope must contain, or ``None`` for no
-            such filter.
-        fixed_core_format: ``"smarts"`` or ``"smiles"``.
-        fixed_core_scope: ``"enumeration"`` applies the core to rows whose
-            ``origin`` is ``enumeration``, because a search hit is similar but not
-            built on the core; ``"all"`` applies it to every row.
-        exclude: Structures never to propose, besides the hit itself.
+            such filter. It is one connected substructure: a core written as
+            several disconnected fragments is refused, so one call locks one
+            part. It is checked exactly as a decomposition checks a core.
+        fixed_core_format: ``"smarts"`` or ``"smiles"``. It is checked even
+            when there is no core, so a misspelling is reported.
+        fixed_core_scope: ``"enumeration"``, the default, applies the core to
+            rows whose ``origin`` is ``enumeration``, because a search hit is
+            similar to the hit but is not built on the core; a library hit that
+            does not contain the core is therefore still proposed, and docked.
+            ``"all"`` applies the core to every row, so that nothing without it
+            is proposed.
+        exclude: Structures never to propose, besides the hit itself, as
+            SMILES strings. An entry that cannot be read is refused, because
+            ignoring it would leave the structure in the pool.
 
     Returns:
         The chosen candidates, the rows removed and listed, and the stage count.
@@ -1066,13 +1164,17 @@ def checked_core(
         The core as a query molecule, or ``None`` when there is no core.
 
     Raises:
-        ValueError: If the scope is unknown or the core cannot be used.
+        ValueError: If the scope or the format is unknown, or the core cannot
+            be used. The scope and the format are checked whether or not there
+            is a core, so that a misspelled argument is reported rather than
+            quietly left aside.
     """
     if core_scope not in (_SCOPE_ENUMERATION, _SCOPE_ALL):
         raise ValueError(
             f"fixed_core_scope must be {_SCOPE_ENUMERATION!r} or {_SCOPE_ALL!r}"
             f"{_GOT}{core_scope!r}."
         )
+    _checked_core_format(core_format)
     return None if core is None else _core_query(core, core_format)
 
 
@@ -1210,8 +1312,12 @@ def checked_filters(
     return filters
 
 
-def checked_exclude(exclude: Iterable[str] | None) -> tuple[Any, ...]:
-    """Return the structures to exclude as a tuple.
+def checked_exclude(exclude: Iterable[str] | None) -> tuple[str, ...]:
+    """Return the structures to exclude as a tuple, each one readable.
+
+    An entry that cannot be read is refused rather than skipped: skipping it
+    would leave the structure in the pool, so it would be registered and docked
+    although the caller asked never to propose it.
 
     Args:
         exclude: The structures to leave out, or ``None``.
@@ -1220,7 +1326,9 @@ def checked_exclude(exclude: Iterable[str] | None) -> tuple[Any, ...]:
         The structures, as a tuple.
 
     Raises:
-        ValueError: If ``exclude`` is a single string, which would be read letter by letter.
+        ValueError: If ``exclude`` is a single string, which would be read
+            letter by letter, or an entry is not a SMILES string that can be
+            read; the message gives its position.
     """
     if exclude is None:
         return ()
@@ -1228,7 +1336,15 @@ def checked_exclude(exclude: Iterable[str] | None) -> tuple[Any, ...]:
         raise ValueError(
             "exclude must be an iterable of SMILES strings, not one string."
         )
-    return tuple(exclude)
+    entries = tuple(exclude)
+    for position, entry in enumerate(entries):
+        if not isinstance(entry, str) or normalize_structure(entry) is None:
+            raise ValueError(
+                f"exclude[{position}] is not a structure that can be read, got "
+                f"{entry!r}. Every entry must be a SMILES string; pass the "
+                "structure of an object such as a ligand, not the object."
+            )
+    return entries
 
 
 # -- the steps -----------------------------------------------------------------
@@ -1327,17 +1443,30 @@ def _conform(merged: pd.DataFrame) -> pd.DataFrame:
 
 
 def _fixed_order(frame: pd.DataFrame) -> pd.DataFrame:
-    """Sort by source, structure text and source row id, missing ids last."""
+    """Sort by source, structure text and source row id, missing ids last.
+
+    Rows that tie on those three are then ordered by the rest of the columns
+    the table carries, written as text, so that two rows of one source with the
+    same structure and no row id are still put in the same order whatever order
+    they arrived in. Only rows that are equal in every carried column fall back
+    to the position they arrived in, and those are interchangeable.
+    """
+    rest = [
+        name
+        for name in _ADAPTER_COLUMNS
+        if name not in (_SOURCE, _SMILES, _SOURCE_ROW_ID)
+    ]
     keys = pd.DataFrame(
         {
             _SOURCE: frame[_SOURCE].astype(str),
             _SMILES: frame[_SMILES].map(lambda v: v if isinstance(v, str) else ""),
             "row": frame[_SOURCE_ROW_ID],
+            **{name: frame[name].astype(str) for name in rest},
             "position": np.arange(len(frame)),
         }
     )
     order = keys.sort_values(
-        [_SOURCE, _SMILES, "row", "position"], na_position="last"
+        [_SOURCE, _SMILES, "row", *rest, "position"], na_position="last"
     ).index
     return frame.loc[order].reset_index(drop=True)
 
@@ -1361,7 +1490,11 @@ def _collapse_duplicates(frame: pd.DataFrame, *, ledger: _Ledger) -> pd.DataFram
 
 
 def _drop_notation(frame: pd.DataFrame, *, ledger: _Ledger) -> pd.DataFrame:
-    """Remove structures whose key has a SMILES extension block."""
+    """Remove structures whose key still has a SMILES extension block.
+
+    Keying a row strips the blocks that do not change the compound, so what is
+    left here is enhanced stereo: a racemate or a relative configuration.
+    """
     flagged = frame[CANDIDATE_STRUCTURE_KEY_COLUMN].map(
         lambda key: CANDIDATE_NOTATION_MARKER in key
     )
@@ -1440,20 +1573,14 @@ def _add_similarity(
     return out
 
 
-def _excluded_keys(request: _Request, ledger: _Ledger) -> set[str]:
-    """Return the normalised structures to exclude, noting the entries that cannot be read."""
+def _excluded_keys(request: _Request) -> set[str]:
+    """Return the normalised structures to exclude, the hit among them.
+
+    Every entry was read once when the arguments were checked, so none of them
+    can fail here.
+    """
     keys = {request.hit_key}
-    ignored = 0
-    for entry in request.exclude:
-        key = normalize_structure(entry) if isinstance(entry, str) else None
-        if key is None:
-            ignored += 1
-        else:
-            keys.add(key)
-    if ignored:
-        ledger.notes.append(
-            f"exclude: {ignored} entries could not be read and were ignored"
-        )
+    keys.update(normalize_structure(entry) for entry in request.exclude)
     return keys
 
 
@@ -1462,7 +1589,7 @@ def _drop_excluded(
 ) -> pd.DataFrame:
     """Remove the hit and the structures the caller excluded."""
     keys = frame[CANDIDATE_STRUCTURE_KEY_COLUMN]
-    flagged = keys.isin(_excluded_keys(request, ledger)).to_numpy()
+    flagged = keys.isin(_excluded_keys(request)).to_numpy()
     details = [_HIT_DETAIL if key == request.hit_key else "" for key in keys[flagged]]
     return ledger.drop(frame, flagged, CANDIDATE_REASON_EXCLUDED_KNOWN, details)
 
@@ -1475,15 +1602,45 @@ def _describe(compute: Callable[[Chem.Mol], float | int], mol: Chem.Mol) -> floa
         return float("nan")
 
 
+def _canonical_form(structure: object) -> str | None:
+    """Return the structure as RDKit writes it, or ``None`` if it cannot be read."""
+    if not isinstance(structure, str):
+        return None
+    with rdBase.BlockLogs():
+        mol = Chem.MolFromSmiles(structure)
+        return None if mol is None else Chem.MolToSmiles(mol)
+
+
+def _values_are_about_another_structure(frame: pd.DataFrame) -> np.ndarray:
+    """Say, for each row, whether the values a source gave describe another structure.
+
+    A source states its properties for the structure it sent. Keying the row
+    normalises that structure, and where the normalisation gives a different
+    compound - a salt or solvent component removed, a charge neutralised - the
+    row is proposed, filtered and docked as that compound, so the stated values
+    are not about it.
+    """
+    keys = frame[CANDIDATE_STRUCTURE_KEY_COLUMN].tolist()
+    given = frame[_SMILES].tolist()
+    return np.array(
+        [
+            _canonical_form(structure) != key
+            for structure, key in zip(given, keys, strict=True)
+        ],
+        dtype=bool,
+    )
+
+
 def _complete_properties(frame: pd.DataFrame) -> pd.DataFrame:
-    """Compute the descriptors that are missing, never replacing a value that is present."""
+    """Compute the descriptors that are missing or that describe another structure."""
     out = frame.copy()
     mols = out[_MOL].to_numpy()
+    stale = _values_are_about_another_structure(out)
     for column, compute in _DESCRIPTORS.items():
-        missing = out[column].isna().to_numpy()
-        if not missing.any():
+        recompute = out[column].isna().to_numpy() | stale
+        if not recompute.any():
             continue
-        positions = np.flatnonzero(missing)
+        positions = np.flatnonzero(recompute)
         completed = out[column].copy()
         completed.iloc[positions] = [_describe(compute, mols[p]) for p in positions]
         out[column] = completed
@@ -1491,8 +1648,17 @@ def _complete_properties(frame: pd.DataFrame) -> pd.DataFrame:
 
 
 def _property_failures(text: str) -> list[str]:
-    """Split the reasons `filter_by_properties` wrote for one row into its entries."""
-    return [entry for entry in text.split(_REASON_SEPARATOR) if entry]
+    """Split the reasons `filter_by_properties` wrote for one row into its entries.
+
+    An entry that two windows word the same way (a value missing for a column
+    two windows are put on) is one failure of that row, so it is kept once, in
+    the order the windows are applied.
+    """
+    seen: dict[str, None] = {}
+    for entry in text.split(_REASON_SEPARATOR):
+        if entry:
+            seen.setdefault(entry, None)
+    return list(seen)
 
 
 def _reason_code(entry: str) -> str:
@@ -1591,7 +1757,12 @@ def _cut_to_budget(
 
 
 def _finalise(selected: pd.DataFrame, run_prefix: str) -> pd.DataFrame:
-    """Number the selected rows, order them for docking and give them the table dtypes."""
+    """Number the selected rows, order them for docking and give them the table dtypes.
+
+    The number of a row is its position among the selected structures in
+    sorted order, so it names a row of this table and is not an identity that
+    survives another assembly of a pool that is not the same one.
+    """
     if selected.empty:
         return _empty_frame(CANDIDATE_TABLE_DTYPES)
     out = selected.copy()

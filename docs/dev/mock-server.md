@@ -342,4 +342,23 @@ The mock server implements the following endpoints:
 - Tool executions return pre-recorded fixtures, not computed results
 - Rate limiting and other production features are not implemented
 
+### Enumerator simplifications
+
+The enumerator mock reproduces the shape of the served tool, not its chemistry.
+It follows the tool where a test could otherwise pin a promise the tool does not
+make: `cap_hit` is true only when a run returned as many products as
+`target_count` asked for, an `ANALOGUE` run deliberately delivers fewer products
+than requested while more remain reachable, a `REACTION` run on a single site
+keeps its partners in a fixed order whatever the seed, and an unset seed is
+derived from the execution id rather than collapsed into seed 0. It still
+differs from the tool in these ways:
+
+- Products are fragments bolted onto the parent, not CReM matched molecular
+  pairs or catalogue building blocks, and the pool is capped at
+  `MOCK_ENUMERATOR_AVAILABLE_PRODUCTS`
+- The short delivery of `ANALOGUE` is a fixed fraction
+  (`MOCK_ENUMERATOR_ANALOGUE_DELIVERY`), not the outcome of de-duplication
+- `AVAILABLE_REACTIONS` sites are synthesized from the parent SMILES, and a
+  `REACTION` request is not checked against them
+
 For production use, always use the real DeepOrigin Platform API.
