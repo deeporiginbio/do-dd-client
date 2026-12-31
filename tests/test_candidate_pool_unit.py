@@ -1062,7 +1062,7 @@ def test_an_unreadable_exclude_entry_is_named_in_a_short_message(entry: object) 
 def test_an_unreadable_exclude_entry_is_quoted_up_to_a_limit_and_cut_beyond_it() -> (
     None
 ):
-    """An entry is shown as written up to the limit; past it the start is shown and the rest is cut."""
+    """An entry is shown as written up to the limit; past it the text is cut to the limit and marked with an ellipsis."""
     limit = candidate_pool._ENTRY_SHOWN
 
     def message(entry: object) -> str:
