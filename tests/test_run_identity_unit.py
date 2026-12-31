@@ -353,6 +353,9 @@ def test_hash_is_stable_for_values_json_cannot_hold() -> None:
         {"v": "00000000-0000-0000-0000-000000000001"}
     )
     assert param_hash({"v": pathlib.PurePosixPath("a/b")}) == param_hash({"v": "a/b"})
+    assert param_hash({"v": pathlib.PureWindowsPath("a\\b")}) == param_hash(
+        {"v": "a/b"}
+    )
     assert param_hash({"v": datetime.date(2026, 1, 2)}) == param_hash(
         {"v": "2026-01-02"}
     )
@@ -1734,6 +1737,8 @@ def test_param_hash_refuses_a_value_whose_text_is_not_its_content() -> None:
     with pytest.raises(TypeError, match="Series"):
         param_hash({"values": pd.Series(range(200))})
     with pytest.raises(TypeError, match="object"):
+        param_hash({"v": object()})
+    with pytest.raises(TypeError, match="enum members"):
         param_hash({"v": object()})
     # Nested values are refused too, wherever they sit.
     with pytest.raises(TypeError, match="Summarised"):

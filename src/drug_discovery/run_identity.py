@@ -212,8 +212,9 @@ def _json_default(value: Any) -> Any:
     Returns:
         A dictionary for a mapping, a sorted list for a set, the plain Python
         value for a NumPy scalar or array (so ``numpy.int64(3)`` hashes as
-        ``3``), the ISO form of a date or a time, and the text of a path or a
-        UUID.
+        ``3``), the value of an enum member, the ISO form of a date or a time,
+        a path in its POSIX form (so one path hashes alike on every system)
+        and the text of a UUID.
 
     Raises:
         TypeError: For anything else, because its text is not its content: an
@@ -234,14 +235,16 @@ def _json_default(value: Any) -> Any:
         return value.value
     if isinstance(value, datetime | date | time):
         return value.isoformat()
-    if isinstance(value, PurePath | UUID):
+    if isinstance(value, PurePath):
+        return value.as_posix()
+    if isinstance(value, UUID):
         return str(value)
     raise TypeError(
         f"a step's inputs cannot hold a value of type {type(value).__name__!r}: "
         "its text is not its content, so two different values could be given "
         "the same name and one value two names. Pass what defines the step as "
         "text, numbers, booleans, None, lists, mappings, sets, NumPy values, "
-        "dates, paths or UUIDs."
+        "enum members, dates, paths or UUIDs."
     )
 
 
@@ -252,8 +255,9 @@ def param_hash(params: Mapping[str, Any]) -> str:
     JSON with sorted keys and no spaces, so the same mapping in another key
     order gives the same hash and any changed value gives another one. Besides
     the JSON types it holds sets (as sorted lists), mappings, NumPy values (as
-    their plain Python equivalents), dates and times (ISO), paths and UUIDs (as
-    text). A value of any other type is refused rather than written as text,
+    their plain Python equivalents), enum members (as their values), dates and
+    times (ISO), paths (in their POSIX form) and UUIDs (as text). A value of
+    any other type is refused rather than written as text,
     because the text of an object is not its content.
 
     Args:
