@@ -2723,6 +2723,70 @@ def test_a_file_problem_that_names_no_ligand_stops_the_call(
     assert platform.of("confirm") == []
 
 
+_RESOLVE_L003 = (
+    "input_entity_resolution",
+    "Failed to resolve ligand L003: the platform did not answer.",
+)
+
+
+def test_a_stored_lookup_failure_is_tried_again_by_a_later_call() -> None:
+    """A ligand the platform could not look up is docked by the next call, once the lookup answers."""
+    platform = FakePlatform(rejections={"L003": _RESOLVE_L003})
+    first = run_dock(platform, candidates_of(8), settings=ISOLATING)
+    assert statuses_of(first)[3] == "failed"
+    assert first.committed_cost == pytest.approx(7.0)
+
+    platform.rejections.clear()
+    again = run_dock(platform, candidates_of(8), settings=ISOLATING)
+
+    assert statuses_of(again) == ["scored"] * 8
+    assert again.committed_cost == pytest.approx(8.0), "only the one that was left"
+
+
+def test_a_stored_molecular_rejection_is_not_tried_again_by_a_later_call() -> None:
+    """A check of the molecule itself gives the same answer every time, so the stored rejection stands."""
+    platform = FakePlatform(rejections={"L003": UNSUPPORTED_ELEMENT})
+    run_dock(platform, candidates_of(8), settings=ISOLATING)
+    creates = len(platform.of("create"))
+
+    platform.rejections.clear()
+    again = run_dock(platform, candidates_of(8), settings=ISOLATING)
+
+    assert len(platform.of("create")) == creates, "nothing was created again"
+    assert statuses_of(again)[3] == "failed"
+
+
+def test_a_stored_rejection_of_a_lookup_and_a_molecule_is_not_tried_again() -> None:
+    """One problem that cannot clear is enough to keep the stored rejection: the shard is not created again."""
+    platform = FakePlatform(
+        rejections={"L003": _RESOLVE_L003, "L005": UNSUPPORTED_ELEMENT}
+    )
+    run_dock(
+        platform,
+        candidates_of(8),
+        settings=DockingSettings(shard_size=8, max_rejected_fraction=0.3),
+    )
+    rejected_shards = {
+        parse_execution_name(call.name)[2]
+        for call in platform.of("create")
+        if len(call.ligands) > 1
+    }
+    assert "r0-s0" in rejected_shards
+
+    platform.rejections.clear()
+    creates = len(platform.of("create"))
+    run_dock(
+        platform,
+        candidates_of(8),
+        settings=DockingSettings(shard_size=8, max_rejected_fraction=0.3),
+    )
+
+    created_again = [
+        parse_execution_name(call.name)[2] for call in platform.of("create")[creates:]
+    ]
+    assert "r0-s0" not in created_again, "the shard held a molecular rejection too"
+
+
 def test_a_transient_resolution_error_is_absorbed_by_the_split() -> None:
     """A shard rejected once for a ligand that could not be resolved is created again as halves that pass."""
     platform = FakePlatform()

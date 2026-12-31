@@ -119,6 +119,7 @@ from deeporigin.utils.constants import (
     DOCKING_FILE_DOWNLOAD_CHECK,
     DOCKING_PER_LIGAND_CHECKS,
     DOCKING_REJECTED_TOLERATED,
+    DOCKING_TRANSIENT_CHECKS,
     DOCKING_UNSAFE_PATH_CHECK,
     EXECUTION_ID_QUERY_BATCH_SIZE,
     LIGAND_ID_QUERY_BATCH_SIZE,
@@ -2106,8 +2107,14 @@ def _stored_rejection(shard: _Shard, rows: pd.DataFrame) -> Any:
 
     The platform keeps the shard's execution as ``Failed``, so a call that is
     made again finds it by name and splits the shard the same way, without
-    creating it again. A rejection that was not about ligands is not returned:
-    its cause may be gone, so the shard is created again, which costs nothing.
+    creating it again. Two kinds of rejection are not returned, because their
+    cause may be gone and creating the shard again costs nothing: one that was
+    not about ligands, and one of a shard of a single ligand whose problems are
+    all checks that read the platform rather than the molecule
+    (:data:`~deeporigin.utils.constants.DOCKING_TRANSIENT_CHECKS`). A shard of
+    several ligands is split from the stored rejection whatever its checks, so
+    the parts that were paid for are adopted and only the lone ligand at the end
+    of the split is sent again.
 
     Args:
         shard: The shard, with its name and hash set.
@@ -2126,7 +2133,12 @@ def _stored_rejection(shard: _Shard, rows: pd.DataFrame) -> Any:
     ]
     for _, row in order_executions(same).iterrows():
         reason = row[_STATUS_REASON]
-        if is_create_rejection(reason) and _ligand_checks(reason) is not None:
+        if not is_create_rejection(reason):
+            continue
+        checks = _ligand_checks(reason)
+        if checks is None:
+            continue
+        if len(shard.ligand_ids) > 1 or not set(checks) <= DOCKING_TRANSIENT_CHECKS:
             return reason
     return None
 

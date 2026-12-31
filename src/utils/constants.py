@@ -955,6 +955,20 @@ This is a copy of the tool's rules: a check the tool adds is unknown here until
 this package is released again, and a request rejected for it stops the call
 instead of setting one ligand aside."""
 
+DOCKING_TRANSIENT_CHECKS: frozenset[str] = frozenset(
+    {
+        DOCKING_ENTITY_RESOLUTION_CHECK,
+        DOCKING_FILE_DOWNLOAD_CHECK,
+    }
+)
+"""The per-ligand checks whose cause can be gone by the next call.
+
+Both read something from the platform rather than from the molecule, so the
+same request can be accepted later. A stored rejection whose problems are all
+of these is not replayed: the request is made again, which costs nothing if it
+is rejected again. Every other check reads the molecule and gives the same
+answer every time, so its rejection is replayed instead of being sent again."""
+
 DOCKING_REJECTED_TOLERATED = 2
 """Ligands per round that the tool's input checks may reject without stopping it.
 
