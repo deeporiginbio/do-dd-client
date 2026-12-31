@@ -3603,6 +3603,23 @@ def test_deep_status_leaves_the_answers_unknown_and_says_why(
     assert any("has a ligand id yet" in note for note in nothing.notes)
 
 
+@pytest.mark.parametrize("protein", [SimpleNamespace(id=None), SimpleNamespace(id="")])
+def test_deep_status_of_a_run_whose_protein_never_reached_the_platform(
+    protein: Any,
+) -> None:
+    """A run that stopped before the protein was synced can still be looked at: the read is skipped with a note instead of raising."""
+    workflow = make_workflow(protein=protein)
+    workflow._table = pd.DataFrame(
+        {"smiles": ["CCO", "CCN"], "ligand_id": ["L1", "L2"]}
+    )
+
+    status = status_of([dock_dto(COMPLETED, quote=1.0)], deep=True, workflow=workflow)
+
+    assert status.has_gaps is None and status.free_docked is None
+    assert any("protein" in note for note in status.notes)
+    assert "dock" not in [stage.stage for stage in status.stages]
+
+
 # -- cancel ----------------------------------------------------------------------
 
 

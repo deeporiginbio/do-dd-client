@@ -2591,7 +2591,8 @@ class CandidateWorkflow:
         a note says when only free steps are listed. With ``deep=True`` the docking
         scores of the candidates this instance has registered are read as well, to
         fill ``has_gaps`` and ``free_docked``; an instance that has registered no
-        candidates leaves them unknown and says so in the notes.
+        candidates, or whose run stopped before the protein reached the
+        platform, leaves them unknown and says so in the notes.
 
         Args:
             deep: Whether to read the docking results too (slower).
@@ -2683,6 +2684,17 @@ class CandidateWorkflow:
                     "free_docked are unknown"
                 ],
             )
+        protein_id = getattr(self._protein, "id", None)
+        if not isinstance(protein_id, str) or not protein_id:
+            return (
+                None,
+                None,
+                (),
+                [
+                    "the protein is not on the platform yet, so docking results "
+                    "were not read: has_gaps and free_docked are unknown"
+                ],
+            )
         docking_ids = rows.loc[
             rows[_COL_STEP] == EXECUTION_STEP_DOCK, _COL_EXECUTION_ID
         ]
@@ -2690,7 +2702,7 @@ class CandidateWorkflow:
             self._client,
             ligand_ids=ids,
             execution_ids=[str(i) for i in docking_ids],
-            protein_id=self._protein.id,
+            protein_id=protein_id,
         )
         missing = len(ids) - len(scores)
         stage = StageCount(
