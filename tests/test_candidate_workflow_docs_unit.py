@@ -566,3 +566,16 @@ def test_the_fenced_examples_of_the_notebook_only_use_names_that_are_defined():
             assert used <= known, sorted(used - known)
 
     assert blocks, "the notebook has an example of the platform half"
+
+
+def test_the_page_says_the_plan_counts_the_first_round_of_shards_only():
+    """The plan counts the first round, so the page says that rounds for gaps add to it and the cap bounds the spending."""
+    text = _unwrapped_page()
+
+    assert "how many docking executions the first round makes" in text
+    assert (
+        "`n_shards` and `estimated_cost` both count the first round of shards "
+        "over the candidates"
+    ) in text
+    assert "`DockingSettings.max_gap_rounds`) add to them" in text
+    assert "What bounds the spending is the cap you give `run()`" in text

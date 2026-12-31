@@ -154,7 +154,7 @@ What it finds is kept, so a later `run()` does not repeat it.
 plan = workflow.plan(probe_price=True)
 
 plan.candidates       # the candidates a run would register and dock
-plan.n_shards         # how many docking executions that makes
+plan.n_shards         # how many docking executions the first round makes
 plan.estimated_cost   # an estimate, or None when no price source was given
 plan.estimate_basis   # where it comes from
 plan.warnings         # things to know before running
@@ -167,6 +167,12 @@ cancelled that quote. A probe needs the hit, the protein and the reference pose
 to be on the platform already, and it can read zero, in which case there is no
 estimate and the basis is `probe quote read 0`. Without either source the
 estimate is `None` and the basis is `unavailable`.
+
+`n_shards` and `estimated_cost` both count the first round of shards over the
+candidates. The further rounds that dock the ligands that came back without a
+score again (`DockingSettings.max_gap_rounds`) add to them, so a run can make
+more executions and commit more than the plan says. What bounds the spending is
+the cap you give `run()`.
 
 Read the stage table before you run. Every stage reports what went in and what
 came out, and every row that left is counted under a reason:
