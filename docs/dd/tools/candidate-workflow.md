@@ -116,10 +116,11 @@ fails here with a `ValueError`:
 At the time of writing, only the docking step is quoted. The library searches,
 the enumerations and the local checks are free. The workflow does not rely on
 that: it never confirms a search or an enumeration itself, and one that the
-platform parks as a quote is cancelled and refused. A search is created with an
-approve amount of 0. An enumeration is created without one, so a price on the
-enumerator would not be checked against `max_cost`; the platform's own approval
-rules would apply. That was not checked against a live platform.
+platform parks as a quote is cancelled and refused. Both are created with an
+approve amount of 0, so a search or an enumeration that becomes priced is parked
+as a quote, instead of being confirmed by the platform under the approval rules
+of your organization, outside `max_cost`. That was not checked against a live
+platform.
 
 - **Every docking execution is quoted first**, a single ligand included. A quote
   costs nothing and nothing runs until the call confirms it.
@@ -401,11 +402,12 @@ reads the results by ligand and keeps every score it finds. Ligands that have no
 score are the gap, and only those are docked again, in at most
 `DockingSettings.max_gap_rounds` further rounds (2 by default), each one quoted
 and checked against the cap like the first. A shard that failed with no pose at
-all is docked again once at half the size; if that fails the same way the run
-stops with a `StageError` that names the executions. After a round that skipped
-ligands because of the cap no further gap round runs, and the candidates
-without a score end `failed` with the reason `no_pose`. They stay in
-`workflow.candidates`.
+all is docked again once at half the size, though never in shards of fewer than
+4 ligands (the smallest `shard_size`), so a shard that small is docked again as
+it was; if that fails the same way the run stops with a `StageError` that names
+the executions. After a round that skipped ligands because of the cap no further
+gap round runs, and the candidates without a score end `failed` with the reason
+`no_pose`. They stay in `workflow.candidates`.
 
 **A ligand the docking tool refuses.** The tool checks every ligand when a
 docking execution is created and rejects the whole execution for one it cannot
