@@ -81,8 +81,9 @@ df = analogue.run()
 The returned DataFrame is the descriptor-enriched `results.csv`: enumeration
 metadata columns plus RDKit descriptors (`molecular_weight`, `hbond_donor_count`,
 `hbond_acceptor_count`, `logp`, `tpsa`, `rotatable_bond_count`). After a run,
-`enumerator.cap_hit` says whether the run returned as many products as it was
-asked for; see [Limiting and repeating a run](#limiting-and-repeating-a-run).
+`enumerator.cap_hit` says whether the run found more products than it returned
+and dropped the surplus; see
+[Limiting and repeating a run](#limiting-and-repeating-a-run).
 
 ## Reaction enumeration (AVAILABLE_REACTIONS then REACTION)
 
@@ -121,33 +122,35 @@ setting one for it raises a `ValueError`.
 
 | Input | Accepted values | What it does |
 | --- | --- | --- |
-| `target_count` | an integer from 1 to 10,000 | Upper bound on the number of products returned |
+| `target_count` | an integer from 1 to 10,000 | Number of products to return |
 | `seed` | an integer from 0 to 4,294,967,295 | Seed of the sampling that picks the products to keep |
 
-Both values must be plain Python `int`s. A NumPy integer (from
-`numpy.random.randint`, or read out of a pandas column) is refused by the type
-check, so wrap a computed value in `int(...)`.
+Both values must be plain Python `int`s. A NumPy integer (an element of a NumPy
+array, a value from `numpy.random.Generator.integers`, or one read out of a
+pandas column) is refused by the type check, so wrap a computed value in
+`int(...)`.
 
-`target_count` is an upper bound, not a promise. A run can return fewer products
-than you asked for, and a short result does not mean that no more exist.
-`SCAFFOLD` fills the count while products remain, but `ANALOGUE` and `REACTION`
-routinely return fewer: the engine applies the count before it de-duplicates its
-products, and each reaction site contributes its partners once. Asking for a
-single product can return no rows at all.
+A run returns `target_count` products whenever the tool can find that many
+distinct ones for your parent. A shorter result means the tool ran out of
+distinct products within the search it makes for one run. That is not a promise
+about other parents, sites or settings, and it does not show that the parent was
+enumerated exhaustively. Compare `len(df)` with your own `target_count` to see
+which of the two you received.
 
-`cap_hit` reports only whether a run reached the count it was asked for. It is
-`True` when the number of products returned reached `target_count` and `False`
-otherwise, including a short `ANALOGUE` or `REACTION` run that left products
-behind. Compare `len(df)` with your own `target_count` to see what you received;
-neither tells you that the parent was enumerated exhaustively.
+`cap_hit` reports whether products were left out. It is `True` only when the
+tool found more products than `target_count` and dropped the surplus, so the
+products returned are a sample of a larger set. It is `False` when everything
+the tool found was returned: an exact fit with nothing left over, and a shorter
+result that ran out of products, both leave it `False`.
 
 When more products are available than a run returns, the ones kept are an
 arbitrary sample rather than a chemistry-aware selection, and `seed` makes that
 sample repeatable: the same parent, the same inputs, the same `seed`, the same
 tool version and the same fragment library return the same products. A different
-`seed` then picks a different sample. The seed changes nothing when the bound
-does not force a choice - when fewer products exist than you asked for, or for a
-`REACTION` run on a single site, which keeps the same partners whatever you pass.
+`seed` then picks a different sample. The seed changes nothing when there is no
+surplus to choose from - when the run returned every product it found - or for a
+`REACTION` run in which only one site contributed products (a single site, for
+example), which keeps the same partners whatever you pass.
 If you leave `seed` unset the tool chooses one per execution, so two separate
 runs can return different samples. A newer tool version or a refreshed fragment
 library can also move the products of one seed, so pin `tool_version` to a full
@@ -162,14 +165,15 @@ analogue = Enumerator(
     seed=7,
 )
 df = analogue.run()
-# len(df) is often well below 500 even when more analogues exist.
+# len(df) is 500 when the library holds that many analogues, and cap_hit is
+# True when it held more than that.
 print(len(df), analogue.cap_hit)
 ```
 
 Both inputs are sent only when you set them, so a call that sets neither is
-unchanged and works with any enumerator tool version. Setting either one needs an
-enumerator version that accepts them: an older version rejects the whole request,
-naming `target_count` and `seed` as properties it did not expect. The SDK pins
+unchanged and works with any enumerator tool version. Setting either one needs
+enumerator 1.1.27 or newer: an older version rejects the whole request, naming
+`target_count` and `seed` as properties it did not expect. The SDK pins
 the enumerator by major version and so runs the newest release of that line,
 which picks the inputs up as soon as a release carries them; pass `tool_version`
 yourself to run a specific one.

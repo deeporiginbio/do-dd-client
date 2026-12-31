@@ -271,7 +271,7 @@ def test_mock_search_honours_select_project_and_the_smiles_column() -> None:
 
 
 def test_mock_search_pages_beyond_one_thousand_rows() -> None:
-    """Cursor paging walks past the platform's page limit without losing or repeating rows."""
+    """Cursor paging walks past the mock's page limit without losing or repeating rows."""
     project = new_project_id()
     rc = run_client(new_run_id(), project)
     fill_project(rc, distinct_structures(MANY))
@@ -283,7 +283,7 @@ def test_mock_search_pages_beyond_one_thousand_rows() -> None:
 
 
 def test_mock_search_page_never_holds_more_than_one_thousand_rows() -> None:
-    """A request for a bigger page is cut to the platform's limit and points to the rest."""
+    """A request for a bigger page is cut to the mock's limit and points to the rest."""
     project = new_project_id()
     rc = run_client(new_run_id(), project)
     fill_project(rc, distinct_structures(MANY))

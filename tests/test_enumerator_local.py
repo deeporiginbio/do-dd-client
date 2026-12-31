@@ -389,7 +389,7 @@ def test_default_run_sends_no_new_inputs(client: DeepOriginClient) -> None:
 
 
 def test_cap_hit_is_exposed_after_run(client: DeepOriginClient) -> None:
-    """``cap_hit`` is true when the run reached ``target_count`` and false otherwise."""
+    """``cap_hit`` is true only when a surplus was dropped; an exact fit is false."""
     _assert_tool_available(client)
     available = MOCK_ENUMERATOR_AVAILABLE_PRODUCTS
 
@@ -399,7 +399,7 @@ def test_cap_hit_is_exposed_after_run(client: DeepOriginClient) -> None:
 
     exact = _scaffold(client, target_count=available)
     assert len(exact.run()) == available
-    assert exact.cap_hit is True
+    assert exact.cap_hit is False
 
     larger = _scaffold(client, target_count=available + 40)
     assert len(larger.run()) == available
@@ -513,6 +513,7 @@ def test_from_dto_round_trip_restores_results_and_cap_hit(
     _assert_tool_available(client)
     for target_count, expected_cap_hit in (
         (_CAP, True),
+        (MOCK_ENUMERATOR_AVAILABLE_PRODUCTS, False),
         (MOCK_ENUMERATOR_AVAILABLE_PRODUCTS + 1, False),
     ):
         enum = _scaffold(client, target_count=target_count, seed=3)
@@ -547,11 +548,13 @@ def test_from_dto_round_trip_of_a_default_run(client: DeepOriginClient) -> None:
 
 # -- the mock's contract with the served tool ----------------------------------
 #
-# The served tool bounds a run by target_count but does not promise to reach it:
-# ANALOGUE counts replacements before it de-duplicates its products, and a
-# REACTION site contributes its partners once. cap_hit therefore reports only
-# "the run reached the count it was asked for". The mock reproduces that shape so
-# a test or a doc sentence that assumes exact delivery cannot stay green here.
+# A run returns target_count products whenever the library holds that many
+# distinct ones for the site, and fewer only when it ran out of them. cap_hit is
+# true only when more products existed than were asked for and the surplus was
+# dropped, so an exact fit and a run that ran out are both false. The mock
+# reproduces that shape, with a pool of MOCK_ENUMERATOR_AVAILABLE_PRODUCTS
+# products, so a test or a doc sentence that assumes anything else cannot stay
+# green here.
 
 
 def _analogue(client: DeepOriginClient, **kwargs: object) -> Enumerator:
@@ -578,48 +581,67 @@ def _reaction(
     )
 
 
-def test_analogue_returns_fewer_products_than_requested_with_cap_hit_false(
-    client: DeepOriginClient,
+_RUN_BUILDERS = {
+    "SCAFFOLD": lambda client, **kwargs: _scaffold(client, **kwargs),
+    "ANALOGUE": lambda client, **kwargs: _analogue(client, **kwargs),
+    "REACTION": lambda client, **kwargs: _reaction(client, [_SUZUKI_SITE], **kwargs),
+}
+
+
+@pytest.mark.parametrize("job_type", sorted(_RUN_BUILDERS))
+def test_a_run_returns_the_count_and_cap_hit_means_products_were_dropped(
+    client: DeepOriginClient, job_type: str
 ) -> None:
-    """A short ANALOGUE run does not mean the parent was exhausted."""
+    """Every job type delivers the count; only a dropped surplus sets the flag.
+
+    One product short of the pool drops one, an exact fit drops none, and a
+    request beyond the pool runs out of products: the last two leave the flag
+    false, and the last is how a test gets a short result.
+    """
     _assert_tool_available(client)
-    short = _analogue(client, target_count=_CAP, seed=1)
+    build = _RUN_BUILDERS[job_type]
+    pool = len(
+        build(client, target_count=MOCK_ENUMERATOR_AVAILABLE_PRODUCTS + 40).run()
+    )
+    assert 1 < pool <= MOCK_ENUMERATOR_AVAILABLE_PRODUCTS
 
-    df = short.run()
+    for target_count, delivered, dropped in (
+        (pool - 1, pool - 1, True),
+        (pool, pool, False),
+        (pool + 1, pool, False),
+    ):
+        enum = build(client, target_count=target_count, seed=1)
+        assert len(enum.run()) == delivered, target_count
+        assert enum.cap_hit is dropped, target_count
 
-    assert len(df) < _CAP
-    assert short.cap_hit is False
-    reachable = _analogue(client, target_count=MOCK_ENUMERATOR_AVAILABLE_PRODUCTS).run()
-    assert len(reachable) > len(df)
 
-
-def test_analogue_target_count_of_one_can_return_no_rows(
-    client: DeepOriginClient,
+@pytest.mark.parametrize("job_type", sorted(_RUN_BUILDERS))
+def test_a_target_count_of_one_returns_one_product(
+    client: DeepOriginClient, job_type: str
 ) -> None:
-    """The smallest accepted target_count is the boundary where a run can come back empty."""
+    """The smallest accepted target_count is a real count, not a way to get no rows."""
     _assert_tool_available(client)
-    enum = _analogue(client, target_count=1)
+    enum = _RUN_BUILDERS[job_type](client, target_count=1)
 
     df = enum.run()
 
-    assert len(df) == 0
-    assert enum.cap_hit is False
+    assert len(df) == 1
+    assert enum.cap_hit is True
 
 
-def test_cap_hit_is_true_only_when_the_run_reached_target_count(
-    client: DeepOriginClient,
+@pytest.mark.parametrize("job_type", sorted(_RUN_BUILDERS))
+def test_the_seed_changes_nothing_when_no_product_is_dropped(
+    client: DeepOriginClient, job_type: str
 ) -> None:
-    """Both sides of the boundary: reaching the count sets the flag, falling short does not."""
+    """With no surplus there is nothing to choose, so every seed returns the same rows."""
     _assert_tool_available(client)
-    available = MOCK_ENUMERATOR_AVAILABLE_PRODUCTS
+    build = _RUN_BUILDERS[job_type]
+    beyond = MOCK_ENUMERATOR_AVAILABLE_PRODUCTS + 5
 
-    reached = _scaffold(client, target_count=available)
-    assert len(reached.run()) == available
-    assert reached.cap_hit is True
+    one = build(client, target_count=beyond, seed=1).run()
+    two = build(client, target_count=beyond, seed=2).run()
 
-    short = _scaffold(client, target_count=available + 1)
-    assert len(short.run()) == available
-    assert short.cap_hit is False
+    assert list(one["smiles"]) == list(two["smiles"])
 
 
 def test_unseeded_runs_draw_their_own_sample(client: DeepOriginClient) -> None:

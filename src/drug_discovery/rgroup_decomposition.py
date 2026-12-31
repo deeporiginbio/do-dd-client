@@ -332,15 +332,19 @@ def _check_attachment_labels(core: Chem.Mol) -> None:
     show up as a generic failure that depends on the data.
 
     It also rejects a core that labels some attachment points with an isotope
-    (`[1*]`) and others with a map number (`[*:2]`): RDKit builds a decomposer
-    from such a core but then matches no structure at all. And it rejects a
+    (`[1*]`) and others with a map number (`[*:2]`, or `[1*:2]`, which is
+    labelled by its map number): RDKit builds a decomposer from such a core
+    but then matches no structure at all. And it rejects a
     core that labels some attachment points but not others (`c1ccc(*)cc1[*:1]`):
     RDKit does not number the unlabelled one, so the substituent there would
     be dropped from the output while the row is still reported as `"ok"`.
 
     Finally it rejects a label used twice (`[*:5]c1cc([*:5])ccc1`): RDKit keeps
     one of them and renumbers the other to one more than the highest label, so
-    a column would be named after a label that is nowhere in the core.
+    a column would be named after a label that is nowhere in the core. The
+    label of an attachment point is its map number when it has one and its
+    isotope otherwise, which is how RDKit reads it, so `[5*:1]c1ccc([1*:1])cc1`
+    repeats the label 1 while `[2*:1]c1ccc([1*:2])cc1` does not.
 
     Args:
         core: Parsed core.
@@ -360,13 +364,16 @@ def _check_attachment_labels(core: Chem.Mol) -> None:
             "or none of them."
         )
     if any(a.GetIsotope() and not a.GetAtomMapNum() for a in attachments) and any(
-        a.GetAtomMapNum() and not a.GetIsotope() for a in attachments
+        a.GetAtomMapNum() for a in attachments
     ):
         raise ValueError(
             "Attachment points mix isotope labels such as [1*] with map "
             "numbers such as [*:2]; use one style for all of them."
         )
-    labels = [max(a.GetAtomMapNum(), a.GetIsotope()) for a in attachments]
+    # RDKit labels an attachment point by its map number when it has one and
+    # falls back to the isotope, so an atom written with both (`[5*:1]`) is
+    # label 1 and not label 5.
+    labels = [a.GetAtomMapNum() or a.GetIsotope() for a in attachments]
     if labels and max(labels) > _MAX_ATTACHMENT_LABEL:
         raise ValueError(
             f"Attachment point label {max(labels)} is out of range; labels "

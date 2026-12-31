@@ -40,7 +40,7 @@ and its rules are the reason this module exists:
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Hashable, Mapping, Sequence
 from concurrent import futures
 from dataclasses import dataclass, field
 import functools
@@ -492,6 +492,19 @@ def _require_amount(name: str, value: Any) -> float:
     return number
 
 
+def _reservation_name(amount: float, key: Hashable | None) -> str:
+    """Name a reservation the way a caller presented it, for a log line.
+
+    Args:
+        amount: The amount the caller presented.
+        key: The key the caller presented, or ``None`` when it presented none.
+
+    Returns:
+        The amount on its own, or the amount and the key it was given under.
+    """
+    return f"{amount}" if key is None else f"{amount} under {key!r}"
+
+
 class CostLedger:
     """The total of confirmed quotes of a run, and what is set aside for the next ones.
 
@@ -501,10 +514,15 @@ class CostLedger:
     confirmed and cannot spend its cap twice. ``reserved`` is the quotes of
     shards that are about to be confirmed: :meth:`reserve` sets one aside
     before the confirm call, and :meth:`release` gives it back when the call
-    did not take effect. Each reservation is kept on its own: a release or a
-    confirm of an amount that is not outstanding (the room of a shard given back
-    twice, say) frees nothing and so cannot spend the room of a shard that is
-    still live, and is reported in the log.
+    did not take effect. Each reservation is kept on its own, and a shard that
+    gives :meth:`reserve` a ``key`` of its own (its execution id, say) is told
+    apart from every other shard by it: a release or a confirm under a key that
+    is not outstanding (the room of a shard given back twice, say) frees
+    nothing, so it cannot spend the room of a shard that is still live, and it
+    is reported in the log. Reservations made without a key are told apart only
+    by their amount, so a release or a confirm of an amount that another
+    keyless reservation also holds frees that one; a keyless call never takes a
+    reservation that was made under a key.
     A quote that the ledger's owner has confirmed itself is
     recorded with :meth:`confirm`, and :meth:`rederive` never sets the committed
     total below the sum of those: a listing that does not show them cannot free
@@ -524,7 +542,7 @@ class CostLedger:
         self._cap = None if cap is None else _require_amount("cap", cap)
         self._lock = threading.Lock()
         self._committed = 0.0
-        self._outstanding: list[float] = []
+        self._outstanding: list[tuple[Hashable | None, float]] = []
         self._confirmed = 0.0
 
     def _reserved_total(self) -> float:
@@ -533,20 +551,61 @@ class CostLedger:
         Returns:
             The total set aside, 0.0 when nothing is.
         """
-        return math.fsum(self._outstanding)
+        return math.fsum(amount for _, amount in self._outstanding)
 
-    def _take(self, amount: float) -> bool:
-        """Remove one live reservation of ``amount``. The lock must be held.
+    def _is_live(self, key: Hashable) -> bool:
+        """Say whether a reservation under ``key`` is outstanding. The lock must be held.
+
+        Args:
+            key: The key a caller presented.
+
+        Returns:
+            ``True`` when a reservation was made under that key and has neither
+            been given back nor been confirmed.
+        """
+        return any(held == key for held, _ in self._outstanding)
+
+    def _fits(self, amount: float) -> bool:
+        """Say whether ``amount`` still fits under the cap. The lock must be held.
+
+        Args:
+            amount: The amount a caller wants to set aside.
+
+        Returns:
+            ``True`` when there is no cap, or when committed, reserved and
+            ``amount`` together stay within
+            :data:`~deeporigin.utils.constants.DOCKING_COST_TOLERANCE` of it.
+        """
+        if self._cap is None:
+            return True
+        total = self._committed + self._reserved_total() + amount
+        return total <= self._cap + DOCKING_COST_TOLERANCE
+
+    def _take(self, amount: float, key: Hashable | None) -> bool:
+        """Remove the live reservation a caller named. The lock must be held.
+
+        With a key the reservation made under that key is removed, whatever
+        amount it holds. Without one, the first reservation that was made
+        without a key and holds ``amount`` within
+        :data:`~deeporigin.utils.constants.DOCKING_COST_TOLERANCE` is removed:
+        a keyless call never takes a reservation that named itself.
 
         Args:
             amount: The amount a caller is giving back or confirming.
+            key: The key that reservation was made under, or ``None``.
 
         Returns:
-            ``True`` when a reservation of that amount was outstanding and has
-            been removed, ``False`` when none was.
+            ``True`` when such a reservation was outstanding and has been
+            removed, ``False`` when none was.
         """
-        for position, outstanding in enumerate(self._outstanding):
-            if abs(outstanding - amount) <= DOCKING_COST_TOLERANCE:
+        for position, (held, outstanding) in enumerate(self._outstanding):
+            if key is not None:
+                matched = held == key
+            else:
+                matched = (
+                    held is None and abs(outstanding - amount) <= DOCKING_COST_TOLERANCE
+                )
+            if matched:
                 del self._outstanding[position]
                 return True
         return False
@@ -588,7 +647,7 @@ class CostLedger:
             left = self._cap - self._committed - self._reserved_total()
         return 0.0 if abs(left) <= DOCKING_COST_TOLERANCE else left
 
-    def reserve(self, amount: float) -> bool:
+    def reserve(self, amount: float, *, key: Hashable | None = None) -> bool:
         """Set an amount aside, unless it would take the total over the cap.
 
         The check and the change happen under one lock, so two threads never
@@ -596,48 +655,65 @@ class CostLedger:
 
         Args:
             amount: The quote of the shard that is about to be confirmed.
+            key: Something that names the shard this room is for, its execution
+                id for example, so that only a release or a confirm under the
+                same key can give it back. Without one the reservation is told
+                apart from the others only by its amount.
 
         Returns:
             ``True`` when the amount was set aside. ``False`` when
-            ``committed + reserved + amount`` would exceed the cap; nothing
-            changes then. Always ``True`` when there is no cap.
+            ``committed + reserved + amount`` would exceed the cap, or when
+            ``key`` already has room set aside; nothing changes in either case.
+            Always ``True`` when there is no cap and the key is free.
 
         Raises:
             ValueError: If ``amount`` is a ``bool``, not finite, or negative.
         """
         amount = _require_amount(_AMOUNT, amount)
         with self._lock:
-            total = self._committed + self._reserved_total() + amount
-            if self._cap is not None and total > self._cap + DOCKING_COST_TOLERANCE:
-                return False
-            self._outstanding.append(amount)
-            return True
+            live = key is not None and self._is_live(key)
+            admitted = not live and self._fits(amount)
+            if admitted:
+                self._outstanding.append((key, amount))
+        if live:
+            logger.error(
+                "%r already has room set aside, so %s was not set aside again; "
+                "give the first reservation back or confirm it before asking "
+                "for room under the same name",
+                key,
+                amount,
+            )
+        return admitted
 
-    def release(self, amount: float) -> None:
-        """Give back one amount that was set aside, and only that one.
+    def release(self, amount: float, *, key: Hashable | None = None) -> None:
+        """Give back one reservation that was set aside, and only that one.
 
-        A release that no live reservation matches (an amount already given
-        back, or one that was never set aside) frees nothing: the room of the
-        shards still waiting to be confirmed is theirs. It is reported in the
-        log, because it is a mistake in the calling code.
+        A release that no live reservation matches (room already given back, or
+        room that was never set aside) frees nothing: the room of the shards
+        still waiting to be confirmed is theirs. It is reported in the log,
+        because it is a mistake in the calling code. With a key the room of
+        that shard is given back and no other, so a shard released twice cannot
+        take the room of a shard that quoted the same amount.
 
         Args:
             amount: The amount passed to the matching :meth:`reserve`.
+            key: The key passed to the matching :meth:`reserve`, when it was
+                given one.
 
         Raises:
             ValueError: If ``amount`` is a ``bool``, not finite, or negative.
         """
         amount = _require_amount(_AMOUNT, amount)
         with self._lock:
-            taken = self._take(amount)
+            taken = self._take(amount, key)
         if not taken:
             logger.error(
-                "%s was given back although no reservation of it is outstanding; "
+                "%s was given back although no such reservation is outstanding; "
                 "nothing was freed, so the room of the shards still waiting is kept",
-                amount,
+                _reservation_name(amount, key),
             )
 
-    def confirm(self, amount: float) -> None:
+    def confirm(self, amount: float, *, key: Hashable | None = None) -> None:
         """Record a quote that the ledger's owner confirmed, after it was set aside.
 
         The amount moves from the reserved total to the committed total, so what
@@ -646,24 +722,30 @@ class CostLedger:
         the amounts confirmed here, however little the platform's listing shows.
         The floor may count a quote that the platform does not bill in the end
         (one cancelled before it started); it errs towards stopping early.
+        Only the room of the shard the caller names is taken back, and a
+        confirm that matches no live reservation still joins the committed
+        total: spending is never hidden, and no other shard pays for it.
 
         Args:
             amount: The quote of the shard that was confirmed.
+            key: The key passed to the matching :meth:`reserve`, when it was
+                given one. The room the reservation holds is freed whatever
+                amount it was made for; the committed total rises by ``amount``.
 
         Raises:
             ValueError: If ``amount`` is a ``bool``, not finite, or negative.
         """
         amount = _require_amount(_AMOUNT, amount)
         with self._lock:
-            taken = self._take(amount)
+            taken = self._take(amount, key)
             self._committed += amount
             self._confirmed += amount
         if not taken:
             logger.error(
-                "%s was confirmed although no reservation of it is outstanding; "
+                "%s was confirmed although no such reservation is outstanding; "
                 "it is added to the committed total and the room of the shards "
                 "still waiting is kept",
-                amount,
+                _reservation_name(amount, key),
             )
 
     def rederive(self, rows: pd.DataFrame) -> float:
@@ -817,7 +899,8 @@ def _committed_from(rows: pd.DataFrame) -> float:
 def _finite_number(value: Any) -> float | None:
     """Return ``value`` as a float when it is a finite real number, else ``None``.
 
-    A ``bool`` is not a number here. Zero is a number.
+    A ``bool`` is not a number here. Zero is a number. An integer too large for
+    any float is not a finite number either.
 
     Args:
         value: Any value read from a result row.
@@ -827,7 +910,10 @@ def _finite_number(value: Any) -> float | None:
     """
     if isinstance(value, bool) or not isinstance(value, numbers.Real):
         return None
-    number = float(value)
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
     return number if math.isfinite(number) else None
 
 
