@@ -3154,6 +3154,61 @@ def test_a_column_of_whole_numbers_read_as_objects_is_still_a_window() -> None:
     )["smiles"].tolist() == ["CC"]
 
 
+@pytest.mark.parametrize("dtype", ["int64", "uint64", "Int64", "UInt64"])
+@pytest.mark.parametrize("numpy_type", [np.int64, np.uint64])
+@pytest.mark.parametrize(
+    ("bound_name", "kept"),
+    [
+        ("minimum", ["CCC", "CCCC"]),
+        ("exclusive_minimum", ["CCCC"]),
+        ("maximum", ["C", "CC", "CCC"]),
+        ("exclusive_maximum", ["C", "CC"]),
+    ],
+)
+def test_a_numpy_whole_number_bound_above_a_float_is_still_exact(
+    dtype: str,
+    numpy_type: type,
+    bound_name: str,
+    kept: list[str],
+) -> None:
+    """A bound handed back by numpy is read at its own width, not through a float."""
+    first = 2**54 - 1
+    smiles = ["C", "CC", "CCC", "CCCC"]
+    df = _pool(smiles, count=pd.array([first + step for step in range(4)], dtype=dtype))
+    out = filter_by_properties(
+        df,
+        [PropertyFilter("count", **{bound_name: numpy_type(first + 2)})],
+        on_missing="keep",
+    )
+    assert out["smiles"].tolist() == kept
+
+
+@pytest.mark.parametrize("dtype", ["int64", "uint64"])
+def test_a_bound_on_the_largest_value_a_column_can_hold_keeps_it(dtype: str) -> None:
+    """A bound equal to the column's own ceiling is a bound, not past the type."""
+    top = int(np.iinfo(dtype).max)
+    df = _pool(["C", "CC"], count=np.array([top - 1, top], dtype=dtype))
+    assert filter_by_properties(
+        df, [PropertyFilter("count", minimum=top)], on_missing="keep"
+    )["smiles"].tolist() == ["CC"]
+    assert filter_by_properties(
+        df, [PropertyFilter("count", exclusive_maximum=top)], on_missing="keep"
+    )["smiles"].tolist() == ["C"]
+
+
+@pytest.mark.parametrize("dtype", ["int64", "uint64"])
+def test_a_bound_on_the_smallest_value_a_column_can_hold_keeps_it(dtype: str) -> None:
+    """A bound equal to the column's own floor is a bound, not past the type."""
+    bottom = int(np.iinfo(dtype).min)
+    df = _pool(["C", "CC"], count=np.array([bottom, bottom + 1], dtype=dtype))
+    assert filter_by_properties(
+        df, [PropertyFilter("count", maximum=bottom)], on_missing="keep"
+    )["smiles"].tolist() == ["C"]
+    assert filter_by_properties(
+        df, [PropertyFilter("count", exclusive_minimum=bottom)], on_missing="keep"
+    )["smiles"].tolist() == ["CC"]
+
+
 # -- dates are not property values --------------------------------------------
 
 

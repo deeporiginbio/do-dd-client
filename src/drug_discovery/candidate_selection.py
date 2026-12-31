@@ -1265,7 +1265,7 @@ def _comparable_bound(
     if not math.isfinite(bound):
         return bound
     if values.dtype.kind in "iu":
-        whole = round_to_whole(bound)
+        whole = _as_whole(bound, round_to_whole)
         limits = np.iinfo(values.dtype)
         if limits.min <= whole <= limits.max:
             return whole
@@ -1275,6 +1275,20 @@ def _comparable_bound(
     if abs(float(bound)) <= float(np.finfo(values.dtype).max):
         return values.dtype.type(bound)
     return np.float64(bound)
+
+
+def _as_whole(bound: Any, round_to_whole: Callable[[float], int]) -> int:
+    """Return a bound as the whole number it is compared against.
+
+    A bound that is already a whole number is taken as it stands: rounding it
+    would not move it, and a numpy integer has no rounding of its own, so
+    rounding it goes through a float and loses every digit past the 53rd.
+    Anything else is rounded in the direction that leaves the comparison
+    unchanged.
+    """
+    if isinstance(bound, (int, np.integer)):
+        return int(bound)
+    return round_to_whole(bound)
 
 
 def _require_no_missing(numeric: Mapping[str, np.ndarray]) -> None:
