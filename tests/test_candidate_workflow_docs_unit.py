@@ -26,6 +26,7 @@ from deeporigin.drug_discovery.candidate_workflow import (
     RunLimits,
     SearchSettings,
 )
+from deeporigin.drug_discovery.run_identity import execution_name
 from deeporigin.utils.constants import (
     CANDIDATE_BUDGET_MAX,
     CANDIDATE_DOCK_TABLE_DTYPES,
@@ -579,3 +580,33 @@ def test_the_page_says_the_plan_counts_the_first_round_of_shards_only():
     ) in text
     assert "`DockingSettings.max_gap_rounds`) add to them" in text
     assert "What bounds the spending is the cap you give `run()`" in text
+
+
+def test_the_page_says_run_ids_of_one_project_differ_within_their_first_eight_characters():
+    """Only 8 characters of a run id reach the names, so two ids that share them build the same names, as the page says."""
+    text = _unwrapped_page()
+
+    assert (
+        "Two run ids of one project must differ within their first 8 characters"
+    ) in text
+    assert "`experiment-1` and `experiment-2` build the same names" in text
+    params = {"mode": "ECFP4"}
+    assert execution_name("experiment-1", "search", "ECFP4", params) == (
+        execution_name("experiment-2", "search", "ECFP4", params)
+    )
+    assert execution_name(
+        "0b1f3c52-8d4e-4a6b-9c27-5e1a7d3f9b80", "search", "ECFP4", params
+    ) != execution_name(
+        "9c2d4e63-1a5f-4b7c-8d38-6f2b8e4a0c91", "search", "ECFP4", params
+    )
+
+
+def test_the_page_says_the_take_back_goes_by_the_run_name():
+    """A changed run name leaves the old names on the ligands that left the batch, and the page says so."""
+    text = _unwrapped_page()
+
+    assert "The take-back goes by the run name of the call" in text
+    assert "if you change `run_name` between calls of one run id" in text
+    assert (
+        "the ligands that left it keep the names and tags the old name gave them"
+    ) in text

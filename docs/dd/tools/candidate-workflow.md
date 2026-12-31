@@ -85,7 +85,11 @@ never dock stops with a `ValueError` that names the argument, and no ligand is
 registered.
 
 The id has 8 to 64 letters, digits and hyphens, and its first 8 characters are
-letters or digits (a `str(uuid.uuid4())` qualifies). It is required on purpose:
+letters or digits (a `str(uuid.uuid4())` qualifies). Two run ids of one project
+must differ within their first 8 characters, because the names of the
+executions, the names of the registered ligands and the tag of the run carry
+only those 8: `experiment-1` and `experiment-2` build the same names, and a
+`str(uuid.uuid4())` for each run keeps them apart. It is required on purpose:
 an id that only lives in the memory of a kernel is gone when the kernel
 restarts, and a run that cannot find its earlier executions would quote and pay
 for the chain again. If you do lose it,
@@ -486,7 +490,10 @@ that left the batch is given its candidate id back as a name and loses the run
 and rank tags, keeping the tag that says what it was derived from, and the
 annotate stage notes how many were taken back (`retracted:<n>`, and
 `retraction_failed:<n>` for the ones the platform refused). A ligand the project
-already had is left alone here too.
+already had is left alone here too. The take-back goes by the run name of the
+call: if you change `run_name` between calls of one run id, the final batch is
+named under the new name and the ligands that left it keep the names and tags
+the old name gave them.
 
 ## Settings
 
