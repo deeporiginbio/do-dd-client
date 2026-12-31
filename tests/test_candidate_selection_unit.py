@@ -3132,6 +3132,17 @@ def test_a_float_bound_on_a_large_whole_number_column_is_rounded_first() -> None
     )["smiles"].tolist() == ["CC"]
 
 
+def test_a_missing_whole_number_in_a_nullable_column_is_not_an_error() -> None:
+    """A column of whole numbers with a gap in it is read as floats, not refused."""
+    df = _pool(["C", "CC", "CCC"], count=pd.array([4, None, 6], dtype="Int64"))
+    assert filter_by_properties(
+        df, [PropertyFilter("count", minimum=4, maximum=5)], on_missing="drop"
+    )["smiles"].tolist() == ["C"]
+    assert filter_by_properties(
+        df, [PropertyFilter("count", minimum=4, maximum=5)], on_missing="keep"
+    )["smiles"].tolist() == ["C", "CC"]
+
+
 def test_a_column_of_whole_numbers_read_as_objects_is_still_a_window() -> None:
     """Numbers too large for any column type are compared as floats."""
     df = _pool(["C", "CC"], count=pd.Series([1, 2**70], dtype=object))
