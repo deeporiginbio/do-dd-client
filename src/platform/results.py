@@ -76,6 +76,28 @@ def _page_records(response: Any) -> list[dict[str, Any]] | None:
     return data if isinstance(data, list) else None
 
 
+def _has_another_offset_page(
+    response: dict[str, Any], *, page_count: int, page_size: int
+) -> bool:
+    """Return whether the offset pagination should ask for another page.
+
+    Args:
+        response: The body of the page just read.
+        page_count: How many records that page held.
+        page_size: How many were asked for.
+
+    Returns:
+        ``True`` when ``meta.hasMore`` says so, or when the body does not say
+        and the page came back full.
+    """
+    if not page_count:
+        return False
+    has_more = response.get("meta", {}).get("hasMore")
+    if isinstance(has_more, bool):
+        return has_more
+    return page_count >= page_size
+
+
 def _build_result_type_filter(result_type: str | list[str]) -> dict[str, Any]:
     """Build a top-level ``result_type`` filter directive for result-explorer.
 
@@ -456,17 +478,9 @@ class Results:
                 all_data = all_data[:limit]
                 break
 
-            if not page_data:
-                break
-
-            meta = response.get("meta", {})
-            has_more = meta.get("hasMore")
-            if has_more is False:
-                break
-            if has_more is True:
-                offset += page_size
-                continue
-            if len(page_data) < page_size:
+            if not _has_another_offset_page(
+                response, page_count=len(page_data), page_size=page_size
+            ):
                 break
             offset += page_size
 
