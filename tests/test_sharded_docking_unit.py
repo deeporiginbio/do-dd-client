@@ -545,6 +545,8 @@ class FakeDocking:
             raise DeepOriginException(message="too large", http_status=413)
         if action == "timeout_504":
             raise DeepOriginException(message="gateway timeout", http_status=504)
+        if action == "timeout_408":
+            raise DeepOriginException(message="request timeout", http_status=408)
         if action == "timeout_lost":
             raise httpx.ReadTimeout("no answer")
         if action == "server_error":
@@ -930,6 +932,32 @@ def shard_with(status: str, *, started: bool = False) -> sharded_docking._Shard:
         status=status,
         started=started,
     )
+
+
+@pytest.mark.parametrize(
+    ("row", "never_quoted"),
+    [
+        ({"status": "Created"}, True),
+        ({"status": "Created", "confirmed": False}, True),
+        ({"status": "Created", "confirmed": float("nan")}, True),
+        ({"status": "Created", "confirmed": True}, False),
+        ({"status": "Quoted"}, False),
+        ({"status": "Running", "confirmed": True}, False),
+    ],
+    ids=[
+        "created-without-the-confirmed-column",
+        "created-and-not-confirmed",
+        "created-with-an-empty-confirmed",
+        "created-and-confirmed",
+        "quoted-without-the-confirmed-column",
+        "running",
+    ],
+)
+def test_an_execution_that_is_still_created_was_never_quoted_unless_it_was_confirmed(
+    row: dict, never_quoted: bool
+) -> None:
+    """A row without the confirmed column is read as not confirmed, so a created one never had a quote."""
+    assert sharded_docking._never_quoted(pd.Series(row)) is never_quoted
 
 
 def test_a_cancelled_shard_counts_as_paid_for_only_once_it_started() -> None:
@@ -3277,6 +3305,34 @@ def test_a_create_timeout_at_one_hundred_and_one_ligands_is_split() -> None:
     )
     assert halves[1].ligands == tuple(f"L{i:03d}" for i in range(51, 101))
     assert statuses_of(outcome) == ["scored"] * 101
+
+
+def test_a_request_timeout_status_on_a_large_shard_is_split_like_a_gateway_timeout() -> (
+    None
+):
+    """HTTP 408 is a timeout as 504 is: a create of more than 100 ligands that did not land is split."""
+    platform = FakePlatform()
+    platform.create_script[:] = ["timeout_408"]
+
+    outcome = run_dock(
+        platform, candidates_of(120), settings=DockingSettings(shard_size=120)
+    )
+
+    assert sorted(len(c.ligands) for c in platform.of("create")) == [60, 60, 120]
+    assert statuses_of(outcome) == ["scored"] * 120
+
+
+def test_a_server_error_on_a_large_shard_is_an_error_not_a_split() -> None:
+    """Only a timeout or a 413 reads as too large: an HTTP 500 on 120 ligands stops the call."""
+    platform = FakePlatform()
+    platform.create_script[:] = ["server_error"]
+
+    with pytest.raises(StageError) as info:
+        run_dock(platform, candidates_of(120), settings=DockingSettings(shard_size=120))
+
+    assert "Creating" in info.value.user_message
+    assert len(platform.of("create")) == 1, "nothing was created in its place"
+    assert platform.of("confirm") == []
 
 
 @pytest.mark.parametrize("action", ["timeout_504", "timeout_lost", "server_error"])
