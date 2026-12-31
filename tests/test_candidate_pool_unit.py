@@ -1231,6 +1231,26 @@ def test_properties_of_a_structure_written_another_way_are_kept() -> None:
     assert row["logp"] == 9.5
 
 
+def test_properties_of_a_structure_keyed_without_its_atom_maps_are_recomputed() -> None:
+    """The key is compared as text, so dropping atom maps replaces the stated values.
+
+    The compound is the same, so the values that are computed are the ones the
+    source would have given; what is pinned is that a value stated for a text
+    that is not the key is not trusted, which is what the documentation says.
+    """
+    mapped = "[CH3:1]C(=O)Nc1ccc(Cl)cc1"
+    plain = Chem.MolFromSmiles(_para("Cl"))
+    assert normalize_structure(mapped) == normalize_structure(_para("Cl"))
+    assert Chem.MolToSmiles(Chem.MolFromSmiles(mapped)) != normalize_structure(mapped)
+    frame = _enum([mapped], molecular_weight=[999.0], logp=[9.5])
+
+    row = _run({ENUM_S1: frame}, property_filters=()).candidates.iloc[0]
+
+    assert row["structure_key"] == normalize_structure(_para("Cl"))
+    assert row["molecular_weight"] == pytest.approx(Descriptors.MolWt(plain))
+    assert row["logp"] == pytest.approx(Crippen.MolLogP(plain))
+
+
 def _with_properties(smiles: str, **values) -> pd.DataFrame:
     """One enumeration row with every descriptor given, so none is computed."""
     properties = {
