@@ -1692,6 +1692,48 @@ def test_enumerator_gets_the_hit_the_job_type_the_radius_the_size_and_every_site
     assert (scaffold.radius, scaffold.max_fragment_size) == (3, 7)
 
 
+def test_hydration_never_moves_the_project_of_the_shared_client(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The other worker thread reads the client's project while this one rebuilds, so the rebuild must not be able to move it, not even for an instant."""
+    client = base_client()
+    client.project_id = PROJECT
+    seen: list[Any] = []
+
+    class Moves:
+        """A tool class whose rebuild moves the project of the client it is given."""
+
+        @staticmethod
+        def from_dto(dto: dict[str, Any], *, client: Any) -> Any:
+            client.project_id = None
+            seen.append(client.project_id)
+            client.project_id = dto["projectId"]
+            return SimpleNamespace(client=client)
+
+    factory = factory_of(client)
+    shared = []
+
+    def watch(*_: Any, **__: Any) -> None:
+        shared.append(client.project_id)
+
+    class Watched(Moves):
+        """Records what another worker would read while the rebuild runs."""
+
+        @staticmethod
+        def from_dto(dto: dict[str, Any], *, client: Any) -> Any:
+            rebuilt = Moves.from_dto(dto, client=client)
+            watch()
+            return rebuilt
+
+    rebuilt = factory._hydrate(Watched, {"projectId": OTHER_PROJECT})
+
+    assert shared == [PROJECT], "the shared client moved while a step was rebuilt"
+    assert client.project_id == PROJECT
+    assert rebuilt.client is not client
+    assert rebuilt.client.project_id == PROJECT
+    assert seen == [None]
+
+
 def test_hydration_puts_the_clients_project_back(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

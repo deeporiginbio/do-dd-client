@@ -36,6 +36,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent import futures
+import copy
 from dataclasses import dataclass
 from datetime import datetime
 import logging
@@ -1301,27 +1302,29 @@ class _StepFactory:
         self._hit = hit
         self._search = search
         self._enumeration = enumeration
-        self._project_lock = threading.Lock()
 
     def _hydrate(self, cls: Any, dto: dict[str, Any]) -> Any:
         """Rebuild a tool object from an execution DTO.
 
-        Rebuilding moves the client to the project written in the DTO, and
-        another thread may be doing the same, so the project is put back under a
-        lock.
+        Rebuilding moves the client it is given to the project written in the
+        DTO, and the other worker thread reads and creates against the run's
+        client at the same time, without a lock it could take. The rebuild is
+        therefore given a copy of that client: the shared one keeps the run's
+        project throughout, and the copy is put on the run's project before the
+        results are read through it.
 
         Args:
             cls: The tool class.
             dto: The execution.
 
         Returns:
-            The tool object.
+            The tool object, which holds the copy.
         """
-        with self._project_lock:
-            try:
-                return cls.from_dto(dto, client=self._client)
-            finally:
-                self._client.project_id = self._project_id
+        private = copy.copy(self._client)
+        try:
+            return cls.from_dto(dto, client=private)
+        finally:
+            private.project_id = self._project_id
 
     def search_modes(self) -> list[str | None]:
         """Return what the run searches with, one entry per search execution.
