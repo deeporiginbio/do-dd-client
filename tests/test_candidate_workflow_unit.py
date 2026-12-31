@@ -6801,6 +6801,68 @@ def test_the_deep_status_keeps_one_docking_stage(
     assert status.has_gaps is True
 
 
+def test_the_deep_status_keeps_the_stages_in_the_order_of_the_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The docking stage read from the results takes the place of the one the run recorded, with its notes."""
+    setup = rig(monkeypatch)
+    setup.workflow.run(max_cost=100.0)
+    shallow = setup.workflow.status()
+    recorded = next(stage for stage in shallow.stages if stage.stage == "dock")
+    setup.platform.executions.rows = [
+        make_dto(
+            run_id=RUN_ID,
+            step=EXECUTION_STEP_DOCK,
+            index="r0-s0",
+            session=RUN_ID,
+            project=PROJECT,
+            status=COMPLETED,
+            quote=1.0,
+        )
+    ]
+    scores = pd.DataFrame(
+        {
+            "ligand_id": [f"{LIGAND_PREFIX}{i:03d}" for i in range(4)],
+            "constrained": True,
+        }
+    )
+    monkeypatch.setattr(candidate_workflow, "read_scores", lambda *a, **k: scores)
+
+    status = setup.workflow.status(deep=True)
+
+    assert [stage.stage for stage in status.stages] == [
+        stage.stage for stage in shallow.stages
+    ]
+    assert [stage.stage for stage in status.stages][-1] == "annotate"
+    dock = next(stage for stage in status.stages if stage.stage == "dock")
+    assert dock.notes == recorded.notes and dock.notes
+    assert (dock.n_in, dock.n_out, dock.n_failed) == (6, 4, 2), "the counts are read"
+
+
+def test_the_deep_status_adds_a_docking_stage_the_instance_does_not_have(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An instance that registered but never recorded a docking stage gets the read one."""
+    setup = rig(monkeypatch)
+    setup.workflow.run(max_cost=100.0)
+    setup.workflow._stages = tuple(
+        stage for stage in setup.workflow._stages if stage.stage != "dock"
+    )
+    setup.platform.executions.rows = [dock_dto(COMPLETED, quote=1.0)]
+    scores = pd.DataFrame(
+        {
+            "ligand_id": [f"{LIGAND_PREFIX}{i:03d}" for i in range(6)],
+            "constrained": True,
+        }
+    )
+    monkeypatch.setattr(candidate_workflow, "read_scores", lambda *a, **k: scores)
+
+    status = setup.workflow.status(deep=True)
+
+    assert [stage.stage for stage in status.stages][-1] == "dock"
+    assert next(s for s in status.stages if s.stage == "dock").notes == ()
+
+
 def test_the_deep_status_keeps_what_the_run_found_when_it_cannot_read(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

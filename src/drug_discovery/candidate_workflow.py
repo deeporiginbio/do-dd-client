@@ -44,7 +44,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent import futures
 from contextlib import contextmanager
 import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 import logging
 import math
@@ -1957,6 +1957,38 @@ def _empty_dropped() -> pd.DataFrame:
     )
 
 
+def _with_read_dock_stage(
+    stages: tuple[StageCount, ...], read: tuple[StageCount, ...]
+) -> tuple[StageCount, ...]:
+    """Put a docking stage read from the results where the run's docking stage is.
+
+    The counts come from the read, which is what a deep status is for, and the
+    notes from the stage the run recorded, which the read knows nothing about
+    (the rounds, the shards and what was split). The order of the stages is the
+    order of the run, so the rows in and out of one stage still follow the one
+    before it.
+
+    Args:
+        stages: The stages the instance holds, in the order of the run.
+        read: The docking stage built from the results.
+
+    Returns:
+        The stages, with the docking one replaced in place, or with the read one
+        at the end when the instance has none.
+    """
+    position = next(
+        (i for i, stage in enumerate(stages) if stage.stage == _STAGE_DOCK), None
+    )
+    if position is None:
+        return stages + read
+    kept = stages[position]
+    return (
+        stages[:position]
+        + (replace(read[0], notes=kept.notes), *read[1:])
+        + stages[position + 1 :]
+    )
+
+
 def _join_dropped(*frames: pd.DataFrame) -> pd.DataFrame:
     """Stack dropped-candidate frames, ignoring the ones that are empty.
 
@@ -3722,7 +3754,7 @@ class CandidateWorkflow:
             has_gaps = has_gaps if read_gaps is None else read_gaps
             free_docked = free_docked if read_free is None else read_free
             if extra:
-                stages = tuple(s for s in stages if s.stage != _STAGE_DOCK) + extra
+                stages = _with_read_dock_stage(stages, extra)
             notes.extend(deep_notes)
         if self._guard.seconds_left() is None:
             notes.append(
