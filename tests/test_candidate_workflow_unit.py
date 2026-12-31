@@ -1116,6 +1116,27 @@ def test_failed_free_step_is_recreated_then_stops() -> None:
     assert platform.executions.kinds().count("create") == len(platform.executions.rows)
 
 
+def test_an_ended_execution_of_another_kind_is_not_an_attempt_of_the_step() -> None:
+    """Attempts are told apart by kind, index and hash together: the same index and hash under another kind is another step."""
+    step = step_of(EXECUTION_STEP_SEARCH, "ecfp4")
+    own = dto_of(step, status=FAILED)
+    other_kind = make_dto(
+        run_id=RUN_ID,
+        step=EXECUTION_STEP_ENUM,
+        index=step.index,
+        params=SEARCH_PARAMS,
+        status=FAILED,
+        reason=None,
+        session=RUN_ID,
+        project=PROJECT,
+    )
+    runner = runner_of(FakePlatform([other_kind, own]))
+
+    failed = runner._failed(runner._rows(), step)
+
+    assert list(failed["execution_id"]) == [own["executionId"]]
+
+
 def test_runner_reads_the_failed_attempts_from_the_platform_not_from_memory() -> None:
     """Both attempts failed before a restart: nothing is created, and the reasons are reported."""
     step = step_of(EXECUTION_STEP_SEARCH, "ecfp4")
@@ -1490,6 +1511,26 @@ def test_runner_gives_up_between_slices_when_the_caller_has_left() -> None:
     assert len(wait_timeouts(platform)) == 1
 
 
+def test_a_failed_attempt_is_not_created_again_once_the_caller_has_left() -> None:
+    """The stop flag is seen between two attempts too: a step that fails while the call is abandoned is not started again."""
+    platform = FakePlatform()
+    stop = threading.Event()
+    step = step_of(EXECUTION_STEP_SEARCH, "ecfp4")
+    step = _FreeStep(
+        **{
+            **vars(step),
+            "create": create_that_adds(platform, step, RUNNING, None),
+        }
+    )
+    platform.executions.wait_status = lambda row: FAILED
+    platform.executions.on_wait = stop.set
+
+    with pytest.raises(_Stopped):
+        runner_of(platform, stop=stop).run([step])
+
+    assert platform.executions.kinds().count("create") == 1
+
+
 def test_runner_leaves_at_once_when_it_is_told_to_stop() -> None:
     """A stop flag ends the wait without another request."""
     step = step_of(EXECUTION_STEP_SEARCH, "ecfp4")
@@ -1525,6 +1566,27 @@ def test_a_result_that_cannot_be_read_stops_the_stage_naming_the_run_and_the_exe
     assert step.name in message
     assert dto["executionId"] in message
     assert "not ready" in message
+    assert raised.value.stage == "search"
+    assert "cancel" not in platform.executions.kinds()
+
+
+def test_a_transport_error_while_reading_a_result_is_a_stage_error_too() -> None:
+    """A read that never reached the platform names the execution like one the platform refused, and the execution is kept."""
+    step = step_of(EXECUTION_STEP_SEARCH, "ecfp4")
+    dto = dto_of(step)
+    platform = FakePlatform([dto])
+
+    def read(_dto: dict[str, Any]) -> _Read:
+        raise httpx.ConnectError("no route to the platform")
+
+    step = _FreeStep(**{**vars(step), "read": read})
+
+    with pytest.raises(StageError) as raised:
+        runner_of(platform).run([step])
+
+    message = str(raised.value)
+    assert dto["executionId"] in message
+    assert "no route to the platform" in message
     assert raised.value.stage == "search"
     assert "cancel" not in platform.executions.kinds()
 
