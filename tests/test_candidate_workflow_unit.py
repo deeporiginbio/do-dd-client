@@ -2706,7 +2706,7 @@ def test_every_library_answering_leaves_no_note_and_a_result_without_the_column_
 def test_an_enumeration_that_returned_fewer_products_than_asked_for_says_so(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The target count is an upper bound: a site that came back short is noted and warned about, even though the tool did not call it capped."""
+    """A site that came back short ran out of products: it is noted and warned about, even though the tool did not call it capped."""
     workflow = make_workflow(enumeration=EnumerationSettings(target_count=4))
     scripted_steps(
         monkeypatch,
@@ -2725,8 +2725,10 @@ def test_an_enumeration_that_returned_fewer_products_than_asked_for_says_so(
     assert "below_target:s1" in notes
     assert "below_target:s2" not in notes
     assert any(
-        "site s1" in warning and "3 of the 4" in warning for warning in plan.warnings
+        "site s1" in warning and "3 of the 4" in warning and "ran out" in warning
+        for warning in plan.warnings
     )
+    assert not any("upper bound" in warning for warning in plan.warnings)
     assert not any("site s2" in warning for warning in plan.warnings)
 
 

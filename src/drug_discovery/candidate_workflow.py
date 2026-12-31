@@ -530,11 +530,13 @@ class EnumerationSettings:
             is sent to the tool, and because no enumerator is built, the ranges
             of the fields below are not checked either.
         job_type: The enumeration mode, ``ANALOGUE`` or ``SCAFFOLD``.
-        target_count: The most products per site, from 1 to 10,000, or ``None``
-            to send nothing and leave the tool's own limit in place. It is an
-            upper bound, not a promise: a site can come back with fewer products
-            while more exist, and the stage then carries a ``below_target``
-            note instead of a ``capped`` one.
+        target_count: The number of products to ask for per site, from 1 to
+            10,000, or ``None`` to send nothing and leave the tool's own limit
+            in place. A site returns that many whenever the tool finds that
+            many distinct products, and the stage carries a ``capped`` note
+            when it found more and dropped the surplus. A site that comes back
+            with fewer ran out of products within the tool's search, and the
+            stage carries a ``below_target`` note instead.
         seed: The sampling seed of the enumeration, or ``None`` to send nothing
             and let the tool choose one, which it derives from the execution.
             The workflow's own ``seed`` does not reach the tool: set this one to
@@ -2420,9 +2422,9 @@ class CandidateWorkflow:
             silent: The libraries that were searched and returned no row.
 
         Returns:
-            The warnings: enumerations that reached or fell short of the target
-            count, libraries that answered with nothing, and a third-party
-            library.
+            The warnings: enumerations that dropped products beyond the target
+            count or fell short of it, libraries that answered with nothing, and
+            a third-party library.
         """
         warnings = []
         asked_for = self._enumeration.target_count
@@ -3107,9 +3109,9 @@ def _steps_stage(
         cap_note: The prefix of the note for a result the tool cut short.
         asked_for: The rows each step was asked for, or ``None`` when the step
             was given no count. A step that returned fewer rows than this
-            without reporting a cut-short result is noted as well: the count is
-            an upper bound, so a short result cannot be told from a complete one
-            by the tool's flag alone.
+            without reporting a cut-short result is noted as well: the tool
+            returns the count whenever it finds that many, so a short result
+            means it ran out of products.
         extra_notes: Notes about the stage as a whole, added after the others.
 
     Returns:
@@ -3167,8 +3169,8 @@ def _enumeration_warning(outcome: _StepOutcome, asked_for: int | None) -> str | 
     if _below_target(result, asked_for):
         return (
             f"the enumeration of site {site} returned {len(result.frame)} of the "
-            f"{asked_for} products asked for: the target count is an upper bound, "
-            "not a promise, so the products are not every analogue of the site"
+            f"{asked_for} products asked for: the tool ran out of distinct "
+            "products for that site within its search, so these are all it found"
         )
     return None
 
