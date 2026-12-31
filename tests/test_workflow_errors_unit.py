@@ -180,6 +180,7 @@ def test_token_expiry_error_keeps_the_numbers_stage_and_fix() -> None:
     with pytest.raises(WorkflowError, match="too close"):
         raise error
 
+
 def test_run_mismatch_error_is_not_a_stage_error() -> None:
     """A mismatch is not a stage that can be resumed: calling again cannot help.
 
