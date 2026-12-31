@@ -1535,6 +1535,72 @@ def test_ledger_release_of_each_reservation_frees_exactly_its_own_room() -> None
     assert ledger.reserved == 0.0
 
 
+def test_ledger_release_of_a_keyed_reservation_frees_only_that_shard(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Two shards quoted the same amount keep their own room when one is given back twice."""
+    ledger = CostLedger(100.0)
+    assert ledger.reserve(40.0, key="shard-a") is True
+    assert ledger.reserve(40.0, key="shard-b") is True
+
+    with caplog.at_level("ERROR", logger=_LEDGER_LOGGER):
+        ledger.release(40.0, key="shard-a")
+        ledger.release(40.0, key="shard-a")
+
+    assert ledger.reserved == 40.0, "the second release cannot free the live shard"
+    assert ledger.reserve(100.0) is False, "the live shard still holds its room"
+    assert len(caplog.records) == 1
+    ledger.confirm(40.0, key="shard-b")
+    assert (ledger.reserved, ledger.committed) == (0.0, 40.0)
+
+
+def test_ledger_confirm_of_a_key_that_was_never_set_aside_keeps_the_other_shards(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A confirm naming an unknown shard is still spending and frees no other shard's room."""
+    ledger = CostLedger(100.0)
+    ledger.reserve(40.0, key="shard-a")
+    ledger.reserve(40.0, key="shard-b")
+
+    with caplog.at_level("ERROR", logger=_LEDGER_LOGGER):
+        ledger.confirm(40.0, key="shard-c")
+
+    assert (ledger.committed, ledger.reserved) == (40.0, 80.0)
+    assert len(caplog.records) == 1
+
+
+def test_ledger_does_not_set_the_same_shard_aside_twice(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A key that is already set aside is refused, so one shard cannot hold two rooms."""
+    ledger = CostLedger(100.0)
+    assert ledger.reserve(40.0, key="shard-a") is True
+
+    with caplog.at_level("ERROR", logger=_LEDGER_LOGGER):
+        assert ledger.reserve(40.0, key="shard-a") is False
+
+    assert ledger.reserved == 40.0
+    assert len(caplog.records) == 1
+    ledger.release(40.0, key="shard-a")
+    assert ledger.reserve(40.0, key="shard-a") is True, "it can be set aside again"
+    assert ledger.reserved == 40.0
+
+
+def test_ledger_release_without_a_key_leaves_the_keyed_reservations_alone() -> None:
+    """An unkeyed release takes an unkeyed reservation and never a shard that named itself."""
+    ledger = CostLedger(100.0)
+    ledger.reserve(40.0, key="shard-a")
+    ledger.reserve(40.0)
+
+    ledger.release(40.0)
+    assert ledger.reserved == 40.0, "the unkeyed reservation is the one given back"
+
+    ledger.release(40.0)
+    assert ledger.reserved == 40.0, "the keyed shard keeps its room"
+    ledger.release(40.0, key="shard-a")
+    assert ledger.reserved == 0.0
+
+
 def test_ledger_confirm_of_an_amount_never_set_aside_keeps_the_other_reservations(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
