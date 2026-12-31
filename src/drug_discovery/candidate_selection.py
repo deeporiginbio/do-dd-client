@@ -81,6 +81,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
+from fractions import Fraction
 from functools import lru_cache
 import math
 import operator
@@ -1351,7 +1352,11 @@ def allocate_budget(total: _Int, shares: Mapping[str, _Real]) -> dict[str, int]:
     """Split a whole-number budget across named shares.
 
     Uses the largest-remainder method, so the parts always sum to ``total``
-    exactly rather than losing or gaining a compound to rounding.
+    exactly rather than losing or gaining a compound to rounding. The split is
+    worked out in exact arithmetic on the shares as written, a float being read
+    as the decimal it prints as (``0.1`` is one tenth), so two remainders that
+    are equal on paper are equal here and the tie rule below decides them
+    instead of the rounding error of a division.
 
     Args:
         total: Number of slots to divide. Must not be negative.
@@ -1374,15 +1379,13 @@ def allocate_budget(total: _Int, shares: Mapping[str, _Real]) -> dict[str, int]:
     if total < 0:
         raise ValueError(f"total must not be negative, got {total}.")
     values = _require_valid_shares(shares)
-    # Scale every share by one power of two. That leaves the ratios between them
-    # exactly as they were (barring a share too small next to the largest to
-    # register at all) but keeps ``total * value`` finite for a huge share.
-    exponent = math.frexp(max(values.values()))[1]
-    values = {name: math.ldexp(value, -exponent) for name, value in values.items()}
-    denominator = sum(values.values())
+    # Fractions do not overflow and do not round, so a huge share needs no
+    # scaling and a tie on paper is a tie here.
+    written = {name: Fraction(repr(value)) for name, value in values.items()}
+    denominator = sum(written.values())
 
-    exact = {name: total * value / denominator for name, value in values.items()}
-    allocation = {name: int(value) for name, value in exact.items()}
+    exact = {name: total * value / denominator for name, value in written.items()}
+    allocation = {name: math.floor(value) for name, value in exact.items()}
 
     remaining = total - sum(allocation.values())
     if remaining:
