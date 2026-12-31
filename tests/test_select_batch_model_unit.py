@@ -650,3 +650,27 @@ def test_a_share_no_pass_can_use_is_filled_in_structure_order() -> None:
     assert sorted(got.values()) == ["diversity"] * 6 + ["fill"]
     assert [pos for pos, how in got.items() if how == "fill"] == [6]
     assert disagreement(case, got) is None
+
+
+def test_a_group_column_with_no_value_gives_the_coverage_share_to_the_next_pass() -> (
+    None
+):
+    """When every row's group is empty there is nothing for coverage to spread over."""
+    rng = random.Random(6)
+    size = 10
+    case = Case(
+        written=rng.sample(structures(), size),
+        scores=[float(position) for position in range(size)],
+        groups=[None] * size,
+        higher_is_better=True,
+        budget=6,
+        shares={"score": 0.25, "diversity": 0.25, "coverage": 0.5},
+        drop_unparsable=False,
+        index=list(range(size)),
+    )
+
+    got = case.select()
+
+    assert len(got) == 6
+    assert "coverage" not in got.values()
+    assert disagreement(case, got) is None
