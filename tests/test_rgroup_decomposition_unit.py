@@ -593,6 +593,21 @@ def test_attachment_label_above_99_is_rejected_whatever_the_data(core, smiles):
 
 
 @pytest.mark.parametrize(
+    "core",
+    [
+        "[*:1]c1ccc([*:100])cc1",
+        "[*:100]c1ccc([*:1])cc1",
+        "[1*]c1ccc([100*])cc1",
+        "[100*]c1ccc([1*])cc1",
+    ],
+)
+def test_one_label_above_99_among_valid_ones_is_rejected_wherever_it_sits(core):
+    # the largest label decides, not the first, the last or the smallest
+    with pytest.raises(ValueError, match="Attachment point label 100 is out of range"):
+        decompose_rgroups(_frame(["Cc1ccc(C)cc1"]), core=core)
+
+
+@pytest.mark.parametrize(
     "bad", ["CCO CCN", "c1ccccc1 C", "C C", "CC(=O)O\tO", "Cc1ccccc1 name"]
 )
 def test_smiles_with_internal_whitespace_is_not_truncated(bad):
