@@ -10,6 +10,7 @@ import json
 import logging
 import pathlib
 import random
+import re
 from types import MappingProxyType, SimpleNamespace
 from typing import Any
 import uuid
@@ -39,7 +40,7 @@ from deeporigin.drug_discovery.run_identity import (
 )
 from deeporigin.exceptions import RunMismatchError, StageError, WorkflowError
 from deeporigin.platform.executions import Executions
-from deeporigin.utils.constants import EXECUTION_NAME_PREFIX
+from deeporigin.utils.constants import EXECUTION_NAME_PREFIX, RUN_ID_PATTERN
 
 RUN_ID = "abcd1234-5678-4abc-8def-000000000001"
 OTHER_RUN_ID = "wxyz9876-5432-4abc-8def-000000000002"
@@ -222,6 +223,13 @@ def test_run_id_format_refusals(bad: Any) -> None:
     """A short id, one that starts with a separator, with spaces, too long or not text is refused."""
     with pytest.raises(ValueError, match="run_id"):
         validate_run_id(bad)
+
+
+def test_the_run_id_pattern_refuses_a_trailing_newline_when_used_on_its_own() -> None:
+    """The pattern is public: matched or searched without ``fullmatch`` it still ends at the end of the text."""
+    assert re.match(RUN_ID_PATTERN, "abcd1234") is not None
+    assert re.match(RUN_ID_PATTERN, "abcd1234\n") is None
+    assert re.search(RUN_ID_PATTERN, "abcd1234\n") is None
 
 
 # -- names, hashes, parsing -----------------------------------------------------
