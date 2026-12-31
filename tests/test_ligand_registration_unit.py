@@ -2203,9 +2203,8 @@ def assert_handed_back_as_it_came(answer: Any, result: Any) -> None:
     """Check that a body which is not a listing was not turned into one."""
     if isinstance(answer, dict):
         assert result is answer
-    else:
-        assert isinstance(result, dict)
-        assert not isinstance(result.get("data"), list)
+    assert isinstance(result, dict)
+    assert not isinstance(result.get("data"), list)
 
 
 @pytest.mark.parametrize("answer", UNUSABLE_ANSWERS)
