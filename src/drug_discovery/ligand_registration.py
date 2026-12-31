@@ -66,10 +66,11 @@ candidates than the call that made them, and a step that only acts on
 written wrongly by this: the cost is that a ligand of the run is treated as one
 the project already had.
 
-The name a registration writes is the candidate id it was given, and it is
-written once: a ligand that a later call finds is bound, never renamed. A
-candidate id that changes between calls therefore leaves the name of the
-earlier call in the project.
+The name a registration writes is the candidate id it was given, and this step
+writes it once: a ligand that a later call finds is bound, not renamed by this
+step. A candidate id that changes between calls therefore leaves the name of the
+earlier call in the project. A step above this one may rename the ligands the
+run owns, so the name is not a key to join on; use the ligand id.
 """
 
 from __future__ import annotations
