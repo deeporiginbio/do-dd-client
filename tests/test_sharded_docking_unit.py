@@ -2771,12 +2771,30 @@ def test_a_ligand_id_that_is_not_text_is_refused() -> None:
         run_dock(FakePlatform(), frame)
 
 
-def test_a_candidate_with_an_id_but_no_structure_is_refused() -> None:
-    """A row with an id and nothing to build the ligand from cannot be docked."""
+@pytest.mark.parametrize(
+    ("structures", "row"),
+    [
+        pytest.param(["CCO", None], 1, id="a missing structure"),
+        pytest.param(["CCO", ""], 1, id="an empty structure"),
+        pytest.param(["CCO", 5], 1, id="a structure that is not text"),
+        pytest.param(None, 0, id="no structure column at all"),
+    ],
+)
+def test_a_candidate_with_an_id_but_no_structure_is_refused(
+    structures: list[object] | None, row: int
+) -> None:
+    """A row with an id and nothing to build the ligand from cannot be docked, and the error names the row."""
     frame = candidates_of(2)
-    frame["structure_key"] = ["CCO", None]
+    if structures is None:
+        frame = frame.drop(
+            columns=[name for name in ("structure_key", "smiles") if name in frame]
+        )
+    else:
+        frame["structure_key"] = structures
 
-    with pytest.raises(ValueError, match="no structure_key or smiles"):
+    with pytest.raises(
+        ValueError, match=f"row {row} has a ligand id but no structure_key or smiles"
+    ):
         run_dock(FakePlatform(), frame)
 
 
