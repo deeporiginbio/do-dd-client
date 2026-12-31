@@ -129,6 +129,12 @@ def stored(run: tuple[str, str]) -> list[dict[str, Any]]:
     return [dto for dto in response["data"] if dto.get("session") == run[0]]
 
 
+def tool_key_of(dto: dict[str, Any]) -> str:
+    """Return the tool key of a stored execution, which the platform nests under ``tool``."""
+    tool = dto.get("tool") or {}
+    return str(tool.get("key", "")) if isinstance(tool, dict) else ""
+
+
 def steps_of(rows: pd.DataFrame) -> list[str]:
     """Return the sorted step and index of every execution of a run listing."""
     return sorted(f"{row['step']}:{row['index']}" for _, row in rows.iterrows())
@@ -236,7 +242,11 @@ def test_session_is_stamped_on_every_execution_on_mock(
         if parse_execution_name(dto["name"])[1] == EXECUTION_STEP_SEARCH
     ]
     assert len(searches) == 2
-    assert {dto["approveAmount"] for dto in searches} == {0}
+    assert {dto["approveAmount"] for dto in searches} == {0}, (
+        "no free step may run under a cap above zero; the platform stores an "
+        "absent cap as zero too, so that the cap of zero was sent at all is "
+        "pinned on the create body in the unit tests"
+    )
 
 
 @pytest.mark.parametrize(
@@ -274,10 +284,14 @@ def test_the_stored_executions_carry_the_inputs_the_settings_ask_for(
     assert plan.sites == sites
     for mode in ("ECFP4", "MCS"):
         sent = by_step[(EXECUTION_STEP_SEARCH, mode.lower())]
-        assert sent["libraries"] == list(libraries)
+        assert sent["libraries"] == ["enamine_real_synthons"]
         assert sent["fingerprint"] == mode
         assert (sent["limit"], sent["threshold"]) == (40, 0.4)
         assert sent["query"]["smiles"] == hit
+    catalog = by_step[(EXECUTION_STEP_SEARCH, "onepot")]
+    assert catalog["libraries"] == ["onepot"]
+    assert catalog["limit"] == 40
+    assert catalog["query"]["smiles"] == hit
     for site, atoms in plan.sites.items():
         sent = by_step[(EXECUTION_STEP_ENUM, site)]
         assert sent["replace_ix"] == list(atoms)
@@ -285,6 +299,32 @@ def test_the_stored_executions_carry_the_inputs_the_settings_ask_for(
         assert (sent["radius"], sent["max_fragment_size"]) == (2, 6)
         assert (sent["target_count"], sent["seed"]) == (50, 3)
         assert sent["ligand"]["smiles"] == hit
+
+
+def test_a_library_that_runs_its_own_search_is_queried_once_for_the_whole_run(
+    run: tuple[str, str], base: DeepOriginClient
+) -> None:
+    """The hit leaves for the third party once, not once per similarity mode, and resuming adopts that one execution."""
+    settings = {"search": SearchSettings(libraries=("enamine_real_synthons", "onepot"))}
+    workflow_for(run, base, **settings).plan()
+
+    searches = [
+        dto
+        for dto in stored(run)
+        if parse_execution_name(dto["name"])[1] == EXECUTION_STEP_SEARCH
+    ]
+    created = {dto["executionId"] for dto in stored(run)}
+    workflow_for(run, base, **settings).plan()
+
+    assert sorted(parse_execution_name(dto["name"])[2] for dto in searches) == [
+        "ecfp4",
+        "mcs",
+        "onepot",
+    ]
+    sent = [dto["userInputs"]["libraries"] for dto in searches]
+    assert sent.count(["onepot"]) == 1
+    assert sent.count(["enamine_real_synthons"]) == 2
+    assert {dto["executionId"] for dto in stored(run)} == created
 
 
 def test_plan_then_plan_again_creates_no_new_execution(
@@ -316,8 +356,9 @@ def test_a_capped_result_is_noted_when_it_is_made_and_again_when_it_is_read_back
 ) -> None:
     """A search or enumeration the tool cut short says so in its stage, and so does the same one found again by a new instance."""
     settings: dict[str, Any] = {
+        "reference_ligand": Ligand.from_smiles(SINGLE_ATOM_SITES_HIT),
         "search": SearchSettings(limit=10),
-        "enumeration": EnumerationSettings(target_count=3, seed=1),
+        "enumeration": EnumerationSettings(job_type="SCAFFOLD", target_count=3, seed=1),
     }
     first = workflow_for(run, base, **settings)
     made = first.plan()
@@ -340,6 +381,27 @@ def test_a_capped_result_is_noted_when_it_is_made_and_again_when_it_is_read_back
             assert any(f"site {site}" in warning for warning in plan.warnings)
 
 
+def test_an_enumeration_that_falls_short_of_its_target_count_is_noted_and_warned_about(
+    run: tuple[str, str], base: DeepOriginClient
+) -> None:
+    """The tool reports a short result as uncapped, so the shortfall is read from the rows themselves."""
+    settings: dict[str, Any] = {
+        "search": SearchSettings(limit=10),
+        "enumeration": EnumerationSettings(target_count=20, seed=1),
+    }
+
+    plan = workflow_for(run, base, **settings).plan()
+
+    enumerate_ = next(s for s in plan.stages if s.stage == "enumerate")
+    assert {"below_target:s1", "below_target:s2"} <= set(enumerate_.notes)
+    assert not [note for note in enumerate_.notes if note.startswith("capped:")]
+    for site in ("s1", "s2"):
+        assert any(
+            f"site {site}" in warning and "upper bound" in warning
+            for warning in plan.warnings
+        )
+
+
 def test_empty_search_mode_on_mock(
     run: tuple[str, str], base: DeepOriginClient, mock_faults: MockFaults
 ) -> None:
@@ -355,6 +417,28 @@ def test_empty_search_mode_on_mock(
     assert_nothing_is_lost(workflow, plan)
     assemble = next(s for s in plan.stages if s.stage == "assemble")
     assert assemble.n_in == 30 + 4
+    assert len(plan.candidates) > 0
+
+
+def test_a_library_that_returns_nothing_is_named_in_the_plan_on_mock(
+    run: tuple[str, str], base: DeepOriginClient, mock_faults: MockFaults
+) -> None:
+    """Both modes of the scored library come back empty while the catalogue answers: the plan says which library brought nothing."""
+    mock_faults.search_empty_modes = {"ECFP4", "MCS"}
+
+    plan = workflow_for(
+        run,
+        base,
+        search=SearchSettings(libraries=("enamine_real_synthons", "onepot")),
+    ).plan()
+
+    search = next(s for s in plan.stages if s.stage == "search")
+    assert "no_rows:enamine_real_synthons" in search.notes
+    assert "no_rows:onepot" not in search.notes
+    assert any(
+        "enamine_real_synthons" in warning and "no rows" in warning
+        for warning in plan.warnings
+    )
     assert len(plan.candidates) > 0
 
 
@@ -450,6 +534,21 @@ def test_resuming_with_another_hit_core_or_enumerator_version_is_refused_and_cre
 
     assert raised.value.step in steps
     assert {dto["executionId"] for dto in stored(run)} == created
+
+
+def test_the_faults_this_module_uses_are_off_by_default_and_a_reset_turns_them_off(
+    mock_faults: MockFaults,
+) -> None:
+    """A fault one test sets must not reach the next one: both default to nothing and a reset empties them again."""
+    assert mock_faults.search_empty_modes == set()
+    assert mock_faults.listing_hidden_name_parts == set()
+
+    mock_faults.search_empty_modes = {"ECFP4"}
+    mock_faults.listing_hidden_name_parts = {f":{EXECUTION_STEP_SEARCH}:"}
+    mock_faults.reset()
+
+    assert mock_faults.search_empty_modes == set()
+    assert mock_faults.listing_hidden_name_parts == set()
 
 
 def test_a_listing_that_lags_is_noticed_before_anything_is_paid(
@@ -650,6 +749,31 @@ def test_probe_price_with_a_pose_that_is_not_on_the_platform_creates_nothing(
     assert {dto["executionId"] for dto in stored(run)} == held
 
 
+def test_probe_price_with_a_hit_that_has_no_file_creates_nothing(
+    run: tuple[str, str],
+    base: DeepOriginClient,
+    registered_protein: Protein,
+    unregistered_pocket,
+) -> None:
+    """A registered hit still needs its structure file for the quote, and the refusal comes before the free steps run."""
+    hit, pose = reference_pair()
+    hit.remote_path = None
+    workflow = workflow_for(
+        run,
+        base,
+        protein=registered_protein,
+        pocket=unregistered_pocket,
+        reference_ligand=hit,
+        reference_pose=pose,
+    )
+    held = {dto["executionId"] for dto in stored(run)}
+
+    with pytest.raises(ValueError, match="reference_ligand.remote_path"):
+        workflow.plan(probe_price=True)
+
+    assert {dto["executionId"] for dto in stored(run)} == held
+
+
 def test_probe_price_quotes_the_registered_hit_and_never_confirms_it(
     run: tuple[str, str],
     base: DeepOriginClient,
@@ -684,11 +808,9 @@ def test_probe_price_quotes_the_registered_hit_and_never_confirms_it(
     assert len(probes) == 1
     assert probes[0]["status"] == "Cancelled"
     assert probes[0]["approveAmount"] == -1
-    assert not any(
-        dto["status"] in {"Running", "Completed"}
-        and "constrained" in dto.get("toolKey", "")
-        for dto in stored(run)
-    )
+    docked = [dto for dto in stored(run) if "constrained" in tool_key_of(dto)]
+    assert len(docked) == 1
+    assert not any(dto["status"] in {"Running", "Completed"} for dto in docked)
     status = workflow.status()
     assert status.committed_cost == 0.0
     assert not status.executions["name"].str.startswith("quote-probe-").any()

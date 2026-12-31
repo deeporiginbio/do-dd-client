@@ -10,8 +10,8 @@ The steps are independent and usable alone:
 
 - :func:`merge_candidates` and :func:`deduplicate` combine results from several
   sources into one pool, keyed on a normalized structure.
-- :func:`filter_by_properties` applies numeric property windows, with an
-  explicit rule for compounds whose property is missing.
+- :func:`filter_by_properties` applies numeric property windows, inclusive or
+  strict, with an explicit rule for compounds whose property is missing.
 - :func:`select_batch` cuts a pool down to a fixed budget, splitting that budget
   between the best-scoring compounds, a structurally diverse spread, and
   coverage of the distinct groups present.
@@ -30,7 +30,9 @@ visible in the output rather than absorbed.
 **Selection is repeatable.** The same pool and seed give the same batch, and the
 batch does not depend on the order the rows arrive in, or on how a structure
 happens to be spelled. Pools built from a dict, a set or an unordered query
-therefore select identically.
+therefore select identically. Rows holding the very same structure string are
+indistinguishable to the picker and fall back to row position, so deduplicate
+first if a pool can repeat a structure and the rows differ in other columns.
 
 **Nothing is dropped without a trace.** Rows with no usable structure are left
 out with a warning that counts them, and a deduplicated pool keeps how many rows
@@ -77,10 +79,13 @@ a source that disagrees named rather than silently excluded later.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import lru_cache
 import math
+import operator
+import sys
+from types import MappingProxyType
 from typing import Any, Literal
 import warnings
 
@@ -122,18 +127,44 @@ _Int = int | np.integer
 _Real = float | int | np.number
 
 
+#: Each bound a window can carry, lower ones first, with the comparison that
+#: fails a value: ``minimum`` fails a value below it, ``exclusive_minimum`` one
+#: below or equal to it, and so on for the upper bounds.
+_BOUNDS: Mapping[str, str] = MappingProxyType(
+    {
+        "minimum": "lt",
+        "exclusive_minimum": "le",
+        "maximum": "gt",
+        "exclusive_maximum": "ge",
+    }
+)
+
+
 @dataclass(frozen=True)
 class PropertyFilter:
-    """An inclusive numeric window on one property column.
+    """A numeric window on one property column.
 
-    At least one bound must be given. Both bounds are inclusive, so a filter
-    written from a published rule of thumb keeps the compounds that rule
-    describes rather than narrowly excluding its endpoints.
+    At least one bound must be given. ``minimum`` and ``maximum`` are inclusive,
+    so a window written from a published rule of thumb keeps the compounds that
+    rule describes rather than narrowly excluding its endpoints, and the two
+    together are a closed interval. Where a rule is written as a strict
+    comparison, give ``exclusive_minimum`` or ``exclusive_maximum`` instead: the
+    four fields cover ``>=``, ``>``, ``<=`` and ``<``, and one bound of each kind
+    may be combined, so ``minimum=0, exclusive_maximum=5`` is ``0 <= x < 5``.
+    One side cannot be given twice.
+
+    A bound is compared in the precision of the column it is applied to: on a
+    ``float32`` column a bound is rounded to the nearest value that column can
+    hold, since a finer one is not a boundary any of its values could fall on.
 
     Attributes:
         column: Name of the DataFrame column to test.
         minimum: Lowest acceptable value, or ``None`` for no lower bound.
         maximum: Highest acceptable value, or ``None`` for no upper bound.
+        exclusive_minimum: Value every compound must be strictly above, or
+            ``None`` for no lower bound.
+        exclusive_maximum: Value every compound must be strictly below, or
+            ``None`` for no upper bound.
 
     A bound is an ``int``, a ``float`` or a numpy number. Other number types
     (``decimal.Decimal``, ``fractions.Fraction``), a ``bool`` or numpy bool and
@@ -143,6 +174,8 @@ class PropertyFilter:
     column: str
     minimum: float | int | None = None
     maximum: float | int | None = None
+    exclusive_minimum: float | int | None = None
+    exclusive_maximum: float | int | None = None
 
     def __post_init__(self) -> None:
         """Reject a filter that would accept everything, nothing, or is undefined.
@@ -152,34 +185,67 @@ class PropertyFilter:
                 ``None`` nor an ``int``, ``float`` or numpy number (a string, a
                 ``bool``, a ``Decimal``, a ``Fraction``, an array and a
                 missing-value marker such as ``pd.NA`` are all refused).
-            ValueError: If both bounds are ``None``, a bound is NaN or a whole
-                number too large to compare as a float, or the window is
-                inverted.
+            ValueError: If every bound is ``None``, one side is given both
+                inclusive and exclusive, a bound is NaN or a whole number too
+                large to compare as a float, or the window accepts nothing.
         """
         if not isinstance(self.column, str):
             raise TypeError(
                 "PropertyFilter.column must be a column name (a string), got "
                 f"{type(self.column).__name__}: {self.column!r}."
             )
-        if self.minimum is None and self.maximum is None:
+        bounds = self._given_bounds()
+        if not bounds:
             raise ValueError(
                 f"PropertyFilter on {self.column!r} needs a minimum, a maximum, or both."
             )
-        for name, bound in (("minimum", self.minimum), ("maximum", self.maximum)):
-            if bound is not None and math.isnan(self._as_float(name, bound)):
+        for name, bound in bounds.items():
+            if math.isnan(self._as_float(name, bound)):
                 raise ValueError(
                     f"PropertyFilter on {self.column!r} has a NaN {name}; "
                     "every comparison with NaN is false, so it would keep everything."
                 )
-        if (
-            self.minimum is not None
-            and self.maximum is not None
-            and self.minimum > self.maximum
+        for inclusive, exclusive in (
+            ("minimum", "exclusive_minimum"),
+            ("maximum", "exclusive_maximum"),
         ):
+            if inclusive in bounds and exclusive in bounds:
+                raise ValueError(
+                    f"PropertyFilter on {self.column!r} has both {inclusive} and "
+                    f"{exclusive}; a bound is either inclusive or exclusive, not both."
+                )
+        self._require_a_window_with_room(bounds)
+
+    def _given_bounds(self) -> dict[str, Any]:
+        """Return the bounds that were given, lower ones first."""
+        given = ((name, getattr(self, name)) for name in _BOUNDS)
+        return {name: bound for name, bound in given if bound is not None}
+
+    def _require_a_window_with_room(self, bounds: Mapping[str, Any]) -> None:
+        """Raise if the lower bound is above the upper one, or no value fits between.
+
+        Raises:
+            ValueError: Naming the two bounds.
+        """
+        low = bounds.get("minimum", bounds.get("exclusive_minimum"))
+        high = bounds.get("maximum", bounds.get("exclusive_maximum"))
+        if low is None or high is None:
+            return
+        if low > high:
             raise ValueError(
-                f"PropertyFilter on {self.column!r} has minimum {self.minimum} "
-                f"above maximum {self.maximum}."
+                f"PropertyFilter on {self.column!r} has minimum {low} "
+                f"above maximum {high}."
             )
+        strict = "exclusive_minimum" in bounds or "exclusive_maximum" in bounds
+        if strict and low == high:
+            raise ValueError(
+                f"PropertyFilter on {self.column!r} is a window no value can fall "
+                f"in ({self.describe()}), since a bound of {low} is excluded."
+            )
+
+    def _comparisons(self) -> list[tuple[Any, str]]:
+        """Return each given bound with the comparison a value fails it by."""
+        return [(bound, _BOUNDS[name]) for name, bound in self._given_bounds().items()]
 
     def _as_float(self, name: str, bound: Any) -> float:
         """Return ``bound`` as a float, or raise if it is not a usable number.
@@ -204,11 +270,16 @@ class PropertyFilter:
 
     def describe(self) -> str:
         """Return a short human-readable form of this window."""
-        if self.minimum is None:
-            return f"{self.column} <= {self.maximum}"
-        if self.maximum is None:
-            return f"{self.column} >= {self.minimum}"
-        return f"{self.minimum} <= {self.column} <= {self.maximum}"
+        low = self.minimum if self.minimum is not None else self.exclusive_minimum
+        high = self.maximum if self.maximum is not None else self.exclusive_maximum
+        above = ">" if self.exclusive_minimum is not None else ">="
+        below = "<" if self.exclusive_minimum is not None else "<="
+        under = "<" if self.exclusive_maximum is not None else "<="
+        if low is None:
+            return f"{self.column} {under} {high}"
+        if high is None:
+            return f"{self.column} {above} {low}"
+        return f"{low} {below} {self.column} {under} {high}"
 
 
 @lru_cache(maxsize=1)
@@ -519,7 +590,10 @@ def merge_candidates(
     Args:
         frames: Either a mapping of source name to frame, in which case each
             row is labelled with its source, or any iterable of frames, in which
-            case no label is added unless the frames already carry one.
+            case no label is added unless the frames already carry one. A key
+            that is not a string is written as its text form, so the source
+            column holds names whatever the mapping is keyed on and the next
+            step is not handed a column of mixed types.
         source_column: Column to write the source name into. An existing column
             of that name in a source frame is kept as-is.
         smiles_column: When given, every source frame with rows must have a
@@ -547,7 +621,7 @@ def merge_candidates(
 
     parts = [source.copy() for source in sources]
     if isinstance(frames, Mapping):
-        for name, part in zip(frames, parts, strict=True):
+        for name, part in zip(names, parts, strict=True):
             if source_column not in part.columns:
                 part[source_column] = name
 
@@ -695,7 +769,9 @@ def deduplicate(
     merge of an earlier result with new hits, sums the counts and unions the
     sources instead of resetting them. A row with no count stands for itself.
     The structure key is always recomputed. A column of your own named
-    ``structure_key`` is overwritten; the frame is otherwise left untouched.
+    ``structure_key`` is overwritten, with a :class:`UserWarning` counting the
+    rows whose value it was not already going to be; the frame is otherwise
+    left untouched.
 
     Rows with no usable structure are excluded with a :class:`UserWarning` that
     says how many, so a mistake such as a source whose structure column is
@@ -734,7 +810,8 @@ def deduplicate(
 
     Warns:
         UserWarning: If some ``score_column`` values are not numeric, or no row
-            has one, since the score then ranks nothing.
+            has one, since the score then ranks nothing. Also if an existing
+            ``structure_key`` column held anything but the structure key.
     """
     _require_columns(df, [smiles_column] + ([score_column] if score_column else []))
     # Columns that are read or written when present must be unambiguous too, or a
@@ -758,6 +835,7 @@ def deduplicate(
         canonical_tautomer=canonical_tautomer,
         require_carbon=require_carbon,
     )
+    _warn_key_overwritten(work, keys)
     work[CANDIDATE_STRUCTURE_KEY_COLUMN] = pd.Series(
         keys, index=work.index, dtype="object"
     )
@@ -814,6 +892,34 @@ def deduplicate(
     return out.reset_index(drop=True)
 
 
+def _warn_key_overwritten(work: pd.DataFrame, keys: Sequence[str | None]) -> None:
+    """Warn when a structure key column held something else and is replaced.
+
+    The key is always recomputed, so a pool that was deduplicated before, or
+    one keyed on its own normalized structures, is rewritten with the same
+    values and nothing is said. A pool that arrived with a key of its own is a
+    different matter: a compound identifier read into a column of this name is
+    gone after this step, and a later join on it would match nothing.
+    """
+    if CANDIDATE_STRUCTURE_KEY_COLUMN not in work.columns:
+        return
+    existing = work[CANDIDATE_STRUCTURE_KEY_COLUMN]
+    replaced = sum(
+        1
+        for was, now in zip(existing, keys, strict=True)
+        if not pd.isna(was) and was != now
+    )
+    if replaced:
+        warnings.warn(
+            f"deduplicate: column {CANDIDATE_STRUCTURE_KEY_COLUMN!r} already held "
+            f"a value for {replaced} of {len(existing)} rows that is not the "
+            "normalized structure, and was overwritten with it. Rename that "
+            "column first to keep what it held.",
+            UserWarning,
+            stacklevel=_caller_stacklevel(),
+        )
+
+
 def _structure_keys(values: Iterable[Any], **options: bool) -> list[str | None]:
     """Return the normalized structure of each value, or ``None`` if it has none.
 
@@ -833,6 +939,26 @@ def _structure_keys(values: Iterable[Any], **options: bool) -> list[str | None]:
     return keys
 
 
+def _caller_stacklevel() -> int:
+    """Return the warning stack level of the first frame outside this module.
+
+    A warning belongs on the line that called one of the functions here, so the
+    frames in between are counted rather than assumed. The runtime type checker
+    wraps every public function in a frame of its own, which it does not build
+    when the interpreter runs with assertions off, and a fixed level then names
+    the caller's caller or runs off the end of the stack. The wrapper runs with
+    this module's globals, so it is skipped along with the functions here.
+    """
+    frame: Any = sys._getframe(1)
+    level = 1
+    while frame is not None:
+        if frame.f_globals.get("__name__") != __name__:
+            return level
+        frame = frame.f_back
+        level += 1
+    return level
+
+
 def _warn_excluded(
     excluded: int, total: int, column: str, caller: str, what: str
 ) -> None:
@@ -849,7 +975,7 @@ def _warn_excluded(
             f"column {column!r} ({what}) and were excluded. Check that every "
             "source names its structure column the same way.",
             UserWarning,
-            stacklevel=4,
+            stacklevel=_caller_stacklevel(),
         )
 
 
@@ -1032,7 +1158,7 @@ def filter_by_properties(
 def _numeric_columns(
     df: pd.DataFrame, filters: Sequence[PropertyFilter]
 ) -> dict[str, np.ndarray]:
-    """Return each filtered column as floats, with nulls as NaN.
+    """Return each filtered column as an array, with nulls as NaN.
 
     Raises:
         TypeError: If a filtered column is not numeric.
@@ -1042,14 +1168,96 @@ def _numeric_columns(
         column = property_filter.column
         if column in numeric:
             continue
+        if _is_date_like(df[column]):
+            raise TypeError(
+                f"Column {column!r} is not numeric, so it cannot be filtered on."
+            )
         try:
             converted = pd.to_numeric(df[column], errors="raise")
         except (ValueError, TypeError) as error:
             raise TypeError(
                 f"Column {column!r} is not numeric, so it cannot be filtered on."
             ) from error
-        numeric[column] = converted.to_numpy(dtype="float64", na_value=np.nan)
+        numeric[column] = _column_values(converted)
     return numeric
+
+
+def _is_date_like(column: pd.Series) -> bool:
+    """Return whether a column holds timestamps or durations.
+
+    Both convert to whole numbers of nanoseconds without complaint, which would
+    let a date pass as a property value and turn a missing date into the
+    smallest whole number there is rather than into a missing value.
+    """
+    return bool(
+        pd.api.types.is_datetime64_any_dtype(column)
+        or pd.api.types.is_timedelta64_dtype(column)
+    )
+
+
+def _column_values(converted: pd.Series) -> np.ndarray:
+    """Return a numeric column as an array that keeps its own precision.
+
+    Widening every column to ``float64`` changes the numbers it holds: a
+    ``float32`` 4.2 becomes 4.199999809, just below a bound of 4.2 written as an
+    ordinary float, and a whole number above 2**53 cannot be held at all. The
+    column's own dtype is kept where it can carry the values and the
+    missing-value marker; anything else, a nullable extension dtype included,
+    falls back to ``float64``.
+    """
+    dtype = converted.dtype
+    if isinstance(dtype, np.dtype) and dtype.kind in "fiu":
+        return converted.to_numpy(dtype=dtype)
+    return converted.to_numpy(dtype="float64", na_value=np.nan)
+
+
+#: How a bound fails a value, and how it is rounded to compare with whole
+#: numbers: ``v < b`` is ``v < ceil(b)`` and ``v <= b`` is ``v <= floor(b)``,
+#: whatever ``b`` is, so a fractional bound on a column of counts is exact.
+_COMPARISONS: Mapping[str, tuple[Callable[..., Any], Callable[[float], int]]] = (
+    MappingProxyType(
+        {
+            "lt": (operator.lt, math.ceil),
+            "le": (operator.le, math.floor),
+            "gt": (operator.gt, math.floor),
+            "ge": (operator.ge, math.ceil),
+        }
+    )
+)
+
+
+def _outside_bound(values: np.ndarray, bound: Any, comparison: str) -> np.ndarray:
+    """Return which values fail one bound, compared in the column's own type."""
+    compare, round_to_whole = _COMPARISONS[comparison]
+    return compare(values, _comparable_bound(values, bound, round_to_whole))
+
+
+def _comparable_bound(
+    values: np.ndarray, bound: Any, round_to_whole: Callable[[float], int]
+) -> Any:
+    """Return ``bound`` expressed so it compares without widening the values.
+
+    Widening is what a plain comparison does, and it moves the boundary: a
+    ``float32`` 4.2 widens to 4.199999809, below a bound of 4.2 written as an
+    ordinary float, and a whole number above 2**53 cannot be widened at all. So
+    a bound is cast to the column's own float type instead, and on a column of
+    whole numbers it is rounded in the direction that leaves the comparison
+    unchanged. A bound that is infinite, or outside the range the column's type
+    can hold, is left as it is: widening then cannot change the outcome.
+    """
+    kind = values.dtype.kind
+    if not math.isfinite(bound):
+        return bound
+    # Every bound is a number a float can hold: PropertyFilter checked that.
+    size = abs(float(bound))
+    if kind == "f" and size <= float(np.finfo(values.dtype).max):
+        return values.dtype.type(bound)
+    if kind in "iu":
+        whole = round_to_whole(bound)
+        limits = np.iinfo(values.dtype)
+        if limits.min <= whole <= limits.max:
+            return whole
+    return bound
 
 
 def _require_no_missing(numeric: Mapping[str, np.ndarray]) -> None:
@@ -1081,10 +1289,8 @@ def _count_failures(
         for property_filter in filters:
             values = numeric[property_filter.column]
             failed = np.zeros(size, dtype=bool)
-            if property_filter.minimum is not None:
-                failed |= values < property_filter.minimum
-            if property_filter.maximum is not None:
-                failed |= values > property_filter.maximum
+            for bound, comparison in property_filter._comparisons():
+                failed |= _outside_bound(values, bound, comparison)
             missing = np.isnan(values) if drop_missing else np.zeros(size, dtype=bool)
 
             failure_count += failed.astype("int64") + missing.astype("int64")
@@ -1285,6 +1491,13 @@ def pick_diverse(
     return df.iloc[positions].copy()
 
 
+def _morgan_generator(
+    radius: int = CANDIDATE_MORGAN_RADIUS, n_bits: int = CANDIDATE_MORGAN_BITS
+) -> Any:
+    """Return the fingerprint generator structural diversity is measured with."""
+    return rdFingerprintGenerator.GetMorganGenerator(radius=radius, fpSize=n_bits)
+
+
 def _diverse_positions(
     df: pd.DataFrame,
     count: int,
@@ -1296,56 +1509,86 @@ def _diverse_positions(
     radius: int,
     n_bits: int,
 ) -> tuple[list[int], int]:
-    """Return the sorted row positions MaxMin picks, and how many rows were ineligible."""
-    if count == 0 or df.empty:
+    """Return the sorted row positions MaxMin picks, and how many rows were ineligible.
+
+    The rows are parsed even when nothing is asked for, so a caller probing a
+    pool with a count of zero still learns how many of its rows have no usable
+    structure; fingerprints are only built when there is something to pick.
+    """
+    if df.empty:
         return [], 0
 
-    generator = rdFingerprintGenerator.GetMorganGenerator(radius=radius, fpSize=n_bits)
+    generator = _morgan_generator(radius, n_bits) if count else None
     smiles_values = df[smiles_column].to_numpy(dtype=object)
     with rdBase.BlockLogs():
         positions, fingerprints, unparsed = _parse_in_structure_order(
             smiles_values, generator
         )
-
-    if not fingerprints:
+    if count == 0 or not positions:
         return [], len(unparsed)
-    if count >= len(fingerprints):
-        return sorted(positions), len(unparsed)
 
-    first_picks = _anchor(
-        df, positions, score_column, higher_is_better=higher_is_better
-    )
+    structures = dict(zip(positions, fingerprints, strict=True))
+    anchor = None
+    if score_column is not None:
+        anchor = _best_scoring_key(
+            df[score_column].iloc[positions],
+            positions,
+            higher_is_better=higher_is_better,
+        )
+    picked = _pick_spread(structures, positions, count, anchor=anchor, seed=seed)
+    return sorted(picked), len(unparsed)
+
+
+def _pick_spread(
+    structures: Mapping[int, Any],
+    candidates: Sequence[int],
+    count: int,
+    *,
+    already: Sequence[int] = (),
+    anchor: int | None = None,
+    seed: int,
+) -> list[int]:
+    """Return the ``count`` keys MaxMin spreads furthest apart, extending ``already``.
+
+    ``structures`` holds one fingerprint per usable row, keyed however the
+    caller keys its rows and in the order ties are broken by. ``already`` names
+    rows an earlier pass of the same batch took: the picker is given them as
+    its first picks, so what it takes now extends that pass instead of starting
+    again and landing on structures the batch already holds. MaxMin is greedy,
+    so two passes together take what one pass of their combined size would.
+    """
+    if count >= len(candidates):
+        return list(candidates)
+    taken = list(already)
+    fingerprints = [structures[key] for key in (*taken, *candidates)]
+    first_picks = list(range(len(taken)))
+    if anchor is not None:
+        first_picks.append(len(taken) + candidates.index(anchor))
     picked = rdSimDivPickers.MaxMinPicker().LazyBitVectorPick(
         fingerprints,
         len(fingerprints),
-        count,
+        len(taken) + count,
         firstPicks=first_picks,
         seed=seed,
     )
-    return sorted(positions[int(index)] for index in picked), len(unparsed)
+    offset = len(taken)
+    return [candidates[int(index) - offset] for index in picked if int(index) >= offset]
 
 
-def _anchor(
-    df: pd.DataFrame,
-    positions: Sequence[int],
-    score_column: str | None,
-    *,
-    higher_is_better: bool,
-) -> list[int]:
-    """Return the index, within ``positions``, of the best-scoring row, or none.
+def _best_scoring_key(
+    column: pd.Series, keys: Sequence[int], *, higher_is_better: bool
+) -> int | None:
+    """Return the key of the best-scoring row, or ``None`` if none has a score.
 
-    The result is a list because that is what the picker's ``firstPicks`` takes.
-    Among equal scores the first in structure order wins.
+    ``column`` holds the candidates' scores in the order of ``keys``, so among
+    equal scores the first in structure order wins. Anything that does not read
+    as a number is no score.
     """
-    if score_column is None:
-        return []
-    scores = pd.to_numeric(df[score_column], errors="coerce").to_numpy(dtype="float64")[
-        list(positions)
-    ]
-    if np.isnan(scores).all():
-        return []
+    scores = pd.to_numeric(column, errors="coerce").to_numpy(dtype="float64")
+    if scores.size == 0 or np.isnan(scores).all():
+        return None
     best = np.nanargmax(scores) if higher_is_better else np.nanargmin(scores)
-    return [int(best)]
+    return int(keys[int(best)])
 
 
 @beartype
@@ -1380,13 +1623,17 @@ def select_batch(
       they are exhausted. Rows with no group are not eligible for it.
 
     A strategy that cannot fill its share hands the remainder on in the order
-    score, diversity, coverage, and what the last cannot fill goes round again
-    from score. This happens routinely: coverage does nothing without
-    ``group_column``, so by default its share goes to the best scores rather than
-    to an arbitrary pick. Only if every strategy runs dry while budget remains is
-    the rest taken in structure order and labelled ``fill``. A pool no larger than the
-    budget is returned whole, labelled ``all``. Every row records which in
-    ``strategy_column``, so a share that never filled is visible in the output.
+    score, diversity, coverage, and what the last cannot fill is offered to each
+    of them once more, in the same order. This happens routinely: without
+    ``score_column`` and ``group_column`` only diversity can take rows, so by
+    default the whole budget is the spread that :func:`pick_diverse` would pick;
+    with a score column an unfillable share goes to the best scores. A later
+    diversity pass continues the earlier one rather than starting again, so no
+    structure is picked for being far from a batch it is already in. Only if
+    every strategy runs dry while budget remains is the rest taken in structure
+    order and labelled ``fill``. A pool no larger than the budget is returned
+    whole, labelled ``all``. Every row records which in ``strategy_column``, so a
+    share that never filled is visible in the output.
 
     The result is repeatable and independent of row order: the same pool and
     seed give the same batch, and ties in score are broken by canonical SMILES
@@ -1476,10 +1723,14 @@ def select_batch(
     # caller's own index is restored from `df` at the end.
     work = df.reset_index(drop=True)
 
-    # Fixed processing order, so ties and picks do not depend on row order.
+    # Fixed processing order, so ties and picks do not depend on row order. The
+    # pool is parsed once here and every diversity pass reads what came out,
+    # rather than parsing the rows still in play over again.
+    splitting = 0 < budget < len(work)
     with rdBase.BlockLogs():
-        parsable, _, unparsed = _parse_in_structure_order(
-            work[smiles_column].to_numpy(dtype=object)
+        parsable, fingerprints, unparsed = _parse_in_structure_order(
+            work[smiles_column].to_numpy(dtype=object),
+            _morgan_generator() if splitting else None,
         )
     if drop_unparsable:
         _warn_excluded(
@@ -1502,7 +1753,7 @@ def select_batch(
             score_column=score_column,
             higher_is_better=higher_is_better,
             group_column=group_column,
-            smiles_column=smiles_column,
+            structures=dict(zip(parsable, fingerprints, strict=True)),
             seed=seed,
         )
 
@@ -1520,7 +1771,7 @@ class _Selection:
     score_column: str | None
     higher_is_better: bool
     group_column: str | None
-    smiles_column: str
+    structures: Mapping[int, Any]
     seed: int
     taken: dict[int, str] = field(default_factory=dict)
 
@@ -1533,14 +1784,7 @@ class _Selection:
                 self.remaining, quota, self.score_column, self.higher_is_better
             )
         elif strategy == "diversity":
-            labels = _pick_diverse_labels(
-                self.remaining,
-                quota,
-                smiles_column=self.smiles_column,
-                score_column=self.score_column,
-                higher_is_better=self.higher_is_better,
-                seed=self.seed,
-            )
+            labels = self._pick_diverse(quota)
         else:
             labels = _pick_for_coverage(
                 self.remaining,
@@ -1554,20 +1798,50 @@ class _Selection:
         self.remaining = self.remaining.drop(index=list(labels))
         return len(labels)
 
-    def hand_on(self, carry: int) -> int:
-        """Offer ``carry`` unfilled slots to each strategy in turn, until placed.
+    def _pick_diverse(self, quota: int) -> pd.Index:
+        """Return the labels of a diversity pass, extending any earlier one.
 
-        Goes round again while any strategy still takes rows, so a share one
-        strategy cannot use reaches a strategy that has rows left. Returns what
-        is still unplaced, which is nonzero only when every strategy ran dry.
+        A share no other strategy can use reaches diversity a second time. The
+        rows the first pass took are handed to the picker as its starting
+        point, so the second pass spreads out from them instead of re-picking
+        structures the batch already holds.
         """
-        progressed = True
-        while carry > 0 and progressed:
-            progressed = False
-            for strategy in CANDIDATE_SELECTION_STRATEGIES:
-                took = self.run(strategy, carry)
-                carry -= took
-                progressed = progressed or took > 0
+        eligible = set(self.remaining.index)
+        candidates = [key for key in self.structures if key in eligible]
+        if not candidates:
+            return pd.Index([])
+        already = [
+            label for label, strategy in self.taken.items() if strategy == "diversity"
+        ]
+        anchor = None
+        if self.score_column is not None:
+            anchor = _best_scoring_key(
+                self.remaining[self.score_column].loc[candidates],
+                candidates,
+                higher_is_better=self.higher_is_better,
+            )
+        return pd.Index(
+            _pick_spread(
+                self.structures,
+                candidates,
+                quota,
+                already=already,
+                anchor=anchor,
+                seed=self.seed,
+            )
+        )
+
+    def hand_on(self, carry: int) -> int:
+        """Offer ``carry`` unfilled slots to each strategy in turn, once.
+
+        A share one strategy cannot use reaches one that has rows left. One
+        round is enough: a strategy takes every row it can, so what it leaves
+        is what it had no row for, and no later strategy gives it one back.
+        Returns what is still unplaced, which is nonzero only when every
+        strategy ran dry.
+        """
+        for strategy in CANDIDATE_SELECTION_STRATEGIES:
+            carry -= self.run(strategy, carry)
         return carry
 
 
@@ -1579,7 +1853,7 @@ def _split_budget(
     score_column: str | None,
     higher_is_better: bool,
     group_column: str | None,
-    smiles_column: str,
+    structures: Mapping[int, Any],
     seed: int,
 ) -> dict[int, str]:
     """Run the strategies over ``pool`` and return ``{row label: strategy}``."""
@@ -1589,7 +1863,7 @@ def _split_budget(
         score_column=score_column,
         higher_is_better=higher_is_better,
         group_column=group_column,
-        smiles_column=smiles_column,
+        structures=structures,
         seed=seed,
     )
 
@@ -1600,9 +1874,9 @@ def _split_budget(
         quota = quotas.get(strategy, 0) + carry
         carry = quota - state.run(strategy, quota)
 
-    # Whatever the last strategy could not fill goes round again, so a share that
-    # one strategy cannot use (coverage with no group column, say) goes to a
-    # strategy that still has rows, not to an arbitrary fill.
+    # Whatever the last strategy could not fill is offered to each strategy in
+    # turn, so a share that one strategy cannot use (coverage with no group
+    # column, say) goes to a strategy that still has rows, not to a fill.
     carry = state.hand_on(carry)
 
     # Every strategy ran dry while budget remained. Fill from what is left, in
@@ -1610,29 +1884,6 @@ def _split_budget(
     for label in list(state.remaining.index)[:carry]:
         state.taken[int(label)] = "fill"
     return state.taken
-
-
-def _pick_diverse_labels(
-    df: pd.DataFrame,
-    count: int,
-    *,
-    smiles_column: str,
-    score_column: str | None,
-    higher_is_better: bool,
-    seed: int,
-) -> pd.Index:
-    """Return the labels of the rows :func:`pick_diverse` would pick."""
-    positions, _ = _diverse_positions(
-        df,
-        count,
-        smiles_column=smiles_column,
-        score_column=score_column,
-        higher_is_better=higher_is_better,
-        seed=seed,
-        radius=CANDIDATE_MORGAN_RADIUS,
-        n_bits=CANDIDATE_MORGAN_BITS,
-    )
-    return df.index[positions]
 
 
 def _pick_by_score(
@@ -1774,10 +2025,13 @@ def _check_score_column(
 
     A score that cannot be read as numbers would otherwise be treated as 'no
     row has a score', silently turning scoring off. Values that are null are
-    simply unscored; values that are present but not numeric are a mistake.
+    simply unscored; values that are present but not numeric are a mistake. A
+    column of timestamps or durations reads as whole numbers of nanoseconds, so
+    it is refused by its type rather than ranking rows by date.
 
     Raises:
-        TypeError: If the column has values but none of them is numeric.
+        TypeError: If the column has values but none of them is numeric, or it
+            holds timestamps or durations.
 
     Warns:
         UserWarning: If some values are not numeric, or no row has a score.
@@ -1785,6 +2039,11 @@ def _check_score_column(
     if score_column is None or df.empty:
         return
     column = df[score_column]
+    if _is_date_like(column):
+        raise TypeError(
+            f"{caller}: score column {score_column!r} is not numeric, so it "
+            "cannot be used to rank rows."
+        )
     converted = pd.to_numeric(column, errors="coerce")
     present = int(column.notna().sum())
     unreadable = int((column.notna() & converted.isna()).sum())
@@ -1798,14 +2057,14 @@ def _check_score_column(
             f"{caller}: {unreadable} of {len(df)} values in score column "
             f"{score_column!r} are not numeric and are treated as having no score.",
             UserWarning,
-            stacklevel=4,
+            stacklevel=_caller_stacklevel(),
         )
     elif not present:
         warnings.warn(
             f"{caller}: no row has a value in score column {score_column!r}, so "
             "nothing can be ranked by score.",
             UserWarning,
-            stacklevel=4,
+            stacklevel=_caller_stacklevel(),
         )
 
 

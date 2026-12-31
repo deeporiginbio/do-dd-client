@@ -2,7 +2,8 @@
 
 :class:`CandidateWorkflow` is the one object a scientist calls. It chains tools
 that already exist (library search, analogue enumeration, local property and
-docking-input checks) so that the steps that cost nothing run first, every
+docking-input checks) so that everything that can be settled without paying for
+it is settled first, every
 candidate that leaves the chain is counted with a reason, and what a run would
 do and cost can be read before anything is registered or paid for:
 
@@ -27,13 +28,14 @@ inputs finds those executions and carries on from them, so a restarted kernel
 repeats nothing and pays for nothing twice. There is no state file: the platform
 is the only memory.
 
-At the time of writing only constrained docking has a price: the library
-searches, the enumerations and the local checks are free. The workflow does not
-rely on that. It never confirms a search or an enumeration itself, and one that
-the platform has parked as a quote is cancelled and refused. A search is created
-with an approve amount of 0. An enumeration is created without one, so a price
-on the enumerator would not be checked against the cap: the platform's own
-approval rules would apply. That was not checked against a live platform.
+The workflow confirms one kind of execution: the docking of the candidates that
+were chosen. It never confirms a library search or an enumeration, whatever the
+platform asks for one, and it never relies on what such a step is priced at
+today: a search or an enumeration the platform parks as a quote is cancelled
+and refused instead. A search is created with an approve amount of 0. An
+enumeration is created without one, so a price on the enumerator would not be
+checked against that cap: the platform's own approval rules would apply. That
+was not checked against a live platform.
 """
 
 from __future__ import annotations
@@ -41,12 +43,14 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent import futures
 from contextlib import contextmanager
+import copy
 from dataclasses import dataclass
 from datetime import datetime
 import logging
 import math
 import threading
 import time
+from types import MappingProxyType
 from typing import Any, Literal, get_args
 
 from beartype.roar import BeartypeException
@@ -123,6 +127,7 @@ from deeporigin.platform.constants import (
 from deeporigin.platform.tags import merge_entity_tags
 from deeporigin.utils.constants import (
     CANDIDATE_BINDING_ENERGY_COLUMN,
+    CANDIDATE_BUDGET_MAX,
     CANDIDATE_DOCK_CONSTRAINED_COLUMN,
     CANDIDATE_DOCK_STATUS_COLUMN,
     CANDIDATE_DOCK_STATUS_SCORED,
@@ -146,6 +151,8 @@ from deeporigin.utils.constants import (
     ENUMERATOR_MMP_JOB_TYPES,
     ENUMERATOR_RADIUS_MIN,
     LIGAND_REGISTRATION_MAX_CHUNK_SIZE,
+    LIGAND_SEARCH_CAPPED_LIBRARIES,
+    LIGAND_SEARCH_CAPPED_LIMIT_MAX,
     LIGAND_SEARCH_DEFAULT_LIBRARIES,
     LIGAND_SEARCH_DEFAULT_LIMIT,
     LIGAND_SEARCH_DEFAULT_THRESHOLD,
@@ -203,6 +210,19 @@ _BASIS_UNAVAILABLE = "unavailable"
 
 _QUOTED = "Quoted"
 _FAILED = "Failed"
+_CANCELLED = "Cancelled"
+_FAILED_QUOTATION = "FailedQuotation"
+_INSUFFICIENT_FUNDS = "InsufficientFunds"
+_ENDED_ATTEMPT = frozenset({_FAILED, _FAILED_QUOTATION, _INSUFFICIENT_FUNDS})
+"""Statuses of a step that used up an attempt.
+
+A resume adopts none of them, so an execution that ended in one of them is work
+that will not come back and has to be made again. ``Cancelled`` is not one of
+them: a caller who cancels a run and plans it again starts with every attempt
+open.
+"""
+_NOT_LIVE = _ENDED_ATTEMPT | {_CANCELLED}
+"""Statuses of an execution that no longer stands for work of the run."""
 _CANCELLABLE_STATES = frozenset({"Created", _QUOTED, "Queued", "Running"})
 _HTTP_CONFLICT = 409
 
@@ -225,6 +245,8 @@ _COL_RANK = "rank"
 _DTYPE_INT = "Int64"
 _DTYPE_BOOL = "boolean"
 _COL_FINAL = "final"
+_COL_LIBRARY = "library"
+"""Column of a search result naming the library each hit came from."""
 _ANNOTATION_CHUNK_SIZE = 200
 """Ligands per update request when the final batch is annotated."""
 _LATER_COLUMNS = {
@@ -355,6 +377,35 @@ def _finite_number(name: str, value: Any, *, positive: bool = False) -> float:
     return number
 
 
+def _mode_numbers(
+    name: str, value: Any, modes: Sequence[str]
+) -> float | Mapping[str, float]:
+    """Return a cutoff that holds for every mode, or one cutoff per mode.
+
+    Args:
+        name: The argument name, for the error message.
+        value: A number, or a mapping of mode to number.
+        modes: The modes the mapping must name, each exactly once.
+
+    Returns:
+        The number, or a read-only mapping of every mode to its number.
+
+    Raises:
+        ValueError: If a value is not a finite number, or the mapping does not
+            name every mode.
+    """
+    if not isinstance(value, Mapping):
+        return _finite_number(name, value)
+    if set(value) != set(modes):
+        raise ValueError(
+            f"{name} as a mapping must name every mode of search.modes once, "
+            f"{sorted(modes)}{_GOT}{sorted(value)}"
+        )
+    return MappingProxyType(
+        {mode: _finite_number(f"{name}[{mode!r}]", value[mode]) for mode in modes}
+    )
+
+
 def _optional_text(name: str, value: Any) -> str | None:
     """Return ``value`` when it is ``None`` or a non-empty string.
 
@@ -394,6 +445,44 @@ def _text_tuple(name: str, value: Any) -> tuple[str, ...]:
     return tuple(value)
 
 
+def _checked_mapping(name: str, value: Any) -> Mapping[str, Any] | None:
+    """Return a mapping argument, or ``None``.
+
+    Args:
+        name: The argument name, for the error message.
+        value: The value to check.
+
+    Returns:
+        The value.
+
+    Raises:
+        ValueError: If it is neither ``None`` nor a mapping. Every argument of a
+            workflow is refused with a ``ValueError`` that names it, so the type
+            is checked before anything reads the value.
+    """
+    if value is not None and not isinstance(value, Mapping):
+        raise ValueError(f"{name} must be a mapping or None{_GOT}{value!r}")
+    return value
+
+
+def _checked_iterable(name: str, value: Any) -> Any:
+    """Return an argument that can be iterated over, or ``None``.
+
+    Args:
+        name: The argument name, for the error message.
+        value: The value to check.
+
+    Returns:
+        The value, which may be an iterator and is therefore not read here.
+
+    Raises:
+        ValueError: If it is neither ``None`` nor iterable.
+    """
+    if value is not None and not isinstance(value, Iterable):
+        raise ValueError(f"{name} must be an iterable or None{_GOT}{value!r}")
+    return value
+
+
 # -- settings --------------------------------------------------------------------
 
 
@@ -401,26 +490,36 @@ def _text_tuple(name: str, value: Any) -> tuple[str, ...]:
 class SearchSettings:
     """How the hit is searched for in the compound libraries.
 
-    One search is made per mode, and the results are merged and de-duplicated
-    when the candidates are assembled.
+    One search is made per mode over the libraries that score by fingerprint,
+    and one more over the libraries that search by their own method, which take
+    neither a mode nor a cutoff. The results are merged and de-duplicated when
+    the candidates are assembled.
 
     Attributes:
         modes: The similarity methods to search with, a non-empty subset of
-            ``ECFP4`` and ``MCS``. One execution per mode.
+            ``ECFP4`` and ``MCS``. One execution per mode, for the libraries
+            that are scored by a fingerprint.
         libraries: The libraries to search. Including ``onepot`` sends the
-            structure of the hit to a third party, so it is never added for you.
-        limit: The most hits one search returns, from 1 to 100,000 (1,000 when
-            only ``onepot`` is searched).
-        threshold: The lowest similarity score a hit may have, from 0 to 1.
+            structure of the hit to a third party, so it is never added for
+            you; it is searched once, whatever the modes are, and its rows are
+            labelled with the library rather than with a mode.
+        limit: The most hits one search returns, from 1 to 100,000. The search
+            of ``onepot`` is held to 1,000, the most it accepts on its own.
+        threshold: The lowest similarity score a hit may have, from 0 to 1. One
+            number holds for every mode; a mapping of mode to number gives each
+            mode its own cutoff and must name every mode of ``modes``, because
+            what counts as similar differs between the methods.
         tool_version: The search tool version, or ``None`` for the SDK's pin.
-        timeout_seconds: How long to wait for one search to finish. It keeps
-            running on the platform when this runs out.
+        timeout_seconds: How long to wait for one free step to finish. It bounds
+            every step the plan waits for, the enumerations included, because
+            they have no wait of their own. The step keeps running on the
+            platform when this runs out, and the next call picks it up.
     """
 
     modes: tuple[str, ...] = ("ECFP4", "MCS")
     libraries: tuple[str, ...] = LIGAND_SEARCH_DEFAULT_LIBRARIES
     limit: int = LIGAND_SEARCH_DEFAULT_LIMIT
-    threshold: float = LIGAND_SEARCH_DEFAULT_THRESHOLD
+    threshold: float | Mapping[str, float] = LIGAND_SEARCH_DEFAULT_THRESHOLD
     tool_version: str | None = None
     timeout_seconds: float = 3600.0
 
@@ -448,7 +547,7 @@ class SearchSettings:
         object.__setattr__(
             self,
             "threshold",
-            _finite_number("search.threshold", self.threshold),
+            _mode_numbers("search.threshold", self.threshold, modes),
         )
         _optional_text("search.tool_version", self.tool_version)
         object.__setattr__(
@@ -459,19 +558,42 @@ class SearchSettings:
             ),
         )
 
+    def threshold_for(self, mode: str) -> float:
+        """Return the lowest similarity score a hit of one mode may have.
+
+        Args:
+            mode: One of ``modes``.
+
+        Returns:
+            The cutoff of that mode, which is ``threshold`` itself unless a
+            cutoff per mode was given.
+        """
+        if isinstance(self.threshold, Mapping):
+            return self.threshold[mode]
+        return self.threshold
+
 
 @dataclass(frozen=True, kw_only=True)
 class EnumerationSettings:
     """How analogues of the hit are enumerated, one execution per site.
 
+    There is no wait here: how long one enumeration is waited for is
+    :attr:`SearchSettings.timeout_seconds`, which bounds every free step.
+
     Attributes:
         enabled: Whether to enumerate at all. ``False`` skips the stage: no site
-            is sent to the tool.
+            is sent to the tool, and because no enumerator is built, the ranges
+            of the fields below are not checked either.
         job_type: The enumeration mode, ``ANALOGUE`` or ``SCAFFOLD``.
         target_count: The most products per site, from 1 to 10,000, or ``None``
-            to send nothing and leave the tool's own limit in place.
-        seed: The sampling seed, or ``None`` to send nothing and let the tool
-            choose one.
+            to send nothing and leave the tool's own limit in place. It is an
+            upper bound, not a promise: a site can come back with fewer products
+            while more exist, and the stage then carries a ``below_target``
+            note instead of a ``capped`` one.
+        seed: The sampling seed of the enumeration, or ``None`` to send nothing
+            and let the tool choose one, which it derives from the execution.
+            The workflow's own ``seed`` does not reach the tool: set this one to
+            have a site sample the same products under another run id.
         radius: The environment radius of the enumeration, from 1 to 5.
         max_fragment_size: The most heavy atoms in an added fragment, from 1 to 15.
         max_parallel_sites: How many sites are enumerated at once. The service
@@ -494,7 +616,8 @@ class EnumerationSettings:
         Raises:
             ValueError: If a field is not valid. The ranges of the target count,
                 the seed, the radius and the fragment size are checked by the
-                enumerator object when the workflow is built.
+                enumerator object when the workflow is built, which happens only
+                when the stage is enabled.
         """
         if not isinstance(self.enabled, bool):
             raise ValueError(
@@ -533,10 +656,16 @@ class RunLimits:
 
     Attributes:
         ingestion_timeout_seconds: How long to wait for the platform to finish
-            storing the results of a step that was read back.
+            storing the rows of a docking execution, which is the step whose
+            results are read back from a table. A search and an enumeration
+            carry their results with the execution, so they do not wait for
+            this and raising it does not lengthen a plan.
         max_free_step_attempts: How many executions of a search or an
-            enumeration may fail before it stops: 2 means one re-create. The
-            count is read from the platform, so it holds across a restart.
+            enumeration may end without a result before it stops: 2 means one
+            re-create. Every status a resume never adopts counts (the execution
+            failed, its quotation failed or it ran out of funds); one that was
+            cancelled does not. The count is read from the platform, so it holds
+            across a restart.
         token_margin_seconds: A step is not started when the access token expires
             within this many seconds of the time it needs.
         min_token_seconds_at_start: The time the access token must still be valid
@@ -734,7 +863,8 @@ class WorkflowStatus:
         executions: The run's executions as the platform lists them.
         ranking_basis: What candidates are ranked on.
         notes: Remarks: duplicate executions, executions that cannot be
-            cancelled, an unknown token expiry.
+            cancelled, a search or an enumeration the platform left parked as a
+            quote, an unknown token expiry.
     """
 
     run_id: str
@@ -1025,7 +1155,9 @@ class _StepRunner:
             limits: The attempt and polling limits.
             timeout_seconds: How long to wait for one execution to finish.
             guard: The token guard, checked before every create.
-            stop: Set when the caller is leaving; waits end at once.
+            stop: Set when the caller is leaving. It is read between two wait
+                slices, so a wait ends within ``_WAIT_SLICE_SECONDS`` of it
+                being set, and no step is created after it.
         """
         self._client = client
         self._run_id = run_id
@@ -1052,6 +1184,19 @@ class _StepRunner:
         slots = [self._start(step) for step in steps]
         return [self._finish(slot) for slot in slots]
 
+    def _check_stop(self) -> None:
+        """Leave the step at once when the caller is no longer waiting for it.
+
+        The flag is set when a worker failed or the call was interrupted. A step
+        that is not started then is never created, so an abandoned call leaves
+        no execution behind.
+
+        Raises:
+            _Stopped: If the caller is leaving.
+        """
+        if self._stop.is_set():
+            raise _Stopped
+
     def _rows(self) -> pd.DataFrame:
         """List the executions of the run.
 
@@ -1071,7 +1216,11 @@ class _StepRunner:
         Returns:
             The slot holding the execution (``dto`` is ``None`` when the platform
             already shows as many failed attempts as are allowed).
+
+        Raises:
+            _Stopped: If the caller is leaving. Nothing is listed or created.
         """
+        self._check_stop()
         rows = self._rows()
         found = select_execution(
             rows, step=step.kind, index=step.index, hash=step.digest
@@ -1085,21 +1234,26 @@ class _StepRunner:
 
     @staticmethod
     def _failed(rows: pd.DataFrame, step: _FreeStep) -> pd.DataFrame:
-        """Select the executions of a step that ended ``Failed``.
+        """Select the executions of a step that ended without a result.
+
+        Every status a resume never adopts counts, not only ``Failed``: an
+        execution whose quotation failed or that ran out of funds is as gone as
+        one that failed, so leaving it out would give a step a fresh attempt
+        budget on every call.
 
         Args:
             rows: The run's executions.
             step: The step.
 
         Returns:
-            The rows with the step's name and the status ``Failed``: the attempts
-            that are used up, as the platform shows them.
+            The rows with the step's name whose status says the attempt is used
+            up, as the platform shows them.
         """
         return rows[
             (rows[_COL_STEP] == step.kind)
             & (rows[_COL_INDEX] == step.index)
             & (rows[_COL_HASH] == step.digest)
-            & (rows[_COL_STATUS] == _FAILED)
+            & (rows[_COL_STATUS].isin(_ENDED_ATTEMPT))
         ]
 
     def _create(self, slot: _Slot) -> _Slot:
@@ -1118,7 +1272,9 @@ class _StepRunner:
             PlatformRestrictionError: If the platform refuses the request.
             DeepOriginException: If the create failed and no execution of the
                 step exists.
+            _Stopped: If the caller is leaving. Nothing is created.
         """
+        self._check_stop()
         self._guard.check()
         slot.attempts_left -= 1
         try:
@@ -1169,7 +1325,7 @@ class _StepRunner:
             if is_success_status(normalize_platform_status(dto.get(_COL_STATUS))):
                 return _StepOutcome(
                     slot.step,
-                    slot.preread or slot.step.read(dto),
+                    slot.preread or self._read(slot.step, dto),
                     slot.adopted,
                     execution_id=str(dto[_EXECUTION_ID]),
                 )
@@ -1181,14 +1337,54 @@ class _StepRunner:
             slot.step, None, slot.adopted, tuple(failures or self._earlier(slot))
         )
 
+    def _read(self, step: _FreeStep, dto: Mapping[str, Any]) -> _Read:
+        """Read the results of a step that completed.
+
+        The execution ran, so this is not an attempt that can be used up: the
+        rows are on the platform and the same execution is read again on the
+        next call.
+
+        Args:
+            step: The step.
+            dto: Its completed execution.
+
+        Returns:
+            The results.
+
+        Raises:
+            StageError: If the results cannot be read, naming the run, the step
+                and the execution.
+        """
+        try:
+            return step.read(dict(dto))
+        except WorkflowError:
+            raise
+        except (DeepOriginException, httpx.TransportError) as error:
+            execution_id = str(dto.get(_EXECUTION_ID))
+            raise StageError(
+                f"The {step.kind} step {step.name!r} of run {self._run_id} "
+                f"completed as execution {execution_id}, but its results could "
+                f"not be read: {error}",
+                stage=_STAGE_SEARCH
+                if step.kind == EXECUTION_STEP_SEARCH
+                else _STAGE_ENUMERATE,
+                fix=(
+                    "The execution keeps its results, so call plan() again with "
+                    "the same run id to read them again. Results that have just "
+                    "been written can take a moment to become readable. A read "
+                    "that keeps failing needs a new run id, which makes the step "
+                    "again."
+                ),
+            ) from error
+
     def _earlier(self, slot: _Slot) -> list[str]:
-        """Name the failed executions of a step that the platform already shows.
+        """Name the ended executions of a step that the platform already shows.
 
         Args:
             slot: The slot of a step that has no attempt left.
 
         Returns:
-            One line per failed execution under the step's name.
+            One line per used-up attempt under the step's name.
         """
         failed = self._failed(self._rows(), slot.step)
         return [
@@ -1234,8 +1430,8 @@ class _StepRunner:
     def _refuse_quote(self, step: _FreeStep, dto: Mapping[str, Any]) -> None:
         """Cancel and refuse an execution that is parked as a quote.
 
-        A free tool never parks. One that does has become a priced tool, and the
-        chain does not confirm it.
+        A step this chain runs without confirming it only parks when the
+        platform wants it approved, which this chain never does.
 
         Args:
             step: The step.
@@ -1246,18 +1442,46 @@ class _StepRunner:
         """
         if dto.get(_COL_STATUS) != _QUOTED:
             return
-        try:
-            self._client.executions.cancel(str(dto[_EXECUTION_ID]))
-        except DeepOriginException as error:
-            logger.warning("could not cancel the parked quote %s: %s", step.name, error)
+        cancelled = self._cancel_quote(step, str(dto[_EXECUTION_ID]))
         raise ApprovalError(
             f"The {step.kind} step {step.name!r} was parked as a quote, which "
-            "means its tool is no longer free. It was cancelled and not confirmed.",
+            "means its tool is no longer free. It was not confirmed, so nothing "
+            + (
+                "was spent and the quote was cancelled."
+                if cancelled
+                else "has been spent, but the quote could not be cancelled and "
+                "is still parked. It costs nothing while nothing confirms it."
+            ),
             stage=_STAGE_SEARCH
             if step.kind == EXECUTION_STEP_SEARCH
             else _STAGE_ENUMERATE,
-            fix="Check what the tool costs before running the workflow again.",
+            fix=(
+                "Check what the tool costs before running the workflow again."
+                if cancelled
+                else "Cancel the parked execution, with cancel() or in the "
+                "platform, and check what the tool costs before running the "
+                "workflow again."
+            ),
         )
+
+    def _cancel_quote(self, step: _FreeStep, execution_id: str) -> bool:
+        """Cancel an execution that is parked as a quote.
+
+        Args:
+            step: The step, for the log line.
+            execution_id: The execution to cancel.
+
+        Returns:
+            Whether the platform cancelled it. A cancel that fails is logged and
+            not raised: the quote costs nothing while nothing confirms it, and
+            the refusal that follows is what the caller has to hear.
+        """
+        try:
+            self._client.executions.cancel(execution_id)
+        except (DeepOriginException, httpx.TransportError) as error:
+            logger.warning("could not cancel the parked quote %s: %s", step.name, error)
+            return False
+        return True
 
     def _wait(self, step: _FreeStep, execution_id: str) -> dict[str, Any]:
         """Wait for an execution to reach a terminal state, in short slices.
@@ -1276,8 +1500,7 @@ class _StepRunner:
         """
         deadline = time.monotonic() + self._timeout
         while True:
-            if self._stop.is_set():
-                raise _Stopped
+            self._check_stop()
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise StageError(
@@ -1330,96 +1553,171 @@ class _StepFactory:
         self._hit = hit
         self._search = search
         self._enumeration = enumeration
-        self._project_lock = threading.Lock()
 
     def _hydrate(self, cls: Any, dto: dict[str, Any]) -> Any:
         """Rebuild a tool object from an execution DTO.
 
-        Rebuilding moves the client to the project written in the DTO, and
-        another thread may be doing the same, so the project is put back under a
-        lock.
+        Rebuilding moves the client it is given to the project written in the
+        DTO, and the other worker thread reads and creates against the run's
+        client at the same time, without a lock it could take. The rebuild is
+        therefore given a copy of that client: the shared one keeps the run's
+        project throughout, and the copy is put on the run's project before the
+        results are read through it.
 
         Args:
             cls: The tool class.
             dto: The execution.
 
         Returns:
-            The tool object.
+            The tool object, which holds the copy.
         """
-        with self._project_lock:
-            try:
-                return cls.from_dto(dto, client=self._client)
-            finally:
-                self._client.project_id = self._project_id
+        private = copy.copy(self._client)
+        try:
+            return cls.from_dto(dto, client=private)
+        finally:
+            private.project_id = self._project_id
 
-    def search_step(self, mode: str) -> _FreeStep:
-        """Make the search step of one mode.
+    def search_modes(self) -> list[str | None]:
+        """Return what the run searches with, one entry per search execution.
 
-        Args:
-            mode: ``ECFP4`` or ``MCS``.
+        A library that scores by fingerprint is searched once per mode. A
+        catalogue library runs its own similarity search and takes neither the
+        mode nor the cutoff, so it is searched once, as ``None``, however many
+        modes are asked for: repeating it per mode would send the hit to the
+        third party again for the same rows.
 
         Returns:
-            The step.
+            The modes of the scored libraries, then ``None`` when a catalogue
+            library was asked for.
         """
         settings = self._search
-        params = {
+        modes: list[str | None] = []
+        if any(
+            library not in LIGAND_SEARCH_CAPPED_LIBRARIES
+            for library in settings.libraries
+        ):
+            modes.extend(settings.modes)
+        if self._catalog_libraries():
+            modes.append(None)
+        return modes
+
+    def _catalog_libraries(self) -> tuple[str, ...]:
+        """Return the chosen libraries that run their own similarity search.
+
+        Returns:
+            The libraries, in the order they were given.
+        """
+        return tuple(
+            library
+            for library in self._search.libraries
+            if library in LIGAND_SEARCH_CAPPED_LIBRARIES
+        )
+
+    def _libraries_for(self, mode: str | None) -> tuple[str, ...]:
+        """Return the libraries one search execution covers.
+
+        Args:
+            mode: The similarity method, or ``None`` for the catalogue search.
+
+        Returns:
+            The catalogue libraries for ``None``, the rest otherwise.
+        """
+        if mode is None:
+            return self._catalog_libraries()
+        return tuple(
+            library
+            for library in self._search.libraries
+            if library not in LIGAND_SEARCH_CAPPED_LIBRARIES
+        )
+
+    def search_step(self, mode: str | None) -> _FreeStep:
+        """Make the search step of one mode, or the catalogue search step.
+
+        Args:
+            mode: ``ECFP4``, ``MCS``, or ``None`` for the libraries that search
+                by their own method.
+
+        Returns:
+            The step. The catalogue step is named after its libraries and its
+            rows are labelled with them, because no fingerprint produced them.
+        """
+        settings = self._search
+        libraries = self._libraries_for(mode)
+        params: dict[str, Any] = {
             "hit": self._hit.smiles,
             "mode": mode,
-            "libraries": sorted(settings.libraries),
-            "limit": settings.limit,
-            "threshold": settings.threshold,
+            "libraries": sorted(libraries),
+            "limit": self._limit_for(mode),
             _TOOL_VERSION: settings.tool_version or _LIGAND_SEARCH_VERSION,
         }
-        index = mode.lower()
+        if mode is not None:
+            params["threshold"] = settings.threshold_for(mode)
+        index = "-".join(libraries) if mode is None else mode.lower()
         name = execution_name(self._run_id, EXECUTION_STEP_SEARCH, index, params)
         return _FreeStep(
             kind=EXECUTION_STEP_SEARCH,
             index=index,
-            label=mode,
+            label=index.upper() if mode is None else mode,
             name=name,
             digest=name.rsplit(":", 1)[1],
             create=lambda: self._create_search(mode, name),
             read=self._read_search,
         )
 
-    def make_search(self, mode: str) -> LigandSearch:
-        """Make a search object for one mode.
-
-        Only the tool version that was set is passed, so the SDK's pin applies
-        otherwise.
+    def _limit_for(self, mode: str | None) -> int:
+        """Return the most hits one search execution asks for.
 
         Args:
-            mode: The similarity method.
+            mode: The similarity method, or ``None`` for the catalogue search.
+
+        Returns:
+            The limit of the settings, held to what a catalogue-only search
+            accepts for the catalogue step.
+        """
+        if mode is not None:
+            return self._search.limit
+        return min(self._search.limit, LIGAND_SEARCH_CAPPED_LIMIT_MAX)
+
+    def make_search(self, mode: str | None) -> LigandSearch:
+        """Make a search object for one mode, or for the catalogue libraries.
+
+        Only the tool version that was set is passed, so the SDK's pin applies
+        otherwise. The catalogue search is sent neither a mode nor a cutoff,
+        because its libraries use neither.
+
+        Args:
+            mode: The similarity method, or ``None`` for the catalogue search.
 
         Returns:
             The search, which has not been started.
         """
         settings = self._search
-        extra = (
+        extra: dict[str, Any] = (
             {}
             if settings.tool_version is None
             else {_TOOL_VERSION: settings.tool_version}
         )
+        if mode is not None:
+            extra["fingerprint"] = mode
+            extra["threshold"] = settings.threshold_for(mode)
         return LigandSearch(
             query=self._hit,
-            libraries=list(settings.libraries),
-            fingerprint=mode,
-            threshold=settings.threshold,
-            limit=settings.limit,
+            libraries=list(self._libraries_for(mode)),
+            limit=self._limit_for(mode),
             client=self._client,
             **extra,
         )
 
     def _create_search(
-        self, mode: str, name: str
+        self, mode: str | None, name: str
     ) -> tuple[dict[str, Any], _Read | None]:
-        """Create the search of one mode, with an approval of zero.
+        """Create one search, with an approval of zero.
 
         An approval of zero is the seatbelt: a tool that has become a priced one
         parks as a quote instead of running.
 
         Args:
-            mode: The similarity method.
+            mode: The similarity method, or ``None`` for the catalogue search.
             name: The execution name.
 
         Returns:
@@ -1593,17 +1891,15 @@ def _execution_notes(rows: pd.DataFrame) -> list[str]:
 
     Returns:
         Remarks about executions that share a name, about enumerations that are
-        still running (they cannot be cancelled) and about a run that has only
-        made its free steps.
+        still running (they cannot be cancelled), about a search or an
+        enumeration the platform left parked as a quote (the state of the run
+        does not show one, because this workflow never confirms it) and about a
+        run that has only made its free steps.
     """
     if rows.empty:
         return []
     notes = []
-    live = rows[
-        ~rows[_COL_STATUS].isin(
-            {_FAILED, "Cancelled", "FailedQuotation", "InsufficientFunds"}
-        )
-    ]
+    live = rows[~rows[_COL_STATUS].isin(_NOT_LIVE)]
     repeated = int((live[_COL_NAME].value_counts() > 1).sum())
     if repeated:
         notes.append(
@@ -1618,6 +1914,15 @@ def _execution_notes(rows: pd.DataFrame) -> list[str]:
         notes.append(
             f"{len(running)} enumeration(s) are still running and cannot be "
             "cancelled: they finish by themselves"
+        )
+    parked = rows[
+        (rows[_COL_STEP] != EXECUTION_STEP_DOCK) & (rows[_COL_STATUS] == _QUOTED)
+    ]
+    if not parked.empty:
+        notes.append(
+            f"{len(parked)} search or enumeration execution(s) are parked as "
+            "quotes: this workflow confirms none of them, so they cost nothing "
+            "where they are, and cancel() removes them"
         )
     if not (rows[_COL_STEP] == EXECUTION_STEP_DOCK).any():
         notes.append(
@@ -1652,6 +1957,40 @@ def _join_dropped(*frames: pd.DataFrame) -> pd.DataFrame:
     if not parts:
         return _empty_dropped()
     return pd.concat(parts, ignore_index=True)
+
+
+def _as_written(dropped: pd.DataFrame, screened: pd.DataFrame) -> pd.DataFrame:
+    """Name the structures of the screen's dropped rows as their sources wrote them.
+
+    The screen lists the column it read, which is the normalised structure key,
+    while the assembly lists the structure as the source wrote it. Both end up
+    in one table under one column name, so the screen's rows are mapped back
+    through the table that was screened before they are joined.
+
+    Args:
+        dropped: The rows the screen removed.
+        screened: The candidate table the screen was given.
+
+    Returns:
+        The dropped rows, with the structure spelled as its source wrote it
+        wherever the key is one of the screened table's.
+    """
+    if dropped.empty or not {_COL_SMILES, CANDIDATE_STRUCTURE_KEY_COLUMN} <= set(
+        screened.columns
+    ):
+        return dropped
+    written = dict(
+        zip(
+            screened[CANDIDATE_STRUCTURE_KEY_COLUMN],
+            screened[_COL_SMILES],
+            strict=True,
+        )
+    )
+    mapped = dropped.copy()
+    mapped[_COL_SMILES] = [
+        written.get(value, value) for value in mapped[_COL_SMILES].tolist()
+    ]
+    return mapped
 
 
 def _empty_candidates() -> pd.DataFrame:
@@ -1720,11 +2059,10 @@ class CandidateWorkflow:
     repeating it. A new run id starts a new run. :meth:`find_runs` lists the runs
     of a project if the id was lost.
 
-    At the time of writing only docking has a price; searches, enumerations and
-    the local checks are free. A search or an enumeration that the platform parks
-    as a quote anyway is cancelled and refused, never confirmed by the workflow.
-    An enumeration is created without an approve amount (see the module
-    docstring).
+    Docking the chosen candidates is the only work this workflow confirms. A
+    search or an enumeration that the platform parks as a quote is cancelled and
+    refused, never confirmed here. An enumeration is created without an approve
+    amount (see the module docstring).
     """
 
     def __init__(
@@ -1768,8 +2106,11 @@ class CandidateWorkflow:
                 points ``[*:1]``, ``[*:2]`` or none. The groups of the hit outside
                 it are the sites that are enumerated.
             budget: An upper bound on the number of candidates that will be
-                registered and docked, at least 1. The local docking-input screen
-                can remove a few after the cut.
+                registered and docked, from 1 to
+                :data:`~deeporigin.utils.constants.CANDIDATE_BUDGET_MAX`. The
+                local docking-input screen can remove a few after the cut. Every
+                candidate that is kept becomes a project ligand that no step of
+                this package removes, so the ceiling bounds what one run writes.
             run_id: Names the run. Required: 8 to 64 letters, digits and hyphens,
                 the first 8 letters or digits (a ``str(uuid.uuid4())`` qualifies).
                 Write it into your notebook and keep it: it is how a restarted
@@ -1782,7 +2123,13 @@ class CandidateWorkflow:
                 ``run-`` and the first 8 characters of the run id.
             final_size: The size of the final batch, from 1 to ``budget``.
                 Defaults to 100, or ``budget`` when that is smaller.
-            seed: The seed of the selection, from 0 to 2147483647.
+            seed: The seed of the selection, from 0 to 2147483647. It only
+                varies a diversity pick that has no score to start from, and
+                every candidate of a run is scored by its similarity to the
+                hit, so changing it does not change the pool this workflow
+                produces. It does not seed the enumeration either, which has
+                ``enumeration.seed`` of its own. Change ``budget``, ``exclude``,
+                the shares or the property windows to get another selection.
             shares: How the budget is split between ``score``, ``diversity`` and
                 ``coverage``. Defaults to 0.5, 0.3 and 0.2.
             search: The library search settings.
@@ -1791,7 +2138,11 @@ class CandidateWorkflow:
                 gives :data:`DEFAULT_PROPERTY_FILTERS`; an empty sequence applies
                 none.
             fixed_core: A core every enumerated candidate must contain. ``None``
-                means ``core``.
+                means ``core``. It is one connected substructure: a pattern of
+                several disconnected fragments is refused, so one run holds one
+                motif. It is applied here, to the candidates: it is not sent to
+                the docking tool, which works out its own common substructure
+                from the structures it is given.
             fixed_core_scope: ``"enumeration"`` applies the fixed core to
                 enumerated candidates, ``"all"`` to library hits too.
             exclude: Structures never to propose. The hit itself is always excluded.
@@ -1807,7 +2158,9 @@ class CandidateWorkflow:
                 in this session.
         """
         self._run_id = validate_run_id(run_id)
-        self._budget = _plain_int("budget", budget, minimum=1)
+        self._budget = _plain_int(
+            "budget", budget, minimum=1, maximum=CANDIDATE_BUDGET_MAX
+        )
         self._final_size = _plain_int(
             "final_size",
             min(_DEFAULT_FINAL_SIZE, self._budget)
@@ -1817,8 +2170,8 @@ class CandidateWorkflow:
             maximum=self._budget,
         )
         self._seed = _plain_int(_SEED, seed, minimum=0, maximum=CANDIDATE_MAX_SEED)
+        checked_shares(self._budget, _checked_mapping("shares", shares))
         self._shares = None if shares is None else dict(shares)
-        checked_shares(self._budget, self._shares)
         self._search = _checked_settings("search settings", search, SearchSettings)
         self._enumeration = _checked_settings(
             "enumeration settings", enumeration, EnumerationSettings
@@ -1832,7 +2185,7 @@ class CandidateWorkflow:
             "fixed_core_scope", fixed_core_scope, _SCOPES
         )
         self._property_filters = checked_filters(property_filters)
-        self._exclude = checked_exclude(exclude)
+        self._exclude = checked_exclude(_checked_iterable("exclude", exclude))
         self._fixed_core = core if fixed_core is None else fixed_core
         checked_core(self._fixed_core, self._core_format, self._fixed_core_scope)
         self._protein = protein
@@ -1882,7 +2235,7 @@ class CandidateWorkflow:
         """
         factory = self._factory()
         try:
-            for mode in self._search.modes:
+            for mode in factory.search_modes():
                 factory.make_search(mode)
             if self._enumeration.enabled:
                 for atoms in self._sites.values():
@@ -1940,10 +2293,12 @@ class CandidateWorkflow:
         """A copy of the candidates that were removed and listed, with the reason.
 
         The columns are ``smiles``, ``source``, ``stage``, ``reason`` and
-        ``detail``. Candidates merged into another of the same structure are
-        counted in the stage counts and not listed. A candidate that could not be
-        registered is listed here; one that was registered and ended without a
-        docking score is not: it stays in :attr:`candidates`.
+        ``detail``. The structure is spelled as its source wrote it, whichever
+        stage removed the row, so it can be matched against the candidate
+        table's ``smiles``. Candidates merged into another of the same
+        structure are counted in the stage counts and not listed. A candidate
+        that could not be registered is listed here; one that was registered and
+        ended without a docking score is not: it stays in :attr:`candidates`.
         """
         return self._dropped.copy()
 
@@ -1959,7 +2314,8 @@ class CandidateWorkflow:
         assembled into at most ``budget`` candidates, and the candidates are
         screened locally for what the docking tool would reject. Nothing is
         registered and no paid execution is created. The results are kept, so a
-        second call repeats nothing.
+        second call repeats nothing: it makes no request for them, and the
+        access token has only to last for what the call itself does.
 
         A price estimate is given only when asked for: with ``unit_price`` (a price
         for docking one candidate, which you supply) or with ``probe_price=True``,
@@ -1973,25 +2329,28 @@ class CandidateWorkflow:
             unit_price: The price of docking one candidate, a finite number above
                 zero, to multiply by the number of candidates.
             probe_price: Quote docking the registered hit to read a price. The
-                hit must have an id, the protein an id and the reference pose a
-                file on the platform.
+                hit must have an id and a structure file, the protein an id and
+                the reference pose a file on the platform.
 
         Returns:
             The plan.
 
         Raises:
             ValueError: If both price sources are given, ``unit_price`` is not a
-                finite number above zero, or ``probe_price`` is set and the hit,
-                the protein or the reference pose is not on the platform.
+                finite number above zero, or ``probe_price`` is set and the hit
+                (its id and its structure file), the protein or the reference
+                pose is not on the platform.
             TokenExpiryError: If the access token is too close to its expiry.
-            StageError: If a search or enumeration failed for good or did not
-                finish in time, or no candidate is left.
+            StageError: If a search or enumeration failed for good, did not
+                finish in time or completed without its results becoming
+                readable, or no candidate is left.
             ApprovalError: If a free step was found parked as a quote.
             RunMismatchError: If a step of this run id exists with other inputs.
             PlatformRestrictionError: If the platform refuses a request.
         """
         price = self._checked_price_request(unit_price, probe_price)
-        self._guard.check(self._guard.min_start_seconds)
+        if self._free is None:
+            self._guard.check(self._guard.min_start_seconds)
         free = self._free_state()
         estimate, basis, notes = self._estimate(
             price, probe_price, len(free.candidates)
@@ -2027,9 +2386,10 @@ class CandidateWorkflow:
 
         Raises:
             ValueError: If both sources are given, the price is not a finite number
-                above zero, or a probe is asked for and the hit, the protein or the
-                reference pose is not on the platform yet. A plan uploads and
-                registers nothing, so a probe cannot send them.
+                above zero, or a probe is asked for and the hit (its id and its
+                structure file), the protein or the reference pose is not on the
+                platform yet. A plan uploads and registers nothing, so a probe
+                cannot send them.
         """
         price = (
             None
@@ -2046,12 +2406,21 @@ class CandidateWorkflow:
         """Check that the price probe has nothing to upload or register.
 
         Raises:
-            ValueError: If the hit has no id, the protein has no id, or the
-                reference pose has no file on the platform.
+            ValueError: If the hit has no id or no file on the platform, the
+                protein has no id, or the reference pose has no file on the
+                platform.
         """
         if not getattr(self._reference_ligand, "id", None):
             raise ValueError(
                 "probe_price needs a registered hit: reference_ligand.id is not set"
+            )
+        if getattr(self._reference_ligand, "remote_path", None) is None:
+            raise ValueError(
+                "probe_price needs the structure file of the hit to be on the "
+                "platform already (reference_ligand.remote_path is not set): a "
+                "plan uploads and registers nothing, and docking the hit needs "
+                "its file. A hit made from a SMILES string alone has none even "
+                "once it is registered. Sync the hit first, or give unit_price."
             )
         if not getattr(self._protein, "id", None):
             raise ValueError(
@@ -2125,13 +2494,28 @@ class CandidateWorkflow:
         )
         self._mark = time.perf_counter()
         searches, enumerations = self._run_free_steps()
-        self._record(_steps_stage(_STAGE_SEARCH, searches, "truncated"))
+        silent = _libraries_without_rows(searches, self._search.libraries)
+        self._record(
+            _steps_stage(
+                _STAGE_SEARCH,
+                searches,
+                "truncated",
+                extra_notes=[f"no_rows:{library}" for library in silent],
+            )
+        )
         if self._enumeration.enabled:
-            self._record(_steps_stage(_STAGE_ENUMERATE, enumerations, "capped"))
+            self._record(
+                _steps_stage(
+                    _STAGE_ENUMERATE,
+                    enumerations,
+                    "capped",
+                    asked_for=self._enumeration.target_count,
+                )
+            )
         else:
             self._record(StageCount(_STAGE_ENUMERATE, 0, 0, 0, 0, 0, {}, ("disabled",)))
         _raise_for_failures(searches + enumerations)
-        warnings.extend(self._free_step_warnings(enumerations))
+        warnings.extend(self._free_step_warnings(enumerations, silent))
         assembled = self._assemble(searches, enumerations)
         candidates, dropped = assembled.candidates, assembled.dropped
         self._record(assembled.stages[0])
@@ -2145,7 +2529,7 @@ class CandidateWorkflow:
                 candidates, allowed_elements=self._docking.allowed_elements
             )
             self._record(screened.stages[0])
-            dropped = _join_dropped(dropped, screened.dropped)
+            dropped = _join_dropped(dropped, _as_written(screened.dropped, candidates))
             candidates = screened.candidates
             if screened.stages[0].n_dropped:
                 warnings.append(_prescreen_warning(screened.stages[0]))
@@ -2183,24 +2567,36 @@ class CandidateWorkflow:
         )
         self._mark = now
 
-    def _free_step_warnings(self, enumerations: Sequence[_StepOutcome]) -> list[str]:
+    def _free_step_warnings(
+        self, enumerations: Sequence[_StepOutcome], silent: Sequence[str] = ()
+    ) -> list[str]:
         """Collect what to know about the free steps before running.
 
         Args:
             enumerations: The outcomes of the enumerations.
+            silent: The libraries that were searched and returned no row.
 
         Returns:
-            The warnings: capped enumerations and a third-party library.
+            The warnings: enumerations that reached or fell short of the target
+            count, libraries that answered with nothing, and a third-party
+            library.
         """
         warnings = []
+        asked_for = self._enumeration.target_count
         for outcome in enumerations:
-            if outcome.result is not None and outcome.result.cap_hit:
-                text = (
-                    f"the enumeration of site {outcome.step.label} reached its "
-                    "target count: the products kept are a sample"
-                )
+            text = _enumeration_warning(outcome, asked_for)
+            if text is not None:
                 warnings.append(text)
                 logger.warning("%s", text)
+        for library in silent:
+            text = (
+                f"the search of {library} came back with no rows at all: a "
+                "library that fails while a search runs is still reported as "
+                "complete, so its hits may be missing from this pool. Searching "
+                "it again needs a new run id"
+            )
+            warnings.append(text)
+            logger.warning("%s", text)
         if "onepot" in self._search.libraries:
             warnings.append(
                 "the structure of the hit is sent to a third party: onepot is searched"
@@ -2212,8 +2608,9 @@ class CandidateWorkflow:
 
         Two worker threads of an explicit pool (never a ``with`` block, which would
         wait for the slowest worker on an interrupt) carry the two stages. An
-        interrupt sets the stop flag, so the waits end at once, and stops with a
-        message that names the run id.
+        interrupt sets the stop flag, which a worker reads between two wait
+        slices, so its wait ends within a slice of the interrupt, and stops with
+        a message that names the run id.
 
         Returns:
             The outcomes of the searches and of the enumerations.
@@ -2264,7 +2661,7 @@ class CandidateWorkflow:
 
     @staticmethod
     def _collect(pending: list[futures.Future]) -> None:
-        """Wait for the workers in short slices, so that an interrupt is seen at once.
+        """Wait for the workers in short slices, so that an interrupt is seen within one.
 
         Args:
             pending: The futures of the workers.
@@ -2294,7 +2691,9 @@ class CandidateWorkflow:
         Returns:
             One outcome per mode.
         """
-        return runner.run([factory.search_step(mode) for mode in self._search.modes])
+        return runner.run(
+            [factory.search_step(mode) for mode in factory.search_modes()]
+        )
 
     def _enumeration_stage(
         self, runner: _StepRunner, factory: _StepFactory
@@ -3093,7 +3492,8 @@ class CandidateWorkflow:
         without a read of the results (``None`` before one). With ``deep=True``
         the docking scores of the candidates this instance has registered are
         read as well and replace them when they can be read; an instance that has
-        registered no candidates says so in the notes.
+        registered no candidates, or whose run stopped before the protein reached
+        the platform, leaves them unknown and says so in the notes.
 
         Args:
             deep: Whether to read the docking results too (slower).
@@ -3187,6 +3587,17 @@ class CandidateWorkflow:
                     "free_docked are unknown"
                 ],
             )
+        protein_id = getattr(self._protein, "id", None)
+        if not isinstance(protein_id, str) or not protein_id:
+            return (
+                None,
+                None,
+                (),
+                [
+                    "the protein is not on the platform yet, so docking results "
+                    "were not read: has_gaps and free_docked are unknown"
+                ],
+            )
         docking_ids = rows.loc[
             rows[_COL_STEP] == EXECUTION_STEP_DOCK, _COL_EXECUTION_ID
         ]
@@ -3194,7 +3605,7 @@ class CandidateWorkflow:
             self._client,
             ligand_ids=ids,
             execution_ids=[str(i) for i in docking_ids],
-            protein_id=self._protein.id,
+            protein_id=protein_id,
         )
         missing = len(ids) - len(scores)
         stage = StageCount(
@@ -3213,9 +3624,11 @@ class CandidateWorkflow:
         """Cancel every execution of the run that can still be cancelled.
 
         A parked quote, a created, queued or running execution is cancelled. An
-        enumeration cannot be cancelled and finishes by itself: it is listed in
-        the notes. An execution that is already confirmed and running is
-        cancelled too, but what it has already used may still be charged.
+        enumeration the service has taken cannot be cancelled and finishes by
+        itself: it is listed in the notes. One parked as a quote has not been
+        taken and nothing would finish it, so it is cancelled like any other
+        quote. An execution that is already confirmed and running is cancelled
+        too, but what it has already used may still be charged.
 
         It does not stop another call that is still working on the same run id:
         that call may create the cancelled executions again. Interrupt that call
@@ -3239,6 +3652,11 @@ class CandidateWorkflow:
     def _cancel_row(self, row: pd.Series) -> str | None:
         """Cancel one execution of the run, or say why it was not.
 
+        An enumeration the service has taken is left to finish. One that is
+        parked as a quote is cancelled: nothing is running, so the note would
+        not be true of it, and a step the run finds parked is cancelled on the
+        way through anyway.
+
         Args:
             row: A row of the run's executions.
 
@@ -3246,7 +3664,7 @@ class CandidateWorkflow:
             A remark when the execution was not cancelled, else ``None``.
         """
         name = row[_COL_NAME]
-        if row[_COL_STEP] == EXECUTION_STEP_ENUM:
+        if row[_COL_STEP] == EXECUTION_STEP_ENUM and row[_COL_STATUS] != _QUOTED:
             return f"{name} cannot be cancelled: an enumeration finishes by itself"
         execution_id = str(row[_COL_EXECUTION_ID])
         error = self._try_cancel(execution_id)
@@ -3268,11 +3686,18 @@ class CandidateWorkflow:
 
         Returns:
             The error the platform answered with, or ``None`` when it cancelled.
+            A network error is wrapped, so that it is a note like any other and
+            the executions after this one are still cancelled.
         """
         try:
             self._client.executions.cancel(execution_id)
         except DeepOriginException as error:
             return error
+        except httpx.TransportError as error:
+            return DeepOriginException(
+                title="The platform could not be reached",
+                message=f"the platform could not be reached: {error}",
+            )
         return None
 
     @staticmethod
@@ -3415,7 +3840,12 @@ def _checked_project(project_id: str | None, client: DeepOriginClient | None) ->
 
 
 def _steps_stage(
-    stage: str, outcomes: Sequence[_StepOutcome], cap_note: str
+    stage: str,
+    outcomes: Sequence[_StepOutcome],
+    cap_note: str,
+    *,
+    asked_for: int | None = None,
+    extra_notes: Sequence[str] = (),
 ) -> StageCount:
     """Count the free steps of one stage.
 
@@ -3423,11 +3853,17 @@ def _steps_stage(
         stage: The stage name.
         outcomes: The outcomes of the stage's steps.
         cap_note: The prefix of the note for a result the tool cut short.
+        asked_for: The rows each step was asked for, or ``None`` when the step
+            was given no count. A step that returned fewer rows than this
+            without reporting a cut-short result is noted as well: the count is
+            an upper bound, so a short result cannot be told from a complete one
+            by the tool's flag alone.
+        extra_notes: Notes about the stage as a whole, added after the others.
 
     Returns:
         The count: executions requested, completed with results read, failed, with
-        notes for empty results, cut-short results and executions that were found
-        instead of created.
+        notes for empty results, cut-short results, results below the count that
+        was asked for and executions that were found instead of created.
     """
     done = [
         (outcome, outcome.result) for outcome in outcomes if outcome.result is not None
@@ -3440,8 +3876,11 @@ def _steps_stage(
     for outcome, result in done:
         if result.frame.empty:
             notes.append(f"empty_result:{outcome.step.label}")
+        elif _below_target(result, asked_for):
+            notes.append(f"below_target:{outcome.step.label}")
         if result.cap_hit:
             notes.append(f"{cap_note}:{outcome.step.label}")
+    notes.extend(extra_notes)
     return StageCount(
         stage,
         len(outcomes),
@@ -3452,6 +3891,81 @@ def _steps_stage(
         {CANDIDATE_REASON_EXECUTION_FAILED: failed} if failed else {},
         tuple(notes),
     )
+
+
+def _enumeration_warning(outcome: _StepOutcome, asked_for: int | None) -> str | None:
+    """Say what to know about one site's products before running.
+
+    Args:
+        outcome: The outcome of the site's enumeration.
+        asked_for: The products the site was asked for, or ``None``.
+
+    Returns:
+        The warning text, or ``None`` when the site returned what was asked for.
+    """
+    result = outcome.result
+    if result is None:
+        return None
+    site = outcome.step.label
+    if result.cap_hit:
+        return (
+            f"the enumeration of site {site} returned as many products as it was "
+            "asked for: the products kept are a sample, and more exist"
+        )
+    if _below_target(result, asked_for):
+        return (
+            f"the enumeration of site {site} returned {len(result.frame)} of the "
+            f"{asked_for} products asked for: the target count is an upper bound, "
+            "not a promise, so the products are not every analogue of the site"
+        )
+    return None
+
+
+def _libraries_without_rows(
+    outcomes: Sequence[_StepOutcome], requested: Sequence[str]
+) -> tuple[str, ...]:
+    """Name the libraries that were searched and returned no row at all.
+
+    A search completes even when one of several libraries falls over during the
+    run, and the result then holds the other libraries' hits only. Nothing else
+    compares what came back with what was asked for.
+
+    Args:
+        outcomes: The outcomes of the searches.
+        requested: The libraries the settings asked for.
+
+    Returns:
+        The requested libraries that no row names, in the order they were
+        asked for; nothing when no result says which library its rows came
+        from.
+    """
+    answered: set[str] = set()
+    named = False
+    for outcome in outcomes:
+        frame = _rows_of(outcome)
+        if _COL_LIBRARY not in frame.columns:
+            continue
+        named = True
+        answered.update(str(value) for value in frame[_COL_LIBRARY].dropna().unique())
+    if not named:
+        return ()
+    return tuple(library for library in requested if library not in answered)
+
+
+def _below_target(result: _Read, asked_for: int | None) -> bool:
+    """Say whether a result holds fewer rows than the step was asked for.
+
+    Args:
+        result: The rows a step returned and what the tool said about them.
+        asked_for: The rows the step was asked for, or ``None``.
+
+    Returns:
+        ``True`` when a count was asked for, the tool did not report the result
+        as cut short and fewer rows came back than were asked for.
+    """
+    if asked_for is None or result.cap_hit:
+        return False
+    return len(result.frame) < asked_for
 
 
 def _raise_for_failures(outcomes: Sequence[_StepOutcome]) -> None:
@@ -3477,8 +3991,12 @@ def _raise_for_failures(outcomes: Sequence[_StepOutcome]) -> None:
         if failed[0].step.kind == EXECUTION_STEP_SEARCH
         else _STAGE_ENUMERATE,
         fix=(
-            "Look at the reasons above. Call plan() again with the same run id to "
-            "try again, or raise limits.max_free_step_attempts."
+            "Look at the reasons above. The step has used up the attempts the "
+            "platform shows for it, so another call under the same limits "
+            "creates nothing and stops here again: build the workflow again "
+            "with the same run id and the same inputs and a higher "
+            "limits.max_free_step_attempts to let it try once more, or start a "
+            "new run id once the cause is dealt with."
         ),
     )
 

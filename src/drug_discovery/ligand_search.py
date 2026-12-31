@@ -59,18 +59,19 @@ import os
 from pathlib import Path
 import tempfile
 from typing import Any, Self, TypeVar
+import warnings
 
 from beartype import beartype
 import pandas as pd
 
-from deeporigin.drug_discovery.execution import Execution
+from deeporigin.drug_discovery.execution import Execution, IngestionOutcome
 from deeporigin.drug_discovery.execution_mixins import (
     AsyncExecutableMixin,
     SyncExecutableMixin,
 )
 from deeporigin.drug_discovery.notebook_watch_mixin import NotebookWatchMixin
 from deeporigin.drug_discovery.structures.ligand import Ligand
-from deeporigin.exceptions import DeepOriginException
+from deeporigin.exceptions import DeepOriginException, PlatformRestrictionError
 from deeporigin.platform.client import DeepOriginClient
 from deeporigin.platform.constants import (
     TERMINAL_STATES,
@@ -87,6 +88,7 @@ from deeporigin.utils.constants import (
     LIGAND_SEARCH_DEFAULT_LIMIT,
     LIGAND_SEARCH_DEFAULT_THRESHOLD,
     LIGAND_SEARCH_FINGERPRINTS,
+    LIGAND_SEARCH_LARGE_LIMIT_MIN_VERSION,
     LIGAND_SEARCH_LIBRARIES,
     LIGAND_SEARCH_LIMIT_MAX,
     LIGAND_SEARCH_LIMIT_MIN,
@@ -101,6 +103,14 @@ from deeporigin.utils.constants import (
 )
 
 _Number = TypeVar("_Number", int, float)
+
+
+_MAX_STORED_SMILES_LENGTH = 10_000
+"""Longest stored query SMILES :meth:`LigandSearch.from_dto` hands to the parser.
+
+Well above any real molecule. A longer stored value is read as absent, because
+the parser is native code: a pathological string can end the interpreter rather
+than raise, which would take :meth:`LigandSearch.list` down with it."""
 
 
 _MAX_POLL_INTERVAL_SECONDS = 86_400
@@ -218,8 +228,16 @@ class LigandSearch(
                 :data:`~deeporigin.utils.constants.LIGAND_SEARCH_LIMIT_MAX`.
                 A search that covers only ``onepot`` is held to
                 :data:`~deeporigin.utils.constants.LIGAND_SEARCH_CAPPED_LIMIT_MAX`.
-                Applied once, after hits from every library are merged and
-                ranked together. Booleans are rejected.
+                A value above that ceiling needs ligand-search
+                3.1.0 or newer registered on the environment
+                (:data:`~deeporigin.utils.constants.LIGAND_SEARCH_LARGE_LIMIT_MIN_VERSION`);
+                an environment still on an older release refuses it. Applied
+                once, after hits from every library are merged and ranked
+                together. A limit in the tens of thousands takes proportionally
+                longer to run: submit it with :meth:`start` and collect it with
+                :meth:`~deeporigin.drug_discovery.execution.Execution.wait`
+                rather than relying on the default :meth:`run` timeout.
+                Booleans are rejected.
             tool_version: Platform tool version to run. Settable so callers can
                 pin or upgrade independently of the SDK release.
             client: Optional API client. Uses the default if not provided.
@@ -361,6 +379,24 @@ class LigandSearch(
         """
         return bool(set(self._libraries) & LIGAND_SEARCH_THIRD_PARTY_LIBRARIES)
 
+    def _warn_about_third_party_egress(self) -> None:
+        """Warn when submitting this search sends the query outside Deep Origin.
+
+        Selecting a third-party library is an explicit opt-in, but the opt-in
+        can be several calls away from the submission (a copied snippet, a
+        rehydrated execution, :meth:`duplicate`), so the egress is announced
+        again every time a payload is built.
+        """
+        if not self.sends_query_to_third_party:
+            return
+        outside = sorted(set(self._libraries) & LIGAND_SEARCH_THIRD_PARTY_LIBRARIES)
+        warnings.warn(
+            f"This search sends the query structure outside Deep Origin: "
+            f"{outside} are served by third parties, which receive the query "
+            "SMILES. Drop them from libraries to keep the query in Deep Origin.",
+            stacklevel=3,
+        )
+
     @property
     def cap_hit(self) -> bool | None:
         """Whether the tool reported the results CSV as cut short.
@@ -438,6 +474,7 @@ class LigandSearch(
             )
         self._validate()
         assert self._query is not None  # narrowed by _validate
+        self._warn_about_third_party_egress()
 
         query_input: dict[str, Any] = {"smiles": self._query.smiles}
         if self._query.id is not None:
@@ -463,6 +500,76 @@ class LigandSearch(
             payload["approveAmount"] = approve_amount
         return payload
 
+    def _submit(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Create the execution, explaining a rejection the tool version causes.
+
+        The pinned tool version is a bare major, which the platform resolves to
+        the newest registered release of that major. A ``limit`` above
+        :data:`~deeporigin.utils.constants.LIGAND_SEARCH_CAPPED_LIMIT_MAX` is
+        therefore accepted by the SDK but refused by an environment where only
+        an older release is registered, with a message that names no version.
+
+        Args:
+            payload: Body for ``executions.create``.
+
+        Returns:
+            The created execution payload.
+
+        Raises:
+            DeepOriginException: Whatever the create raised, with the
+                prerequisite spelled out when the rejection can be explained by
+                the registered tool version.
+        """
+        try:
+            return self._create_execution(data=payload)
+        except PlatformRestrictionError:
+            raise
+        except DeepOriginException as error:
+            if (
+                error.http_status != 400
+                or self._limit <= LIGAND_SEARCH_CAPPED_LIMIT_MAX
+            ):
+                raise
+            raise DeepOriginException(
+                title="Ligand search rejected the request",
+                message=(
+                    f"{error.user_message} This search asks for limit="
+                    f"{self._limit}, which needs ligand-search "
+                    f"{LIGAND_SEARCH_LARGE_LIMIT_MIN_VERSION} or newer to be "
+                    f"registered. tool_version={self.tool_version!r} resolves to "
+                    "the newest registered release of that major version, so an "
+                    f"environment still on an older one caps limit at "
+                    f"{LIGAND_SEARCH_CAPPED_LIMIT_MAX}."
+                ),
+                fix=(
+                    f"Lower limit to {LIGAND_SEARCH_CAPPED_LIMIT_MAX} or less, or "
+                    "ask for the newer tool version to be registered."
+                ),
+                http_status=error.http_status,
+                response_data=error.response_data,
+            ) from error
+
+    def _refuse_a_second_submission(self) -> None:
+        """Refuse to submit when this instance already has an unfinished search.
+
+        :meth:`run` would otherwise create a second execution and rebind
+        :attr:`id` to it, orphaning the first one while it keeps running.
+        :meth:`~deeporigin.drug_discovery.execution_mixins.AsyncExecutableMixin.start`
+        refuses the same way.
+
+        Raises:
+            ValueError: If this instance has an execution in a non-terminal
+                state.
+        """
+        status = getattr(self, "status", None)
+        if status is None or status in TERMINAL_STATES:
+            return
+        raise ValueError(
+            f"Cannot run: execution {self.id!r} is already in {status!r} state. "
+            "Call wait() and then get_results() on this instance to collect it, "
+            "or duplicate() this search to submit a second one."
+        )
+
     @beartype
     def run(
         self,
@@ -481,7 +588,12 @@ class LigandSearch(
             timeout: Longest time, in seconds, to wait for a queued search.
                 ``None`` waits indefinitely. When it runs out, the search keeps
                 running: call :meth:`~deeporigin.drug_discovery.execution.Execution.wait`
-                and then :meth:`get_results` on this instance.
+                and then :meth:`get_results` on this instance. This bounds the
+                wait for the search itself, not the whole call: on the queued
+                route, collecting the results can add up to
+                300 seconds
+                (:data:`~deeporigin.utils.constants.SYNC_RUN_INGESTION_TIMEOUT_SECONDS`)
+                while data platform finishes ingesting them.
             poll_interval: Seconds between status checks while waiting.
 
         Returns:
@@ -491,9 +603,13 @@ class LigandSearch(
         Raises:
             ValueError: If ``poll_interval`` is not a positive number of at most
                 86400 seconds (one day), or ``timeout`` is neither ``None`` nor
-                a positive number. ``NaN``, infinity and booleans are refused
-                too. Checked before anything is submitted, so no execution is
-                created.
+                a positive number. ``NaN`` and booleans are refused for both;
+                infinity is refused for ``poll_interval`` (it is above the
+                one-day bound) and accepted for ``timeout``, where it means the
+                same as ``None``. Also raised when this instance already has an
+                execution that has not finished, since that one would be
+                orphaned. Everything is checked before anything is submitted,
+                so no execution is created.
             DeepOriginException: If the execution did not complete successfully
                 (the message carries the platform's reason, when it gave one),
                 did not finish within ``timeout``, or no results CSV could be
@@ -512,7 +628,8 @@ class LigandSearch(
             raise ValueError(
                 f"timeout must be a positive number or None, got {timeout!r}."
             )
-        dto = self._create_execution(data=self._make_payload(sync=True))
+        self._refuse_a_second_submission()
+        dto = self._submit(self._make_payload(sync=True))
         self.update_from_dto(dto)
 
         if self.status not in TERMINAL_STATES:
@@ -528,7 +645,8 @@ class LigandSearch(
                     ),
                 ) from error
 
-        self._raise_unless_completed(dto)
+        # get_results() checks the same payload for a successful completion
+        # before it reads anything, so there is no second check here.
         return self.get_results(dto)
 
     @beartype
@@ -574,7 +692,7 @@ class LigandSearch(
                 no ``executionId``.
         """
         payload = self._make_payload(approve_amount=approve_amount, sync=False)
-        execution_dto = self._create_execution(data=payload)
+        execution_dto = self._submit(payload)
         if execution_dto.get("executionId") is None:
             raise ValueError("Execution response must contain 'executionId'")
         self.update_from_dto(execution_dto)
@@ -635,7 +753,8 @@ class LigandSearch(
             A DataFrame of hits, best score first.
 
         Raises:
-            ValueError: If :attr:`id` is unset.
+            ValueError: If :attr:`id` is unset, or ``dto`` describes a different
+                execution.
             DeepOriginException: If the execution has not finished or did not
                 succeed, or no results CSV could be found.
         """
@@ -694,7 +813,8 @@ class LigandSearch(
             dto: Execution payload, or ``None`` to fetch it.
 
         Raises:
-            ValueError: If :attr:`id` is unset.
+            ValueError: If :attr:`id` is unset, or ``dto`` describes a different
+                execution.
             DeepOriginException: If the execution has not finished or did not
                 succeed, or names no results CSV.
         """
@@ -703,25 +823,25 @@ class LigandSearch(
             dto = self.client.executions.get(exec_id)  # ty:ignore[unresolved-attribute]
         if not isinstance(dto, dict):
             dto = {}
+        supplied_id = dto.get("executionId")
+        if supplied_id is not None and supplied_id != exec_id:
+            raise ValueError(
+                f"The execution payload describes execution {supplied_id!r}, "
+                f"not {exec_id!r}. Pass this execution's payload, or none at "
+                "all to have it fetched."
+            )
         self._raise_unless_completed(dto)
 
         job_outputs = dto.get("jobOutputs")
         pointer = self._pointer_from_summary(
             job_outputs if isinstance(job_outputs, dict) else {}
         )
-        ingested = True
+        ingestion: IngestionOutcome = "confirmed"
         if pointer is None:
-            ingested = self._wait_for_result_ingestion()
+            ingestion = self._wait_for_result_ingestion()
             pointer = self._pointer_from_result_rows()
-        if pointer is None and not ingested:
-            raise DeepOriginException(
-                title="Ligand search results not ready",
-                message=(
-                    f"Ligand search execution {exec_id!r} completed, but data "
-                    "platform has not confirmed that its results are ingested yet. "
-                    "Call get_results() again in a moment."
-                ),
-            )
+        if pointer is None and ingestion != "confirmed":
+            raise self._ingestion_error(exec_id, ingestion)
         if pointer is None:
             raise DeepOriginException(
                 title="No ligand search results",
@@ -737,6 +857,38 @@ class LigandSearch(
         self._row_count = pointer["row_count"]
 
     @staticmethod
+    def _ingestion_error(
+        exec_id: str, ingestion: IngestionOutcome
+    ) -> DeepOriginException:
+        """Build the error for a run whose results never reached the data platform.
+
+        Args:
+            exec_id: Execution the results belong to.
+            ingestion: Why no results pointer could be read.
+
+        Returns:
+            An exception that says whether calling again can help.
+        """
+        if ingestion == "failed":
+            return DeepOriginException(
+                title="Ligand search results were not ingested",
+                message=(
+                    f"Ligand search execution {exec_id!r} completed, but data "
+                    "platform ingestion of its results ended without success, so "
+                    "its results cannot be read. Calling get_results() again "
+                    "will not change that; run the search again."
+                ),
+            )
+        return DeepOriginException(
+            title="Ligand search results not ready",
+            message=(
+                f"Ligand search execution {exec_id!r} completed, but data "
+                "platform has not confirmed that its results are ingested yet. "
+                "Call get_results() again in a moment."
+            ),
+        )
+
+    @staticmethod
     def _pointer_from_summary(source: dict[str, Any]) -> dict[str, Any] | None:
         """Normalize a results summary or result row into one pointer dict.
 
@@ -744,6 +896,11 @@ class LigandSearch(
         (``results_csv``, ``truncated``) and the result row a queued search
         publishes (``csv_file_path``, ``cap_hit``); both carry ``row_count``
         and ``search_mode``.
+
+        Every field is read defensively: this is server JSON, and a malformed
+        value must not raise an error the documented API does not name. A path
+        that is not a string names no results file, and a row count that is not
+        a number reads as absent.
 
         Args:
             source: Summary or result-row dict.
@@ -753,14 +910,21 @@ class LigandSearch(
             ``cap_hit``, or ``None`` when ``source`` names no results file.
         """
         csv_path = source.get("results_csv") or source.get("csv_file_path")
-        if not csv_path:
+        if not isinstance(csv_path, str) or not csv_path:
             return None
-        row_count = source.get("row_count")
+        truncated = source.get("truncated")
+        if truncated is None:
+            truncated = source.get("cap_hit", False)
+        stored_rows = source.get("row_count")
+        try:
+            row_count = None if stored_rows is None else int(stored_rows)
+        except (TypeError, ValueError, OverflowError):
+            row_count = None
         return {
-            "csv_file_path": str(csv_path),
+            "csv_file_path": csv_path,
             "search_mode": source.get("search_mode"),
-            "row_count": int(row_count) if row_count is not None else None,
-            "cap_hit": bool(source.get("truncated", source.get("cap_hit", False))),
+            "row_count": row_count,
+            "cap_hit": bool(truncated),
         }
 
     def _pointer_from_result_rows(self) -> dict[str, Any] | None:
@@ -800,10 +964,12 @@ class LigandSearch(
     def duplicate(self, *, client: DeepOriginClient | None = None) -> Self:
         """Create a fresh copy with the same search but no execution state.
 
-        The copy has no ``id``, ``status`` or result metadata
-        (:attr:`cap_hit`, :attr:`row_count`, :attr:`search_mode`,
-        :attr:`results_csv_path` are all ``None``), and is ready for
-        :meth:`run` or :meth:`start`.
+        The copy has no ``id``, ``status``, execution payload, progress,
+        lifecycle timestamps or result metadata (:attr:`cap_hit`,
+        :attr:`row_count`, :attr:`search_mode`, :attr:`results_csv_path` are
+        all ``None``), and is ready for :meth:`run` or :meth:`start`. It does
+        not share the source's notebook watch task either, so watching the copy
+        cannot cancel a watch running on the source.
 
         Args:
             client: Optional API client for the new instance. Falls back to
@@ -817,8 +983,17 @@ class LigandSearch(
         new._row_count = None
         new._search_mode = None
         new._results_csv_path = None
-        if not hasattr(new, "status"):
-            new.status = None
+        # The base class deletes these rather than clearing them, which turns a
+        # read on the copy into an AttributeError, and leaves the source run's
+        # timestamps and watch task in place.
+        new.status = None
+        new.progress = None
+        new._dto = None
+        new.created_at = None
+        new.started_at = None
+        new.completed_at = None
+        new.session = None
+        new._watch_task = None
         return new
 
     @classmethod
@@ -866,6 +1041,10 @@ class LigandSearch(
         if not isinstance(query_in, dict):
             query_in = {}
         smiles = query_in.get("smiles")
+        if smiles is not None and len(str(smiles)) > _MAX_STORED_SMILES_LENGTH:
+            # Far longer than any real molecule. The parser is native code, so
+            # a pathological string can fail in ways Python cannot catch.
+            smiles = None
         query: Ligand | None = None
         if smiles:
             try:
@@ -880,7 +1059,7 @@ class LigandSearch(
         libraries = inputs.get("libraries")
         instance._query = query
         instance._libraries = (
-            list(libraries)
+            [str(name) for name in libraries]
             if isinstance(libraries, list) and libraries
             else list(LIGAND_SEARCH_DEFAULT_LIBRARIES)
         )

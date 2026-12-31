@@ -426,6 +426,13 @@ Used by tool ``fetch_*`` lookups and the Metabolism already-scored preflight
 (matches the toolbox MetabolismMolecule skip-filter batch size).
 """
 
+EXECUTION_ID_QUERY_BATCH_SIZE = 200
+"""Max execution ids per result-explorer ``compute_job_id`` ``in`` filter.
+
+A run split into shards has one execution per shard, so a read that names them
+all would otherwise send a filter that grows with the run.
+"""
+
 METABOLISM_RESULT_EXPLORER_PAGE_SIZE = 1000
 """Per-request page size for Metabolism result-explorer fetches.
 
@@ -559,7 +566,13 @@ LIGAND_SEARCH_LIMIT_MAX = 100_000
 The limit is applied once, after hits from every selected library are merged and
 ranked together, so one library can fill it. A search that covers only
 :data:`LIGAND_SEARCH_CAPPED_LIBRARIES` is held to
-:data:`LIGAND_SEARCH_CAPPED_LIMIT_MAX` instead."""
+:data:`LIGAND_SEARCH_CAPPED_LIMIT_MAX` instead.
+
+This is the ceiling the tool's input schema accepts, not a promise about how
+long such a search takes. A limit in the tens of thousands takes proportionally
+longer to run and can outlast
+:data:`LIGAND_SEARCH_RUN_TIMEOUT_SECONDS`; submit one asynchronously and wait
+for it instead of relying on the default blocking timeout."""
 
 LIGAND_SEARCH_CAPPED_LIBRARIES: frozenset[str] = frozenset({"onepot"})
 """Libraries that cannot fill a ``limit`` above
@@ -571,6 +584,16 @@ this set; adding any other library lifts it to :data:`LIGAND_SEARCH_LIMIT_MAX`."
 LIGAND_SEARCH_CAPPED_LIMIT_MAX = 1000
 """Maximum ``limit`` for a search that covers only
 :data:`LIGAND_SEARCH_CAPPED_LIBRARIES`."""
+
+LIGAND_SEARCH_LARGE_LIMIT_MIN_VERSION = "3.1.0"
+"""Oldest ligand-search release that accepts a ``limit`` above
+:data:`LIGAND_SEARCH_CAPPED_LIMIT_MAX`.
+
+Older releases cap ``limit`` at :data:`LIGAND_SEARCH_CAPPED_LIMIT_MAX` in their
+input schema and refuse anything larger. The SDK cannot gate on this by itself:
+its pinned tool version is a bare major, which the platform resolves to the
+newest registered release of that major, so what a given environment accepts
+depends on what is registered there."""
 
 LIGAND_SEARCH_DEFAULT_LIMIT = 1000
 """Number of hits requested when the caller does not choose a ``limit``."""
@@ -655,10 +678,17 @@ Besides the strategy names, ``fill`` marks a row taken because every strategy ra
 dry while budget remained, and ``all`` marks a pool small enough to be taken whole."""
 
 CANDIDATE_STRUCTURE_KEY_COLUMN = "structure_key"
-"""Column holding the normalized structure a candidate was deduplicated on."""
+"""Column holding the normalized structure a candidate was deduplicated on.
+
+A frame built from ligand records carries a field of this name holding their
+identity on the platform. Deduplicating such a frame recomputes the column and
+warns that it did, since a later join on what it held would match nothing."""
 
 CANDIDATE_DUPLICATE_COUNT_COLUMN = "duplicate_count"
-"""Column counting how many pool rows collapsed into a deduplicated candidate."""
+"""Column holding how many pool rows a deduplicated candidate stands for.
+
+This is the size of its group, the surviving row included, so a candidate seen
+once holds 1 and never 0."""
 
 CANDIDATE_SOURCES_COLUMN = "sources"
 """Column listing every source a deduplicated candidate was seen in."""
@@ -675,13 +705,23 @@ CANDIDATE_MORGAN_BITS = 2048
 
 CANDIDATE_MAX_SEED = 2**31 - 1
 """Largest seed the diversity picker accepts. RDKit's MaxMin picker stores its seed
-in a signed 32-bit integer, so a larger one overflows and a negative one means
-'random'."""
+in a signed 32-bit integer: it refuses a larger one outright, raising an
+OverflowError from the conversion, and reads a negative one as 'random'."""
+
+CANDIDATE_BUDGET_MAX = 100_000
+"""Most candidates one run may keep, register and dock.
+
+A run registers a project ligand for every candidate it keeps and never removes
+one, so the budget is an upper bound on what a single run writes into a project.
+It is bounded so that a mistyped budget cannot turn into an unbounded
+registration before any price is known."""
 
 CANDIDATE_MAX_ATOMS = 500
-"""Most atoms a structure may have to be normalized. RDKit's canonical SMILES
-writer recurses once per atom along a chain, and running out of stack kills the
-whole process in a way that cannot be caught. How long a chain it survives depends
+"""Most atoms a structure may have to be used at all. It is checked wherever a
+structure is parsed, so it gates diversity picking and batch selection as well as
+normalization. RDKit's canonical SMILES writer recurses once per atom along a
+chain, and running out of stack kills the whole process in a way that cannot be
+caught. How long a chain it survives depends
 on the stack: about 15,000 atoms on an 8 MiB stack, between 1,000 and 1,200 on the
 512 KiB that a secondary thread gets on macOS, and fewer than 1,000 on a 512 KiB
 stack on Linux. This is sized well inside the small stacks rather than the large
@@ -692,8 +732,10 @@ CANDIDATE_MAX_SMILES_CHARS = 10 * CANDIDATE_MAX_ATOMS
 parsed at all. RDKit's parse time grows quadratically with chain length (about 4 s
 at 20,000 atoms, over a minute at 80,000), so the atom limit alone, which can only be
 checked after parsing, would let one oversized string stall a whole pool. Ten
-characters per allowed atom leaves ample room for explicit hydrogens, charges, ring
-digits and branches."""
+characters per allowed atom covers the charges, ring digits and branches of an
+ordinary spelling. A deliberately verbose one does exceed it: writing every hydrogen
+explicitly takes about eleven characters per atom, so such a structure is refused for
+its length while still inside the atom cap."""
 
 CANDIDATE_SITE_SEARCH_LABEL = "search"
 """Value of the ``site`` column for a candidate that no enumeration produced.
@@ -871,6 +913,27 @@ or the reference pose) can be looked up on the platform.
 
 It counts as specific to one ligand only when its message names a ligand."""
 
+DOCKING_FILE_DOWNLOAD_CHECK = "input_file_download"
+"""Name of the docking tool's check that an input's structure file can be read.
+
+Like :data:`DOCKING_ENTITY_RESOLUTION_CHECK` it is made for the protein and the
+reference pose as well, so it counts as specific to one ligand only when its
+message names a ligand."""
+
+DOCKING_UNSAFE_PATH_CHECK = "unsafe_file_path"
+"""Name of the docking tool's check that an input's workspace path is usable.
+
+It is made for every input, so it counts as specific to one ligand only when its
+message names a ligand."""
+
+DOCKING_DISCONNECTED_CHECK = "ligand_disconnected"
+"""Name of the docking tool's check that a ligand is one connected fragment.
+
+The tool skips a disconnected ligand when the request holds more than one
+ligand, and rejects the request when it holds that ligand alone. So the check is
+only ever reported for a request of one ligand, where its message names that
+ligand."""
+
 DOCKING_PER_LIGAND_CHECKS: frozenset[str] = frozenset(
     {
         "ligand_smiles_parseable",
@@ -880,7 +943,10 @@ DOCKING_PER_LIGAND_CHECKS: frozenset[str] = frozenset(
         "ligand_smiles_embed",
         "ligand_input_required",
         "constrained_ligand_structure_3d",
+        DOCKING_DISCONNECTED_CHECK,
         DOCKING_ENTITY_RESOLUTION_CHECK,
+        DOCKING_FILE_DOWNLOAD_CHECK,
+        DOCKING_UNSAFE_PATH_CHECK,
     }
 )
 """Names of the docking tool's input checks that can fail for one ligand.
@@ -888,8 +954,37 @@ DOCKING_PER_LIGAND_CHECKS: frozenset[str] = frozenset(
 A docking request that fails any of these when it is created is rejected as a
 whole, before it is quoted, so nothing is spent. A rejection whose checks are
 all in this set can be isolated by splitting the request. A check that is not in
-it, or :data:`DOCKING_ENTITY_RESOLUTION_CHECK` for something other than a
-ligand, says that the request itself is wrong, and splitting it would not help."""
+it says that the request itself is wrong, and splitting it would not help; so
+does one of the three that are made for the other inputs too
+(:data:`DOCKING_ENTITY_RESOLUTION_CHECK`, :data:`DOCKING_FILE_DOWNLOAD_CHECK`
+and :data:`DOCKING_UNSAFE_PATH_CHECK`) when its message does not name a ligand.
+
+This is a copy of the tool's rules: a check the tool adds is unknown here until
+this package is released again, and a request rejected for it stops the call
+instead of setting one ligand aside."""
+
+DOCKING_UNREADABLE_STRUCTURE_CHECK = "ligand_structure_unreadable"
+"""Name this package gives a structure its own ligand class cannot read.
+
+It is not one of the docking tool's checks. The tool reads a structure with a
+looser pipeline than :class:`~deeporigin.drug_discovery.structures.ligand.Ligand`
+does, so a structure can pass the local screen and the tool's own checks and
+still not be loadable here, in which case no request can carry it. A candidate
+of that kind is reported under this name instead of stopping the call."""
+
+DOCKING_TRANSIENT_CHECKS: frozenset[str] = frozenset(
+    {
+        DOCKING_ENTITY_RESOLUTION_CHECK,
+        DOCKING_FILE_DOWNLOAD_CHECK,
+    }
+)
+"""The per-ligand checks whose cause can be gone by the next call.
+
+Both read something from the platform rather than from the molecule, so the
+same request can be accepted later. A stored rejection whose problems are all
+of these is not replayed: the request is made again, which costs nothing if it
+is rejected again. Every other check reads the molecule and gives the same
+answer every time, so its rejection is replayed instead of being sent again."""
 
 DOCKING_REJECTED_TOLERATED = 2
 """Ligands per round that the tool's input checks may reject without stopping it.
@@ -901,23 +996,18 @@ Up to this many are accepted whatever the share, unless the share allowed is zer
 _TEXT_DTYPE = "object"
 _FLOAT_DTYPE = "float64"
 _NULLABLE_INT_DTYPE = "Int64"
+_BOOL_DTYPE = "boolean"
 
-# The structure column and the descriptor columns of the table are the ones the
-# enumerator results already name; taking them from there defines each name once.
-_SMILES_COLUMN = ENUMERATOR_RESULTS_CSV_COLUMNS[1]
-(
-    _MOLECULAR_WEIGHT_COLUMN,
-    _DONOR_COUNT_COLUMN,
-    _ACCEPTOR_COUNT_COLUMN,
-    _LOGP_COLUMN,
-    _TPSA_COLUMN,
-    _ROTATABLE_COUNT_COLUMN,
-) = ENUMERATOR_RDKIT_DESCRIPTOR_COLUMNS
+# The structure column and the descriptor columns of the table carry the names
+# the tool results give them. They are spelled here rather than taken from the
+# result tuples by position: a name or an order that changes on the tool side
+# is then a failing test that names both spellings, not a module that cannot be
+# imported. A test checks that the two agree.
 
 CANDIDATE_TABLE_DTYPES = MappingProxyType(
     {
         "candidate_id": _TEXT_DTYPE,
-        _SMILES_COLUMN: _TEXT_DTYPE,
+        "smiles": _TEXT_DTYPE,
         CANDIDATE_STRUCTURE_KEY_COLUMN: _TEXT_DTYPE,
         "source": _TEXT_DTYPE,
         CANDIDATE_SOURCES_COLUMN: _TEXT_DTYPE,
@@ -932,13 +1022,13 @@ CANDIDATE_TABLE_DTYPES = MappingProxyType(
         "replace_ix": _TEXT_DTYPE,
         "similarity": _FLOAT_DTYPE,
         "source_score": _FLOAT_DTYPE,
-        "score_is_lower_bound": "boolean",
-        _MOLECULAR_WEIGHT_COLUMN: _FLOAT_DTYPE,
-        _LOGP_COLUMN: _FLOAT_DTYPE,
-        _TPSA_COLUMN: _FLOAT_DTYPE,
-        _DONOR_COUNT_COLUMN: _FLOAT_DTYPE,
-        _ACCEPTOR_COUNT_COLUMN: _FLOAT_DTYPE,
-        _ROTATABLE_COUNT_COLUMN: _FLOAT_DTYPE,
+        "score_is_lower_bound": _BOOL_DTYPE,
+        "molecular_weight": _FLOAT_DTYPE,
+        "logp": _FLOAT_DTYPE,
+        "tpsa": _FLOAT_DTYPE,
+        "hbond_donor_count": _FLOAT_DTYPE,
+        "hbond_acceptor_count": _FLOAT_DTYPE,
+        "rotatable_bond_count": _FLOAT_DTYPE,
         "heavy_atoms": _NULLABLE_INT_DTYPE,
         CANDIDATE_SELECTED_BY_COLUMN: _TEXT_DTYPE,
         "dock_order": "int64",
@@ -946,13 +1036,15 @@ CANDIDATE_TABLE_DTYPES = MappingProxyType(
 )
 """Columns of a candidate table that assembling fills, with their pandas dtypes (read-only).
 
-The order is the column order of the table. ``object`` columns hold text (a
-missing value is ``None`` or NaN), ``float64`` columns use NaN for a missing value,
-and ``Int64`` and ``boolean`` are the nullable pandas types (a missing value is
-``<NA>``). ``sources`` holds a list of source labels per row. Property counts are
-floats so that a missing value can be represented until it is completed.
-Columns added by later steps (platform ids, docking results, ranks) are not
-listed."""
+The order is the column order of the table. ``object`` columns hold text, and
+what a source wrote in one is written as text (a missing value stays missing,
+as ``None`` or NaN); the one exception is ``sources``, which holds a list of
+source labels per row. ``float64`` columns use NaN for a missing value, and
+``Int64`` and ``boolean`` are the nullable pandas types (a missing value is
+``<NA>``). The six descriptor columns are floats, counts among them, so that a
+value can be missing until it is computed; ``heavy_atoms``, which assembling
+always fills, is a nullable integer. Columns added by later steps (platform
+ids, docking results, ranks) are not listed."""
 
 CANDIDATE_DOCK_STATUS_COLUMN = "dock_status"
 """Column of the candidate table that says how docking ended for the candidate."""
@@ -993,7 +1085,11 @@ CANDIDATE_DOCK_STATUS_FAILED = "failed"
 """Docking status: the candidate was docked and no pose came back."""
 
 CANDIDATE_DOCK_STATUS_SKIPPED = "skipped"
-"""Docking status: the candidate was deliberately not docked (the spending cap)."""
+"""Docking status: the candidate was deliberately not docked.
+
+Either the spending cap left no room for its shard, or it has no ligand id of
+its own, so there was nothing to dock. ``dock_reason`` says which.
+"""
 
 CANDIDATE_DOCK_STATUS_PENDING = "pending"
 """Docking status: the candidate has no result yet, or its result is not readable yet."""
@@ -1005,7 +1101,7 @@ CANDIDATE_DOCK_TABLE_DTYPES = MappingProxyType(
         CANDIDATE_POSE_SCORE_COLUMN: _FLOAT_DTYPE,
         CANDIDATE_BINDING_ENERGY_COLUMN: _FLOAT_DTYPE,
         CANDIDATE_POSE_ID_COLUMN: _TEXT_DTYPE,
-        CANDIDATE_DOCK_CONSTRAINED_COLUMN: "boolean",
+        CANDIDATE_DOCK_CONSTRAINED_COLUMN: _BOOL_DTYPE,
         CANDIDATE_DOCK_EXECUTION_COLUMN: _TEXT_DTYPE,
         CANDIDATE_DOCK_TOOL_VERSION_COLUMN: _TEXT_DTYPE,
         CANDIDATE_DOCK_ROUND_COLUMN: _NULLABLE_INT_DTYPE,
@@ -1013,8 +1109,12 @@ CANDIDATE_DOCK_TABLE_DTYPES = MappingProxyType(
 )
 """Columns that docking adds to a candidate table, with their pandas dtypes (read-only).
 
-``float64`` columns use NaN for a missing value; ``boolean`` and ``Int64`` are the
-nullable pandas types."""
+The order is the column order: docking appends these columns to the table in
+the order they are written here, so moving one moves the column. ``object``
+columns hold text (``dock_status``, ``dock_reason``, ``pose_id``,
+``dock_execution_id`` and ``dock_tool_version``), with ``None`` for a missing
+value. ``float64`` columns use NaN for a missing value; ``boolean`` and
+``Int64`` are the nullable pandas types, whose missing value is ``<NA>``."""
 
 CANDIDATE_REGISTRATION_CREATED = "created"
 """Registration of a candidate: the run made the platform ligand, so it owns it."""
@@ -1050,6 +1150,15 @@ project, so the first create is the first chance to see a merge. It carries
 this many rows, so such a look-up puts at most this many ligands at risk.
 """
 
+LIGAND_REGISTRATION_PROBE_ROWS = 3
+"""Single-row create requests that may leave no ligand before a registration stops.
+
+A row whose create produced no ligand the look-up can find says nothing: the
+database may have skipped its structure, or the look-up may be blind to the
+project's ligands. The registration sends the next row on its own as well, and
+stops once this many rows in a row have left it none the wiser.
+"""
+
 LIGAND_REGISTRATION_UNRESOLVED_TOLERATED = 2
 """Candidates that may stay unresolved without the share limit stopping the call.
 
@@ -1062,13 +1171,15 @@ LIGAND_LOOKUP_BATCH_SIZE = 500
 LIGAND_REGISTRATION_MAX_SPLIT_DEPTH = 3
 """How many times a timed-out registration request is split in two before giving up."""
 
-RUN_ID_PATTERN = r"^[A-Za-z0-9]{8}[A-Za-z0-9-]{0,56}$"
+RUN_ID_PATTERN = r"^[A-Za-z0-9]{8}[A-Za-z0-9-]{0,56}\Z"
 """Format of a run id: 8 to 64 characters, the first 8 letters or digits.
 
 A run id is the session of the client that runs a candidate workflow, so every
 platform step of the run can be found again from it. The first 8 characters are
-part of every execution name, which is why they must not contain a separator.
-A pasted ``str(uuid.uuid4())`` matches."""
+part of every execution name, which is why they must not contain a separator,
+and why two run ids of one project must differ within them. A pasted
+``str(uuid.uuid4())`` matches. The pattern ends with ``\\Z`` and not ``$`` so
+that a trailing newline is refused however it is matched."""
 
 EXECUTION_NAME_PREFIX = "cw"
 """Prefix of the name of every execution a candidate run creates.

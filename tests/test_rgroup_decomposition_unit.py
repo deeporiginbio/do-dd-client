@@ -2,10 +2,12 @@
 
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
 import time
+import warnings
 
 import pandas as pd
 import pytest
@@ -21,6 +23,7 @@ from deeporigin.drug_discovery.rgroup_decomposition import (
 )
 
 BENZENE_CORE = "c1ccccc1[*:1]"
+_RGROUP = re.compile(r"^R\d+$")
 
 
 def _frame(smiles: list, index=None) -> pd.DataFrame:
@@ -372,6 +375,7 @@ _OUTPUT_COLUMNS = [
     "rgroup_core",
     "rgroup_n_core_matches",
     "rgroup_count",
+    "rgroup_fused",
 ]
 
 
@@ -456,6 +460,47 @@ def test_strict_mode_counts_only_matches_that_respect_the_attachment_points():
     loose = decompose_rgroups(_frame(["c1ccccc1-c1ccc(F)cc1"]), core=BENZENE_CORE)
     assert loose.iloc[0]["rgroup_status"] == "ambiguous"
     assert loose.iloc[0]["rgroup_n_core_matches"] == 2
+
+
+def test_strict_mode_counts_an_attachment_point_as_room_for_one_substituent():
+    # the first ring carries two substituents on the atom the core labels, so
+    # it cannot be the core in strict mode (RDKit refuses it too); only the
+    # second ring can, and the row is not ambiguous
+    molecule = "CC1(CC2CCCCC2)CCCCC1"
+    out = decompose_rgroups(
+        _frame([molecule]), core="C1CCCCC1[*:1]", only_match_at_rgroups=True
+    )
+    assert out.loc[0, "rgroup_status"] == "ok"
+    assert out.loc[0, "rgroup_n_core_matches"] == 1
+    # the loose mode still sees both rings
+    loose = decompose_rgroups(_frame([molecule]), core="C1CCCCC1[*:1]")
+    assert loose.loc[0, "rgroup_status"] == "ambiguous"
+    assert loose.loc[0, "rgroup_n_core_matches"] == 2
+    # one attachment point too few is no match at all, two are room enough and
+    # both rings count again
+    none_fit = decompose_rgroups(
+        _frame(["CC1(C)CCCCC1"]), core="C1CCCCC1[*:1]", only_match_at_rgroups=True
+    )
+    assert none_fit.loc[0, "rgroup_status"] == "no_core_match"
+    both_fit = decompose_rgroups(
+        _frame([molecule]),
+        core="[*:1]C1([*:2])CCCCC1",
+        only_match_at_rgroups=True,
+    )
+    assert both_fit.loc[0, "rgroup_status"] == "ambiguous"
+    assert both_fit.loc[0, "rgroup_n_core_matches"] == 2
+
+
+def test_strict_mode_count_agrees_with_what_rdkit_accepts():
+    # the count must not call a row ambiguous over a match RDKit itself refuses
+    rows = ["CC1(CC2CCCCC2)CCCCC1", "CC1(C)CCC(CC2CCCCC2)CC1", "CC1CCC(C)CC1"]
+    out = decompose_rgroups(
+        _frame(rows), core="C1CCCCC1[*:1]", only_match_at_rgroups=True
+    )
+    # in each of the first two rows only the plain ring can be the core, and
+    # the ring carrying two substituents on one atom is no match for either
+    assert list(out["rgroup_status"]) == ["ok", "ok", "no_core_match"]
+    assert list(out["rgroup_n_core_matches"]) == [1, 1, 0]
 
 
 def test_strict_mode_still_flags_genuinely_ambiguous_structures():
@@ -1035,6 +1080,33 @@ def test_core_mixing_labelled_and_unlabelled_query_attachments_is_rejected(core)
         decompose_rgroups(_frame(["Cc1cccc(F)c1"]), core=core)
 
 
+@pytest.mark.parametrize("core_format", ["smarts", "smiles"])
+@pytest.mark.parametrize(
+    "core",
+    [
+        "[*:5]c1cc([*:5])ccc1",
+        "[5*]c1cc([5*])ccc1",
+        "[*:1]c1cc([*:1])cc([*:2])c1",
+    ],
+)
+def test_core_that_repeats_an_attachment_label_is_rejected(core, core_format):
+    # RDKit renumbers the repeat, so a column would be named after a label
+    # that appears nowhere in the core
+    with pytest.raises(ValueError, match="more than one atom of the core"):
+        decompose_rgroups(_frame(["Cc1cc(F)ccc1"]), core=core, core_format=core_format)
+
+
+def test_repeated_attachment_label_is_rejected_whatever_the_data():
+    with pytest.raises(ValueError, match="more than one atom of the core"):
+        decompose_rgroups(pd.DataFrame({"smiles": []}), core="[*:3]c1cc([*:3])ccc1")
+
+
+def test_distinct_attachment_labels_on_the_same_shape_are_accepted():
+    out = decompose_rgroups(_frame(["Cc1cc(F)ccc1"]), core="[*:5]c1cc([*:6])ccc1")
+    assert list(out["rgroup_status"]) == ["ok"]
+    assert {c for c in out.columns if _RGROUP.match(c)} == {"R5", "R6"}
+
+
 @pytest.mark.parametrize("core", ["c1ccc(*)cc1*", "c1ccc([*:2])cc1[*:1]"])
 def test_all_unlabelled_and_all_labelled_cores_keep_every_substituent(core):
     out = decompose_rgroups(_frame(["Cc1cccc(F)c1", "CCc1cccc(F)c1"]), core=core)
@@ -1456,6 +1528,44 @@ def test_core_that_is_only_hydrogen_and_attachment_points_is_rejected(core):
         decompose_rgroups(_frame(["CCO"]), core=core)
 
 
+@pytest.mark.parametrize("core_format", ["smarts", "smiles"])
+@pytest.mark.parametrize("core", ["c1ccccc1.CC", "c1ccccc1[*:1].CC", "C.C"])
+def test_core_of_several_disconnected_fragments_is_rejected(core, core_format):
+    # a dotted core was matched as the conjunction of its fragments, so a
+    # structure missing one of them was reported as not containing the core
+    with pytest.raises(ValueError, match="disconnected fragments"):
+        decompose_rgroups(
+            _frame(["CCc1ccc(Cl)cc1"]), core=core, core_format=core_format
+        )
+
+
+def test_disconnected_core_is_rejected_whatever_the_data():
+    with pytest.raises(ValueError, match="disconnected fragments"):
+        decompose_rgroups(pd.DataFrame({"smiles": []}), core="c1ccccc1.CC")
+
+
+def test_a_core_that_is_connected_once_its_hydrogens_go_is_accepted():
+    # the hydrogen is dropped, so what is matched is a single fragment
+    out = decompose_rgroups(_frame(["Cc1ccccc1"]), core="c1ccccc1[*:1].[H]")
+    assert list(out["rgroup_status"]) == ["ok"]
+    assert out.loc[0, "R1"] == "C[*:1]"
+
+
+@pytest.mark.parametrize("core_format", ["smarts", "smiles"])
+def test_the_core_parser_itself_removes_explicit_hydrogens(core_format):
+    # every consumer of the parsed core, not only the decomposition, must see
+    # the core without its explicit hydrogens
+    core = rgd_module._parse_core("[H]c1ccccc1[*:1]", core_format)
+    assert all(atom.GetAtomicNum() != 1 for atom in core.GetAtoms())
+    query, _ = rgd_module._core_without_attachments(core)
+    assert Chem.MolFromSmiles("Cc1ccccc1").HasSubstructMatch(query)
+
+
+def test_the_core_parser_rejects_a_hydrogen_bonded_to_two_atoms():
+    with pytest.raises(ValueError, match="bonded to more than one atom"):
+        rgd_module._parse_core("c1ccccc1[H]c1ccccc1", "smarts")
+
+
 def test_explicit_hydrogens_are_removed_from_a_core_and_nothing_else():
     smarts = Chem.MolFromSmarts("[H]c1ccccc1[*:1]")
     stripped = rgd_module._drop_explicit_hydrogens(smarts)
@@ -1527,9 +1637,11 @@ def test_count_of_core_matches_in_both_modes():
 
 @pytest.mark.parametrize("strict", [False, True])
 def test_core_match_count_is_not_capped_at_one_thousand(strict):
-    # RDKit stops at 1000 matches unless told otherwise
+    # RDKit stops at 1000 matches unless told otherwise. The core carries two
+    # attachment points so that in strict mode an atom in the middle of the
+    # chain, which has two neighbours, is a match as well.
     core = rgd_module._core_without_attachments(
-        rgd_module._parse_core("C[*:1]", "smarts")
+        rgd_module._parse_core("[*:1]C[*:2]", "smarts")
     )
     for n_atoms in (1000, 1001, 3000):
         chain = Chem.MolFromSmiles("C" * n_atoms)
@@ -1537,6 +1649,19 @@ def test_core_match_count_is_not_capped_at_one_thousand(strict):
             rgd_module._count_core_matches(chain, core, only_match_at_rgroups=strict)
             == n_atoms
         )
+
+
+def test_strict_mode_count_of_a_chain_is_limited_by_the_attachment_points():
+    # one attachment point is room for one substituent, so only the two ends
+    # of the chain are matches; without the rule every atom would count
+    core = rgd_module._core_without_attachments(
+        rgd_module._parse_core("C[*:1]", "smarts")
+    )
+    chain = Chem.MolFromSmiles("C" * 1001)
+    assert rgd_module._count_core_matches(chain, core, only_match_at_rgroups=True) == 2
+    assert (
+        rgd_module._count_core_matches(chain, core, only_match_at_rgroups=False) == 1001
+    )
 
 
 def _ladder_smiles(rungs: int) -> str:
@@ -1604,6 +1729,26 @@ def test_structure_whose_canonical_smiles_cannot_be_read_back_is_an_error_row(
     assert capfd.readouterr().err == ""
 
 
+@pytest.mark.parametrize(
+    ("core", "core_format"),
+    [
+        ("c1ccccc1[*:1", "smarts"),
+        ("c1ccccc1[*:1", "smiles"),
+        ("nonsense!", "smarts"),
+        ("C1CC", "smiles"),
+    ],
+)
+def test_a_malformed_core_writes_nothing_to_stderr(
+    core, core_format, rdkit_logs_on, capfd
+):
+    # the ValueError says what is wrong; RDKit's own parse message must not be
+    # printed next to it
+    capfd.readouterr()
+    with pytest.raises(ValueError, match="Could not parse core"):
+        decompose_rgroups(_frame(["Cc1ccccc1"]), core=core, core_format=core_format)
+    assert capfd.readouterr().err == ""
+
+
 @pytest.mark.parametrize("cell", ["[H+]", "[H-]", "[HH]"])
 def test_hydrogen_only_structures_write_nothing_to_stderr(cell, rdkit_logs_on, capfd):
     capfd.readouterr()
@@ -1613,6 +1758,64 @@ def test_hydrogen_only_structures_write_nothing_to_stderr(cell, rdkit_logs_on, c
 
 
 # --- wording of reasons and messages ---------------------------------------------
+
+
+@pytest.mark.parametrize("cell", [b"Cc1ccccc1", 3, 1.5, ["C"], ("C",)])
+def test_cells_that_are_not_text_say_so_instead_of_empty(cell):
+    frame = pd.DataFrame({"smiles": [cell, "Cc1ccccc1"]}, dtype=object)
+    out = decompose_rgroups(frame, core=BENZENE_CORE)
+    assert list(out["rgroup_status"]) == ["parse_error", "ok"]
+    assert out.loc[0, "rgroup_reason"] == (
+        f"SMILES cell is not text ({type(cell).__name__})"
+    )
+
+
+@pytest.mark.parametrize("cell", [None, float("nan"), pd.NA, "", "   "])
+def test_cells_with_no_value_are_still_missing_or_empty(cell):
+    frame = pd.DataFrame({"smiles": [cell, "Cc1ccccc1"]}, dtype=object)
+    out = decompose_rgroups(frame, core=BENZENE_CORE)
+    assert list(out["rgroup_status"]) == ["parse_error", "ok"]
+    assert out.loc[0, "rgroup_reason"] == "SMILES is missing or empty"
+
+
+def test_large_set_against_an_unlabelled_core_warns_with_the_remedies(monkeypatch):
+    monkeypatch.setattr(rgd_module, "_SLOW_UNLABELLED_SET", 2)
+    rows = ["Cc1ccccc1", "CCc1ccccc1", "CCCc1ccccc1"]
+    with pytest.warns(UserWarning, match="3 distinct structures") as warned:
+        decompose_rgroups(_frame(rows), core="c1ccccc1")
+    message = str(warned[0].message)
+    assert "[*:1]" in message and "chunks" in message
+    # the warning points at the caller, not at a frame inside the package
+    assert warned[0].filename == __file__
+
+
+def test_a_labelled_core_and_a_small_set_do_not_warn(monkeypatch):
+    monkeypatch.setattr(rgd_module, "_SLOW_UNLABELLED_SET", 2)
+    rows = ["Cc1ccccc1", "CCc1ccccc1", "CCCc1ccccc1"]
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        decompose_rgroups(_frame(rows), core=BENZENE_CORE)
+        # the same core unlabelled, but one structure fewer than the threshold
+        decompose_rgroups(_frame(rows[:2]), core="c1ccccc1")
+        # repeated structures are decomposed once, so they do not add up
+        decompose_rgroups(_frame(rows[:1] * 10), core="c1ccccc1")
+
+
+def test_the_costly_set_warning_counts_distinct_structures(monkeypatch):
+    monkeypatch.setattr(rgd_module, "_SLOW_UNLABELLED_SET", 2)
+    rows = ["Cc1ccccc1", "Cc1ccccc1", "CCc1ccccc1", "bad!", "CCCc1ccccc1"]
+    with pytest.warns(UserWarning, match="3 distinct structures"):
+        decompose_rgroups(_frame(rows), core="c1ccccc1")
+
+
+def test_degree_constraint_in_the_core_is_named_in_the_error_reason():
+    # the match count runs on the heavy atoms, RDKit decomposes with the
+    # hydrogens, so a D constraint can disagree; the row is an error, and the
+    # reason has to point at the constraint and not only at the attachment points
+    out = decompose_rgroups(_frame(["c1ccccc1", "Cc1ccccc1"]), core="[cD3]1ccccc1[*:1]")
+    assert list(out["rgroup_status"]) == ["error", "ok"]
+    assert "degree constraint" in out.loc[0, "rgroup_reason"]
+    assert "[cD3]" in out.loc[0, "rgroup_reason"]
 
 
 def test_reasons_say_what_is_wrong_with_the_cell():
@@ -1681,7 +1884,76 @@ def test_fused_substituent_appears_in_every_column_it_is_attached_to():
     assert out.loc[0, "R1"] == out.loc[0, "R2"]
     assert "[*:1]" in out.loc[0, "R1"]
     assert "[*:2]" in out.loc[0, "R1"]
+    # one substituent bonded twice, counted once, and flagged
+    assert out.loc[0, "rgroup_count"] == 1
+    assert bool(out.loc[0, "rgroup_fused"]) is True
+
+
+def test_fused_substituent_is_flagged_and_counted_once_in_an_ok_row():
+    # indole against a benzene core: the five-membered ring is one substituent
+    # bonded to the core at two atoms, and the cell is not valid SMILES
+    out = decompose_rgroups(
+        _frame(["c1ccc2[nH]ccc2c1", "Cc1ccccc1"]), core="c1ccccc1[*:1]"
+    )
+    assert list(out["rgroup_status"]) == ["ok", "ok"]
+    fused = out.loc[0, "R1"]
+    assert fused == out.loc[0, "R2"]
+    assert Chem.MolFromSmiles(fused) is None
+    assert list(out["rgroup_count"]) == [1, 1]
+    assert [bool(v) for v in out["rgroup_fused"]] == [True, False]
+    # the flag is what tells the two apart, so it survives successes_only
+    kept = decompose_rgroups(
+        _frame(["c1ccc2[nH]ccc2c1", "Cc1ccccc1"]),
+        core="c1ccccc1[*:1]",
+        successes_only=True,
+    )
+    assert [bool(v) for v in kept["rgroup_fused"]] == [True, False]
+
+
+def test_two_substituents_in_one_cell_are_counted_separately_and_not_fused():
+    # a dotted cell is two substituents, each with one attachment point
+    out = decompose_rgroups(_frame(["CC1(C)CCCCC1"]), core="C1CCCCC1")
     assert out.loc[0, "rgroup_count"] == 2
+    assert bool(out.loc[0, "rgroup_fused"]) is False
+
+
+def test_fused_flag_is_missing_where_there_is_no_decomposition():
+    out = decompose_rgroups(
+        _frame(["c1ccc2ccccc2c1", "C1CCCCC1", "bad!"]), core="c1ccccc1[*:1]"
+    )
+    assert list(out["rgroup_status"]) == ["ambiguous", "no_core_match", "parse_error"]
+    # an ambiguous row carries RDKit's chosen decomposition, so it is flagged
+    assert bool(out.loc[0, "rgroup_fused"]) is True
+    assert out.loc[[1, 2], "rgroup_fused"].isna().all()
+    assert str(out["rgroup_fused"].dtype) == "boolean"
+
+
+def test_counting_helpers_treat_a_bridging_fragment_as_one_substituent():
+    bridging = {"R1": "c(ccc:[*:2]):[*:1]", "R2": "c(ccc:[*:2]):[*:1]"}
+    assert rgd_module._count_non_hydrogen(bridging) == 1
+    assert rgd_module._has_fused_rgroup(bridging) is True
+    plain = {"R1": "C[*:1]", "R2": "C[*:2]"}
+    assert rgd_module._count_non_hydrogen(plain) == 2
+    assert rgd_module._has_fused_rgroup(plain) is False
+    # two different bridging substituents are two, and a hydrogen is none
+    two = {"R1": "c(c:[*:2]):[*:1]", "R2": "c(c:[*:2]):[*:1]", "R3": "C[*:3].C[*:3]"}
+    assert rgd_module._count_non_hydrogen(two) == 3
+    assert rgd_module._has_fused_rgroup({"R1": "[H][*:1]"}) is False
+
+
+def test_output_column_order_is_the_documented_one():
+    out = decompose_rgroups(_frame(["Cc1ccc(F)cc1"]), core="c1ccccc1")
+    tail = [c for c in out.columns if c not in ("id", "smiles")]
+    assert tail == [
+        "rgroup_status",
+        "rgroup_reason",
+        "rgroup_core",
+        "rgroup_n_core_matches",
+        "R1",
+        "R2",
+        "rgroup_count",
+        "rgroup_fused",
+    ]
 
 
 def test_tritium_r_group_is_reported_and_not_counted():
