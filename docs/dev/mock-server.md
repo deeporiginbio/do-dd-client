@@ -12,7 +12,7 @@ The mock server is organized into routers, each handling a group of related endp
 
 | Router | File | Responsibilities |
 |---|---|---|
-| **data_platform** | `routers/data_platform.py` | Entity CRUD (proteins, ligands, including a batch create that follows the platform: see [Ligand batch create and search](#ligand-batch-create-and-search)), entity search (`offset` or `cursor`, with `meta.nextCursor` while more rows remain), result-explorer search |
+| **data_platform** | `routers/data_platform.py` | Entity CRUD (proteins, ligands, including a batch create that models the platform's endpoint as the SDK understands it: see [Ligand batch create and search](#ligand-batch-create-and-search)), entity search (`offset` or `cursor`, with `meta.nextCursor` while more rows remain), result-explorer search |
 | **tools** | `routers/tools.py` | Tool executions (list/get/cancel/confirm/run), clusters |
 | **files** | `routers/files.py` | File upload/download |
 | **entities** | `routers/entities.py` | Entity management |
@@ -261,7 +261,7 @@ Ligand IDs are **deterministic** — derived from a SHA-256 hash of the canonica
 - A structure the project already has is merged. When the row changes the name or the tags, the ligand gets a new `version` with the new values (its id stays); when the row changes neither, the ligand is returned as it is.
 - The answer lists the inserted records, then the updated ones, then the unchanged ones, each group in reverse input order, and `meta` counts `inserted`, `updated` and `already_existed`. It matches the rows neither in length nor in order, so code that binds ids by position or by count fails against the mock too. Rows are matched by the echoed `name`.
 
-A ligand search with a `project_id` filter matches only the ligands of exactly that project. The pre-loaded ligands belong to the default mock project, so a project of your own starts empty. A `props` entry with the operator `in` can filter on the stored `smiles` column as well as on `canonical_smiles`. `select` is honoured for ligands, and `meta.nextCursor` pages through larger results. The mock clamps a page to 1 to 1,000 rows, which is the limit the SDK assumes the platform has; call sites that ask for more rows than that therefore get them page by page here, which is the point of the clamp, but the real page limit was not measured.
+A ligand search with a `project_id` filter matches only the ligands of exactly that project. The pre-loaded ligands belong to the default mock project, so a project of your own starts empty. A `props` entry with the operator `in` can filter on the stored `smiles` column as well as on `canonical_smiles`. `select` is honoured for ligands, and `meta.nextCursor` pages through larger results. The mock clamps a page to 1 to 1,000 rows: a search that asks for more rows than that gets the first 1,000 of them and a `meta.nextCursor`. `search_ligands` follows that cursor, a plain `search` call does not, so a test whose call site asks for one large page sees only the first 1,000 rows here. The 1,000 is the limit the SDK assumes the platform has; the real one was not measured.
 
 ### Faults
 
