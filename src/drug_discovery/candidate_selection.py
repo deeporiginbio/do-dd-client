@@ -157,8 +157,10 @@ class PropertyFilter:
     ``float32`` column a bound is rounded to the nearest value that column can
     hold, since a finer one is not a boundary any of its values could fall on,
     and a column of whole numbers is compared exactly however large they are.
-    A column of whole numbers that also has a missing value is the exception:
-    it is read as ``float64``, so values above 2**53 compare approximately.
+    Two kinds of column fall back to ``float64``, where values above 2**53
+    compare approximately: a column of whole numbers that also has a missing
+    value, since no whole number stands for one, and a column that pandas
+    leaves as objects, such as whole numbers beyond what 64 bits can hold.
 
     Attributes:
         column: Name of the DataFrame column to test.
