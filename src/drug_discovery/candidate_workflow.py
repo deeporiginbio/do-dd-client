@@ -1218,7 +1218,7 @@ class _StepRunner:
             return
         try:
             self._client.executions.cancel(str(dto[_EXECUTION_ID]))
-        except DeepOriginException as error:
+        except (DeepOriginException, httpx.TransportError) as error:
             logger.warning("could not cancel the parked quote %s: %s", step.name, error)
         raise ApprovalError(
             f"The {step.kind} step {step.name!r} was parked as a quote, which "
@@ -2764,11 +2764,18 @@ class CandidateWorkflow:
 
         Returns:
             The error the platform answered with, or ``None`` when it cancelled.
+            A network error is wrapped, so that it is a note like any other and
+            the executions after this one are still cancelled.
         """
         try:
             self._client.executions.cancel(execution_id)
         except DeepOriginException as error:
             return error
+        except httpx.TransportError as error:
+            return DeepOriginException(
+                title="The platform could not be reached",
+                message=f"the platform could not be reached: {error}",
+            )
         return None
 
     @staticmethod

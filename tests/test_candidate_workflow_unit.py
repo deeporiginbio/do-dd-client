@@ -3701,6 +3701,46 @@ def test_cancel_notes_a_failure_and_carries_on_with_the_others(
     assert "could not cancel" in caplog.text
 
 
+def test_cancel_carries_on_when_the_platform_cannot_be_reached_for_one_execution(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A connection that drops on one cancel is a note, not the end of the loop: the other executions are still cancelled."""
+    first = dock_dto(QUOTED, quote=2.0, index="r0-s0")
+    second = dock_dto(RUNNING, index="r0-s1")
+    workflow = make_workflow()
+    workflow._client = FakePlatform([first, second])
+    workflow._client.executions.cancel_errors = [httpx.ConnectError("connection reset")]
+
+    with caplog.at_level(logging.WARNING, logger=candidate_workflow.logger.name):
+        status = workflow.cancel()
+
+    cancelled = [
+        target for kind, target in workflow._client.executions.calls if kind == "cancel"
+    ]
+    assert cancelled == [first["executionId"], second["executionId"]]
+    assert (
+        workflow._client.executions.find(second["executionId"])["status"] == CANCELLED
+    )
+    assert sum("could not be cancelled" in note for note in status.notes) == 1
+    assert any("connection reset" in note for note in status.notes)
+    assert "could not cancel" in caplog.text
+
+
+def test_a_parked_quote_is_still_refused_when_the_platform_cannot_be_reached(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The designed refusal is what the caller sees, not the transport error of the cancel that went with it."""
+    step = step_of(EXECUTION_STEP_SEARCH, "ecfp4")
+    platform = FakePlatform([dto_of(step, status=QUOTED)])
+    platform.executions.cancel_errors = [httpx.ConnectError("connection reset")]
+
+    with caplog.at_level(logging.WARNING, logger=candidate_workflow.logger.name):
+        with pytest.raises(ApprovalError):
+            runner_of(platform).run([step])
+
+    assert "could not cancel the parked quote" in caplog.text
+
+
 def test_cancel_gives_up_after_two_conflicts() -> None:
     """A conflict that repeats is noted, not retried for ever."""
     quote = dock_dto(QUOTED, quote=2.0)
