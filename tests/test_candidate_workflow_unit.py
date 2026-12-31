@@ -7954,6 +7954,28 @@ def test_a_ligand_renamed_by_hand_to_another_run_s_name_is_not_taken_back(
     assert f"{LIGAND_PREFIX}002" in touched, "the one this run named is taken back"
 
 
+def test_a_chunk_of_updates_that_fails_is_tried_twice_and_each_attempt_is_numbered(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The log says which of the two attempts failed, so a reader can tell a retry that worked from one that did not."""
+    setup = rig(monkeypatch, n=6, final_size=2)
+    setup.platform.entities.errors = [
+        DeepOriginException(message="gateway timeout", http_status=504),
+        DeepOriginException(message="gateway timeout", http_status=504),
+    ]
+
+    with caplog.at_level(logging.WARNING, logger=candidate_workflow.logger.name):
+        setup.workflow.run(max_cost=100.0)
+
+    attempts = [
+        record.getMessage()
+        for record in caplog.records
+        if "ligand(s) failed (attempt" in record.getMessage()
+    ]
+    assert len(attempts) == 2
+    assert "attempt 1 of 2" in attempts[0] and "attempt 2 of 2" in attempts[1]
+
+
 def test_a_retraction_the_platform_refuses_is_counted_and_the_batch_is_still_written(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
