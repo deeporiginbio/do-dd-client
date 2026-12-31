@@ -914,9 +914,9 @@ def test_select_ignores_cancelled_quote_with_null_started_at() -> None:
 def test_select_ignores_a_cancelled_match_whose_listing_shows_no_start() -> None:
     """A listing without the start key is a cancelled quote: not adopted, and free.
 
-    The platform leaves ``startedAt`` out of a row whose start is null, so a
-    cancelled execution that carries neither a start nor a billing transaction
-    never ran and never cost anything.
+    A listing without a ``startedAt`` key is read as a start that never
+    happened, so a cancelled execution that carries neither a start nor a
+    billing transaction never ran and never cost anything.
     """
     rows = frame(make_dto(execution_id="no-start", status=CANCELLED, started=ABSENT))
 

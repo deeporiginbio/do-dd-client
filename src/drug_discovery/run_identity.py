@@ -725,9 +725,10 @@ def _started(row: Mapping[str, Any]) -> bool:
         row: An execution row with ``started_at``.
 
     Returns:
-        ``True`` when the listing carried a ``startedAt`` that is not empty. The
-        platform leaves the key out of a row whose start is null, so a row
-        without it did not start.
+        ``True`` when the listing carried a ``startedAt`` that is not empty. A
+        listing may carry no ``startedAt`` key (as the recorded quote captures
+        do) or a null one; either way the row did not start, and a missing key
+        is read as a null.
     """
     return not _is_missing(row[_STARTED_AT])
 
@@ -754,8 +755,8 @@ def counts_toward_cost(row: Mapping[str, Any] | pd.Series) -> bool:
     ``Cancelled`` execution counts only when the listing shows that it ran (a
     ``startedAt``) or that it was confirmed (a billing transaction). One that
     shows neither is a quote that was cancelled before it ran, which costs
-    nothing: the platform leaves ``startedAt`` out of such a row altogether, so
-    a missing key is a start that never happened and not an unknown one.
+    nothing: a listing may carry no ``startedAt`` key (as the recorded quote
+    captures do) or a null one, and either way the row did not start.
 
     Args:
         row: An execution row with ``status``, ``started_at`` and, when it was
