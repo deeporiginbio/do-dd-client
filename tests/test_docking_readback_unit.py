@@ -5,7 +5,9 @@ from __future__ import annotations
 import copy
 import dataclasses
 import json
+import logging
 import math
+import re
 import sys
 import threading
 import time
@@ -16,6 +18,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from deeporigin.drug_discovery import sharded_docking
 from deeporigin.drug_discovery.run_identity import (
     EXECUTION_STEP_DOCK,
     EXECUTION_STEP_ENUM,
@@ -520,11 +523,13 @@ def test_pose_row_without_score_is_not_scored() -> None:
         pose_row("e", "7.5"),
         pose_row("f", True),
         pose_row("g", [1.0]),
+        pose_row("i", 10**400),
+        pose_row("j", -(10**400)),
     ]
     rows = [*unscored, pose_row("h", 4.0)]
     client = client_with(rows)
 
-    frame = read(client, list("abcdefgh"))
+    frame = read(client, list("abcdefghij"))
 
     assert scores_by_ligand(frame) == {"h": 4.0}
 
@@ -561,9 +566,10 @@ def test_binding_energy_that_is_not_a_finite_number_reads_as_nan() -> None:
         pose_row("c", 5.0, energy="low"),
         pose_row("d", 5.0, energy=math.inf),
         pose_row("e", 5.0, energy=0.0),
+        pose_row("f", 5.0, energy=10**400),
     ]
 
-    frame = read(client_with(rows), list("abcde")).set_index("ligand_id")
+    frame = read(client_with(rows), list("abcdef")).set_index("ligand_id")
 
     assert frame["binding_energy"].isna().to_dict() == {
         "a": True,
@@ -571,6 +577,7 @@ def test_binding_energy_that_is_not_a_finite_number_reads_as_nan() -> None:
         "c": True,
         "d": True,
         "e": False,
+        "f": True,
     }
     assert frame.loc["e", "binding_energy"] == 0.0
 
@@ -914,6 +921,39 @@ def test_read_scores_reads_each_execution_once_when_the_in_operator_is_refused()
         "ligand_id" not in call["filter"] for call in client.results.calls[1:]
     ), "the fallback reads the execution whole and keeps the ligands it wants"
     assert len(frame) == 501
+
+
+def test_read_scores_keeps_the_flagged_and_the_unflagged_whole_reads_apart() -> None:
+    """After a refusal, a ligand with no flagged pose is read again from every execution, without the flag.
+
+    The rows kept for the call belong to the flag they were asked with: the
+    flagged answer holds no row of a ligand whose poses are all unflagged.
+    """
+    client = client_with(
+        [
+            pose_row("a", 5.0, execution="e1"),
+            pose_row("b", 3.0, execution="e2", best=False),
+        ],
+        refuse_in=_refused(422),
+    )
+
+    frame = read(client, ["a", "b"], execution_ids=["e1", "e2"])
+
+    calls = client.results.calls
+    assert [next(iter(call["filter"]["compute_job_id"])) for call in calls] == [
+        "in",
+        "eq",
+        "eq",
+        "eq",
+        "eq",
+    ]
+    assert ["best_pose" in call["filter"] for call in calls[1:]] == [
+        True,
+        True,
+        False,
+        False,
+    ], "the unflagged pass asks every execution again, without the flag"
+    assert scores_by_ligand(frame) == {"a": 5.0, "b": 3.0}
 
 
 def test_read_scores_names_no_filter_it_cannot_know_was_refused(
@@ -1539,6 +1579,72 @@ def test_ledger_release_of_each_reservation_frees_exactly_its_own_room() -> None
     assert ledger.reserved == 0.0
 
 
+def test_ledger_release_of_a_keyed_reservation_frees_only_that_shard(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Two shards quoted the same amount keep their own room when one is given back twice."""
+    ledger = CostLedger(100.0)
+    assert ledger.reserve(40.0, key="shard-a") is True
+    assert ledger.reserve(40.0, key="shard-b") is True
+
+    with caplog.at_level("ERROR", logger=_LEDGER_LOGGER):
+        ledger.release(40.0, key="shard-a")
+        ledger.release(40.0, key="shard-a")
+
+    assert ledger.reserved == 40.0, "the second release cannot free the live shard"
+    assert ledger.reserve(100.0) is False, "the live shard still holds its room"
+    assert len(caplog.records) == 1
+    ledger.confirm(40.0, key="shard-b")
+    assert (ledger.reserved, ledger.committed) == (0.0, 40.0)
+
+
+def test_ledger_confirm_of_a_key_that_was_never_set_aside_keeps_the_other_shards(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A confirm naming an unknown shard is still spending and frees no other shard's room."""
+    ledger = CostLedger(100.0)
+    ledger.reserve(40.0, key="shard-a")
+    ledger.reserve(40.0, key="shard-b")
+
+    with caplog.at_level("ERROR", logger=_LEDGER_LOGGER):
+        ledger.confirm(40.0, key="shard-c")
+
+    assert (ledger.committed, ledger.reserved) == (40.0, 80.0)
+    assert len(caplog.records) == 1
+
+
+def test_ledger_does_not_set_the_same_shard_aside_twice(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A key that is already set aside is refused, so one shard cannot hold two rooms."""
+    ledger = CostLedger(100.0)
+    assert ledger.reserve(40.0, key="shard-a") is True
+
+    with caplog.at_level("ERROR", logger=_LEDGER_LOGGER):
+        assert ledger.reserve(40.0, key="shard-a") is False
+
+    assert ledger.reserved == 40.0
+    assert len(caplog.records) == 1
+    ledger.release(40.0, key="shard-a")
+    assert ledger.reserve(40.0, key="shard-a") is True, "it can be set aside again"
+    assert ledger.reserved == 40.0
+
+
+def test_ledger_release_without_a_key_leaves_the_keyed_reservations_alone() -> None:
+    """An unkeyed release takes an unkeyed reservation and never a shard that named itself."""
+    ledger = CostLedger(100.0)
+    ledger.reserve(40.0, key="shard-a")
+    ledger.reserve(40.0)
+
+    ledger.release(40.0)
+    assert ledger.reserved == 40.0, "the unkeyed reservation is the one given back"
+
+    ledger.release(40.0)
+    assert ledger.reserved == 40.0, "the keyed shard keeps its room"
+    ledger.release(40.0, key="shard-a")
+    assert ledger.reserved == 0.0
+
+
 def test_ledger_confirm_of_an_amount_never_set_aside_keeps_the_other_reservations(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -1957,3 +2063,157 @@ def test_ledger_rederive_is_safe_beside_reservations() -> None:
     assert errors == []
     assert ledger.committed == 3.0
     assert ledger.reserved == 0.0
+
+
+def test_the_room_under_the_cap_includes_the_tolerance(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A quote that reaches the cap plus the tolerance is allowed; one beyond it is not."""
+    monkeypatch.setattr(sharded_docking, "DOCKING_COST_TOLERANCE", 0.125)
+    ledger = CostLedger(1.0)
+
+    assert ledger.reserve(1.125) is True
+    assert ledger.remaining == 0.0
+    assert CostLedger(1.0).reserve(1.25) is False
+
+
+def test_what_is_left_within_the_tolerance_is_none_and_beyond_it_is_something(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The room left is snapped to nothing only when it is no more than the tolerance."""
+    monkeypatch.setattr(sharded_docking, "DOCKING_COST_TOLERANCE", 0.125)
+    inside = CostLedger(1.0)
+    beyond = CostLedger(1.0)
+    inside.reserve(0.875)
+    beyond.reserve(0.75)
+
+    assert inside.remaining == 0.0
+    assert beyond.remaining == 0.25
+
+
+def test_giving_back_what_was_not_reserved_is_logged_and_changes_nothing(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A release that matches no reservation is a mistake of the caller: it is reported, not applied."""
+    ledger = CostLedger(10.0)
+    ledger.reserve(4.0)
+
+    with caplog.at_level(logging.ERROR, logger=sharded_docking.logger.name):
+        ledger.release(4.0)
+
+    assert caplog.records == []
+
+    with caplog.at_level(logging.ERROR, logger=sharded_docking.logger.name):
+        ledger.release(4.0)
+
+    assert any(
+        "no such reservation is outstanding" in record.getMessage()
+        for record in caplog.records
+    )
+    assert ledger.reserved == 0.0
+
+
+@pytest.mark.parametrize("method", ["release", "confirm"])
+def test_a_call_without_a_key_matches_an_amount_within_the_tolerance_and_no_other(
+    method: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Without a key the amount is all there is to go by, and amounts a hair apart are equal."""
+    monkeypatch.setattr(sharded_docking, "DOCKING_COST_TOLERANCE", 0.125)
+    ledger = CostLedger(100.0)
+    ledger.reserve(4.0)
+
+    with caplog.at_level(logging.ERROR, logger=sharded_docking.logger.name):
+        getattr(ledger, method)(4.0 + 0.1)
+
+    assert ledger.reserved == 0.0, "an amount within the tolerance matches"
+    assert caplog.records == []
+
+    ledger.reserve(4.0)
+    with caplog.at_level(logging.ERROR, logger=sharded_docking.logger.name):
+        getattr(ledger, method)(4.0 + 0.2)
+
+    assert ledger.reserved == 4.0, "an amount beyond the tolerance matches nothing"
+    assert len(caplog.records) == 1
+
+
+@pytest.mark.parametrize("method", ["release", "confirm"])
+def test_a_call_under_a_key_that_is_not_outstanding_names_the_key_in_the_log(
+    method: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The error says which shard asked, and the room of the shard that did hold some is kept."""
+    ledger = CostLedger(100.0)
+    ledger.reserve(4.0, key="shard-a")
+
+    with caplog.at_level(logging.ERROR, logger=sharded_docking.logger.name):
+        getattr(ledger, method)(4.0, key="shard-b")
+
+    assert [
+        record.getMessage()
+        for record in caplog.records
+        if "'shard-b'" in record.getMessage()
+    ]
+    assert ledger.reserved == 4.0, "the room of shard-a is kept"
+
+
+class _NoPlatform:
+    """A client that fails the test when anything on it is used."""
+
+    def __getattr__(self, name: str) -> Any:
+        """Refuse every attribute."""
+        raise AssertionError(f"the platform was used: {name}")
+
+
+@pytest.mark.parametrize(
+    ("ligands", "executions"),
+    [([], ["exec-1"]), (["L1"], []), ([], [])],
+)
+def test_nothing_to_read_costs_no_platform_call(
+    ligands: list[str], executions: list[str]
+) -> None:
+    """With no ligand or no execution to read from there is nothing to ask the platform."""
+    got = read_scores(
+        _NoPlatform(),  # type: ignore[arg-type]
+        ligand_ids=ligands,
+        execution_ids=executions,
+        protein_id=PROTEIN,
+    )
+
+    assert got.empty
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "message"),
+    [
+        ({"effort": 0}, "effort must be 1 to 5, got 0"),
+        ({"effort": 6}, "effort must be 1 to 5, got 6"),
+        ({"batch_size": 0}, "batch_size must be at least 1, got 0"),
+        ({"shard_size": 0}, f"shard_size must be at least {MIN_SHARD_SIZE}, got 0"),
+        ({"max_parallel_shards": 0}, "max_parallel_shards must be at least 1, got 0"),
+        ({"max_gap_rounds": -1}, "max_gap_rounds must be at least 0, got -1"),
+    ],
+)
+def test_an_integer_setting_out_of_range_names_the_range_it_must_be_in(
+    kwargs: dict[str, int], message: str
+) -> None:
+    """A setting with an upper bound says "from to", one without says "at least", and both say what was given."""
+    with pytest.raises(ValueError, match=re.escape(message)):
+        DockingSettings(**kwargs)
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"effort": 1},
+        {"effort": 5},
+        {"batch_size": 1},
+        {"max_gap_rounds": 0},
+    ],
+)
+def test_an_integer_setting_at_the_edge_of_its_range_is_accepted(
+    kwargs: dict[str, int],
+) -> None:
+    """The bounds are inclusive."""
+    settings = DockingSettings(**kwargs)
+
+    for name, value in kwargs.items():
+        assert getattr(settings, name) == value

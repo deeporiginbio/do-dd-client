@@ -210,6 +210,8 @@ class FakeExecutions:
         """Called at the start of every wait, before it raises or answers."""
         self.cancel_errors: list[BaseException] = []
         self.get_status: str | None = None
+        self.get_error: BaseException | None = None
+        """What a read of one execution raises instead of answering."""
 
     def kinds(self) -> list[str]:
         """Return the names of the calls made, in order."""
@@ -225,8 +227,10 @@ class FakeExecutions:
         return next(row for row in self.rows if row["executionId"] == execution_id)
 
     def get(self, execution_id: str) -> dict[str, Any]:
-        """Record the call and return a copy of the execution."""
+        """Record the call, fail as scripted, or return a copy of the execution."""
         self.calls.append(("get", execution_id))
+        if self.get_error is not None:
+            raise self.get_error
         dto = dict(self.find(execution_id))
         if self.get_status is not None:
             dto["status"] = self.get_status
@@ -1178,6 +1182,27 @@ def test_failed_free_step_is_recreated_then_stops() -> None:
     assert platform.executions.kinds().count("create") == len(platform.executions.rows)
 
 
+def test_an_ended_execution_of_another_kind_is_not_an_attempt_of_the_step() -> None:
+    """Attempts are told apart by kind, index and hash together: the same index and hash under another kind is another step."""
+    step = step_of(EXECUTION_STEP_SEARCH, "ecfp4")
+    own = dto_of(step, status=FAILED)
+    other_kind = make_dto(
+        run_id=RUN_ID,
+        step=EXECUTION_STEP_ENUM,
+        index=step.index,
+        params=SEARCH_PARAMS,
+        status=FAILED,
+        reason=None,
+        session=RUN_ID,
+        project=PROJECT,
+    )
+    runner = runner_of(FakePlatform([other_kind, own]))
+
+    failed = runner._failed(runner._rows(), step)
+
+    assert list(failed["execution_id"]) == [own["executionId"]]
+
+
 def test_runner_reads_the_failed_attempts_from_the_platform_not_from_memory() -> None:
     """Both attempts failed before a restart: nothing is created, and the reasons are reported."""
     step = step_of(EXECUTION_STEP_SEARCH, "ecfp4")
@@ -1270,7 +1295,12 @@ def test_a_failed_attempt_of_one_step_leaves_the_other_steps_attempts_alone() ->
 
 
 def test_a_failed_attempt_under_other_inputs_leaves_this_steps_attempts_alone() -> None:
-    """A failed execution of the same step under an older hash was another request, so it is not one of this step's attempts."""
+    """A failed execution of the same step under an older hash was another request, so it is not one of this step's attempts.
+
+    The older one is a create the tool rejected, the one kind of failed
+    execution that can sit beside attempts of other inputs: any other kind of
+    older execution that ran would have stopped the call as a change of inputs.
+    """
     platform = FakePlatform()
     step = step_of(EXECUTION_STEP_SEARCH, "ecfp4")
     other_inputs = make_dto(
@@ -1279,6 +1309,11 @@ def test_a_failed_attempt_under_other_inputs_leaves_this_steps_attempts_alone() 
         index="ecfp4",
         params={"hit": OTHER_HIT, "mode": "ECFP4"},
         status=FAILED,
+        reason={
+            "code": "SubmissionFailed",
+            "message": "the inputs were rejected",
+            "detail": [{"title": "Ligand Smiles Embed", "check_name": "x"}],
+        },
         session=RUN_ID,
         project=PROJECT,
     )
@@ -1542,6 +1577,26 @@ def test_runner_gives_up_between_slices_when_the_caller_has_left() -> None:
     assert len(wait_timeouts(platform)) == 1
 
 
+def test_a_failed_attempt_is_not_created_again_once_the_caller_has_left() -> None:
+    """The stop flag is seen between two attempts too: a step that fails while the call is abandoned is not started again."""
+    platform = FakePlatform()
+    stop = threading.Event()
+    step = step_of(EXECUTION_STEP_SEARCH, "ecfp4")
+    step = _FreeStep(
+        **{
+            **vars(step),
+            "create": create_that_adds(platform, step, RUNNING, None),
+        }
+    )
+    platform.executions.wait_status = lambda row: FAILED
+    platform.executions.on_wait = stop.set
+
+    with pytest.raises(_Stopped):
+        runner_of(platform, stop=stop).run([step])
+
+    assert platform.executions.kinds().count("create") == 1
+
+
 def test_runner_leaves_at_once_when_it_is_told_to_stop() -> None:
     """A stop flag ends the wait without another request."""
     step = step_of(EXECUTION_STEP_SEARCH, "ecfp4")
@@ -1577,6 +1632,27 @@ def test_a_result_that_cannot_be_read_stops_the_stage_naming_the_run_and_the_exe
     assert step.name in message
     assert dto["executionId"] in message
     assert "not ready" in message
+    assert raised.value.stage == "search"
+    assert "cancel" not in platform.executions.kinds()
+
+
+def test_a_transport_error_while_reading_a_result_is_a_stage_error_too() -> None:
+    """A read that never reached the platform names the execution like one the platform refused, and the execution is kept."""
+    step = step_of(EXECUTION_STEP_SEARCH, "ecfp4")
+    dto = dto_of(step)
+    platform = FakePlatform([dto])
+
+    def read(_dto: dict[str, Any]) -> _Read:
+        raise httpx.ConnectError("no route to the platform")
+
+    step = _FreeStep(**{**vars(step), "read": read})
+
+    with pytest.raises(StageError) as raised:
+        runner_of(platform).run([step])
+
+    message = str(raised.value)
+    assert dto["executionId"] in message
+    assert "no route to the platform" in message
     assert raised.value.stage == "search"
     assert "cancel" not in platform.executions.kinds()
 
@@ -1703,6 +1779,47 @@ def test_plan_waits_for_a_search_as_long_and_as_often_as_its_settings_say(
     assert 5.0 < wait["timeout"] <= 5.5
     assert wait["poll_interval"] == 0.25
     assert len(plan.candidates) == 4
+
+
+def test_plan_gives_the_enumerations_the_wait_budget_of_the_search_settings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The enumerations have no wait of their own: the plan must hand them the timeout of the search settings, which is the setting its error tells the user to raise."""
+    platform = FakePlatform()
+    workflow = make_workflow(
+        search=SearchSettings(modes=("MCS",), timeout_seconds=0.05),
+        enumeration=EnumerationSettings(),
+    )
+    workflow._client = platform
+    site, atoms = next(iter(workflow._sites.items()))
+    workflow._sites = {site: atoms}
+    enumeration = workflow._factory().enumeration_step(site, atoms)
+    platform.executions.rows.append(listed_search(workflow, COMPLETED))
+    platform.executions.rows.append(
+        make_dto(
+            run_id=RUN_ID,
+            step=EXECUTION_STEP_ENUM,
+            index=site,
+            name=enumeration.name,
+            status=RUNNING,
+            session=RUN_ID,
+            project=PROJECT,
+        )
+    )
+    monkeypatch.setattr(
+        _StepFactory,
+        "_read_search",
+        lambda self, dto: _Read(pd.DataFrame({"smiles": pool("O", 4)}), None),
+    )
+    platform.executions.wait_error = TimeoutError("still running")
+
+    with pytest.raises(StageError, match="keeps running") as raised:
+        workflow.plan()
+
+    assert raised.value.stage == "enumerate"
+    assert "search.timeout_seconds" in str(raised.value)
+    timeouts = wait_timeouts(platform)
+    assert timeouts and max(timeouts) == pytest.approx(0.05, abs=1e-3)
 
 
 def test_plan_creates_a_failed_search_again_only_while_the_limit_allows(
@@ -2727,7 +2844,7 @@ def test_every_library_answering_leaves_no_note_and_a_result_without_the_column_
 def test_an_enumeration_that_returned_fewer_products_than_asked_for_says_so(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The target count is an upper bound: a site that came back short is noted and warned about, even though the tool did not call it capped."""
+    """A site that came back short ran out of products: it is noted and warned about, even though the tool did not call it capped."""
     workflow = make_workflow(enumeration=EnumerationSettings(target_count=4))
     scripted_steps(
         monkeypatch,
@@ -2746,8 +2863,10 @@ def test_an_enumeration_that_returned_fewer_products_than_asked_for_says_so(
     assert "below_target:s1" in notes
     assert "below_target:s2" not in notes
     assert any(
-        "site s1" in warning and "3 of the 4" in warning for warning in plan.warnings
+        "site s1" in warning and "3 of the 4" in warning and "ran out" in warning
+        for warning in plan.warnings
     )
+    assert not any("upper bound" in warning for warning in plan.warnings)
     assert not any("site s2" in warning for warning in plan.warnings)
 
 
@@ -3529,6 +3648,10 @@ def test_plan_probe_refuses_a_hit_that_has_no_structure_file(
         workflow.plan(probe_price=True)
 
     assert "reference_ligand.remote_path" in str(raised.value)
+    assert "give unit_price" in str(raised.value), (
+        "a hit with no file is told what helps"
+    )
+    assert "can be synced first" in str(raised.value)
     assert calls == []
 
     hit.remote_path = "ligands/hit.sdf"
@@ -4713,6 +4836,42 @@ def test_cancel_does_not_retry_when_the_conflict_was_a_finished_execution() -> N
 
     assert workflow._client.executions.kinds().count("cancel") == 1
     assert not any("could not be cancelled" in note for note in status.notes)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        httpx.ConnectError("connection reset"),
+        DeepOriginException(message="server error", http_status=500),
+    ],
+    ids=["unreachable", "refused"],
+)
+def test_cancel_carries_on_when_the_state_cannot_be_read_after_a_conflict(
+    error: BaseException, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A conflict sends the cancel back for the state: a read that fails there is a note, not the end of the loop, and the next execution is still cancelled."""
+    first = dock_dto(RUNNING, index="r0-s0")
+    second = dock_dto(RUNNING, index="r0-s1")
+    workflow = make_workflow()
+    workflow._client = FakePlatform([first, second])
+    workflow._client.executions.cancel_errors = [
+        DeepOriginException(message="conflict", http_status=409)
+    ]
+    workflow._client.executions.get_error = error
+
+    with caplog.at_level(logging.WARNING, logger=candidate_workflow.logger.name):
+        status = workflow.cancel()
+
+    cancelled = [
+        target for kind, target in workflow._client.executions.calls if kind == "cancel"
+    ]
+    assert cancelled == [first["executionId"], second["executionId"]]
+    assert (
+        workflow._client.executions.find(second["executionId"])["status"] == CANCELLED
+    )
+    assert sum("could not be cancelled" in note for note in status.notes) == 1
+    assert any("state could not be read" in note for note in status.notes)
+    assert "could not read" in caplog.text
 
 
 def test_cancel_notes_a_failure_and_carries_on_with_the_others(

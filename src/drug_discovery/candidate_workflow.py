@@ -588,11 +588,15 @@ class EnumerationSettings:
             is sent to the tool, and because no enumerator is built, the ranges
             of the fields below are not checked either.
         job_type: The enumeration mode, ``ANALOGUE`` or ``SCAFFOLD``.
-        target_count: The most products per site, from 1 to 10,000, or ``None``
-            to send nothing and leave the tool's own limit in place. It is an
-            upper bound, not a promise: a site can come back with fewer products
-            while more exist, and the stage then carries a ``below_target``
-            note instead of a ``capped`` one.
+        target_count: The number of products to ask for per site, from 1 to
+            10,000, or ``None`` to send nothing and leave the tool's own limit
+            in place. A site returns that many whenever the tool finds that
+            many distinct products, and the stage carries a ``capped`` note
+            when it found more and dropped the surplus. A site that comes back
+            with fewer ran out of products within the tool's search, and the
+            stage carries a ``below_target`` note instead. With ``None`` there
+            is no count to compare an answer with, so no ``below_target`` note
+            can appear.
         seed: The sampling seed of the enumeration, or ``None`` to send nothing
             and let the tool choose one, which it derives from the execution.
             The workflow's own ``seed`` does not reach the tool: set this one to
@@ -1628,6 +1632,11 @@ class _StepFactory:
     def _catalog_libraries(self) -> tuple[str, ...]:
         """Return the chosen libraries that run their own similarity search.
 
+        Today these are the libraries whose answer is held to a smaller limit
+        (:data:`~deeporigin.utils.constants.LIGAND_SEARCH_CAPPED_LIBRARIES`): the
+        two properties go together for the one catalogue library there is. A
+        library that had one without the other would need a list of its own.
+
         Returns:
             The libraries, in the order they were given.
         """
@@ -1706,8 +1715,9 @@ class _StepFactory:
         """Make a search object for one mode, or for the catalogue libraries.
 
         Only the tool version that was set is passed, so the SDK's pin applies
-        otherwise. The catalogue search is sent neither a mode nor a cutoff,
-        because its libraries use neither.
+        otherwise. The catalogue search is given no mode and no cutoff of its
+        own, because its libraries use neither; the tool's defaults for them
+        stay in its inputs, and those libraries ignore them.
 
         Args:
             mode: The similarity method, or ``None`` for the catalogue search.
@@ -2519,8 +2529,9 @@ class CandidateWorkflow:
                 "probe_price needs the structure file of the hit to be on the "
                 "platform already (reference_ligand.remote_path is not set): a "
                 "plan uploads and registers nothing, and docking the hit needs "
-                "its file. A hit made from a SMILES string alone has none even "
-                "once it is registered. Sync the hit first, or give unit_price."
+                "its file. A hit made from a SMILES string alone has no file even "
+                "once it is registered: give unit_price. A hit read from a "
+                "structure file can be synced first."
             )
         if not getattr(self._protein, "id", None):
             raise ValueError(
@@ -2677,9 +2688,9 @@ class CandidateWorkflow:
             silent: The libraries that were searched and returned no row.
 
         Returns:
-            The warnings: enumerations that reached or fell short of the target
-            count, libraries that answered with nothing, and a third-party
-            library.
+            The warnings: enumerations that dropped products beyond the target
+            count or fell short of it, libraries that answered with nothing, and
+            a third-party library.
         """
         warnings = []
         asked_for = self._enumeration.target_count
@@ -3926,6 +3937,11 @@ class CandidateWorkflow:
         not be true of it, and a step the run finds parked is cancelled on the
         way through anyway.
 
+        A conflict means the state changed, so it is read again before a second
+        attempt. A read that the platform refuses, or that the network does not
+        carry, is a note like any other: the executions after this one are still
+        cancelled.
+
         Args:
             row: A row of the run's executions.
 
@@ -3938,7 +3954,13 @@ class CandidateWorkflow:
         execution_id = str(row[_COL_EXECUTION_ID])
         error = self._try_cancel(execution_id)
         if error is not None and error.http_status == _HTTP_CONFLICT:
-            state = self._client.executions.get(execution_id).get(_COL_STATUS)
+            try:
+                state = self._client.executions.get(execution_id).get(_COL_STATUS)
+            except (DeepOriginException, httpx.TransportError) as read_error:
+                logger.warning(
+                    "could not read %s after a conflict: %s", name, read_error
+                )
+                return f"{name} could not be cancelled: its state could not be read"
             error = (
                 self._try_cancel(execution_id) if state in _CANCELLABLE_STATES else None
             )
@@ -4124,9 +4146,9 @@ def _steps_stage(
         cap_note: The prefix of the note for a result the tool cut short.
         asked_for: The rows each step was asked for, or ``None`` when the step
             was given no count. A step that returned fewer rows than this
-            without reporting a cut-short result is noted as well: the count is
-            an upper bound, so a short result cannot be told from a complete one
-            by the tool's flag alone.
+            without reporting a cut-short result is noted as well: the tool
+            returns the count whenever it finds that many, so a short result
+            means it ran out of products.
         extra_notes: Notes about the stage as a whole, added after the others.
 
     Returns:
@@ -4184,8 +4206,8 @@ def _enumeration_warning(outcome: _StepOutcome, asked_for: int | None) -> str | 
     if _below_target(result, asked_for):
         return (
             f"the enumeration of site {site} returned {len(result.frame)} of the "
-            f"{asked_for} products asked for: the target count is an upper bound, "
-            "not a promise, so the products are not every analogue of the site"
+            f"{asked_for} products asked for: the tool ran out of distinct "
+            "products for that site within its search, so these are all it found"
         )
     return None
 

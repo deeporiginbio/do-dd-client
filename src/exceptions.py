@@ -195,11 +195,14 @@ class RegistrationError(WorkflowError):
     new ligands, or when a look-up of the project's ligands cannot be trusted;
     while the writing goes on, after a chunk whose create merged into an
     existing ligand, after a single-row chunk whose ligand the look-up could
-    not find, and when a look-up answer stops being a listing part way
-    through; and after the last write when too many candidates could not be
-    matched to a ligand. Nothing is lost in any of these cases: ligands that
-    were created stay, and calling the registration again finds them and sends
-    nothing for them.
+    not find, after a run of single-row chunks that left no ligand at all
+    (``LIGAND_REGISTRATION_PROBE_ROWS`` of them), and when a look-up answer
+    stops being a listing part way through; and after the last write when too
+    many candidates could not be matched to a ligand. Ligands that were created
+    stay in every case. Calling the registration again finds them and sends
+    nothing for them, except where the stop is about a look-up that cannot see
+    them or about rows that leave no ligand: there the message says what has to
+    change first.
 
     Attributes:
         registered: Candidates that have a platform ligand (created or found)

@@ -57,6 +57,7 @@ from tests.ligand_registration_helpers import (
 )
 from tests.mock_server.faults import MockFaults
 from tests.mock_server.routers import data_platform
+from tests.mock_server.routers.tools import MOCK_ENUMERATOR_AVAILABLE_PRODUCTS
 from tests.test_sharded_docking_local import (
     candidates_of,
     docking_object,
@@ -391,9 +392,10 @@ def test_an_enumeration_that_falls_short_of_its_target_count_is_noted_and_warned
     run: tuple[str, str], base: DeepOriginClient
 ) -> None:
     """The tool reports a short result as uncapped, so the shortfall is read from the rows themselves."""
+    asked_for = MOCK_ENUMERATOR_AVAILABLE_PRODUCTS + 40
     settings: dict[str, Any] = {
         "search": SearchSettings(limit=10),
-        "enumeration": EnumerationSettings(target_count=20, seed=1),
+        "enumeration": EnumerationSettings(target_count=asked_for, seed=1),
     }
 
     plan = workflow_for(run, base, **settings).plan()
@@ -403,7 +405,9 @@ def test_an_enumeration_that_falls_short_of_its_target_count_is_noted_and_warned
     assert not [note for note in enumerate_.notes if note.startswith("capped:")]
     for site in ("s1", "s2"):
         assert any(
-            f"site {site}" in warning and "upper bound" in warning
+            f"site {site}" in warning
+            and f"{MOCK_ENUMERATOR_AVAILABLE_PRODUCTS} of the {asked_for}" in warning
+            and "ran out" in warning
             for warning in plan.warnings
         )
 
