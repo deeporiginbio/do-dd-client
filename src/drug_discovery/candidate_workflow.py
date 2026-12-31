@@ -2504,7 +2504,7 @@ class CandidateWorkflow:
 
     @staticmethod
     def _collect(pending: list[futures.Future]) -> None:
-        """Wait for the workers in short slices, so that an interrupt is seen at once.
+        """Wait for the workers in short slices, so that an interrupt is seen within one.
 
         Args:
             pending: The futures of the workers.
