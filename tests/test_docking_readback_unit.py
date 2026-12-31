@@ -36,7 +36,10 @@ from deeporigin.exceptions import (
     StageError,
 )
 from deeporigin.platform.results import Results
-from deeporigin.utils.constants import DOCKING_COST_TOLERANCE
+from deeporigin.utils.constants import (
+    DOCKING_COST_TOLERANCE,
+    EXECUTION_ID_QUERY_BATCH_SIZE,
+)
 from tests.mock_server.faults import MockFaults
 
 PROTEIN = "protein-1"
@@ -791,12 +794,11 @@ def test_read_scores_uses_unlimited_paging() -> None:
         assert call["compute_job_id"] is None
         assert call["select"] == [
             "id",
-            "ligand_id",
             "compute_job_id",
             "tool_version",
             "measured_at",
             "data",
-        ]
+        ], "the ligand id is read from data, which every recorded row carries"
 
 
 # -- read_scores: the fallback for a refused operator -------------------------------
@@ -829,7 +831,7 @@ def test_read_scores_falls_back_when_in_operator_is_refused() -> None:
 
 
 def test_read_scores_remembers_that_the_in_operator_is_refused() -> None:
-    """After the first refusal, later batches go straight to one search per execution."""
+    """After the first refusal, later batches never try the operator again."""
     ligands = [f"l{i}" for i in range(501)]
     client = client_with(
         [pose_row(ligand, 1.0, execution="e1") for ligand in ligands],
@@ -841,8 +843,96 @@ def test_read_scores_remembers_that_the_in_operator_is_refused() -> None:
     operators = [
         next(iter(call["filter"]["compute_job_id"])) for call in client.results.calls
     ]
-    assert operators == ["in", "eq", "eq", "eq", "eq"]
+    assert operators == ["in", "eq", "eq"], "the operator is tried once, not per batch"
     assert len(frame) == 501
+
+
+def test_read_scores_batches_the_execution_ids_it_asks_for() -> None:
+    """The execution ids are chunked like the ligand ids, so one filter cannot grow without bound."""
+    executions_asked = [f"e{i}" for i in range(EXECUTION_ID_QUERY_BATCH_SIZE + 1)]
+    client = client_with([pose_row("a", 5.0, execution="e0")])
+
+    frame = read(client, ["a"], execution_ids=executions_asked)
+
+    chunks = [call["filter"]["compute_job_id"]["in"] for call in client.results.calls]
+    assert [len(chunk) for chunk in chunks] == [EXECUTION_ID_QUERY_BATCH_SIZE, 1]
+    assert [identifier for chunk in chunks for identifier in chunk] == executions_asked
+    assert scores_by_ligand(frame) == {"a": 5.0}
+
+
+def test_read_scores_joins_what_the_execution_chunks_found() -> None:
+    """A ligand scored in a later chunk of executions is read as well as one in the first."""
+    executions_asked = [f"e{i}" for i in range(EXECUTION_ID_QUERY_BATCH_SIZE + 1)]
+    last = executions_asked[-1]
+    client = client_with(
+        [
+            pose_row("a", 5.0, execution="e0"),
+            pose_row("b", 6.0, execution=last),
+        ]
+    )
+
+    frame = read(client, ["a", "b"], execution_ids=executions_asked)
+
+    assert scores_by_ligand(frame) == {"a": 5.0, "b": 6.0}
+
+
+def test_read_scores_reads_each_execution_once_when_the_in_operator_is_refused() -> (
+    None
+):
+    """The fallback does not multiply the ligand batches by the executions."""
+    ligands = [f"l{i}" for i in range(501)]
+    client = client_with(
+        [pose_row(ligand, 1.0, execution="e1") for ligand in ligands],
+        refuse_in=_refused(422),
+    )
+
+    frame = read(client, ligands, execution_ids=["e1", "e2"])
+
+    operators = [
+        next(iter(call["filter"]["compute_job_id"])) for call in client.results.calls
+    ]
+    assert operators == ["in", "eq", "eq"], "one request per execution, for the call"
+    assert all(
+        "ligand_id" not in call["filter"] for call in client.results.calls[1:]
+    ), "the fallback reads the execution whole and keeps the ligands it wants"
+    assert len(frame) == 501
+
+
+def test_read_scores_names_no_filter_it_cannot_know_was_refused(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A refusal is reported as what it is, with the platform's own words, and only once it is worked around."""
+    client = client_with([pose_row("a", 5.0)], refuse_in=_refused())
+
+    with caplog.at_level("WARNING", logger="deeporigin.drug_discovery.sharded_docking"):
+        read(client, ["a"])
+
+    assert len(caplog.records) == 1
+    message = caplog.records[0].getMessage()
+    assert "Unsupported operator 'in' for compute_job_id" in message
+    assert "refused the 'in' operator on compute_job_id" not in message
+
+
+def test_read_scores_does_not_remember_a_refusal_it_could_not_work_around() -> None:
+    """When the fallback is refused too, nothing is recorded about the filter."""
+    client = client_with([], refuse_in=_refused())
+    original = client.results.get
+
+    def refuse_everything(**kwargs: Any) -> Any:
+        original(**kwargs)
+        raise _refused()
+
+    client.results.get = refuse_everything  # type: ignore[method-assign]
+
+    with pytest.raises(DeepOriginException):
+        read(client, ["a"])
+
+    assert [
+        next(iter(call["filter"]["compute_job_id"])) for call in client.results.calls
+    ] == [
+        "in",
+        "eq",
+    ]
 
 
 @pytest.mark.parametrize(

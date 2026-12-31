@@ -426,6 +426,13 @@ Used by tool ``fetch_*`` lookups and the Metabolism already-scored preflight
 (matches the toolbox MetabolismMolecule skip-filter batch size).
 """
 
+EXECUTION_ID_QUERY_BATCH_SIZE = 200
+"""Max execution ids per result-explorer ``compute_job_id`` ``in`` filter.
+
+A run split into shards has one execution per shard, so a read that names them
+all would otherwise send a filter that grows with the run.
+"""
+
 METABOLISM_RESULT_EXPLORER_PAGE_SIZE = 1000
 """Per-request page size for Metabolism result-explorer fetches.
 

@@ -43,6 +43,7 @@ from deeporigin.exceptions import (
 )
 from deeporigin.utils.constants import (
     DOCKING_COST_TOLERANCE,
+    EXECUTION_ID_QUERY_BATCH_SIZE,
     LIGAND_ID_QUERY_BATCH_SIZE,
 )
 
@@ -91,12 +92,14 @@ _FLOAT = "float64"
 
 _SELECT = [
     _RECORD_ID,
-    _LIGAND_ID,
     _COMPUTE_JOB_ID,
     _TOOL_VERSION,
     _MEASURED_AT,
     _DATA,
 ]
+"""Fields every result row is asked for. The ligand id is read from ``data``,
+which is where the docking tool writes it and where the recorded answers of the
+platform carry it."""
 _SCORE_DTYPES: dict[str, str] = {
     _LIGAND_ID: _OBJECT,
     _POSE_SCORE: _FLOAT,
@@ -806,9 +809,14 @@ class _PoseReader:
     """Reads the scored poses of some ligands from the executions of one run.
 
     The result search is asked for the run's execution ids with the ``in``
-    operator. When the platform refuses that operator, the reader asks for one
-    execution at a time instead, for this and every later read, and the answer
-    is the same.
+    operator, in chunks of
+    :data:`~deeporigin.utils.constants.EXECUTION_ID_QUERY_BATCH_SIZE`, so that
+    the filter does not grow with the number of shards. When the platform
+    refuses a filter it was sent, the reader asks for one execution at a time
+    instead, for this and every later read, and the answer is the same: it then
+    reads each execution whole, once for the whole call, and keeps the rows of
+    the ligands it was asked for, rather than asking every execution again for
+    every batch of ligands.
     """
 
     def __init__(
@@ -830,6 +838,7 @@ class _PoseReader:
         self._execution_set = set(execution_ids)
         self._protein_id = protein_id
         self._use_in = True
+        self._whole_executions: dict[bool, list[Mapping[str, Any]]] = {}
 
     def read(self, ligand_ids: list[str], *, best_only: bool) -> list[dict[str, Any]]:
         """Read the scored poses of ``ligand_ids``.
@@ -842,15 +851,9 @@ class _PoseReader:
         Returns:
             Every scored pose found (several per ligand are possible).
         """
-        base: dict[str, Any] = {
-            _LIGAND_ID: {_IN: ligand_ids},
-            _PROTEIN_ID: {_EQ: self._protein_id},
-        }
-        if best_only:
-            base[_BEST_POSE] = {_EQ: True}
         ligands = set(ligand_ids)
         poses: list[dict[str, Any]] = []
-        for record in self._records(base):
+        for record in self._records(ligand_ids, best_only=best_only):
             pose = _pose_row(
                 record,
                 ligands=ligands,
@@ -861,31 +864,96 @@ class _PoseReader:
                 poses.append(pose)
         return poses
 
-    def _records(self, base: dict[str, Any]) -> list[Mapping[str, Any]]:
+    def _base(self, *, best_only: bool, ligand_ids: list[str] | None) -> dict[str, Any]:
+        """Build the filter every search of one read has in common.
+
+        Args:
+            best_only: Whether to ask for the poses flagged as the best of their
+                ligand only.
+            ligand_ids: The ligands to name in the filter, or ``None`` to name
+                none and keep the wanted ones from the answer instead.
+
+        Returns:
+            The filter without the execution ids.
+        """
+        base: dict[str, Any] = {_PROTEIN_ID: {_EQ: self._protein_id}}
+        if ligand_ids is not None:
+            base[_LIGAND_ID] = {_IN: ligand_ids}
+        if best_only:
+            base[_BEST_POSE] = {_EQ: True}
+        return base
+
+    def _records(
+        self, ligand_ids: list[str], *, best_only: bool
+    ) -> list[Mapping[str, Any]]:
         """Run the search for the run's executions, with the fallback.
+
+        Args:
+            ligand_ids: The ligands to read.
+            best_only: Whether to ask for the flagged poses only.
+
+        Returns:
+            The result rows, which in the fallback also hold other ligands.
+
+        Raises:
+            DeepOriginException: Whatever the search raised, when it is not a
+                refused filter or the fallback is refused as well.
+        """
+        if not self._use_in:
+            return self._whole(best_only=best_only)
+        base = self._base(best_only=best_only, ligand_ids=ligand_ids)
+        try:
+            return self._by_chunks(base)
+        except DeepOriginException as error:
+            if not _is_refused_filter(error):
+                raise
+            records = self._whole(best_only=best_only)
+            self._use_in = False
+            logger.warning(
+                "the result search refused a filter it was sent (HTTP %s: %s); "
+                "reading one execution at a time from now on",
+                getattr(error, "http_status", None),
+                getattr(error, "user_message", "") or error,
+            )
+            return records
+
+    def _by_chunks(self, base: dict[str, Any]) -> list[Mapping[str, Any]]:
+        """Read the executions in chunks, naming each chunk with the ``in`` operator.
 
         Args:
             base: The filter without the execution ids.
 
         Returns:
-            The result rows.
+            The rows of every chunk. A row belongs to one execution, so the
+            chunks cannot answer with the same row twice.
         """
-        if self._use_in:
-            try:
-                return self._page({**base, _COMPUTE_JOB_ID: {_IN: self._executions}})
-            except DeepOriginException as error:
-                if not _is_refused_filter(error):
-                    raise
-                self._use_in = False
-                logger.warning(
-                    "the result search refused the 'in' operator on %s (HTTP %s): "
-                    "reading one execution at a time",
-                    _COMPUTE_JOB_ID,
-                    getattr(error, "http_status", None),
-                )
+        records: list[Mapping[str, Any]] = []
+        for start in range(0, len(self._executions), EXECUTION_ID_QUERY_BATCH_SIZE):
+            chunk = self._executions[start : start + EXECUTION_ID_QUERY_BATCH_SIZE]
+            records.extend(self._page({**base, _COMPUTE_JOB_ID: {_IN: chunk}}))
+        return records
+
+    def _whole(self, *, best_only: bool) -> list[Mapping[str, Any]]:
+        """Read every execution of the run once, without naming the ligands.
+
+        The rows are kept for the rest of the call, so that a second batch of
+        ligands does not ask every execution again. Which ligand a row belongs
+        to is decided from the row itself.
+
+        Args:
+            best_only: Whether to ask for the flagged poses only.
+
+        Returns:
+            Every row of the run's executions in that flag's answer.
+        """
+        kept = self._whole_executions.get(best_only)
+        if kept is not None:
+            return kept
+        base = self._base(best_only=best_only, ligand_ids=None)
         records: list[Mapping[str, Any]] = []
         for execution_id in self._executions:
             records.extend(self._page({**base, _COMPUTE_JOB_ID: {_EQ: execution_id}}))
+        self._whole_executions[best_only] = records
         return records
 
     def _page(self, filter_dict: dict[str, Any]) -> list[Mapping[str, Any]]:
@@ -995,8 +1063,10 @@ def read_scores(
     a ``pose_score`` of 0.0 is one. ``pose_score`` is higher-is-better and must
     not be mixed with the docking-score module, where lower is better.
 
-    If the platform refuses the ``in`` operator on the execution id, one search is
-    made per execution instead; the result is the same.
+    The executions are named in chunks of
+    :data:`~deeporigin.utils.constants.EXECUTION_ID_QUERY_BATCH_SIZE`. If the
+    platform refuses a filter, one search is made per execution instead, each
+    execution is read whole once for the call, and the result is the same.
 
     Args:
         client: A client of the platform.
