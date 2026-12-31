@@ -3069,6 +3069,46 @@ def test_a_missing_value_in_a_nullable_column_is_still_missing() -> None:
         )
 
 
+@pytest.mark.parametrize("dtype", ["float16", "float32"])
+@pytest.mark.parametrize("bound", [1e39, 1e300])
+def test_a_bound_too_large_for_a_float_column_compares_quietly(
+    dtype: str, bound: float
+) -> None:
+    """A bound no narrow float can hold is a window, not a numeric warning."""
+    df = _pool(["C", "CC"], logp=np.array([1.0, 2.0], dtype=dtype))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        below = filter_by_properties(
+            df, [PropertyFilter("logp", maximum=bound)], on_missing="keep"
+        )
+        above = filter_by_properties(
+            df, [PropertyFilter("logp", minimum=bound)], on_missing="keep"
+        )
+    assert below["smiles"].tolist() == ["C", "CC"]
+    assert above["smiles"].tolist() == []
+
+
+@pytest.mark.parametrize(
+    ("dtype", "edge"),
+    [("int64", float(2**63)), ("uint64", float(2**64))],
+)
+def test_a_bound_on_the_edge_of_a_whole_number_column_compares_exactly(
+    dtype: str, edge: float
+) -> None:
+    """A bound one past the largest value the column can hold is above them all."""
+    top = int(edge)
+    df = _pool(["C", "CC"], count=np.array([top - 2, top - 1], dtype=dtype))
+    assert (
+        filter_by_properties(
+            df, [PropertyFilter("count", minimum=edge)], on_missing="keep"
+        )["smiles"].tolist()
+        == []
+    )
+    assert filter_by_properties(
+        df, [PropertyFilter("count", exclusive_maximum=edge)], on_missing="keep"
+    )["smiles"].tolist() == ["C", "CC"]
+
+
 # -- dates are not property values --------------------------------------------
 
 

@@ -1255,21 +1255,28 @@ def _comparable_bound(
     ordinary float, and a whole number above 2**53 cannot be widened at all. So
     a bound is cast to the column's own float type instead, and on a column of
     whole numbers it is rounded in the direction that leaves the comparison
-    unchanged. A bound that is infinite, or outside the range the column's type
-    can hold, is left as it is: widening then cannot change the outcome.
+    unchanged. An infinite bound is already a boundary every type shares. A
+    finite bound no whole-number column can hold is replaced by an infinity of
+    the same sign, which every value of the column falls on the same side of,
+    since casting it to the column's type would wrap it round. A finite bound
+    too large for a narrow float column is widened to ``float64`` instead, which
+    holds it and holds every value of the column exactly.
     """
     kind = values.dtype.kind
     if not math.isfinite(bound):
         return bound
     # Every bound is a number a float can hold: PropertyFilter checked that.
     size = abs(float(bound))
-    if kind == "f" and size <= float(np.finfo(values.dtype).max):
-        return values.dtype.type(bound)
+    if kind == "f":
+        if size <= float(np.finfo(values.dtype).max):
+            return values.dtype.type(bound)
+        return np.float64(bound)
     if kind in "iu":
         whole = round_to_whole(bound)
         limits = np.iinfo(values.dtype)
         if limits.min <= whole <= limits.max:
             return whole
+        return math.copysign(math.inf, whole)
     return bound
 
 
