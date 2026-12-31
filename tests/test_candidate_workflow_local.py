@@ -1136,6 +1136,41 @@ def test_partial_docking_failure_redocks_gap_and_finishes_with_gaps_on_mock(
     assert_run_invariant(workflow)
 
 
+def test_a_gap_round_makes_more_executions_than_the_plan_counted_on_mock(
+    run: tuple[str, str],
+    base: DeepOriginClient,
+    registered_protein: Protein,
+    unregistered_pocket: Any,
+    mock_faults: MockFaults,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The plan counts the first round of shards: docking a gap again adds executions and cost beyond it."""
+    failing: list[str] = []
+
+    def fail_two(outcome: Any) -> None:
+        failing.extend(outcome.table["ligand_id"].tolist()[:2])
+        mock_faults.docking_fail_ligands = set(failing)
+
+    after_registration(monkeypatch, fail_two)
+    workflow = docking_workflow(
+        run,
+        base,
+        registered_protein,
+        unregistered_pocket,
+        docking=DockingSettings(shard_size=SHARD_SIZE, max_gap_rounds=1),
+    )
+    plan = workflow.plan(unit_price=_QUOTE_PER_LIGAND)
+
+    workflow.run(max_cost=CAP)
+
+    made = len(docking_rows(run))
+    assert made > plan.n_shards, "the gap round is not in the plan's shard count"
+    assert workflow.status().committed_cost > plan.estimated_cost, (
+        "the estimate counts the first round only, so it is not a bound on spending"
+    )
+    assert workflow.status().has_gaps is True
+
+
 def test_annotation_leaves_an_existing_ligand_untouched_on_mock(
     run: tuple[str, str],
     base: DeepOriginClient,

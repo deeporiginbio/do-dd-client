@@ -822,15 +822,18 @@ class WorkflowPlan:
         candidates: The candidates that a run would register and dock, best
             first. ``budget`` is an upper bound on their number: the local
             docking-input screen can remove a few after the cut.
-        n_shards: How many docking executions those candidates would make, at
-            most. Both this and ``estimated_cost`` count candidates, which is
-            what is known before anything is registered; the run docks ligands,
-            and the platform may hold two candidates as one, so it can dock
-            fewer and in one shard fewer than this says. Neither is ever too
-            low.
+        n_shards: How many docking executions the first round would make. Both
+            this and ``estimated_cost`` count candidates, which is what is known
+            before anything is registered; the run docks ligands, and the
+            platform may hold two candidates as one, so the first round can dock
+            fewer and in one shard fewer than this says. Neither figure counts
+            the rounds after the first: ligands that come back without a score
+            are docked again (``DockingSettings.max_gap_rounds``), and those
+            executions add to both. What bounds the spending is the cap given to
+            :meth:`run` and the quotes it checks against it.
         estimated_cost: An estimate of what docking them would cost, or ``None``
-            when no price source was given or the probe read no price. It is an
-            upper bound in the same way as ``n_shards``.
+            when no price source was given or the probe read no price. It counts
+            the same first round as ``n_shards``.
         estimate_basis: Where the estimate comes from: ``caller unit price``,
             ``probe quote`` or ``unavailable`` (or a note that the probe read 0).
         warnings: Things to know before running: capped enumerations,
@@ -2897,9 +2900,10 @@ class CandidateWorkflow:
         Registering creates up to ``budget`` ligands in the project, and the
         workflow has no step that removes them. The estimate counts the
         candidates, because nothing is registered when it is made; the run docks
-        the distinct ligands they resolve to, which can be fewer, so the
-        estimate is an upper bound. So, before the first one is written, the
-        estimated cost is compared with the cap when a price is known (the
+        the distinct ligands they resolve to, which can be fewer. It is about
+        the first round of shards only, so a run that docks ligands again to
+        fill gaps can commit more than it. So, before the first one is written,
+        the estimated cost is compared with the cap when a price is known (the
         ``unit_price`` argument, else the price that an earlier :meth:`plan` on
         this instance read from its unit price or its probe quote): an estimate
         above the cap raises :class:`~deeporigin.exceptions.ApprovalError` and
