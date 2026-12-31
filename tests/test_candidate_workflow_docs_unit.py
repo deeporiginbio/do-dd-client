@@ -27,6 +27,7 @@ from deeporigin.drug_discovery.candidate_workflow import (
     SearchSettings,
 )
 from deeporigin.utils.constants import (
+    CANDIDATE_BUDGET_MAX,
     CANDIDATE_DOCK_TABLE_DTYPES,
     CANDIDATE_PROPERTY_REASON_PREFIX,
     CANDIDATE_REASONS,
@@ -126,6 +127,14 @@ def _table_row(table: str, field: str) -> str:
 
     assert len(rows) == 1, f"{table}.{field} is documented {len(rows)} times"
     return rows[0]
+
+
+def test_the_page_gives_the_bound_on_the_budget_that_the_code_applies():
+    """The budget the page offers is the one the constructor accepts."""
+    text = PAGE.read_text(encoding="utf-8")
+
+    assert CANDIDATE_BUDGET_MAX == 100_000
+    assert "docked, from 1 to 100,000" in text
 
 
 def test_the_search_limit_row_gives_both_bounds_the_code_enforces():

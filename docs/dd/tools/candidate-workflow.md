@@ -24,7 +24,7 @@ To run it you need:
   pattern. The groups of the hit outside the core are the positions that are
   enumerated.
 - a `budget`: an upper bound on the number of candidates that are registered and
-  docked
+  docked, from 1 to 100,000
 - a `run_id` that you choose and keep
 - a cost cap, `max_cost`, which you pass to `run()`
 
@@ -316,7 +316,8 @@ docking execution, which is not the same as saying that none exists.
 
 **The access token.** The client reads its token once and never refreshes it.
 `plan()` and `run()` refuse to start when the token has less than 8,100 seconds
-left by default: 7,200 (`RunLimits.min_token_seconds_at_start`) plus a margin of
+left by default (a second `plan()` on one instance makes no start check: the
+free steps already ran, so it makes no request): 7,200 (`RunLimits.min_token_seconds_at_start`) plus a margin of
 900 (`token_margin_seconds`). No new execution is created or confirmed once the
 token would expire within the margin. That raises `TokenExpiryError` early, not
 a platform error half way. Get a new token, build a new client and call again
