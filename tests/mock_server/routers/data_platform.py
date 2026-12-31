@@ -35,7 +35,7 @@ _FIELD_MISSING = object()
 # Ligand ids on the platform are 13 characters of the Crockford base32 alphabet.
 _CROCKFORD_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 _LIGAND_ID_LENGTH = 13
-# The platform clamps every search page to 1..1000 rows.
+# The mock clamps every search page to 1..1000 rows, the limit the SDK assumes.
 _SEARCH_MAX_PAGE_SIZE = 1000
 _HTTP_BAD_REQUEST = 400
 _HTTP_CONFLICT = 409
@@ -547,7 +547,7 @@ def _store_ligand_batch(
     planned: list[tuple[tuple[str, str, str], dict[str, Any]]],
     key_index: dict[tuple[str, str], str],
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
-    """Store the rows of a checked batch the way the platform does.
+    """Store the rows of a checked batch as the SDK assumes the platform does.
 
     A structure that is new to the project becomes a new ligand with a fresh id.
     A structure the project already has is merged: when the row changes the name
@@ -1451,7 +1451,7 @@ def create_data_platform_router(
 
     @router.post("/data-platform/{org_key}/ligands/batch/create")
     async def batch_create_ligands(org_key: str, request: Request) -> dict[str, Any]:
-        """Batch-create ligands the way the platform does.
+        """Batch-create ligands as the SDK assumes the platform does.
 
         The whole batch is checked before anything is stored. A structure the
         project does not have yet is inserted. One it already has is merged into

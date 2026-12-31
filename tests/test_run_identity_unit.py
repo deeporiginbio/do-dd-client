@@ -10,6 +10,7 @@ import json
 import logging
 import pathlib
 import random
+import re
 from types import MappingProxyType, SimpleNamespace
 from typing import Any
 import uuid
@@ -39,7 +40,7 @@ from deeporigin.drug_discovery.run_identity import (
 )
 from deeporigin.exceptions import RunMismatchError, StageError, WorkflowError
 from deeporigin.platform.executions import Executions
-from deeporigin.utils.constants import EXECUTION_NAME_PREFIX
+from deeporigin.utils.constants import EXECUTION_NAME_PREFIX, RUN_ID_PATTERN
 
 RUN_ID = "abcd1234-5678-4abc-8def-000000000001"
 OTHER_RUN_ID = "wxyz9876-5432-4abc-8def-000000000002"
@@ -224,6 +225,13 @@ def test_run_id_format_refusals(bad: Any) -> None:
         validate_run_id(bad)
 
 
+def test_the_run_id_pattern_refuses_a_trailing_newline_when_used_on_its_own() -> None:
+    """The pattern is public: matched or searched without ``fullmatch`` it still ends at the end of the text."""
+    assert re.match(RUN_ID_PATTERN, "abcd1234") is not None
+    assert re.match(RUN_ID_PATTERN, "abcd1234\n") is None
+    assert re.search(RUN_ID_PATTERN, "abcd1234\n") is None
+
+
 # -- names, hashes, parsing -----------------------------------------------------
 
 
@@ -345,6 +353,9 @@ def test_hash_is_stable_for_values_json_cannot_hold() -> None:
         {"v": "00000000-0000-0000-0000-000000000001"}
     )
     assert param_hash({"v": pathlib.PurePosixPath("a/b")}) == param_hash({"v": "a/b"})
+    assert param_hash({"v": pathlib.PureWindowsPath("a\\b")}) == param_hash(
+        {"v": "a/b"}
+    )
     assert param_hash({"v": datetime.date(2026, 1, 2)}) == param_hash(
         {"v": "2026-01-02"}
     )
@@ -693,6 +704,21 @@ class PagingPlatform:
         return {"data": rows, "count": self.count}
 
 
+class PagesWithoutACount:
+    """A listing that serves scripted pages and does not say how many executions exist."""
+
+    def __init__(self, pages: list[list[Any]]) -> None:
+        """Keep the pages to serve and a record of the pages asked for."""
+        self.pages = pages
+        self.asked: list[int] = []
+
+    def list(self, **kwargs: Any) -> dict[str, Any]:
+        """Serve the page that was asked for, empty past the last one."""
+        page = int(kwargs.get("page", 0))
+        self.asked.append(page)
+        return {"data": self.pages[page] if page < len(self.pages) else []}
+
+
 @pytest.mark.parametrize("answer", UNUSABLE_ANSWERS)
 def test_an_unusable_listing_answer_stops_the_run_listing(answer: Any) -> None:
     """An answer that is not a list of executions is not read as "no executions"."""
@@ -794,6 +820,89 @@ def test_a_platform_that_serves_every_row_is_read_whole_through_the_real_helper(
     listed = list_run_executions(client, run_id=RUN_ID, project_id=PROJECT)
 
     assert sorted(ids_of(listed)) == [f"e-{i}" for i in range(5)]
+
+
+def test_a_listing_without_a_count_goes_on_past_a_page_that_is_full(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With no count to reach, only a short page says the listing has ended.
+
+    A page that holds exactly as many rows as were asked for may be followed by
+    more, so it is not taken for the last one.
+    """
+    monkeypatch.setattr(run_identity, "_PAGE_SIZE", 3)
+    rows = [make_dto(execution_id=f"e-{i}", created=T0) for i in range(7)]
+    endpoint = PagesWithoutACount([rows[0:3], rows[3:6], rows[6:7]])
+    client = SimpleNamespace(executions=endpoint)
+
+    listed = list_run_executions(client, run_id=RUN_ID, project_id=PROJECT)
+
+    assert sorted(ids_of(listed)) == sorted(f"e-{i}" for i in range(7))
+    assert endpoint.asked == [0, 1, 2]
+
+
+def test_a_listing_without_a_count_ends_on_the_page_that_brings_nothing_new(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When the rows end exactly on a full page, the next page comes back empty.
+
+    That empty page is what ends the listing, and it is the last page asked for.
+    """
+    monkeypatch.setattr(run_identity, "_PAGE_SIZE", 3)
+    rows = [make_dto(execution_id=f"e-{i}", created=T0) for i in range(6)]
+    endpoint = PagesWithoutACount([rows[0:3], rows[3:6]])
+    client = SimpleNamespace(executions=endpoint)
+
+    listed = list_run_executions(client, run_id=RUN_ID, project_id=PROJECT)
+
+    assert len(listed) == 6
+    assert endpoint.asked == [0, 1, 2]
+
+
+def test_every_row_without_an_id_counts_once_towards_the_platforms_count() -> None:
+    """Four rows are served for six counted, two of them without an id: that is short.
+
+    A row with no id cannot be told from a repeat of another, so each is counted
+    on its own, and only once: counting it twice would make the listing look as
+    long as the count and hide the two executions that were not served.
+    """
+    rows: list[Any] = [
+        make_dto(execution_id="e-1", created=T0),
+        make_dto(execution_id="e-2", created=T0),
+        {"name": "first without an id"},
+        {"name": "second without an id"},
+    ]
+    platform = PagingPlatform([rows], count=6)
+    client = SimpleNamespace(executions=Executions(platform))  # type: ignore[arg-type]
+
+    with pytest.raises(StageError, match=r"holds 4 of the 6 executions"):
+        list_run_executions(client, run_id=RUN_ID, project_id=PROJECT)
+
+
+@pytest.mark.parametrize("session", [None, "", 7, ["a-list"], ABSENT])
+def test_a_row_without_a_usable_session_is_no_run_of_its_own(session: Any) -> None:
+    """No session, an empty one or one that is not text: the row belongs to no run.
+
+    Its name is a run's name and everything else about it fits, so only the
+    session keeps it out of the list of runs, and out of that run's cost.
+    """
+    stray = make_dto(
+        execution_id="stray",
+        session=session,
+        status=COMPLETED,
+        started=STARTED,
+        quote=500.0,
+        created=T0,
+    )
+    ours = make_dto(
+        execution_id="ours", status=COMPLETED, started=STARTED, quote=100.0, created=T1
+    )
+
+    runs = list_runs(FakeClient([stray, ours]), project_id=PROJECT)
+
+    assert runs["run_id"].tolist() == [RUN_ID]
+    assert runs["n_executions"].tolist() == [1]
+    assert runs["committed_cost"].tolist() == [100.0]
 
 
 # -- choosing the execution to adopt --------------------------------------------
@@ -914,9 +1023,9 @@ def test_select_ignores_cancelled_quote_with_null_started_at() -> None:
 def test_select_ignores_a_cancelled_match_whose_listing_shows_no_start() -> None:
     """A listing without the start key is a cancelled quote: not adopted, and free.
 
-    The platform leaves ``startedAt`` out of a row whose start is null, so a
-    cancelled execution that carries neither a start nor a billing transaction
-    never ran and never cost anything.
+    A listing without a ``startedAt`` key is read as a start that never
+    happened, so a cancelled execution that carries neither a start nor a
+    billing transaction never ran and never cost anything.
     """
     rows = frame(make_dto(execution_id="no-start", status=CANCELLED, started=ABSENT))
 
@@ -1019,7 +1128,7 @@ def test_select_does_not_mistake_a_neighbouring_step_for_a_mismatch() -> None:
 
 
 def test_select_adopts_the_matching_hash_when_another_hash_exists_too() -> None:
-    """An earlier attempt with other inputs does not block a step that has its own execution."""
+    """An earlier attempt with other inputs does not block a step that has its own execution to adopt."""
     rows = frame(
         make_dto(execution_id="old-inputs", params={"ligands": ["z"]}, created=T0),
         make_dto(execution_id="current", created=T1, status=RUNNING),
@@ -1030,8 +1139,11 @@ def test_select_adopts_the_matching_hash_when_another_hash_exists_too() -> None:
         make_dto(execution_id="old-inputs", params={"ligands": ["z"]}, created=T0),
         make_dto(execution_id="current-failed", created=T1, status=FAILED),
     )
-    assert pick(only_failed) is None
     assert pick(only_failed, adopt_failed=True)["execution_id"] == "current-failed"
+    # With nothing of its own to adopt, the step cannot be created again beside an
+    # attempt of other inputs that ran: that would pay for the work a second time.
+    with pytest.raises(RunMismatchError):
+        pick(only_failed)
 
 
 def test_select_returns_none_without_a_match() -> None:
@@ -1162,6 +1274,22 @@ def test_counts_toward_cost_treats_a_missing_marker_as_a_null_start() -> None:
     row = {"status": CANCELLED, "started_known": True, "started_at": float("nan")}
 
     assert counts_toward_cost(row) is False
+
+
+@pytest.mark.parametrize("marker", [pd.NA, float("nan"), None, pd.NaT])
+def test_counts_toward_cost_reads_a_confirmed_flag_with_no_value_as_not_confirmed(
+    marker: Any,
+) -> None:
+    """A confirmed flag that a hand-built row leaves with no value, whichever marker it uses, is not a confirmation."""
+    row = {
+        "status": CANCELLED,
+        "started_known": True,
+        "started_at": None,
+        "confirmed": marker,
+    }
+
+    assert counts_toward_cost(row) is False
+    assert counts_toward_cost({**row, "confirmed": True}) is True
 
 
 def test_list_runs_groups_by_session_and_counts_cost() -> None:
@@ -1610,6 +1738,8 @@ def test_param_hash_refuses_a_value_whose_text_is_not_its_content() -> None:
         param_hash({"values": pd.Series(range(200))})
     with pytest.raises(TypeError, match="object"):
         param_hash({"v": object()})
+    with pytest.raises(TypeError, match="enum members"):
+        param_hash({"v": object()})
     # Nested values are refused too, wherever they sit.
     with pytest.raises(TypeError, match="Summarised"):
         param_hash({"outer": {"inner": [Summarised([])]}})
@@ -1728,6 +1858,102 @@ def test_select_refuses_when_one_of_several_other_attempts_is_still_worth_someth
 
     with pytest.raises(RunMismatchError):
         pick(rows)
+
+
+@pytest.mark.parametrize(
+    "own_status", [CANCELLED, FAILED_QUOTATION, INSUFFICIENT_FUNDS]
+)
+@pytest.mark.parametrize(
+    ("other_status", "other_started"),
+    [(QUOTED, ABSENT), (RUNNING, STARTED), (COMPLETED, STARTED)],
+)
+@pytest.mark.parametrize("adopt_failed", [False, True])
+def test_select_refuses_a_dead_attempt_of_its_own_hash_beside_other_inputs_worth_something(
+    own_status: str,
+    other_status: str,
+    other_started: Any,
+    adopt_failed: bool,
+) -> None:
+    """An attempt of these inputs that never ran must not hide an execution of other inputs that is paid for or can be adopted.
+
+    The run is then back at inputs it used before: it docked and paid under
+    the other ones, so creating this step again would pay a second time.
+    """
+    rows = frame(
+        make_dto(execution_id="own-dead", status=own_status, created=T0),
+        make_dto(
+            execution_id="other",
+            params=OTHER_PARAMS,
+            status=other_status,
+            started=other_started,
+            created=T1,
+        ),
+    )
+
+    with pytest.raises(RunMismatchError) as caught:
+        pick(rows, adopt_failed=adopt_failed)
+
+    assert (caught.value.step, caught.value.index) == (EXECUTION_STEP_DOCK, INDEX)
+
+
+@pytest.mark.parametrize("adopt_failed", [False, True])
+def test_select_creates_the_step_again_when_every_attempt_of_both_inputs_is_dead(
+    adopt_failed: bool,
+) -> None:
+    """Dead attempts under this hash and under another leave nothing to protect."""
+    rows = frame(
+        make_dto(execution_id="own-dead", status=CANCELLED, created=T0),
+        make_dto(
+            execution_id="other-dead",
+            params=OTHER_PARAMS,
+            status=FAILED_QUOTATION,
+            created=T1,
+        ),
+    )
+
+    assert pick(rows, adopt_failed=adopt_failed) is None
+
+
+def test_select_adopts_its_own_live_execution_beside_a_paid_one_of_other_inputs() -> (
+    None
+):
+    """What the run can adopt under these inputs is taken, whatever else the position holds."""
+    rows = frame(
+        make_dto(execution_id="own-quote", status=QUOTED, created=T0, quote=10.0),
+        make_dto(
+            execution_id="other-paid",
+            params=OTHER_PARAMS,
+            status=COMPLETED,
+            started=STARTED,
+            created=T1,
+        ),
+    )
+
+    assert pick(rows)["execution_id"] == "own-quote"
+
+
+def test_select_reads_back_its_own_paid_failure_beside_a_paid_one_of_other_inputs() -> (
+    None
+):
+    """A paid attempt of these inputs that failed is read back, never created again and never refused."""
+    rows = frame(
+        make_dto(
+            execution_id="own-failed",
+            status=FAILED,
+            started=STARTED,
+            reason="a pod died",
+            created=T0,
+        ),
+        make_dto(
+            execution_id="other-paid",
+            params=OTHER_PARAMS,
+            status=COMPLETED,
+            started=STARTED,
+            created=T1,
+        ),
+    )
+
+    assert pick(rows, adopt_failed=True)["execution_id"] == "own-failed"
 
 
 def test_select_adopts_its_own_hash_beside_a_rejected_attempt() -> None:

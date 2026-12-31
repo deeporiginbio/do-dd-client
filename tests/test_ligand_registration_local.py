@@ -256,7 +256,7 @@ def test_find_ligands_scopes_to_the_project() -> None:
 
 
 def test_batch_conflict_fallback_on_mock(mock_faults: MockFaults) -> None:
-    """A batch the platform rolls back as a whole is registered row by row."""
+    """A batch the mock rolls back as a whole is registered row by row."""
     run_id, project = new_run_id(), new_project_id()
     rc = run_client(run_id, project)
     mock_faults.registration_conflict_on_n_rows = 2
@@ -286,7 +286,7 @@ def test_one_row_conflict_on_mock_is_looked_up_and_not_sent_again(
 def test_two_spellings_of_a_new_molecule_roll_back_the_batch_and_merge_one_row() -> (
     None
 ):
-    """The platform's own conflict: both spellings in one batch fail it, then one row merges."""
+    """The mock's conflict: both spellings in one batch fail it, then one row merges."""
     run_id, project = new_run_id(), new_project_id()
     rc = run_client(run_id, project)
     candidates = pd.DataFrame(
