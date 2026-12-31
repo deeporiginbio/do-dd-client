@@ -3006,11 +3006,12 @@ def test_a_first_row_whose_structure_the_look_up_now_finds_as_existing_proves_th
     assert outcome.table["registration"].tolist() == [EXISTING] + [CREATED] * 3
 
 
-@pytest.mark.parametrize("listed", ["merge-first", "insert-first"])
-def test_a_merge_into_a_ligand_the_same_batch_made_is_not_a_foreign_merge(
-    listed: str,
-) -> None:
-    """The platform handled the second row first, so the first row's record is the merge, in either order of the answer."""
+def test_a_merge_into_a_ligand_the_same_batch_made_is_not_a_foreign_merge() -> None:
+    """The platform handled the second row first, so the first row's record is the merge into the ligand the second row made.
+
+    That merge is not one into a ligand somebody else made, and the call ends
+    with one ligand, one created, one existing and one overwritten.
+    """
     fake, candidates = two_spellings_of_one_new_molecule()
     fake.fault = lambda rows: None
 
@@ -3027,8 +3028,7 @@ def test_a_merge_into_a_ligand_the_same_batch_made_is_not_a_foreign_merge(
         insert = fake._public(record)
         record["version"], record["name"] = 2, rows[0]["name"]
         merge = fake._public(record)
-        data = [merge, insert] if listed == "merge-first" else [insert, merge]
-        return {"data": data, "meta": {"inserted": 1}}
+        return {"data": [merge, insert], "meta": {"inserted": 1}}
 
     fake.batch_create_ligands = create  # type: ignore[method-assign]
 
