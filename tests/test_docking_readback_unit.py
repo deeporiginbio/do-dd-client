@@ -732,6 +732,24 @@ def test_read_scores_second_pass_finds_poses_without_best_flag() -> None:
     }
 
 
+def test_read_scores_scores_a_flagged_ligand_from_its_flagged_poses_alone() -> None:
+    """A ligand with a flagged pose is never asked again, so an unflagged higher pose is not read."""
+    rows = [
+        pose_row("a", 5.0, execution="e1", best=True),
+        pose_row("a", 9.0, execution="e2", best=False),
+        pose_row("b", 6.0, execution="e2", best=False),
+    ]
+    client = client_with(rows)
+
+    frame = read(client, ["a", "b"], execution_ids=["e1", "e2"])
+
+    assert scores_by_ligand(frame) == {"a": 5.0, "b": 6.0}
+    second = client.results.calls[1]
+    assert second["filter"]["ligand_id"] == {"in": ["b"]}, (
+        "only the ligands with no flagged pose are asked again"
+    )
+
+
 def test_read_scores_makes_no_second_pass_when_every_ligand_has_a_best_pose() -> None:
     """When the first answer scores every ligand, there is exactly one request."""
     client = client_with([pose_row("a", 5.0), pose_row("b", 6.0)])

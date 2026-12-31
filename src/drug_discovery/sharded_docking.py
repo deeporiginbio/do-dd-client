@@ -1,8 +1,9 @@
 """Plan docking batches, read scores back by ligand, and keep a cost ledger.
 
 Docking a large candidate set is done in batches (shards), each its own platform
-execution. Three small pieces decide whether that is safe, and they hold no
-state of their own beyond what the platform already holds:
+execution. Three small pieces decide whether that is safe. The planner and the
+read-back hold no state of their own; the ledger holds a little, in memory, on
+top of what the platform already holds:
 
 - :func:`plan_shards` splits the ligands into balanced batches.
 - :func:`read_scores` reads what the batches produced, by ligand and only from
@@ -12,10 +13,12 @@ state of their own beyond what the platform already holds:
   run's results for the same ligand never count.
 - :class:`CostLedger` is the running total of quotes that were confirmed. It is
   re-derived from the executions the platform lists, so a run that is resumed
-  cannot spend its cap twice.
+  cannot spend its cap twice. On top of that listing it keeps, in memory, the
+  quotes of the shards about to be confirmed and a floor under the total: what
+  it confirmed itself, which a listing that is blind to those cannot undo.
 
 Scores here are ``pose_score``: higher is better. They must not be mixed with
-the scores of the docking-score module, where lower is better.
+``binding_energy``, which the same rows carry and where lower is better.
 """
 
 from __future__ import annotations
@@ -464,7 +467,11 @@ class CostLedger:
 
     @property
     def committed(self) -> float:
-        """The total of confirmed quotes as of the last :meth:`rederive`."""
+        """The total of confirmed quotes.
+
+        It is what the last :meth:`rederive` derived from the platform's
+        listing, raised by every amount recorded with :meth:`confirm` since.
+        """
         with self._lock:
             return self._committed
 
@@ -1046,7 +1053,7 @@ def read_scores(
     execution_ids: Sequence[str],
     protein_id: str,
 ) -> pd.DataFrame:
-    """Read the best docking score of each ligand from the executions of a run.
+    """Read the best scored pose of each ligand from the executions of a run.
 
     Rows are looked up by ligand, in the given executions only, so a ligand that
     another run (or an earlier unrelated execution) also docked is scored from
@@ -1054,14 +1061,24 @@ def read_scores(
     execution that failed after publishing poses still yields scores, and a ligand
     that has none is simply absent from the result.
 
+    Call it once the results of those executions are in the data platform (for
+    example after
+    :meth:`~deeporigin.platform.executions.Executions.wait_for_ingestion`): rows
+    of an execution that has only just finished may not be readable yet, and a
+    ligand whose rows are not there reads as unscored, which a caller that docks
+    the ligands without a score would pay for a second time.
+
     Ligands are read in batches of
     :data:`~deeporigin.utils.constants.LIGAND_ID_QUERY_BATCH_SIZE`. Each batch is
     first asked for the poses flagged as the best of their ligand; the ligands
     without a score in that answer are asked again without the flag, because an
-    execution that failed can publish poses without it. Rows without a finite
+    execution that failed can publish poses without it. A ligand that does have
+    a flagged pose is therefore scored from its flagged poses alone: if another
+    execution of the same run also docked it and published a higher score
+    without the flag, that pose is not read. Rows without a finite
     ``pose_score`` (the reference pose a run publishes has none) are not scores;
     a ``pose_score`` of 0.0 is one. ``pose_score`` is higher-is-better and must
-    not be mixed with the docking-score module, where lower is better.
+    not be mixed with ``binding_energy``, where lower is better.
 
     The executions are named in chunks of
     :data:`~deeporigin.utils.constants.EXECUTION_ID_QUERY_BATCH_SIZE`. If the
