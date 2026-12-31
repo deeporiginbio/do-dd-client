@@ -6237,3 +6237,49 @@ def test_a_malformed_rejection_detail_is_paired_without_raising(
     pairs = sharded_docking._problems(status_reason)
 
     assert [check for check, _ in pairs] == checks
+
+
+def test_a_stored_rejection_naming_every_check_that_can_clear_is_tried_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A rejection whose problems are exactly the checks that read the platform is not replayed: all of them, not only fewer."""
+    monkeypatch.setattr(
+        sharded_docking, "DOCKING_TRANSIENT_CHECKS", frozenset({_RESOLVE_L003[0]})
+    )
+    platform = FakePlatform(rejections={"L003": _RESOLVE_L003})
+    first = run_dock(platform, candidates_of(8), settings=ISOLATING)
+    assert statuses_of(first)[3] == "failed"
+
+    platform.rejections.clear()
+    again = run_dock(platform, candidates_of(8), settings=ISOLATING)
+
+    assert statuses_of(again) == ["scored"] * 8
+
+
+@pytest.mark.parametrize("fraction", [-0.01, 1.01, 1.5, 2.0])
+def test_a_rejected_fraction_outside_zero_to_one_is_refused(fraction: float) -> None:
+    """The share of a round that may be rejected is a share: nothing below 0 or above 1."""
+    with pytest.raises(ValueError, match="max_rejected_fraction must be from 0 to 1"):
+        DockingSettings(max_rejected_fraction=fraction)
+
+
+@pytest.mark.parametrize("fraction", [0, 0.0, 0.05, 1, 1.0])
+def test_a_rejected_fraction_from_zero_to_one_is_accepted(fraction: float) -> None:
+    """Both ends are allowed: none may be rejected, or all."""
+    settings = DockingSettings(max_rejected_fraction=fraction)
+
+    assert settings.max_rejected_fraction == fraction
+
+
+def test_the_layout_names_listed_are_cut_after_a_few_and_counted_beyond_them() -> None:
+    """Up to the limit the names are listed as they are; one more and the rest is counted."""
+    limit = sharded_docking._LAYOUT_NAMES_LISTED
+    names = [f"name-{n}" for n in range(limit + 3)]
+
+    assert sharded_docking._listed(names[:limit]) == ", ".join(names[:limit])
+    assert (
+        sharded_docking._listed(names[: limit + 1])
+        == ", ".join(names[:limit]) + " and 1 more"
+    )
+    assert sharded_docking._listed(names) == ", ".join(names[:limit]) + " and 3 more"
+    assert sharded_docking._listed([]) == ""
