@@ -1018,13 +1018,11 @@ def test_cap_reached_midway_skips_remaining_shards() -> None:
         FakePlatform()
     )  # three shards with quotes of 3: the total, 9, passes the gate
 
-    def spend_elsewhere() -> None:
-        # another call of the run confirms work that costs 3, before the first wave
-        name = execution_name(RUN_ID, EXECUTION_STEP_DOCK, "r0-s9", {"other": 1})
-        platform.store(name, ["X"], status="Running", quote=4.0, started=True)
-
-    # the listing just before the first wave is the second one after the creates
-    spend = platform.on_list(spend_elsewhere, when=platform.quoted(3), nth=2)
+    # another call of the run confirms work that costs 4 just before the first
+    # wave: the listing then is the second one after the creates
+    spend = platform.on_list(
+        spend_elsewhere(platform, 4.0), when=platform.quoted(3), nth=2
+    )
 
     outcome = run_dock(platform, candidates_of(9), max_cost=9.0)
 
@@ -1877,10 +1875,6 @@ def test_a_score_of_zero_is_a_score() -> None:
     """A valid pose score of exactly 0.0 counts as scored, like any other number."""
     platform = FakePlatform()
 
-    def zero_for_l001(dto: dict[str, Any], ids: list[str]) -> Verdict:
-        return Verdict()
-
-    platform.verdict = zero_for_l001
     original = platform.publish
 
     def publish_with_zero(dto: dict[str, Any], verdict: Verdict) -> None:
@@ -2952,16 +2946,36 @@ def test_keyboard_interrupt_from_the_token_check_is_converted_too() -> None:
     assert len(platform.of("confirm")) == 1
 
 
+def module_tree() -> ast.Module:
+    """Return the parsed source of the module under test, read as UTF-8."""
+    return ast.parse(Path(sharded_docking.__file__).read_text(encoding="utf-8"))
+
+
 def test_driver_uses_an_explicit_executor_and_no_parallel_helper() -> None:
-    """The driver never uses a ``with`` block for its executor, nor the generic parallel helper."""
-    import inspect
+    """The driver never puts its executor in a ``with`` block, nor uses the generic parallel helper.
 
-    from deeporigin.drug_discovery import sharded_docking
+    Leaving the block waits for every task the executor still holds, which would
+    undo the stop the driver sends when a shard fails. The rule is read off the
+    parsed module, so a comment or a docstring that names either cannot decide
+    it.
+    """
+    tree = module_tree()
 
-    source = inspect.getsource(sharded_docking)
-    assert "with futures.ThreadPoolExecutor" not in source
-    assert "with ThreadPoolExecutor" not in source
-    assert "run_func_in_parallel" not in source
+    opened = [
+        ast.unparse(item.context_expr)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.With)
+        for item in node.items
+    ]
+    assert [text for text in opened if "ThreadPoolExecutor" in text] == []
+    used = {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
+    used |= {node.attr for node in ast.walk(tree) if isinstance(node, ast.Attribute)}
+    used |= {
+        (node.asname or node.name).split(".")[0]
+        for node in ast.walk(tree)
+        if isinstance(node, ast.alias)
+    }
+    assert "run_func_in_parallel" not in used
 
 
 # -- create paths ------------------------------------------------------------------------
@@ -4528,11 +4542,8 @@ def case_gap_never_scored() -> DockOutcome:
 def case_cap_stop_midway() -> DockOutcome:
     """The cap runs out between waves."""
     platform = FakePlatform()
-    name = execution_name(RUN_ID, EXECUTION_STEP_DOCK, "r0-s9", {"other": 1})
     spend = platform.on_list(
-        lambda: platform.store(name, ["X"], status="Running", quote=4.0, started=True),
-        when=platform.quoted(3),
-        nth=2,
+        spend_elsewhere(platform, 4.0), when=platform.quoted(3), nth=2
     )
     outcome = run_dock(platform, candidates_of(9), max_cost=9.0)
     assert spend.fired
@@ -4785,7 +4796,7 @@ def test_the_mock_faults_for_sharded_docking_default_to_nothing_and_reset_to_it(
 
 def test_the_module_names_a_text_it_repeats_once() -> None:
     """A text of five characters or more that the code uses three times is a constant, not a repeated literal."""
-    tree = ast.parse(Path(sharded_docking.__file__).read_text())
+    tree = module_tree()
     docstrings = {
         id(node.value) for node in ast.walk(tree) if isinstance(node, ast.Expr)
     }
