@@ -100,6 +100,7 @@ _SESSION = "session"
 _SMILES = "smiles"
 _CANONICAL_SMILES = "canonical_smiles"
 _PROJECT_ID = "project_id"
+_VARIANT_NAME_TAG = "variant_name_tag"
 _CANDIDATE_ID = "candidate_id"
 _SOURCE = "source"
 _LIGAND_ID = "ligand_id"
@@ -146,7 +147,7 @@ _LOOKUP_FIX = (
 )
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class RegistrationOutcome:
     """What registering a set of candidates produced.
 
@@ -366,13 +367,19 @@ def find_ligands(
         carry the run name tag, so the ligand was annotated by a run).
 
     Raises:
-        ValueError: If ``project_id`` is not a non-empty string or a structure
-            key is not a non-empty string.
+        ValueError: If ``project_id`` is not a non-empty string, if
+            ``structure_keys`` is a string instead of a sequence of them, or if
+            a structure key is not a non-empty string.
         RegistrationError: If the platform's answer to a look-up is not a list
             of ligands.
     """
     if not isinstance(project_id, str) or not project_id:
         raise ValueError("project_id must be a non-empty string.")
+    if isinstance(structure_keys, str):
+        raise ValueError(
+            "structure_keys must be a sequence of structures, not one string: "
+            "pass [structure_keys] to look one structure up."
+        )
     if any(not isinstance(key, str) or not key for key in structure_keys):
         raise ValueError("structure_keys must all be non-empty strings.")
     keys = list(dict.fromkeys(structure_keys))
@@ -1167,12 +1174,15 @@ def too_many_unresolved(unresolved: int, total: int, limit: float) -> bool:
 
     Args:
         unresolved: How many candidates have no ligand.
-        total: How many candidates there are.
+        total: How many candidates there are. With none there is nothing to
+            stop, whatever the limit.
         limit: The largest share that may stay unresolved.
 
     Returns:
         ``True`` if the call must raise.
     """
+    if total <= 0:
+        return False
     if unresolved / total <= limit:
         return False
     return limit == 0 or unresolved > LIGAND_REGISTRATION_UNRESOLVED_TOLERATED
@@ -1263,7 +1273,9 @@ def register_ligands(
     The project's existing ligands are looked up first (see
     :func:`find_ligands`) and are never sent again. The rest are created in
     sequential chunks, in ``candidate_id`` order, as rows holding the structure
-    (``structure_key``), the candidate id as the name and the project; the
+    (``structure_key``), the candidate id as the name, the project and the empty
+    variant name tag that every write path of the SDK sends, which is part of
+    the key the platform identifies a ligand by; the
     client stamps its app and session into the tags of every row, so the run's
     client must be the one passed in. Each answer is matched back to its rows by
     the echoed name, then by canonical structure, never by order or count. A row
@@ -1357,7 +1369,12 @@ def register_ligands(
 
     ordered = candidates.sort_values(_CANDIDATE_ID, kind="stable")
     rows = [
-        {_SMILES: key, _NAME: candidate_id, _PROJECT_ID: project_id}
+        {
+            _SMILES: key,
+            _NAME: candidate_id,
+            _PROJECT_ID: project_id,
+            _VARIANT_NAME_TAG: "",
+        }
         for key, candidate_id in zip(
             ordered[CANDIDATE_STRUCTURE_KEY_COLUMN], ordered[_CANDIDATE_ID], strict=True
         )

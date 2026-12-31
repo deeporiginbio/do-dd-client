@@ -433,8 +433,13 @@ def test_lookup_order_is_stored_smiles_then_canonical() -> None:
     assert found["matched_on"].tolist() == ["smiles", "canonical_smiles"]
 
 
-def test_rows_sent_carry_name_project_and_smiles_only() -> None:
-    """The client stamps the tags, so a row holds the structure, the name and the project."""
+def test_rows_sent_carry_name_project_smiles_and_the_variant_tag() -> None:
+    """The client stamps the tags; the row itself holds the identity of the ligand.
+
+    The empty variant name tag is part of the key the platform identifies a
+    ligand by, and every other write path of the SDK sends it, so a row of a
+    registration sends it too.
+    """
     fake = FakeEntities()
     candidates = make_candidates(2)
 
@@ -442,8 +447,9 @@ def test_rows_sent_carry_name_project_and_smiles_only() -> None:
 
     (call,) = fake.creates
     assert {frozenset(row) for row in call} == {
-        frozenset({"smiles", "name", "project_id"})
+        frozenset({"smiles", "name", "project_id", "variant_name_tag"})
     }
+    assert {row["variant_name_tag"] for row in call} == {""}
     assert {row["project_id"] for row in call} == {PROJECT}
     assert [row["smiles"] for row in call] == candidates["structure_key"].tolist()
     assert fake.create_kwargs == [{"retry": False}]
@@ -740,6 +746,8 @@ def test_a_limit_of_zero_allows_no_unresolved_candidate() -> None:
         (3, 100, 0.001, True),
         (3, 10, 0.5, False),
         (6, 10, 0.5, True),
+        (0, 0, 0.0, False),
+        (0, 0, 0.5, False),
     ],
 )
 def test_the_rule_that_stops_a_call_on_unresolved_candidates_is_public(
@@ -1951,6 +1959,16 @@ def test_find_ligands_with_no_keys_makes_no_call() -> None:
     assert frame.empty and fake.searches == []
 
 
+def test_find_ligands_rejects_a_bare_structure_as_the_key_list() -> None:
+    """One SMILES is not a list of keys: its characters would be looked up."""
+    fake = FakeEntities()
+
+    with pytest.raises(ValueError, match="not one string"):
+        find_ligands(make_client(fake), ETHANOL, project_id=PROJECT)  # type: ignore[arg-type]
+
+    assert fake.searches == []
+
+
 @pytest.mark.parametrize(
     ("keys", "project_id"),
     [(["CC", ""], PROJECT), (["CC", None], PROJECT), (["CC"], ""), (["CC"], None)],
@@ -2510,6 +2528,16 @@ def test_a_merge_into_a_ligand_an_earlier_candidate_of_the_call_made_does_not_st
 
 
 # -- the exception and the outcome -----------------------------------------------------------
+
+
+def test_two_outcomes_can_be_compared_and_are_identity_only() -> None:
+    """Comparing outcomes must not try to compare their tables element by element."""
+    outcome = register(FakeEntities(), make_candidates(2))
+    other = register(FakeEntities(), make_candidates(2))
+
+    assert outcome == outcome
+    assert outcome != other
+    assert outcome in [other, outcome]
 
 
 def test_outcome_is_frozen() -> None:
