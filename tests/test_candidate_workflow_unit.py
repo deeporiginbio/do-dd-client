@@ -6167,6 +6167,57 @@ def test_a_listing_that_loses_an_execution_while_registering_stops_before_dockin
     assert setup.docking.calls == []
 
 
+@pytest.mark.parametrize(
+    ("lost", "named"),
+    [
+        (5, "exec-lost-0, exec-lost-1, exec-lost-2, exec-lost-3, exec-lost-4."),
+        (
+            6,
+            "exec-lost-0, exec-lost-1, exec-lost-2, exec-lost-3, exec-lost-4 and more.",
+        ),
+        (
+            9,
+            "exec-lost-0, exec-lost-1, exec-lost-2, exec-lost-3, exec-lost-4 and more.",
+        ),
+    ],
+)
+def test_the_stop_for_a_listing_that_lost_executions_names_five_and_says_when_there_are_more(
+    monkeypatch: pytest.MonkeyPatch, lost: int, named: str
+) -> None:
+    """The message lists at most five of the lost executions, in order, and says so when it left some out."""
+    rows = [
+        make_dto(
+            run_id=RUN_ID,
+            step=EXECUTION_STEP_DOCK,
+            index=f"r0-s{number}",
+            status=COMPLETED,
+            quote=1.0,
+            session=RUN_ID,
+            project=PROJECT,
+            execution_id=f"exec-lost-{number}",
+        )
+        for number in range(lost)
+    ]
+    setup = rig(monkeypatch, rows=rows)
+    shows_everything = setup.platform.executions.list
+    reads = {"n": 0}
+
+    def goes_blind(**kwargs: Any) -> dict[str, Any]:
+        reads["n"] += 1
+        if reads["n"] == 1:
+            return shows_everything(**kwargs)
+        return {"data": [], "count": 0}
+
+    setup.platform.executions.list = goes_blind
+
+    with pytest.raises(StageError) as raised:
+        setup.workflow.run(max_cost=100.0)
+
+    message = str(raised.value)
+    assert f"no longer shows {lost} execution(s)" in message
+    assert f"registered: {named} A run" in message
+
+
 def test_the_ledger_docking_starts_from_is_the_listing_read_after_registering(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
