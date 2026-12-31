@@ -5665,8 +5665,32 @@ def test_a_first_docking_layout_without_every_candidate_is_warned_about(
         r.getMessage() for r in caplog.records if "docking layout" in r.getMessage()
     ]
     assert len(warned) == 1 and "1 of 6" in warned[0] and RUN_ID in warned[0]
-    assert "exclude=" in warned[0] and "new run id" in warned[0]
+    assert "cannot add them to it" in warned[0] and "new run id" in warned[0]
+    assert "exclude=" not in warned[0], (
+        "excluding the structures does not keep the layout: the exclusions are "
+        "applied before the pool is cut to the budget"
+    )
     assert len(setup.docking.calls[0]["candidates"]) == 5
+
+
+def test_excluding_a_candidate_does_not_keep_the_rest_of_a_pool_cut_to_the_budget() -> (
+    None
+):
+    """Exclusions come before the budget cut, so the next candidate takes the excluded one's place."""
+    pool = direct_assembly(budget=8)
+    keys = list(pool.candidates["structure_key"])
+    assert len(keys) == 8, "the budget cut leaves candidates out of this pool"
+    left_out = keys[-1]
+
+    again = direct_assembly(budget=8, exclude=[left_out])
+
+    now = set(again.candidates["structure_key"])
+    kept = set(keys) - {left_out}
+    assert left_out not in now
+    assert now != kept and len(now - kept) == 1, (
+        "a candidate below the budget takes the excluded one's place, so the "
+        "docking layout is not the one the run holds"
+    )
 
 
 def test_a_resume_of_a_docked_run_does_not_warn_about_the_layout(
