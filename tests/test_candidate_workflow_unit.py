@@ -7522,6 +7522,34 @@ def test_a_ligand_shared_by_two_candidates_is_annotated_once(
     assert final["ligand_id"].is_unique and len(final) == 5
 
 
+@pytest.mark.parametrize(
+    ("shared", "said"),
+    [({}, None), ({5: 4}, 1), ({5: 4, 3: 2}, 2)],
+    ids=["none", "one pair", "two pairs"],
+)
+def test_candidates_that_share_a_ligand_are_warned_about_with_their_number(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    shared: dict[int, int],
+    said: int | None,
+) -> None:
+    """Each candidate beyond the first on a ligand is counted, once, and nothing is said when no ligand is shared."""
+    setup = rig(monkeypatch, fake_registration=ScriptedRegistration(shared=shared))
+
+    with caplog.at_level(logging.WARNING, logger=candidate_workflow.logger.name):
+        setup.workflow.run(max_cost=100.0)
+
+    warned = [
+        r.getMessage() for r in caplog.records if "share a ligand" in r.getMessage()
+    ]
+    if said is None:
+        assert warned == []
+    else:
+        assert len(warned) == 1
+        assert warned[0].startswith(f"{said} candidate(s) share a ligand")
+        assert "docked, ranked and annotated once" in warned[0]
+
+
 def test_overwritten_ligand_stays_existing_after_resume(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
