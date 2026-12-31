@@ -544,6 +544,7 @@ def _plan_ligand_batch(
 def _store_ligand_batch(
     ligands: dict[str, dict[str, Any]],
     planned: list[tuple[tuple[str, str, str], dict[str, Any]]],
+    key_index: dict[tuple[str, str], str],
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
     """Store the rows of a checked batch the way the platform does.
 
@@ -555,6 +556,9 @@ def _store_ligand_batch(
     Args:
         ligands: The ligand store (changed in place).
         planned: The output of :func:`_plan_ligand_batch`.
+        key_index: The (canonical smiles, variant name tag) index that the
+            single create and the update path keep, changed in place, so that
+            every write path of the mock sees the same ligands.
 
     Returns:
         The inserted, the updated and the already-existing records, each in
@@ -582,6 +586,10 @@ def _store_ligand_batch(
             record = _make_ligand_record(smiles, extra)
             ligands[record["id"]] = record
             index[key] = record["id"]
+            key_index.setdefault(
+                (record["canonical_smiles"], record.get("variant_name_tag", "")),
+                record["id"],
+            )
             inserted.append(record)
             continue
         previous = ligands[existing_id]
@@ -1431,7 +1439,9 @@ def create_data_platform_router(
 
         _raise_registration_fault(len(rows))
         planned = _plan_ligand_batch(rows)
-        inserted, updated, already = _store_ligand_batch(ligands, planned)
+        inserted, updated, already = _store_ligand_batch(
+            ligands, planned, _ligand_key_index
+        )
 
         if MOCK_FAULTS.registration_timeout_once:
             MOCK_FAULTS.registration_timeout_once = False

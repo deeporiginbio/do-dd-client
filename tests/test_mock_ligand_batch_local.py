@@ -116,6 +116,24 @@ def test_mock_batch_create_with_a_duplicate_structure_changes_nothing() -> None:
     assert project_ligands(rc) == []
 
 
+def test_mock_single_create_after_a_batch_create_sees_the_structure() -> None:
+    """Every write path of the mock keeps one idea of which structures exist.
+
+    The batch create and the single create share the uniqueness key, so a
+    single create of a structure a batch create made is refused, as it is for a
+    structure another single create made.
+    """
+    project = new_project_id()
+    rc = run_client(new_run_id(), project)
+    create_rows(rc, [ETHANOL])
+
+    with pytest.raises(DeepOriginException) as info:
+        rc.entities.create_ligand(smiles=ETHANOL, project_id=project, name="again")
+
+    assert info.value.http_status == 409
+    assert len(project_ligands(rc)) == 1
+
+
 def test_mock_batch_create_skips_what_it_cannot_parse_and_rejects_an_empty_batch() -> (
     None
 ):
