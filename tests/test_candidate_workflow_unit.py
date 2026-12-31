@@ -46,6 +46,7 @@ from deeporigin.drug_discovery.candidate_workflow import (
     WorkflowStatus,
     _empty_candidates,
     _FreeStep,
+    _is_annotation_name,
     _Price,
     _rank_table,
     _ranked_view,
@@ -7273,6 +7274,135 @@ def test_a_ligand_a_run_never_annotated_is_not_written_to_when_the_batch_shrinks
     assert touched == {f"{LIGAND_PREFIX}005", f"{LIGAND_PREFIX}004"}, (
         "the four candidates that were never in a final batch are not written to"
     )
+
+
+@pytest.mark.parametrize(
+    ("name", "recognised"),
+    [
+        ("my-run-0001", True),
+        ("my-run-9999", True),
+        ("my-run-10000", True),
+        ("my-run-123456", True),
+        ("cand-000012", False),
+        ("ym-nur-0001", False),
+        ("my-run-001", False),
+        ("my-run-0001x", False),
+        ("my-run-", False),
+        (None, False),
+    ],
+)
+def test_an_annotated_name_is_recognised_at_every_width_of_the_rank(
+    name: Any, recognised: bool
+) -> None:
+    """The name the annotation writes is read back whatever the rank, and no other name is."""
+    assert _is_annotation_name(name, "my-run") is recognised
+
+
+def test_a_rank_above_four_digits_is_written_and_read_back() -> None:
+    """The writer and the reader of an annotated name agree past rank 9999."""
+    row = pd.Series({"ligand_id": "lig-1", "rank": 10000})
+
+    update = candidate_workflow._annotation_update(
+        RunPlatform(), row, run_name="my-run", parent=HIT
+    )
+
+    assert update["set"]["name"] == "my-run-10000"
+    assert _is_annotation_name(update["set"]["name"], "my-run")
+
+
+def test_only_owned_ligands_that_left_the_batch_and_carry_this_name_are_taken_back() -> (
+    None
+):
+    """A ligand of the project, one of another run and one still final are left alone."""
+    workflow = make_workflow(run_name="my-run")
+    workflow._owned_names = {
+        "c-existing": "my-run-0002",
+        "c-created": "my-run-0003",
+        "c-high": "my-run-10000",
+        "c-other": "ym-nur-0004",
+        "c-final": "my-run-0001",
+    }
+    table = pd.DataFrame(
+        {
+            "candidate_id": ["c-existing", "c-created", "c-high", "c-other", "c-final"],
+            "ligand_id": ["lig-1", "lig-2", "lig-3", "lig-4", "lig-5"],
+            "registration": [
+                EXISTING_LABEL,
+                CREATED_LABEL,
+                CREATED_LABEL,
+                CREATED_LABEL,
+                CREATED_LABEL,
+            ],
+            "final": [False, False, False, False, True],
+        }
+    )
+
+    stale = workflow._stale_annotated(table)
+
+    assert stale["candidate_id"].tolist() == ["c-created", "c-high"]
+
+
+def test_a_ligand_renamed_by_hand_to_another_run_s_name_is_not_taken_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only the prefix of this run marks a name as one the run wrote, not its shape."""
+    first = rig(monkeypatch, n=6, final_size=4, run_name="my-run")
+    first.workflow.run(max_cost=100.0)
+    renamed = f"{LIGAND_PREFIX}003"
+    first.platform.entities.requests.append(
+        {
+            "entity": "ligands",
+            "updates": [{"id": renamed, "set": {"name": "ym-nur-0002"}}],
+            "returning": None,
+        }
+    )
+    sent_before = len(first.platform.entities.requests)
+    second = rig(
+        monkeypatch, n=6, final_size=2, run_name="my-run", platform=first.platform
+    )
+
+    second.workflow.run(max_cost=100.0)
+
+    touched = {
+        entry["id"]
+        for request in second.platform.entities.requests[sent_before:]
+        for entry in request["updates"]
+    }
+    assert renamed not in touched, "a name of another prefix is left alone"
+    assert f"{LIGAND_PREFIX}002" in touched, "the one this run named is taken back"
+
+
+def test_a_retraction_the_platform_refuses_is_counted_and_the_batch_is_still_written(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A retraction that fails twice is counted and warned about; the final batch is annotated regardless."""
+    first = rig(monkeypatch, n=6, final_size=4, run_name="my-run")
+    first.workflow.run(max_cost=100.0)
+    second = rig(
+        monkeypatch, n=6, final_size=2, run_name="my-run", platform=first.platform
+    )
+    second.platform.entities.errors = [
+        DeepOriginException(message="gateway timeout", http_status=504),
+        DeepOriginException(message="gateway timeout", http_status=504),
+    ]
+
+    with caplog.at_level(logging.WARNING, logger=candidate_workflow.logger.name):
+        final = second.workflow.run(max_cost=100.0)
+
+    annotate = next(s for s in second.workflow._stages if s.stage == "annotate")
+    assert "retracted:0" in annotate.notes
+    assert "retraction_failed:2" in annotate.notes
+    assert any(
+        "still carry the name and rank an earlier call gave them" in record.getMessage()
+        for record in caplog.records
+    )
+    assert len(final) == 2 and (annotate.n_out, annotate.n_failed) == (2, 0)
+    written = {
+        entry["id"]
+        for entry in second.platform.entities.updates
+        if "name" in entry["set"]
+    }
+    assert set(final["ligand_id"]) <= written, "the final batch is annotated regardless"
 
 
 def test_annotation_failure_is_counted_not_raised(

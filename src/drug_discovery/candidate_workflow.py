@@ -250,6 +250,8 @@ _COL_LIBRARY = "library"
 """Column of a search result naming the library each hit came from."""
 _ANNOTATION_CHUNK_SIZE = 200
 """Ligands per update request when the final batch is annotated."""
+_ANNOTATION_RANK_DIGITS = 4
+"""Least digits of the rank in an annotated name; a higher rank takes more."""
 _LATER_COLUMNS = {
     _COL_LIGAND_ID: "object",
     _COL_REGISTRATION: "object",
@@ -4607,7 +4609,10 @@ def _annotation_update(
     )
     return {
         "id": str(row[_COL_LIGAND_ID]),
-        "set": {"name": f"{run_name}-{rank:04d}", "tags": tags},
+        "set": {
+            "name": f"{run_name}-{rank:0{_ANNOTATION_RANK_DIGITS}d}",
+            "tags": tags,
+        },
     }
 
 
@@ -4620,13 +4625,16 @@ def _is_annotation_name(name: Any, run_name: str) -> bool:
 
     Returns:
         ``True`` when the name is ``<run_name>-<rank>`` with the rank written as
-        the annotation writes it.
+        the annotation writes it: at least four digits, and more than four once
+        the rank passes 9999.
     """
     if not isinstance(name, str):
         return False
     prefix = f"{run_name}-"
+    if not name.startswith(prefix):
+        return False
     rank = name[len(prefix) :]
-    return name.startswith(prefix) and len(rank) == 4 and rank.isdigit()
+    return len(rank) >= _ANNOTATION_RANK_DIGITS and rank.isdigit()
 
 
 def _retraction_update(
