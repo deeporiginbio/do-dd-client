@@ -3067,8 +3067,10 @@ class CandidateWorkflow:
         The shards of a round are planned over the ligands the call has, and
         their names hold a digest of them, so the layout a run is resumed against
         is the one its first docking call made. A candidate that has no ligand
-        now, and that a later call does find, is not part of that layout and
-        cannot be added to it.
+        now, and that a later call does find (its creation had landed after all,
+        or the look-up had lagged), is not part of that layout: the later call
+        plans other shards over the same round, which the docking step refuses.
+        Leaving such a candidate out of the pool keeps the layout the run holds.
 
         Args:
             asked: The candidates the registration was given.
@@ -3080,9 +3082,10 @@ class CandidateWorkflow:
             return
         logger.warning(
             "%d of %d candidate(s) have no ligand and are left out of the "
-            "docking layout that run %s is about to make; a later call that does "
-            "find them cannot add them to it, and docking them needs a new run "
-            "id. They are listed in dropped",
+            "docking layout that run %s is about to make. A later call that does "
+            "find them plans other shards over the same round and is refused: "
+            "pass their structures (they are in dropped) to exclude= to resume "
+            "this run id, or use a new run id to dock the whole pool",
             asked - registered,
             asked,
             self._run_id,

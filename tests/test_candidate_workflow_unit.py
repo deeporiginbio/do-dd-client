@@ -5664,6 +5664,7 @@ def test_a_first_docking_layout_without_every_candidate_is_warned_about(
         r.getMessage() for r in caplog.records if "docking layout" in r.getMessage()
     ]
     assert len(warned) == 1 and "1 of 6" in warned[0] and RUN_ID in warned[0]
+    assert "exclude=" in warned[0] and "new run id" in warned[0]
     assert len(setup.docking.calls[0]["candidates"]) == 5
 
 
