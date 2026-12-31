@@ -4866,6 +4866,14 @@ class FakeEntities:
         """Return every update entry that was sent, in order."""
         return [entry for request in self.requests for entry in request["updates"]]
 
+    @property
+    def state(self) -> dict[str, dict[str, Any]]:
+        """Return what each ligand carries after every update: the last write wins."""
+        state: dict[str, dict[str, Any]] = {}
+        for entry in self.updates:
+            state.setdefault(entry["id"], {}).update(entry["set"])
+        return state
+
     def batch_update(
         self,
         entity: str,
@@ -4910,6 +4918,7 @@ class ScriptedRegistration:
         error: BaseException | None = None,
         error_with_outcome: str | None = None,
         on_call: Callable[[], None] | None = None,
+        platform: Any = None,
     ) -> None:
         """Say which positions are existing ligands, unresolved, or share another one's ligand."""
         self.existing = set(existing)
@@ -4918,7 +4927,28 @@ class ScriptedRegistration:
         self.error = error
         self.error_with_outcome = error_with_outcome
         self.on_call = on_call
+        self.platform = platform
         self.calls: list[dict[str, Any]] = []
+
+    def owned_names(
+        self, table: pd.DataFrame, ids: Sequence[str | None]
+    ) -> dict[str, str]:
+        """Return the name each owned ligand carries on the platform, as a look-up would read it.
+
+        The fake platform keeps what the earlier calls wrote, so a candidate
+        whose ligand an earlier call renamed is reported under that name.
+        """
+        if self.platform is None:
+            return {}
+        written = self.platform.entities.state
+        names: dict[str, str] = {}
+        for position, (candidate_id, ligand_id) in enumerate(
+            zip(table["candidate_id"], ids, strict=True)
+        ):
+            name = written.get(str(ligand_id), {}).get("name")
+            if position not in self.existing and isinstance(name, str):
+                names[str(candidate_id)] = name
+        return names
 
     def outcome(self, candidates: pd.DataFrame) -> RegistrationOutcome:
         """Build the registration of ``candidates`` as scripted."""
@@ -4957,7 +4987,9 @@ class ScriptedRegistration:
             {"registration_unresolved": len(lost)} if len(lost) else {},
             (f"created:{labels.count(CREATED_LABEL)}",),
         )
-        return RegistrationOutcome(table, dropped, (stage,), 0)
+        return RegistrationOutcome(
+            table, dropped, (stage,), 0, self.owned_names(table, ids)
+        )
 
     def __call__(
         self, client: Any, candidates: pd.DataFrame, **kwargs: Any
@@ -5116,6 +5148,7 @@ def rig(
     fake_docking: ScriptedDocking | None = None,
     rows: list[dict[str, Any]] | None = None,
     missing: int = 0,
+    platform: RunPlatform | None = None,
     **overrides: Any,
 ) -> SimpleNamespace:
     """Build a workflow whose free steps, registration and docking are scripted.
@@ -5123,6 +5156,8 @@ def rig(
     The workflow assembles ``n`` real candidates; its client is a fake platform
     that lists ``rows`` and records every ligand update. The look-up that a
     resumed run makes finds every candidate but the last ``missing`` ones.
+    Passing the ``platform`` of an earlier rig makes a second call of the same
+    run on a new instance, which finds what the first call wrote.
     """
     workflow = make_workflow(**overrides)
     free_calls = scripted_steps(
@@ -5134,7 +5169,8 @@ def rig(
     monkeypatch.setattr(candidate_workflow, "dock_in_shards", docking)
     lookups = ScriptedLookup(missing=missing)
     monkeypatch.setattr(candidate_workflow, "find_ligands", lookups)
-    workflow._client = RunPlatform(rows)
+    workflow._client = platform if platform is not None else RunPlatform(rows)
+    registration.platform = workflow._client
     return SimpleNamespace(
         workflow=workflow,
         registration=registration,
@@ -6798,6 +6834,144 @@ def test_created_ligand_stays_owned_after_annotation_and_resume(
         assert tags[LIGAND_TAG_RUN_NAME] == "my-run"
         assert tags["session"] == RUN_ID
     assert second.platform.entities.updates == written
+
+
+def labelled(setup: SimpleNamespace) -> dict[str, dict[str, Any]]:
+    """Return the ligands that carry the run's name tag, with their name and rank."""
+    return {
+        ligand_id: {
+            "name": fields["name"],
+            "rank": fields["tags"].get(LIGAND_TAG_RANK),
+        }
+        for ligand_id, fields in setup.platform.entities.state.items()
+        if fields["tags"].get(LIGAND_TAG_RUN_NAME) is not None
+    }
+
+
+def test_a_smaller_final_batch_takes_the_name_and_the_rank_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A later call of the same run with a smaller final batch unnames the ligands that left it."""
+    first = rig(monkeypatch, n=6, final_size=4, run_name="my-run")
+    first.workflow.run(max_cost=100.0)
+    assert len(labelled(first)) == 4
+
+    second = rig(
+        monkeypatch, n=6, final_size=2, run_name="my-run", platform=first.platform
+    )
+    final = second.workflow.run(max_cost=100.0)
+
+    now = labelled(second)
+    assert set(now) == set(final["ligand_id"]), "only the final batch stays labelled"
+    assert sorted(entry["name"] for entry in now.values()) == [
+        "my-run-0001",
+        "my-run-0002",
+    ]
+    names = [fields["name"] for fields in second.platform.entities.state.values()]
+    assert len(names) == len(set(names)), "no two ligands carry the same name"
+    left = second.workflow.candidates.query("ligand_id not in @now and rank <= 4")
+    for _, row in left.iterrows():
+        written = second.platform.entities.state[row["ligand_id"]]
+        assert written["name"] == row["candidate_id"], "the neutral name is restored"
+        assert LIGAND_TAG_RANK not in written["tags"]
+        assert written["tags"][LIGAND_TAG_PARENT] == normalize_structure(HIT), (
+            "the parent tag stays, so the run still owns the ligand"
+        )
+    annotate = next(s for s in second.workflow._stages if s.stage == "annotate")
+    assert "retracted:2" in annotate.notes
+    assert (annotate.n_in, annotate.n_out) == (2, 2), "the counts are the final batch"
+
+
+def test_a_candidate_that_scores_best_on_a_later_call_does_not_leave_a_twin(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A candidate the cap skipped, docked and ranked first by a later call, takes the name of the one it displaced."""
+    skipped = ScriptedDocking([{"status": "skipped", "reason": "cost_cap"}])
+    first = rig(monkeypatch, n=3, final_size=1, fake_docking=skipped, run_name="my-run")
+    first.workflow.run(max_cost=100.0)
+    assert [entry["name"] for entry in labelled(first).values()] == ["my-run-0001"]
+
+    best = ScriptedDocking([{"score": 99.0}])
+    second = rig(
+        monkeypatch,
+        n=3,
+        final_size=1,
+        fake_docking=best,
+        run_name="my-run",
+        platform=first.platform,
+    )
+    final = second.workflow.run(max_cost=100.0)
+
+    now = labelled(second)
+    assert set(now) == set(final["ligand_id"])
+    assert [entry["name"] for entry in now.values()] == ["my-run-0001"]
+    names = [fields["name"] for fields in second.platform.entities.state.values()]
+    assert len(names) == len(set(names)), "no two ligands carry the same name"
+
+
+def test_a_final_batch_that_only_changes_order_takes_nothing_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The ligands of the final batch are renamed by their new rank and none is unnamed."""
+    first = rig(monkeypatch, n=3, final_size=2, run_name="my-run")
+    first.workflow.run(max_cost=100.0)
+    turned = ScriptedDocking([{"score": 97.0}, {"score": 99.0}, {"score": 98.0}])
+    second = rig(
+        monkeypatch,
+        n=3,
+        final_size=2,
+        fake_docking=turned,
+        run_name="my-run",
+        platform=first.platform,
+    )
+
+    final = second.workflow.run(max_cost=100.0)
+
+    now = labelled(second)
+    assert set(now) == set(final["ligand_id"])
+    assert sorted(entry["name"] for entry in now.values()) == [
+        "my-run-0001",
+        "my-run-0002",
+    ]
+    assert all("name" in entry["set"] for entry in second.platform.entities.updates)
+    annotate = next(s for s in second.workflow._stages if s.stage == "annotate")
+    assert not any(note.startswith("retracted") for note in annotate.notes)
+
+
+def test_calling_again_with_the_same_final_batch_writes_the_same_thing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A repeat of the same call sends the same annotation and takes nothing back."""
+    first = rig(monkeypatch, n=4, final_size=2, run_name="my-run")
+    first.workflow.run(max_cost=100.0)
+    written = list(first.platform.entities.updates)
+    second = rig(
+        monkeypatch, n=4, final_size=2, run_name="my-run", platform=first.platform
+    )
+
+    second.workflow.run(max_cost=100.0)
+
+    assert second.platform.entities.updates == written * 2
+    annotate = next(s for s in second.workflow._stages if s.stage == "annotate")
+    assert not any(note.startswith("retracted") for note in annotate.notes)
+
+
+def test_a_ligand_a_run_never_annotated_is_not_written_to_when_the_batch_shrinks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only the ligands that carry a name this run wrote are taken back; the others are left alone."""
+    first = rig(monkeypatch, n=6, final_size=2, run_name="my-run")
+    first.workflow.run(max_cost=100.0)
+    second = rig(
+        monkeypatch, n=6, final_size=1, run_name="my-run", platform=first.platform
+    )
+
+    second.workflow.run(max_cost=100.0)
+
+    touched = {entry["id"] for entry in second.platform.entities.updates}
+    assert touched == {f"{LIGAND_PREFIX}005", f"{LIGAND_PREFIX}004"}, (
+        "the four candidates that were never in a final batch are not written to"
+    )
 
 
 def test_annotation_failure_is_counted_not_raised(

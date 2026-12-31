@@ -1129,15 +1129,26 @@ LIGAND_TAG_RUN_NAME = "cw_run_name"
 """Ligand tag key that holds the run's name for the ligand.
 
 Writing it is part of annotating a ligand the run owns, so a ligand that carries
-it was annotated by the run whose session it also carries. Registration reads it
-to tell such a ligand from one an earlier write of the same run merely touched.
+it is in the final batch of the run whose session it also carries. A later call
+of the same run that ends with another final batch takes it off the ligands that
+left; the parent tag stays, and registration reads either of them to tell a
+ligand the run annotated from one an earlier write of the same run merely
+touched.
 """
 
 LIGAND_TAG_PARENT = "cw_parent"
-"""Ligand tag key that holds the identifier of the ligand or structure a candidate was derived from."""
+"""Ligand tag key that holds the identifier of the ligand or structure a candidate was derived from.
+
+It is written when the ligand is annotated and is kept when the annotation is
+taken back, so it also marks a ligand the run owns.
+"""
 
 LIGAND_TAG_RANK = "cw_rank"
-"""Ligand tag key that holds the rank a candidate reached in the run."""
+"""Ligand tag key that holds the rank a candidate reached in the run.
+
+Only the ligands of the current final batch carry it: a later call of the same
+run takes it off the ligands that left the batch.
+"""
 
 LIGAND_REGISTRATION_MAX_CHUNK_SIZE = 1000
 """Largest number of ligands one registration request may carry."""

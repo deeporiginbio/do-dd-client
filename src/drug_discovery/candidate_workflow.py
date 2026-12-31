@@ -2213,6 +2213,7 @@ class CandidateWorkflow:
         self._stages: tuple[StageCount, ...] = (self._decompose,)
         self._table: pd.DataFrame | None = None
         self._dropped: pd.DataFrame = _empty_dropped()
+        self._owned_names: dict[str, str] = {}
         self._free: _FreeState | None = None
         self._price = _Price()
         self._max_cost: float | None = None
@@ -2827,8 +2828,15 @@ class CandidateWorkflow:
         ligand gets the name ``<run_name>-<rank>`` and tags for the run name, the
         hit and the rank. A ligand the project already had (``registration`` is
         ``existing``) keeps its name and tags and is never written to, whatever
-        its rank. The run name tag is also how a later call knows the run
-        annotated the ligand.
+        its rank. The annotation of a run id is the final batch of its last call:
+        a call that ends with another batch (a lower ``final_size``, another
+        ``RunLimits.free_docked``, or a candidate that scores better once a gap
+        is docked) first gives the ligands that left the batch the name of their
+        candidate back and takes the run name and the rank tag off them, so the
+        project never holds two ligands of one name. They keep the hit tag, which
+        is how a later call still reads them as the run's own and can name them
+        again. A ligand of a candidate that is no longer in the pool at all
+        cannot be reached this way and keeps the name it was given.
 
         Calling again with the same run id and the same inputs, on this or on a
         new instance, resumes: the free steps and the docking executions are
@@ -3162,6 +3170,7 @@ class CandidateWorkflow:
         """
         self._record(outcome.stages[0])
         self._dropped = _join_dropped(self._dropped, outcome.dropped)
+        self._owned_names = dict(outcome.owned_names)
         table = outcome.table
         registered = table[
             table[_COL_REGISTRATION] != CANDIDATE_REGISTRATION_UNRESOLVED
@@ -3310,9 +3319,13 @@ class CandidateWorkflow:
     def _annotate(self) -> None:
         """Rename and tag the ligands of the final batch that this run created.
 
-        A ligand the project already had is never written to; it is counted. A
-        request that fails is sent once more, and what still fails is counted and
-        logged, not raised.
+        The annotation of the run converges on the final batch of this call: the
+        ligands an earlier call named and ranked, and that are not in the batch
+        any more, get the neutral name of their candidate back and lose the run
+        name and the rank tag, before the batch is written. They keep the parent
+        tag, which is how the run keeps them. A ligand the project already had is
+        never written to; it is counted. A request that fails is sent once more,
+        and what still fails is counted and logged, not raised.
 
         Raises:
             PlatformRestrictionError: If the platform refuses the update.
@@ -3328,6 +3341,7 @@ class CandidateWorkflow:
                 skipped,
             )
         parent = self._parent_label()
+        notes = self._retract(table, parent)
         updates = [
             _annotation_update(
                 self._client, row, run_name=self._run_name, parent=parent
@@ -3352,9 +3366,76 @@ class CandidateWorkflow:
         }
         self._record(
             StageCount(
-                _STAGE_ANNOTATE, len(final), updated, 0, failed, skipped, reasons
+                _STAGE_ANNOTATE, len(final), updated, 0, failed, skipped, reasons, notes
             )
         )
+
+    def _retract(self, table: pd.DataFrame, parent: str) -> tuple[str, ...]:
+        """Take the annotation off the ligands that left the final batch.
+
+        Only ligands the run owns and that still carry a name this run's
+        annotation wrote are touched, so a ligand of the project and one the run
+        has not named are left alone. A candidate that is no longer in the
+        candidate table at all cannot be found this way and keeps its name.
+
+        Args:
+            table: The candidates of the run, with their rank and final flag.
+            parent: What the candidates were derived from, for the tag that is
+                kept.
+
+        Returns:
+            The notes of the annotate stage: how many ligands were given their
+            name back, and how many could not be.
+
+        Raises:
+            PlatformRestrictionError: If the platform refuses the update.
+        """
+        stale = self._stale_annotated(table)
+        if stale.empty:
+            return ()
+        updates = [
+            _retraction_update(self._client, row, parent=parent)
+            for _, row in stale.iterrows()
+        ]
+        updated = _send_updates(self._client, updates)
+        failed = len(updates) - updated
+        logger.info(
+            "%d ligand(s) are no longer in the final batch: their name and rank "
+            "tag were taken back",
+            updated,
+        )
+        if failed:
+            logger.warning(
+                "%d ligand(s) that left the final batch still carry the name and "
+                "rank an earlier call gave them",
+                failed,
+            )
+        notes = (f"retracted:{updated}",)
+        return notes if not failed else (*notes, f"retraction_failed:{failed}")
+
+    def _stale_annotated(self, table: pd.DataFrame) -> pd.DataFrame:
+        """Return the owned candidates outside the final batch that this run named.
+
+        Args:
+            table: The candidates of the run, with their final flag.
+
+        Returns:
+            The rows whose ligand carried a name of this run's annotation when
+            the registration looked it up, in the order of the table.
+        """
+        if not self._owned_names:
+            return table.iloc[0:0]
+        left = table[
+            ~table[_COL_FINAL].fillna(False).astype(bool)
+            & (table[_COL_REGISTRATION] == CANDIDATE_REGISTRATION_CREATED)
+        ]
+        named = [
+            _is_annotation_name(
+                self._owned_names.get(str(candidate_id)), self._run_name
+            )
+            for candidate_id in left[_COL_CANDIDATE_ID]
+        ]
+        return left[pd.Series(named, index=left.index, dtype=bool)]
 
     def _parent_label(self) -> str:
         """Name the hit for the tag that says what a candidate was derived from.
@@ -4355,6 +4436,48 @@ def _annotation_update(
     return {
         "id": str(row[_COL_LIGAND_ID]),
         "set": {"name": f"{run_name}-{rank:04d}", "tags": tags},
+    }
+
+
+def _is_annotation_name(name: Any, run_name: str) -> bool:
+    """Tell whether a ligand name is one the annotation of this run wrote.
+
+    Args:
+        name: The name the ligand carries, which may be missing.
+        run_name: The label of the run.
+
+    Returns:
+        ``True`` when the name is ``<run_name>-<rank>`` with the rank written as
+        the annotation writes it.
+    """
+    if not isinstance(name, str):
+        return False
+    prefix = f"{run_name}-"
+    rank = name[len(prefix) :]
+    return name.startswith(prefix) and len(rank) == 4 and rank.isdigit()
+
+
+def _retraction_update(
+    client: DeepOriginClient, row: pd.Series, *, parent: str
+) -> dict[str, Any]:
+    """Build the update that takes the annotation off one ligand the run owns.
+
+    The ligand gets the name the registration gave it back, and the whole tags
+    object is sent without the run name and the rank. The parent tag stays, so a
+    later call still reads the ligand as one this run made.
+
+    Args:
+        client: The run's client, which supplies the provenance tags.
+        row: A candidate of the run that is not in the final batch.
+        parent: What the candidate was derived from.
+
+    Returns:
+        An update entry: the ligand id and the fields to set.
+    """
+    tags = merge_entity_tags(client, {LIGAND_TAG_PARENT: parent}, always=True)
+    return {
+        "id": str(row[_COL_LIGAND_ID]),
+        "set": {"name": str(row[_COL_CANDIDATE_ID]), "tags": tags},
     }
 
 

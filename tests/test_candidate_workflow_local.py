@@ -42,7 +42,11 @@ from deeporigin.exceptions import (
 from deeporigin.platform import DeepOriginClient
 from deeporigin.platform.entities import Entities
 from deeporigin.platform.executions import Executions
-from deeporigin.utils.constants import LIGAND_TAG_RANK, LIGAND_TAG_RUN_NAME
+from deeporigin.utils.constants import (
+    LIGAND_TAG_PARENT,
+    LIGAND_TAG_RANK,
+    LIGAND_TAG_RUN_NAME,
+)
 from tests.ligand_registration_helpers import (
     create_rows,
     new_project_id,
@@ -1150,6 +1154,94 @@ def test_annotation_leaves_an_existing_ligand_untouched_on_mock(
     annotate = next(s for s in workflow._stages if s.stage == "annotate")
     assert (annotate.n_skipped, annotate.n_out) == (1, len(final) - 1)
     assert_run_invariant(workflow)
+
+
+def labelled_ligands(run: tuple[str, str]) -> dict[str, dict[str, Any]]:
+    """Return the project's ligands that carry the run name tag, by ligand id."""
+    return {
+        item["id"]: item
+        for item in project_ligands(run_client(*run))
+        if LIGAND_TAG_RUN_NAME in (item.get("tags") or {})
+    }
+
+
+def test_a_smaller_final_batch_on_the_same_run_id_unnames_what_left_it_on_mock(
+    run: tuple[str, str],
+    base: DeepOriginClient,
+    registered_protein: Protein,
+    unregistered_pocket: Any,
+) -> None:
+    """Lowering the final size and calling again leaves the project with one name per ligand and the rank tag on the batch."""
+    first = docking_workflow(
+        run, base, registered_protein, unregistered_pocket, final_size=4
+    )
+    batch = first.run(max_cost=CAP)
+    assert set(labelled_ligands(run)) == set(batch["ligand_id"])
+    spent = first.status().committed_cost
+
+    second = docking_workflow(
+        run, base, registered_protein, unregistered_pocket, final_size=2
+    )
+    smaller = second.run(max_cost=CAP)
+
+    ligands = {item["id"]: item for item in project_ligands(run_client(*run))}
+    assert set(labelled_ligands(run)) == set(smaller["ligand_id"])
+    names = [item["name"] for item in ligands.values()]
+    assert len(names) == len(set(names)), "no two ligands carry the same name"
+    assert sorted(ligands[i]["name"] for i in smaller["ligand_id"]) == [
+        f"{second.run_name}-0001",
+        f"{second.run_name}-0002",
+    ]
+    candidate_of = dict(
+        zip(
+            second.candidates["ligand_id"],
+            second.candidates["candidate_id"],
+            strict=True,
+        )
+    )
+    for ligand_id in set(batch["ligand_id"]) - set(smaller["ligand_id"]):
+        item = ligands[ligand_id]
+        assert item["name"] == candidate_of[ligand_id], "the neutral name is back"
+        assert LIGAND_TAG_RANK not in item["tags"]
+        assert item["tags"][LIGAND_TAG_PARENT] == _HIT_ID
+        assert item["tags"]["session"] == run[0]
+    annotate = next(s for s in second._stages if s.stage == "annotate")
+    assert "retracted:2" in annotate.notes
+    assert second.status().committed_cost == pytest.approx(spent), "nothing was docked"
+    assert_run_invariant(second)
+
+
+def test_a_ligand_that_left_the_final_batch_is_named_again_when_it_returns_on_mock(
+    run: tuple[str, str],
+    base: DeepOriginClient,
+    registered_protein: Protein,
+    unregistered_pocket: Any,
+) -> None:
+    """Taking the annotation back keeps the ligand the run's own, so raising the final size names it again."""
+    docking_workflow(
+        run, base, registered_protein, unregistered_pocket, final_size=4
+    ).run(max_cost=CAP)
+    docking_workflow(
+        run, base, registered_protein, unregistered_pocket, final_size=2
+    ).run(max_cost=CAP)
+
+    third = docking_workflow(
+        run, base, registered_protein, unregistered_pocket, final_size=4
+    )
+    again = third.run(max_cost=CAP)
+
+    assert set(third.candidates["registration"]) == {"created"}, (
+        "the run still owns them"
+    )
+    ligands = {item["id"]: item for item in project_ligands(run_client(*run))}
+    assert set(labelled_ligands(run)) == set(again["ligand_id"])
+    assert sorted(ligands[i]["name"] for i in again["ligand_id"]) == [
+        f"{third.run_name}-{rank:04d}" for rank in (1, 2, 3, 4)
+    ]
+    for _, row in again.iterrows():
+        assert ligands[row["ligand_id"]]["tags"][LIGAND_TAG_RANK] == int(row["rank"])
+    annotate = next(s for s in third._stages if s.stage == "annotate")
+    assert (annotate.n_in, annotate.n_out, annotate.n_skipped) == (4, 4, 0)
 
 
 def test_run_prescreen_removes_a_boronic_acid_on_mock(

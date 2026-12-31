@@ -993,6 +993,40 @@ def test_annotated_ligand_stays_owned_after_version_bump() -> None:
     assert outcome.table.loc[0, "registration"] == CREATED
 
 
+def test_a_ligand_whose_annotation_was_taken_back_stays_owned() -> None:
+    """A run that unnames a ligand keeps the parent tag, and that marks the ligand as its own."""
+    fake = FakeEntities()
+    candidates = make_candidates(1)
+    fake.add(
+        candidates.loc[0, "structure_key"],
+        session=RUN_ID,
+        version=6,
+        tags={LIGAND_TAG_PARENT: "brd-2"},
+    )
+
+    outcome = register(fake, candidates)
+
+    assert outcome.table.loc[0, "registration"] == CREATED
+
+
+def test_the_name_of_an_owned_ligand_is_reported_by_candidate() -> None:
+    """A caller that writes names of its own learns what each ligand it owns is called."""
+    fake = FakeEntities()
+    candidates = make_candidates(2)
+    fake.add(
+        candidates.loc[0, "structure_key"],
+        session=RUN_ID,
+        version=5,
+        tags={LIGAND_TAG_RUN_NAME: "run-0001"},
+        name="my-run-0003",
+    )
+    fake.add(candidates.loc[1, "structure_key"], session=OTHER_SESSION, version=1)
+
+    outcome = register(fake, candidates)
+
+    assert outcome.owned_names == {candidates.loc[0, "candidate_id"]: "my-run-0003"}
+
+
 def test_a_second_call_reports_a_ligand_of_the_run_that_was_merged_into_as_existing() -> (
     None
 ):
