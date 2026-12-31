@@ -189,6 +189,8 @@ class FakeExecutions:
         """Called at the start of every wait, before it raises or answers."""
         self.cancel_errors: list[BaseException] = []
         self.get_status: str | None = None
+        self.get_error: BaseException | None = None
+        """What a read of one execution raises instead of answering."""
 
     def kinds(self) -> list[str]:
         """Return the names of the calls made, in order."""
@@ -204,8 +206,10 @@ class FakeExecutions:
         return next(row for row in self.rows if row["executionId"] == execution_id)
 
     def get(self, execution_id: str) -> dict[str, Any]:
-        """Record the call and return a copy of the execution."""
+        """Record the call, fail as scripted, or return a copy of the execution."""
         self.calls.append(("get", execution_id))
+        if self.get_error is not None:
+            raise self.get_error
         dto = dict(self.find(execution_id))
         if self.get_status is not None:
             dto["status"] = self.get_status
@@ -4610,6 +4614,42 @@ def test_cancel_does_not_retry_when_the_conflict_was_a_finished_execution() -> N
 
     assert workflow._client.executions.kinds().count("cancel") == 1
     assert not any("could not be cancelled" in note for note in status.notes)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        httpx.ConnectError("connection reset"),
+        DeepOriginException(message="server error", http_status=500),
+    ],
+    ids=["unreachable", "refused"],
+)
+def test_cancel_carries_on_when_the_state_cannot_be_read_after_a_conflict(
+    error: BaseException, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A conflict sends the cancel back for the state: a read that fails there is a note, not the end of the loop, and the next execution is still cancelled."""
+    first = dock_dto(RUNNING, index="r0-s0")
+    second = dock_dto(RUNNING, index="r0-s1")
+    workflow = make_workflow()
+    workflow._client = FakePlatform([first, second])
+    workflow._client.executions.cancel_errors = [
+        DeepOriginException(message="conflict", http_status=409)
+    ]
+    workflow._client.executions.get_error = error
+
+    with caplog.at_level(logging.WARNING, logger=candidate_workflow.logger.name):
+        status = workflow.cancel()
+
+    cancelled = [
+        target for kind, target in workflow._client.executions.calls if kind == "cancel"
+    ]
+    assert cancelled == [first["executionId"], second["executionId"]]
+    assert (
+        workflow._client.executions.find(second["executionId"])["status"] == CANCELLED
+    )
+    assert sum("could not be cancelled" in note for note in status.notes) == 1
+    assert any("state could not be read" in note for note in status.notes)
+    assert "could not read" in caplog.text
 
 
 def test_cancel_notes_a_failure_and_carries_on_with_the_others(

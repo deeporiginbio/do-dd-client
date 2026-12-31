@@ -2898,6 +2898,11 @@ class CandidateWorkflow:
         not be true of it, and a step the run finds parked is cancelled on the
         way through anyway.
 
+        A conflict means the state changed, so it is read again before a second
+        attempt. A read that the platform refuses, or that the network does not
+        carry, is a note like any other: the executions after this one are still
+        cancelled.
+
         Args:
             row: A row of the run's executions.
 
@@ -2910,7 +2915,13 @@ class CandidateWorkflow:
         execution_id = str(row[_COL_EXECUTION_ID])
         error = self._try_cancel(execution_id)
         if error is not None and error.http_status == _HTTP_CONFLICT:
-            state = self._client.executions.get(execution_id).get(_COL_STATUS)
+            try:
+                state = self._client.executions.get(execution_id).get(_COL_STATUS)
+            except (DeepOriginException, httpx.TransportError) as read_error:
+                logger.warning(
+                    "could not read %s after a conflict: %s", name, read_error
+                )
+                return f"{name} could not be cancelled: its state could not be read"
             error = (
                 self._try_cancel(execution_id) if state in _CANCELLABLE_STATES else None
             )
