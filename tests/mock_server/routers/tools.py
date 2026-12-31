@@ -127,17 +127,14 @@ or drops is caught by tests that compare the two."""
 MOCK_ENUMERATOR_AVAILABLE_PRODUCTS = 60
 """Distinct products a mock enumeration can return once ``target_count`` is set.
 
-A request without ``target_count`` keeps the two fixed products the mock has
-always returned, so tests written before the input existed are unchanged.
+A request for more than this returns all of them and reports ``cap_hit`` false,
+as the served tool does when the library runs out of distinct products for a
+site: that is how a test gets a short result. A request for fewer returns that
+many, a seeded sample of them, and reports ``cap_hit`` true because the surplus
+was dropped. A request without ``target_count`` keeps the two fixed products the
+mock has always returned, so tests written before the input existed are
+unchanged.
 """
-
-MOCK_ENUMERATOR_ANALOGUE_DELIVERY = (4, 5)
-"""Fraction of ``target_count`` an ANALOGUE run delivers, as ``(numerator, denominator)``.
-
-The served tool bounds an ANALOGUE run before it de-duplicates its products, so
-it returns fewer rows than requested while more products are still reachable,
-and the run then reports ``cap_hit`` false. The mock short-delivers by a fixed
-fraction so a test cannot assume exact delivery."""
 
 _MOCK_ENUMERATOR_FRAGMENTS: tuple[str, ...] = (
     "C",
@@ -157,6 +154,7 @@ _MOCK_ENUMERATOR_FRAGMENTS: tuple[str, ...] = (
     "CO",
     "S",
 )
+"""Small fragments the mock attaches to a parent; the first atom is the attachment."""
 
 _MOCK_ENUMERATOR_REACTION_FRAGMENTS: tuple[str, ...] = (
     "c1ccccc1",
@@ -172,7 +170,6 @@ _MOCK_ENUMERATOR_REACTION_FRAGMENTS: tuple[str, ...] = (
 
 Kept apart from the MMP fragments so that a capped REACTION run and a capped
 MMP run on one parent return different molecules, as the served tool does."""
-"""Small fragments the mock attaches to a parent; the first atom is the attachment."""
 
 MOCK_POSE_REJECTED_NAME = "mock-pose-rejected"
 """SDF record name whose pose the mock leaves out of result-explorer.
@@ -796,7 +793,7 @@ _DOCKING_OTHER_POSE_PENALTY = 1.5
 
 _HTTP_TOO_LARGE = 413
 _HTTP_GATEWAY_TIMEOUT = 504
-_HTTP_CONFLICT = 409
+_HTTP_FORBIDDEN = 403
 
 
 def _raise_docking_create_too_large(body: dict[str, Any]) -> None:
@@ -1407,39 +1404,21 @@ def _mock_enumerator_seed(inputs: dict[str, Any], execution_id: str) -> int:
     return int(digest[:8], 16)
 
 
-def _mock_enumerator_delivery(job_type: str, target: int) -> int:
-    """Return how many products a job type delivers for ``target``.
-
-    SCAFFOLD and REACTION fill the request while products remain; ANALOGUE
-    short-delivers by ``MOCK_ENUMERATOR_ANALOGUE_DELIVERY``, as the served tool
-    does when it bounds the run before de-duplicating.
-
-    Args:
-        job_type: ``SCAFFOLD``, ``ANALOGUE`` or ``REACTION``.
-        target: The requested ``target_count``.
-
-    Returns:
-        The number of products to take from the pool.
-    """
-    if job_type != "ANALOGUE":
-        return target
-    numerator, denominator = MOCK_ENUMERATOR_ANALOGUE_DELIVERY
-    return target * numerator // denominator
-
-
 def _mock_enumerator_products(
     job_type: str, inputs: dict[str, Any], smiles: str, execution_id: str
 ) -> tuple[list[str], bool]:
-    """Choose the products a mock enumeration returns and whether it reached its target.
+    """Choose the products a mock enumeration returns and whether it dropped any.
 
     Without ``target_count`` the original two products are returned. With it,
-    products are taken from the up to ``MOCK_ENUMERATOR_AVAILABLE_PRODUCTS``
-    reachable products of the parent, which for REACTION are coupled from a
-    separate partner set. ANALOGUE delivers fewer products than requested even
-    when more are reachable, and a REACTION run on a single site keeps its
-    partners in their own order whatever the seed. ``cap_hit`` says only that
-    the run reached ``target_count``, so a short run reports ``False`` while
-    products are left over.
+    every job type returns ``target_count`` of the up to
+    ``MOCK_ENUMERATOR_AVAILABLE_PRODUCTS`` reachable products of the parent
+    (for REACTION, coupled from a separate partner set), or all of them when
+    the parent has no more than that, as the served tool does. ``cap_hit`` is
+    true only when more products were reachable than were asked for and the
+    surplus was dropped; an exact fit and a run that used up the products both
+    report false. The products kept are a seeded sample, except that a
+    REACTION run on a single site keeps its partners in their own order
+    whatever the seed.
 
     Args:
         job_type: ``SCAFFOLD``, ``ANALOGUE`` or ``REACTION``.
@@ -1464,13 +1443,12 @@ def _mock_enumerator_products(
     )
     pool = _mock_enumerator_pool(smiles, MOCK_ENUMERATOR_AVAILABLE_PRODUCTS, fragments)
     target = int(target_count)
-    wanted = min(_mock_enumerator_delivery(job_type, target), len(pool))
+    if target >= len(pool):
+        return pool, False
     if is_reaction and len(inputs.get("reaction_sites") or []) < 2:
-        products = pool[:wanted]
-    else:
-        seed = _mock_enumerator_seed(inputs, execution_id)
-        products = random.Random(seed).sample(pool, wanted)
-    return products, len(products) >= target
+        return pool[:target], True
+    seed = _mock_enumerator_seed(inputs, execution_id)
+    return random.Random(seed).sample(pool, target), True
 
 
 def create_tools_router(
@@ -4565,8 +4543,10 @@ def create_tools_router(
                 ]
 
         if filter_dict and "session" in filter_dict:
-            # Exact, as on the platform: an execution created without a session
-            # is not returned for a session filter.
+            # Exact here: an execution created without a session is not
+            # returned for a session filter (pinned by
+            # tests/test_run_identity_local.py::test_mock_session_filter_is_exact).
+            # The platform's own session filter is not reproduced.
             session_filter_value = filter_dict["session"]
             filtered_executions = [
                 exec
@@ -4699,7 +4679,7 @@ def create_tools_router(
 
         Raises:
             HTTPException: With the status of ``docking_confirm_status_once``
-                (once), or 409 when the execution is not ``Quoted``.
+                (once), or 403 when the execution is not ``Quoted``.
         """
         status = MOCK_FAULTS.docking_confirm_status_once
         if status is not None:
@@ -4710,7 +4690,7 @@ def create_tools_router(
             return _normalize_execution(execution.copy())
         if execution.get("status") != "Quoted":
             raise HTTPException(
-                status_code=_HTTP_CONFLICT,
+                status_code=_HTTP_FORBIDDEN,
                 detail="the execution is not quoted",
             )
         return None

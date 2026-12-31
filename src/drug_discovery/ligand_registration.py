@@ -68,10 +68,11 @@ candidates than the call that made them, and a step that only acts on
 written wrongly by this: the cost is that a ligand of the run is treated as one
 the project already had.
 
-The name a registration writes is the candidate id it was given, and it is
-written once: a ligand that a later call finds is bound, never renamed. A
-candidate id that changes between calls therefore leaves the name of the
-earlier call in the project.
+The name a registration writes is the candidate id it was given, and this step
+writes it once: a ligand that a later call finds is bound, not renamed by this
+step. A candidate id that changes between calls therefore leaves the name of the
+earlier call in the project. A step above this one may rename the ligands the
+run owns, so the name is not a key to join on; use the ligand id.
 """
 
 from __future__ import annotations
@@ -171,6 +172,16 @@ _LOOKUP_FIX = (
     "Nothing was overwritten by this check. Look at the platform's ligand "
     "search for this project before calling again: ligands that were created "
     "stay, and calling again finds them."
+)
+_BLIND_FIX = (
+    f"Up to {LIGAND_REGISTRATION_PROBE_ROWS} ligand(s) the project already had "
+    "may have been merged into by the rows that were sent, with their names and "
+    "tags overwritten, without this call being able to see it: n_overwritten "
+    "does not count those. Ligands that were created stay. Find out why the "
+    "look-up cannot see what was written, or why the platform stored none of "
+    "these structures, before calling again: while the same rows leave no "
+    "ligand the call stops in the same place. Take those candidates out, or "
+    "pass allow_merges=True to send without this check."
 )
 
 
@@ -315,9 +326,9 @@ def _answer_records(response: Any, project_id: str) -> list[Any]:
         raise RegistrationError(
             f"The platform's answer to a look-up of the ligands of project "
             f"{project_id} is not a list of ligands, so the registration cannot "
-            "tell which structures the project already has. It stopped. "
-            "Candidates that already had a ligand keep it, and the counts of "
-            "this error are not filled in for this stop.",
+            "tell which structures the project already has. It stopped; "
+            "ligands that were already created stay, and the counts and the "
+            "outcome of this error say how far it got.",
             fix=_LOOKUP_FIX,
         )
     return data
@@ -586,8 +597,9 @@ class _Registrar:
             found: One row of :func:`find_ligands`, as a dict.
             sent: Whether this run sent the candidate's row just before the
                 look-up. A found ligand that carries this run's session at a
-                version above 1 and no run name tag was then merged into by that
-                very request, and counts as overwritten.
+                version above 1 and neither the run name tag nor the parent tag
+                was then merged into by that very request, and counts as
+                overwritten.
         """
         version = found[_VERSION]
         same_run = found[_SESSION] == self.run_id
@@ -703,9 +715,10 @@ class _Registrar:
 
         A row that produced no ligand says nothing about the look-up: the
         database may have skipped its structure, or the look-up may be blind.
-        The next row is then sent on its own too, so that a blind look-up still
-        puts at most one ligand at a time at risk; a run of such rows is itself
-        treated as a blind look-up.
+        The next row is then sent on its own too, so that a blind look-up puts
+        one ligand at a time at risk, and a whole run of such rows at most
+        ``LIGAND_REGISTRATION_PROBE_ROWS`` of them; a run of such rows is
+        itself treated as a blind look-up.
 
         Args:
             row: The row that was sent on its own.
@@ -948,7 +961,9 @@ class _Registrar:
                 rows (:data:`~deeporigin.utils.constants.LIGAND_REGISTRATION_FIRST_CHUNK_ROWS`)
                 until one of them has shown that the look-up sees what was
                 written, so that a look-up that cannot see the project's
-                ligands costs at most one merge.
+                ligands costs one merge when the platform echoes it and at most
+                :data:`~deeporigin.utils.constants.LIGAND_REGISTRATION_PROBE_ROWS`
+                merges when it does not.
         """
         probing = stop_on_merge and not self.lookup_proven
         sent = 0
@@ -1204,8 +1219,11 @@ def _unresolved_error(outcome: RegistrationOutcome, limit: float) -> Registratio
         remaining=0,
         outcome=outcome,
         fix=(
-            "Nothing is lost: call again with the same inputs to find the "
-            "ligands that were created and retry the rest, or raise "
+            "Nothing is lost: ligands that were created stay. Call again with "
+            "the same inputs to retry the rest; a call finds the ligands "
+            "created earlier only if the platform's look-up can see them, so if "
+            "the same candidates stay unresolved, look at the platform's ligand "
+            "search for this project before calling again. Or raise "
             "max_unresolved_fraction to continue without the unresolved "
             "candidates."
         ),
@@ -1330,7 +1348,7 @@ def _blind_error(
         unresolved=stage.n_failed,
         remaining=registrar.n_unsent,
         outcome=outcome,
-        fix=_LOOKUP_FIX,
+        fix=_BLIND_FIX,
     )
 
 
@@ -1388,7 +1406,13 @@ def register_ligands(
     looked up afterwards) only means that the next row goes out on its own too.
     A run of
     :data:`~deeporigin.utils.constants.LIGAND_REGISTRATION_PROBE_ROWS` such rows
-    stops the call as well, so a look-up that sees nothing costs one ligand.
+    stops the call as well. A look-up that sees nothing therefore costs one
+    ligand of the project when the platform echoes what a row created or merged
+    into, because that row is seen for what it is; when the creates are stored
+    but not echoed (or echoed without a version) every row of the careful start
+    looks as if it left no ligand, so the cost is up to
+    :data:`~deeporigin.utils.constants.LIGAND_REGISTRATION_PROBE_ROWS` ligands,
+    which the call cannot see and does not count in ``n_overwritten``.
 
     Args:
         client: The run's client. Its session must be ``run_id``.

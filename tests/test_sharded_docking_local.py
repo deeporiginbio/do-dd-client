@@ -578,14 +578,14 @@ def test_dock_ingestion_timeout_modes_on_mock(
 def test_mock_refuses_to_confirm_an_execution_that_is_not_quoted(
     client, registered_protein, unregistered_pocket, run
 ) -> None:
-    """The mock confirms a docking quote once: a second confirm is refused, as the platform is assumed to do."""
+    """The mock confirms a docking quote once: a second confirm is refused with HTTP 403."""
     dock_with(client, registered_protein, unregistered_pocket, run, candidates_of(4))
     execution_id = docking_executions(client, run)[0]["executionId"]
 
     with pytest.raises(DeepOriginException) as info:
         client.executions.confirm(execution_id, retry=False)
 
-    assert info.value.http_status == 409
+    assert info.value.http_status == 403
     assert info.value.response_data == {"detail": "the execution is not quoted"}, (
         "the refusal says it in plain words, with no platform error-code name"
     )
@@ -955,6 +955,60 @@ def test_mock_resume_with_a_shard_size_that_matches_no_part_is_refused_before_an
         )
 
     assert [dto["executionId"] for dto in docking_executions(client, run)] == executions
+
+
+def test_mock_going_back_to_a_layout_whose_quotes_were_cancelled_is_refused_after_another_layout_paid(
+    client, registered_protein, unregistered_pocket, run
+) -> None:
+    """Shards of 8 whose quotes were all cancelled do not excuse a second payment once shards of 4 were paid.
+
+    The first call stops on the cap and cancels its quotes, so every execution
+    of the shards of 8 is a dead attempt and the shards of 4 may be created and
+    paid. A third call with the shards of 8 again finds nothing to adopt under
+    its own inputs and a paid execution at the same positions under the other
+    ones: it is refused before anything is created, instead of docking the same
+    sixteen ligands once more.
+    """
+    candidates = candidates_of(16)
+    with pytest.raises(ApprovalError):
+        dock_with(
+            client,
+            registered_protein,
+            unregistered_pocket,
+            run,
+            candidates,
+            settings=DockingSettings(shard_size=8),
+            max_cost=0.1,
+        )
+    assert {dto["status"] for dto in docking_executions(client, run)} == {"Cancelled"}
+    paid = dock_with(
+        client,
+        registered_protein,
+        unregistered_pocket,
+        run,
+        candidates,
+        settings=DockingSettings(shard_size=4),
+        max_cost=1000.0,
+    )
+    assert paid.committed_cost == pytest.approx(16 * _QUOTE_PER_LIGAND)
+    executions = [dto["executionId"] for dto in docking_executions(client, run)]
+
+    with pytest.raises(RunMismatchError):
+        dock_with(
+            client,
+            registered_protein,
+            unregistered_pocket,
+            run,
+            candidates,
+            settings=DockingSettings(shard_size=8),
+            max_cost=1000.0,
+        )
+
+    assert [dto["executionId"] for dto in docking_executions(client, run)] == executions
+    assert {dto["status"] for dto in docking_executions(client, run)} == {
+        "Cancelled",
+        "Completed",
+    }
 
 
 def test_mock_a_refused_round_keeps_the_scores_of_the_shard_that_is_already_paid(

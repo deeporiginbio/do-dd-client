@@ -250,6 +250,8 @@ _COL_LIBRARY = "library"
 """Column of a search result naming the library each hit came from."""
 _ANNOTATION_CHUNK_SIZE = 200
 """Ligands per update request when the final batch is annotated."""
+_ANNOTATION_RANK_DIGITS = 4
+"""Least digits of the rank in an annotated name; a higher rank takes more."""
 _LATER_COLUMNS = {
     _COL_LIGAND_ID: "object",
     _COL_REGISTRATION: "object",
@@ -586,11 +588,15 @@ class EnumerationSettings:
             is sent to the tool, and because no enumerator is built, the ranges
             of the fields below are not checked either.
         job_type: The enumeration mode, ``ANALOGUE`` or ``SCAFFOLD``.
-        target_count: The most products per site, from 1 to 10,000, or ``None``
-            to send nothing and leave the tool's own limit in place. It is an
-            upper bound, not a promise: a site can come back with fewer products
-            while more exist, and the stage then carries a ``below_target``
-            note instead of a ``capped`` one.
+        target_count: The number of products to ask for per site, from 1 to
+            10,000, or ``None`` to send nothing and leave the tool's own limit
+            in place. A site returns that many whenever the tool finds that
+            many distinct products, and the stage carries a ``capped`` note
+            when it found more and dropped the surplus. A site that comes back
+            with fewer ran out of products within the tool's search, and the
+            stage carries a ``below_target`` note instead. With ``None`` there
+            is no count to compare an answer with, so no ``below_target`` note
+            can appear.
         seed: The sampling seed of the enumeration, or ``None`` to send nothing
             and let the tool choose one, which it derives from the execution.
             The workflow's own ``seed`` does not reach the tool: set this one to
@@ -820,15 +826,18 @@ class WorkflowPlan:
         candidates: The candidates that a run would register and dock, best
             first. ``budget`` is an upper bound on their number: the local
             docking-input screen can remove a few after the cut.
-        n_shards: How many docking executions those candidates would make, at
-            most. Both this and ``estimated_cost`` count candidates, which is
-            what is known before anything is registered; the run docks ligands,
-            and the platform may hold two candidates as one, so it can dock
-            fewer and in one shard fewer than this says. Neither is ever too
-            low.
+        n_shards: How many docking executions the first round would make. Both
+            this and ``estimated_cost`` count candidates, which is what is known
+            before anything is registered; the run docks ligands, and the
+            platform may hold two candidates as one, so the first round can dock
+            fewer and in one shard fewer than this says. Neither figure counts
+            the rounds after the first: ligands that come back without a score
+            are docked again (``DockingSettings.max_gap_rounds``), and those
+            executions add to both. What bounds the spending is the cap given to
+            :meth:`run` and the quotes it checks against it.
         estimated_cost: An estimate of what docking them would cost, or ``None``
-            when no price source was given or the probe read no price. It is an
-            upper bound in the same way as ``n_shards``.
+            when no price source was given or the probe read no price. It counts
+            the same first round as ``n_shards``.
         estimate_basis: Where the estimate comes from: ``caller unit price``,
             ``probe quote`` or ``unavailable`` (or a note that the probe read 0).
         warnings: Things to know before running: capped enumerations,
@@ -1623,6 +1632,11 @@ class _StepFactory:
     def _catalog_libraries(self) -> tuple[str, ...]:
         """Return the chosen libraries that run their own similarity search.
 
+        Today these are the libraries whose answer is held to a smaller limit
+        (:data:`~deeporigin.utils.constants.LIGAND_SEARCH_CAPPED_LIBRARIES`): the
+        two properties go together for the one catalogue library there is. A
+        library that had one without the other would need a list of its own.
+
         Returns:
             The libraries, in the order they were given.
         """
@@ -1701,8 +1715,9 @@ class _StepFactory:
         """Make a search object for one mode, or for the catalogue libraries.
 
         Only the tool version that was set is passed, so the SDK's pin applies
-        otherwise. The catalogue search is sent neither a mode nor a cutoff,
-        because its libraries use neither.
+        otherwise. The catalogue search is given no mode and no cutoff of its
+        own, because its libraries use neither; the tool's defaults for them
+        stay in its inputs, and those libraries ignore them.
 
         Args:
             mode: The similarity method, or ``None`` for the catalogue search.
@@ -2514,8 +2529,9 @@ class CandidateWorkflow:
                 "probe_price needs the structure file of the hit to be on the "
                 "platform already (reference_ligand.remote_path is not set): a "
                 "plan uploads and registers nothing, and docking the hit needs "
-                "its file. A hit made from a SMILES string alone has none even "
-                "once it is registered. Sync the hit first, or give unit_price."
+                "its file. A hit made from a SMILES string alone has no file even "
+                "once it is registered: give unit_price. A hit read from a "
+                "structure file can be synced first."
             )
         if not getattr(self._protein, "id", None):
             raise ValueError(
@@ -2672,9 +2688,9 @@ class CandidateWorkflow:
             silent: The libraries that were searched and returned no row.
 
         Returns:
-            The warnings: enumerations that reached or fell short of the target
-            count, libraries that answered with nothing, and a third-party
-            library.
+            The warnings: enumerations that dropped products beyond the target
+            count or fell short of it, libraries that answered with nothing, and
+            a third-party library.
         """
         warnings = []
         asked_for = self._enumeration.target_count
@@ -2895,9 +2911,10 @@ class CandidateWorkflow:
         Registering creates up to ``budget`` ligands in the project, and the
         workflow has no step that removes them. The estimate counts the
         candidates, because nothing is registered when it is made; the run docks
-        the distinct ligands they resolve to, which can be fewer, so the
-        estimate is an upper bound. So, before the first one is written, the
-        estimated cost is compared with the cap when a price is known (the
+        the distinct ligands they resolve to, which can be fewer. It is about
+        the first round of shards only, so a run that docks ligands again to
+        fill gaps can commit more than it. So, before the first one is written,
+        the estimated cost is compared with the cap when a price is known (the
         ``unit_price`` argument, else the price that an earlier :meth:`plan` on
         this instance read from its unit price or its probe quote): an estimate
         above the cap raises :class:`~deeporigin.exceptions.ApprovalError` and
@@ -2933,7 +2950,11 @@ class CandidateWorkflow:
         project never holds two ligands of one name. They keep the hit tag, which
         is how a later call still reads them as the run's own and can name them
         again. A ligand of a candidate that is no longer in the pool at all
-        cannot be reached this way and keeps the name it was given.
+        cannot be reached this way and keeps the name it was given, and so does
+        a ligand named by an earlier call under another ``run_name``: the
+        take-back goes by the name of the current call, so changing the name
+        between calls of one run id leaves the old names and rank tags in place
+        on the ligands that have left the batch.
 
         Calling again with the same run id and the same inputs, on this or on a
         new instance, resumes: the free steps and the docking executions are
@@ -2941,9 +2962,12 @@ class CandidateWorkflow:
         nothing is created twice, only the docking that has no result is created
         and quoted again, and a run that is fully docked spends nothing. Other
         inputs raise :class:`~deeporigin.exceptions.RunMismatchError`; the shard
-        size is the exception, because the shards that cover the same ligands are
-        adopted and the error is raised only when paid shards exist that the new
-        layout does not account for and the call would create something. A
+        size is not part of the names, so a call whose layout plans the same
+        shards (the parts of an earlier split included) adopts them and pays
+        nothing twice. A size that plans different shards finds another shard at
+        the same position and raises the error before anything is created; the
+        message names ``shard_size``, because restoring it costs nothing while a
+        new run id pays for every shard again. A
         setting that defines the pool (``budget``, the shares, ``exclude``, the
         property filters or the fixed core) is checked once the run has docked:
         it is found before any ligand is registered when more candidates than the
@@ -2953,8 +2977,9 @@ class CandidateWorkflow:
         message says so and names ``RunLimits.max_unresolved_fraction``, which
         lets such a run go on without paying for its docking again. A smaller
         change is left to the docking step, which refuses the shards the run does
-        not hold, and any new ligands are then already registered. An interrupt while registering, ranking or annotating stops
-        with a message that names the run id, like the free steps and docking do.
+        not hold, and any new ligands are then already registered. An interrupt
+        while registering, ranking or annotating stops with a message that
+        names the run id, like the free steps and docking do.
         Keep one live call per run id. The candidate table, the dropped
         candidates and the stage counts stay on the instance after every stage,
         also when a stage raises.
@@ -3070,7 +3095,10 @@ class CandidateWorkflow:
         now, and that a later call does find (its creation had landed after all,
         or the look-up had lagged), is not part of that layout: the later call
         plans other shards over the same round, which the docking step refuses.
-        Leaving such a candidate out of the pool keeps the layout the run holds.
+        Docking those candidates needs a new run id. Leaving them out of the
+        pool is no way round it: the exclusions are applied before the pool is
+        cut to the budget, so a pool the budget cut shortened takes the next
+        candidate in instead and the layout changes all the same.
 
         Args:
             asked: The candidates the registration was given.
@@ -3082,10 +3110,9 @@ class CandidateWorkflow:
             return
         logger.warning(
             "%d of %d candidate(s) have no ligand and are left out of the "
-            "docking layout that run %s is about to make. A later call that does "
-            "find them plans other shards over the same round and is refused: "
-            "pass their structures (they are in dropped) to exclude= to resume "
-            "this run id, or use a new run id to dock the whole pool",
+            "docking layout that run %s is about to make; a later call that does "
+            "find them cannot add them to it, and docking them needs a new run "
+            "id. They are listed in dropped",
             asked - registered,
             asked,
             self._run_id,
@@ -3910,6 +3937,11 @@ class CandidateWorkflow:
         not be true of it, and a step the run finds parked is cancelled on the
         way through anyway.
 
+        A conflict means the state changed, so it is read again before a second
+        attempt. A read that the platform refuses, or that the network does not
+        carry, is a note like any other: the executions after this one are still
+        cancelled.
+
         Args:
             row: A row of the run's executions.
 
@@ -3922,7 +3954,13 @@ class CandidateWorkflow:
         execution_id = str(row[_COL_EXECUTION_ID])
         error = self._try_cancel(execution_id)
         if error is not None and error.http_status == _HTTP_CONFLICT:
-            state = self._client.executions.get(execution_id).get(_COL_STATUS)
+            try:
+                state = self._client.executions.get(execution_id).get(_COL_STATUS)
+            except (DeepOriginException, httpx.TransportError) as read_error:
+                logger.warning(
+                    "could not read %s after a conflict: %s", name, read_error
+                )
+                return f"{name} could not be cancelled: its state could not be read"
             error = (
                 self._try_cancel(execution_id) if state in _CANCELLABLE_STATES else None
             )
@@ -4108,9 +4146,9 @@ def _steps_stage(
         cap_note: The prefix of the note for a result the tool cut short.
         asked_for: The rows each step was asked for, or ``None`` when the step
             was given no count. A step that returned fewer rows than this
-            without reporting a cut-short result is noted as well: the count is
-            an upper bound, so a short result cannot be told from a complete one
-            by the tool's flag alone.
+            without reporting a cut-short result is noted as well: the tool
+            returns the count whenever it finds that many, so a short result
+            means it ran out of products.
         extra_notes: Notes about the stage as a whole, added after the others.
 
     Returns:
@@ -4168,8 +4206,8 @@ def _enumeration_warning(outcome: _StepOutcome, asked_for: int | None) -> str | 
     if _below_target(result, asked_for):
         return (
             f"the enumeration of site {site} returned {len(result.frame)} of the "
-            f"{asked_for} products asked for: the target count is an upper bound, "
-            "not a promise, so the products are not every analogue of the site"
+            f"{asked_for} products asked for: the tool ran out of distinct "
+            "products for that site within its search, so these are all it found"
         )
     return None
 
@@ -4607,7 +4645,10 @@ def _annotation_update(
     )
     return {
         "id": str(row[_COL_LIGAND_ID]),
-        "set": {"name": f"{run_name}-{rank:04d}", "tags": tags},
+        "set": {
+            "name": f"{run_name}-{rank:0{_ANNOTATION_RANK_DIGITS}d}",
+            "tags": tags,
+        },
     }
 
 
@@ -4619,14 +4660,21 @@ def _is_annotation_name(name: Any, run_name: str) -> bool:
         run_name: The label of the run.
 
     Returns:
-        ``True`` when the name is ``<run_name>-<rank>`` with the rank written as
-        the annotation writes it.
+        ``True`` when the name is ``<run_name>-<rank>`` with the rank written
+        exactly as the annotation writes it: four plain digits up to rank 9999,
+        and above that as many digits as the rank needs, with no leading zero.
+        A wider run of digits that is padded further, such as the ordinal of a
+        candidate id, is not a rank this run wrote.
     """
     if not isinstance(name, str):
         return False
     prefix = f"{run_name}-"
+    if not name.startswith(prefix):
+        return False
     rank = name[len(prefix) :]
-    return name.startswith(prefix) and len(rank) == 4 and rank.isdigit()
+    if len(rank) < _ANNOTATION_RANK_DIGITS or not (rank.isascii() and rank.isdigit()):
+        return False
+    return len(rank) == _ANNOTATION_RANK_DIGITS or rank[0] != "0"
 
 
 def _retraction_update(

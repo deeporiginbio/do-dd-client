@@ -3,9 +3,14 @@
 from __future__ import annotations
 
 import ast
+import copy
+import dataclasses
 import itertools
+import json
 import logging
+import operator
 from pathlib import Path
+import pickle
 import re
 
 import numpy as np
@@ -1034,6 +1039,45 @@ def test_exclude_entry_that_cannot_be_read_is_refused_with_its_position(
 
     assert "1" in str(excinfo.value)
     assert shown in str(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        "x" * 10_000,
+        list(range(10_000)),
+        {n: "x" * 100 for n in range(1_000)},
+        [[["x" * 500] * 10] * 10] * 10,
+    ],
+    ids=["long string", "long list", "large mapping", "nested lists"],
+)
+def test_an_unreadable_exclude_entry_is_named_in_a_short_message(entry: object) -> None:
+    """The error gives the position and the start of the entry, not all of it."""
+    with pytest.raises(ValueError, match=r"exclude\[1\] is not a structure") as excinfo:
+        candidate_pool.checked_exclude(["CCO", entry])  # type: ignore[list-item]
+
+    assert len(str(excinfo.value)) < 400
+
+
+def test_an_unreadable_exclude_entry_is_quoted_up_to_a_limit_and_cut_beyond_it() -> (
+    None
+):
+    """An entry is shown as written up to the limit; past it the start is shown and the rest is cut."""
+    limit = candidate_pool._ENTRY_SHOWN
+
+    def message(entry: object) -> str:
+        """Return the error that checking ``entry`` gives."""
+        with pytest.raises(ValueError) as excinfo:
+            candidate_pool.checked_exclude([entry])  # type: ignore[list-item]
+        return str(excinfo.value)
+
+    at_the_limit = "x" * (limit - 2)  # its repr is exactly ``limit`` characters
+    assert repr(at_the_limit) in message(at_the_limit)
+
+    just_over = message("x" * (limit - 1))
+    nested = message([[["x" * 500] * 10] * 10] * 10)
+    assert "..." in just_over
+    assert len(just_over) == len(nested) == len(message(at_the_limit))
 
 
 def test_exclude_entry_that_is_a_structure_object_is_refused() -> None:
@@ -2379,6 +2423,71 @@ def test_stage_count_reasons_cannot_be_changed_once_they_have_been_checked() -> 
     assert dict(stage.reasons) == {CANDIDATE_REASON_NO_POSE: 2}
     assert sum(stage.reasons.values()) == stage.n_dropped
 
+    for write in (
+        lambda: stage.reasons.update({CANDIDATE_REASON_COST_CAP: 7}),  # type: ignore[attr-defined]
+        lambda: stage.reasons.pop(CANDIDATE_REASON_NO_POSE),  # type: ignore[attr-defined]
+        lambda: stage.reasons.popitem(),  # type: ignore[attr-defined]
+        lambda: stage.reasons.setdefault(CANDIDATE_REASON_COST_CAP, 1),  # type: ignore[attr-defined]
+        lambda: stage.reasons.clear(),  # type: ignore[attr-defined]
+        lambda: operator.delitem(stage.reasons, CANDIDATE_REASON_NO_POSE),
+        lambda: operator.ior(stage.reasons, {CANDIDATE_REASON_COST_CAP: 7}),
+    ):
+        with pytest.raises(TypeError, match="read-only"):
+            write()
+
+    assert stage.reasons == {CANDIDATE_REASON_NO_POSE: 2}
+
+
+def test_a_stage_count_survives_copying_pickling_and_being_written_out() -> None:
+    """A stage count can be deep-copied, pickled, flattened and written as JSON.
+
+    The counts are public: a caller hands the result to a worker process,
+    caches it or writes a report from it, so the read-only reasons must still
+    be an ordinary mapping to copy, pickle, :func:`dataclasses.asdict` and
+    JSON, and must still refuse a write after the round trip.
+    """
+    stage = StageCount("dock", 10, 8, 2, 0, 0, {CANDIDATE_REASON_NO_POSE: 2}, ("n",))
+    expected = {CANDIDATE_REASON_NO_POSE: 2}
+
+    copied = copy.deepcopy(stage)
+    restored = pickle.loads(pickle.dumps(stage))
+    flattened = dataclasses.asdict(stage)
+
+    assert copied == stage
+    assert restored == stage
+    assert copied.reasons == restored.reasons == expected
+    assert flattened["reasons"] == expected
+    assert flattened["notes"] == ("n",)
+    assert json.loads(json.dumps(stage.reasons)) == expected
+    for round_tripped in (copied, restored):
+        with pytest.raises(TypeError, match="read-only"):
+            round_tripped.reasons[CANDIDATE_REASON_COST_CAP] = 7  # type: ignore[index]
+
+
+def test_an_assembly_result_survives_copying_and_pickling() -> None:
+    """The whole result of an assembly can be deep-copied and pickled.
+
+    It is what a caller sends back from a worker process or caches, and it
+    carries the stage counts, so a count that could not be pickled would make
+    the result unusable there.
+    """
+    sources = {ENUM_S1: _enum([_para("Cl"), _para("Br")])}
+
+    result = _run(sources)
+    copied = copy.deepcopy(result)
+    restored = pickle.loads(pickle.dumps(result))
+
+    for other in (copied, restored):
+        assert [stage.stage for stage in other.stages] == [
+            stage.stage for stage in result.stages
+        ]
+        assert [dict(stage.reasons) for stage in other.stages] == [
+            dict(stage.reasons) for stage in result.stages
+        ]
+        assert (
+            other.candidates["smiles"].tolist() == result.candidates["smiles"].tolist()
+        )
+
 
 def test_reason_text_the_filter_writes_maps_to_reason_codes() -> None:
     """Failed windows, missing values and unexpected text all get a reason code."""
@@ -2657,3 +2766,84 @@ def test_row_by_row_columns_follow_their_rows_whatever_the_index() -> None:
     )
     assert scored["similarity"].tolist() == pytest.approx(expected.tolist())
     assert scored.index.tolist() == [7, 3, 9]
+
+
+# -- the results are values: they are not edited, and are compared by identity ---
+
+
+def test_a_stage_count_cannot_be_changed_once_it_is_checked() -> None:
+    """The counts are checked when the object is made, so they are not edited afterwards."""
+    stage = _stage(_run({ENUM_S1: _enum([_para("Cl")])}))
+
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        stage.n_out = 0  # type: ignore[misc]
+
+
+def test_an_assembly_result_cannot_be_replaced_piece_by_piece() -> None:
+    """A result is the whole outcome of one call: its tables are not swapped out."""
+    result = _run({ENUM_S1: _enum([_para("Cl")])})
+
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        result.dropped = result.candidates  # type: ignore[misc]
+
+
+def test_two_results_are_equal_only_when_they_are_the_same_object() -> None:
+    """A result holds tables, which have no single answer to "are they equal"."""
+    first = _run({ENUM_S1: _enum([_para("Cl")])})
+    second = _run({ENUM_S1: _enum([_para("Cl")])})
+
+    assert first == first
+    assert first != second
+
+
+def test_the_listed_rows_of_all_the_removals_are_numbered_from_zero() -> None:
+    """Rows are listed in several places along the way; the table counts them as one list."""
+    frame = _enum(["not a structure", HIT, _para("Cl"), _para("Br")])
+
+    result = _run({ENUM_S1: frame}, exclude=[_para("Br")])
+
+    listed = result.dropped
+    assert len(listed) == 3
+    assert set(listed["reason"]) == {
+        CANDIDATE_REASON_UNPARSABLE_STRUCTURE,
+        CANDIDATE_REASON_EXCLUDED_KNOWN,
+    }
+    assert listed.index.tolist() == [0, 1, 2]
+
+
+@pytest.mark.parametrize("structure", [None, float("nan"), 7, b"CCO", ["CCO"]])
+def test_a_structure_that_is_not_text_has_no_canonical_form(structure: object) -> None:
+    """Only text is read as a structure: a missing value or any other type has no form."""
+    assert candidate_pool._canonical_form(structure) is None
+
+
+def test_a_canonical_form_is_the_structure_as_rdkit_writes_it() -> None:
+    """Two spellings of one molecule meet, and text that is no structure has no form."""
+    assert candidate_pool._canonical_form("OCC") == candidate_pool._canonical_form(
+        "CCO"
+    )
+    assert candidate_pool._canonical_form("not a structure") is None
+    assert candidate_pool._canonical_form("") == ""
+
+
+def test_stated_values_are_about_another_structure_when_the_given_one_is_missing() -> (
+    None
+):
+    """A row with no structure of its own cannot vouch for the values it states."""
+    key = candidate_pool._canonical_form("CCO")
+    frame = pd.DataFrame(
+        {
+            constants.CANDIDATE_STRUCTURE_KEY_COLUMN: [key, key, key],
+            "smiles": ["OCC", None, "CCN"],
+        }
+    )
+
+    got = candidate_pool._values_are_about_another_structure(frame)
+
+    assert got.tolist() == [False, True, True]
+
+
+def test_an_empty_reason_text_has_no_failures() -> None:
+    """A row that was not removed for a property has no entries to split."""
+    assert candidate_pool._property_failures("") == []
+    assert candidate_pool._property_failures("a; ; b; a") == ["a", "b"]

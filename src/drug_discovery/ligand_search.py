@@ -173,17 +173,21 @@ class LigandSearch(
         query: Query molecule. Its ``smiles`` is sent inline; its ``id`` (when
             set) is sent as the query's ``ligand_id``. ``None`` on an instance
             rehydrated from an execution that stored no usable query SMILES (for
-            example one created with a molblock only, or a SMILES that cannot be
-            parsed).
+            example one created with a molblock only, a SMILES that cannot be
+            parsed, or one longer than 10,000 characters).
         libraries: Libraries searched by this instance.
         fingerprint: Similarity method used for ``enamine_real_synthons``.
         threshold: Minimum similarity score a ``enamine_real_synthons`` hit must
             reach. Not applied to ``onepot`` hits.
         limit: Maximum hits returned, applied once after merging every library.
-        cap_hit: Whether the tool reported the result list as cut short (for
-            example because ``limit`` was reached), or ``None`` before results
-            have been read. ``False`` does not prove the search was
-            exhaustive: see :attr:`row_count`.
+        cap_hit: Whether the tool reported the result list as cut short, or
+            ``None`` before results have been read. ``True`` means the
+            libraries returned more hits than ``limit`` and the surplus was
+            dropped, or ``onepot`` returned more than the 1,000 hits it can
+            contribute to one search (so it can be ``True`` with
+            :attr:`row_count` well below ``limit``). Exactly ``limit`` hits
+            with nothing left over is ``False``, and ``False`` does not prove
+            the search was exhaustive: see :attr:`row_count`.
         row_count: Number of hit rows in the results CSV, or ``None`` before
             results have been read. A count below ``limit`` is not proof that
             no further matches exist, in particular with ``fingerprint="ECFP4"``
@@ -400,11 +404,14 @@ class LigandSearch(
     def cap_hit(self) -> bool | None:
         """Whether the tool reported the results CSV as cut short.
 
-        Set when :attr:`limit` was reached, and also when the tool itself
-        stopped early (so it can be ``True`` with :attr:`row_count` below
-        :attr:`limit`). ``False`` does not prove the search was exhaustive: a
-        search can return fewer hits than :attr:`limit` without being marked as
-        cut. ``None`` until results have been read.
+        Set when the libraries returned more hits than :attr:`limit` and the
+        surplus was dropped, and also when ``onepot`` returned more than the
+        1,000 hits it can contribute to one search (so it can be ``True`` with
+        :attr:`row_count` below :attr:`limit`). A search that finds exactly
+        :attr:`limit` hits with nothing left over is not marked as cut, and
+        ``False`` does not prove the search was exhaustive: a search can return
+        fewer hits than :attr:`limit` without being marked as cut. ``None``
+        until results have been read.
         """
         return self._cap_hit
 
@@ -964,9 +971,10 @@ class LigandSearch(
         """Create a fresh copy with the same search but no execution state.
 
         The copy has no ``id``, ``status``, execution payload, progress,
-        lifecycle timestamps or result metadata (:attr:`cap_hit`,
-        :attr:`row_count`, :attr:`search_mode`, :attr:`results_csv_path` are
-        all ``None``), and is ready for :meth:`run` or :meth:`start`. It does
+        lifecycle fields (timestamps, owner, app, session and spend cap) or
+        result metadata (:attr:`cap_hit`, :attr:`row_count`,
+        :attr:`search_mode`, :attr:`results_csv_path` are all ``None``), and is
+        ready for :meth:`run` or :meth:`start`. It does
         not share the source's notebook watch task either, so watching the copy
         cannot cancel a watch running on the source.
 
@@ -984,11 +992,14 @@ class LigandSearch(
         new._results_csv_path = None
         # The base class deletes these rather than clearing them, which turns a
         # read on the copy into an AttributeError, and leaves the source run's
-        # timestamps and watch task in place.
+        # lifecycle fields and watch task in place.
         new.status = None
         new.progress = None
         new._dto = None
+        new.app = None
+        new.approve_amount = None
         new.created_at = None
+        new.created_by = None
         new.started_at = None
         new.completed_at = None
         new.session = None
@@ -1013,9 +1024,11 @@ class LigandSearch(
         Stored inputs are not re-validated: this is a record of what ran. A
         ``threshold`` or ``limit`` that cannot be converted to a number, or
         ``libraries`` that is not a non-empty list, is read as absent and takes
-        the tool's default. Other stored values are kept as stored, converted
-        where they can be (a numeric string becomes a number, and a
-        non-string ``fingerprint`` goes through ``str``).
+        the tool's default, and so is a query SMILES longer than 10,000
+        characters (which is not handed to the parser). Other stored values are
+        kept as stored, converted where they can be (a numeric string becomes a
+        number, and the library names and a non-string ``fingerprint`` go
+        through ``str``).
 
         Args:
             dto: Execution payload (same shape as ``client.executions.get``).

@@ -738,6 +738,23 @@ def test_a_limit_of_zero_allows_no_unresolved_candidate() -> None:
         register(fake, candidates, max_unresolved_fraction=0.0)
 
 
+def test_the_unresolved_stop_does_not_promise_that_calling_again_finds_the_created_ligands() -> (
+    None
+):
+    """Calling again finds the ligands an earlier call created only while the look-up can see them, and the remedy says so."""
+    candidates = make_candidates(10)
+    fake = FakeEntities()
+    fake.skip = {candidates.loc[0, "structure_key"]}
+
+    with pytest.raises(RegistrationError, match="have no platform ligand") as excinfo:
+        register(fake, candidates, max_unresolved_fraction=0.0)
+
+    text = str(excinfo.value)
+    assert "ligands that were created stay" in text
+    assert "only if the platform's look-up can see them" in text
+    assert "max_unresolved_fraction" in text
+
+
 @pytest.mark.parametrize(
     ("unresolved", "total", "limit", "stops"),
     [
@@ -1025,6 +1042,32 @@ def test_the_name_of_an_owned_ligand_is_reported_by_candidate() -> None:
     outcome = register(fake, candidates)
 
     assert outcome.owned_names == {candidates.loc[0, "candidate_id"]: "my-run-0003"}
+
+
+@pytest.mark.parametrize("name", ["", None])
+def test_an_owned_ligand_with_no_name_is_left_out_of_the_reported_names(
+    name: str | None,
+) -> None:
+    """A name that is empty or missing is no name to report: the ligand is still the run's own."""
+    fake = FakeEntities()
+    candidates = make_candidates(2)
+    fake.add(
+        candidates.loc[0, "structure_key"],
+        session=RUN_ID,
+        version=1,
+        name=name,  # type: ignore[arg-type]
+    )
+    fake.add(
+        candidates.loc[1, "structure_key"],
+        session=RUN_ID,
+        version=1,
+        name="run-0002",
+    )
+
+    outcome = register(fake, candidates)
+
+    assert outcome.table["registration"].tolist() == [CREATED, CREATED]
+    assert outcome.owned_names == {candidates.loc[1, "candidate_id"]: "run-0002"}
 
 
 def test_a_second_call_reports_a_ligand_of_the_run_that_was_merged_into_as_existing() -> (
@@ -2131,6 +2174,7 @@ def test_an_unusable_lookup_answer_stops_before_any_write(answer: Any) -> None:
     assert keeps_its_name_and_tags(theirs)
     assert caught.value.outcome is None
     assert "project-1" in str(caught.value)
+    assert "not filled in" not in str(caught.value)
 
 
 @pytest.mark.parametrize("answer", UNUSABLE_ANSWERS)
@@ -2198,6 +2242,76 @@ def test_the_real_ligand_search_does_not_turn_an_unusable_answer_into_an_empty_p
         )
 
     assert entities.pages == 1
+
+
+class ScriptedPages(Entities):
+    """The real ligand search in front of one scripted answer for each page."""
+
+    def __init__(self, answers: list[Any]) -> None:
+        """Answer the pages with ``answers``, in order, and record what was asked."""
+        super().__init__(SimpleNamespace(org_key="org"))
+        self.answers = list(answers)
+        self.calls: list[dict[str, Any]] = []
+
+    def search(self, entity: str, **kwargs: Any) -> Any:
+        """Answer one page without going near the network."""
+        self.calls.append(kwargs)
+        return self.answers.pop(0)
+
+
+def assert_handed_back_as_it_came(answer: Any, result: Any) -> None:
+    """Check that a body which is not a listing was not turned into one."""
+    if isinstance(answer, dict):
+        assert result is answer
+    else:
+        assert isinstance(result, dict)
+        assert not isinstance(result.get("data"), list)
+
+
+@pytest.mark.parametrize("answer", UNUSABLE_ANSWERS)
+def test_the_real_ligand_search_hands_back_a_page_that_is_not_a_listing_as_it_came(
+    answer: Any,
+) -> None:
+    """A mapping comes back as itself, anything else as a mapping whose data is not a list.
+
+    Either way the caller can tell "the search did not answer" from "the search
+    matched nothing", which a list of no records would hide.
+    """
+    entities = ScriptedPages([answer])
+
+    result = entities.search_ligands()
+
+    assert_handed_back_as_it_came(answer, result)
+    assert len(entities.calls) == 1
+
+
+@pytest.mark.parametrize("later", UNUSABLE_ANSWERS)
+def test_a_later_page_that_is_not_a_listing_is_handed_back_not_the_records_read_so_far(
+    later: Any,
+) -> None:
+    """The records of earlier pages are not written into a body that says nothing about them."""
+    first = {"data": [{"id": "a"}], "meta": {"nextCursor": "c1"}}
+    entities = ScriptedPages([first, later])
+
+    result = entities.search_ligands(limit=None)
+
+    assert_handed_back_as_it_came(later, result)
+    assert [call["cursor"] for call in entities.calls] == [None, "c1"]
+
+
+def test_the_offset_is_sent_with_the_first_page_only() -> None:
+    """Later pages continue from a cursor, so an offset sent again would skip records."""
+    entities = ScriptedPages(
+        [
+            {"data": [{"id": "a"}], "meta": {"nextCursor": "c1"}},
+            {"data": [{"id": "b"}], "meta": {}},
+        ]
+    )
+
+    result = entities.search_ligands(limit=None, offset=5)
+
+    assert [call["offset"] for call in entities.calls] == [5, None]
+    assert [row["id"] for row in result["data"]] == ["a", "b"]
 
 
 def test_the_real_ligand_search_still_pages_a_listing() -> None:
@@ -2523,6 +2637,71 @@ def test_rows_that_leave_no_ligand_stop_the_call_after_the_third_one() -> None:
 
 
 @pytest.mark.usefixtures("single_row_first_chunk")
+@pytest.mark.parametrize("fault", ["unechoed", "no-version"])
+def test_a_blind_look_up_behind_creates_it_cannot_bind_costs_the_probe_rows(
+    fault: str,
+) -> None:
+    """Creates that land without a usable answer bound what a blind look-up costs.
+
+    Every candidate is a structure the project's user already has, every create
+    merges into one of them, and neither the answer nor the look-up lets the
+    call see it. Each row still goes out on its own, so the run of rows that
+    left no ligand stops the call after
+    :data:`~deeporigin.utils.constants.LIGAND_REGISTRATION_PROBE_ROWS` of them:
+    that many of the user's ligands are overwritten, and the call cannot count
+    them.
+    """
+    fake = FakeEntities()
+    candidates = make_candidates(8)
+    theirs = [seeded_user_ligand(fake, key) for key in candidates["structure_key"]]
+    if fault == "unechoed":
+        fake.unechoed = set(candidates["candidate_id"])
+    else:
+        fake.echo_versions = False
+    blind_to_everything(fake)
+
+    with pytest.raises(RegistrationError, match="left no ligand") as caught:
+        register(fake, candidates, chunk_size=500)
+
+    assert [len(call) for call in fake.creates] == [1, 1, 1]
+    damaged = [not keeps_its_name_and_tags(record) for record in theirs]
+    assert sum(damaged) == LIGAND_REGISTRATION_PROBE_ROWS
+    assert damaged == [True, True, True, False, False, False, False, False]
+    assert caught.value.outcome is not None
+    assert caught.value.outcome.n_overwritten == 0
+
+
+@pytest.mark.usefixtures("single_row_first_chunk")
+def test_a_repeat_call_stops_in_the_same_place_while_the_rows_leave_no_ligand() -> None:
+    """The same rows leave no ligand again, so an identical call stops again.
+
+    The way past it is to take the candidates out or to accept merges, which
+    is what the remedy of the error says.
+    """
+    fake = FakeEntities()
+    candidates = make_candidates(8)
+    fake.skip = {candidates.loc[i, "structure_key"] for i in range(3)}
+
+    with pytest.raises(RegistrationError, match="left no ligand") as first:
+        register(fake, candidates, chunk_size=500)
+    with pytest.raises(RegistrationError, match="left no ligand") as again:
+        register(fake, candidates, chunk_size=500)
+
+    assert again.value.remaining == first.value.remaining == 5
+    assert "allow_merges=True" in str(first.value)
+
+    outcome = register(
+        fake,
+        candidates,
+        chunk_size=500,
+        allow_merges=True,
+        max_unresolved_fraction=1.0,
+    )
+
+    assert (outcome.table["registration"] == CREATED).sum() == 5
+
+
+@pytest.mark.usefixtures("single_row_first_chunk")
 def test_two_rows_without_a_ligand_do_not_stop_the_call() -> None:
     """One row below the limit the call goes on, so a skipped structure is tolerated."""
     fake = FakeEntities()
@@ -2705,6 +2884,7 @@ def test_a_look_up_that_stops_being_a_listing_after_a_chunk_carries_the_progress
     assert isinstance(error.outcome, RegistrationOutcome)
     assert error.outcome.table["registration"].tolist()[:2] == [CREATED, CREATED]
     assert "instead of sending them" not in str(error)
+    assert "not filled in" not in str(error)
 
 
 def test_a_merge_into_a_ligand_an_earlier_candidate_of_the_call_made_does_not_stop() -> (
@@ -2799,3 +2979,145 @@ def test_no_string_literal_is_repeated_three_times_in_the_module() -> None:
     )
 
     assert {text: n for text, n in counts.items() if n >= 3} == {}
+
+
+# -- the edges of the rules above, one at a time -------------------------------
+
+
+@pytest.mark.usefixtures("single_row_first_chunk")
+def test_the_error_of_a_blind_look_up_names_the_ligand_it_could_not_find() -> None:
+    """The ligand the call created and could not look up is named by its id.
+
+    The id is what lets the user find that ligand again; the way it was
+    registered is not an id.
+    """
+    fake = FakeEntities()
+    candidates = make_candidates(4)
+    seeded_user_ligand(fake, candidates.loc[3, "structure_key"])
+    blind_to_everything(fake)
+
+    with pytest.raises(RegistrationError) as caught:
+        register(fake, candidates, chunk_size=500)
+
+    created = caught.value.outcome.table["ligand_id"].iloc[0]
+    assert isinstance(created, str)
+    assert created.strip()
+    assert created != CREATED
+    assert f"did not find ligand {created}, which this call created" in str(
+        caught.value
+    )
+
+
+@pytest.mark.usefixtures("single_row_first_chunk")
+def test_the_first_chunk_is_whole_when_the_look_up_found_a_ligand_no_candidate_is() -> (
+    None
+):
+    """Finding any ligand the project holds proves the look-up works.
+
+    The check made before the first write asks for one ligand of the project,
+    whichever it is, and none of the candidates has to be that ligand.
+    """
+    fake = FakeEntities()
+    fake.add("c1ccccc1")
+    candidates = make_candidates(4)
+
+    outcome = register(fake, candidates, chunk_size=500)
+
+    assert [len(call) for call in fake.creates] == [4]
+    assert set(outcome.table["registration"]) == {CREATED}
+
+
+def test_one_candidate_the_database_skips_stops_a_call_that_allows_none() -> None:
+    """The tolerance of a few unresolved candidates is for a limit above zero.
+
+    A run of one candidate has no share to speak of, so the limit of zero is
+    what applies to it.
+    """
+    fake = FakeEntities()
+    fake.skip = {ETHANOL}
+
+    with pytest.raises(RegistrationError, match="have no platform ligand"):
+        register(fake, one_candidate(ETHANOL), max_unresolved_fraction=0.0)
+
+    assert too_many_unresolved(1, 1, 0.0) is True
+    assert too_many_unresolved(1, 1, 0.5) is False
+
+
+@pytest.mark.usefixtures("single_row_first_chunk")
+def test_a_first_row_whose_structure_the_look_up_now_finds_as_existing_proves_the_look_up() -> (
+    None
+):
+    """A row that left no ligand of its own, but whose structure is found, is proof enough.
+
+    The look-ups made before the first write (the two that adopt, and the check
+    that asks for a ligand the project holds) all miss the user's ligand, and
+    the create for it never lands; the look-up made after it finds the ligand.
+    That look-up works, so the rest of the rows go out together.
+    """
+    fake = FakeEntities()
+    candidates = make_candidates(4)
+    theirs = seeded_user_ligand(fake, candidates.loc[0, "structure_key"])
+    fake.blind_searches = 3
+    fake.skip = {candidates.loc[0, "structure_key"]}
+
+    outcome = register(fake, candidates, chunk_size=500)
+
+    assert [len(call) for call in fake.creates] == [1, 3]
+    assert keeps_its_name_and_tags(theirs)
+    assert outcome.table["registration"].tolist() == [EXISTING] + [CREATED] * 3
+
+
+@pytest.mark.parametrize("listed", ["merge-first", "insert-first"])
+def test_a_merge_into_a_ligand_the_same_batch_made_is_not_a_foreign_merge(
+    listed: str,
+) -> None:
+    """The platform handled the second row first, so the first row's record is the merge, in either order of the answer."""
+    fake, candidates = two_spellings_of_one_new_molecule()
+    fake.fault = lambda rows: None
+
+    def create(*, rows: list[dict[str, Any]], retry: bool = True) -> dict[str, Any]:
+        fake.creates.append([dict(row) for row in rows])
+        fake.create_kwargs.append({"retry": retry})
+        record = fake.add(
+            rows[1]["smiles"],
+            session=None,
+            name=rows[1]["name"],
+            project_id=rows[1]["project_id"],
+        )
+        record["tags"] = {"app": "test", "session": fake.session}
+        insert = fake._public(record)
+        record["version"], record["name"] = 2, rows[0]["name"]
+        merge = fake._public(record)
+        data = [merge, insert] if listed == "merge-first" else [insert, merge]
+        return {"data": data, "meta": {"inserted": 1}}
+
+    fake.batch_create_ligands = create  # type: ignore[method-assign]
+
+    outcome = register(fake, candidates)
+
+    assert outcome.table["ligand_id"].nunique() == 1
+    assert sorted(outcome.table["registration"]) == [CREATED, EXISTING]
+    assert outcome.n_overwritten == 1
+
+
+@pytest.mark.usefixtures("single_row_first_chunk")
+def test_the_blind_stop_says_what_may_be_overwritten_and_promises_no_later_find() -> (
+    None
+):
+    """A look-up that cannot see what was written cannot find it later either, and the error does not say it can."""
+    fake = FakeEntities()
+    candidates = make_candidates(8)
+    for key in candidates["structure_key"]:
+        seeded_user_ligand(fake, key)
+    fake.unechoed = set(candidates["candidate_id"])
+    blind_to_everything(fake)
+
+    with pytest.raises(RegistrationError, match="left no ligand") as caught:
+        register(fake, candidates, chunk_size=500)
+
+    text = f"{caught.value} {caught.value.footer or ''}"
+    assert f"Up to {LIGAND_REGISTRATION_PROBE_ROWS} ligand(s)" in text
+    assert "n_overwritten does not count those" in text
+    assert "allow_merges=True" in text
+    assert "calling again finds them" not in text
+    assert "Nothing was overwritten by this check" not in text

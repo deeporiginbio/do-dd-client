@@ -57,6 +57,7 @@ from tests.ligand_registration_helpers import (
 )
 from tests.mock_server.faults import MockFaults
 from tests.mock_server.routers import data_platform
+from tests.mock_server.routers.tools import MOCK_ENUMERATOR_AVAILABLE_PRODUCTS
 from tests.test_sharded_docking_local import (
     candidates_of,
     docking_object,
@@ -391,9 +392,10 @@ def test_an_enumeration_that_falls_short_of_its_target_count_is_noted_and_warned
     run: tuple[str, str], base: DeepOriginClient
 ) -> None:
     """The tool reports a short result as uncapped, so the shortfall is read from the rows themselves."""
+    asked_for = MOCK_ENUMERATOR_AVAILABLE_PRODUCTS + 40
     settings: dict[str, Any] = {
         "search": SearchSettings(limit=10),
-        "enumeration": EnumerationSettings(target_count=20, seed=1),
+        "enumeration": EnumerationSettings(target_count=asked_for, seed=1),
     }
 
     plan = workflow_for(run, base, **settings).plan()
@@ -403,7 +405,9 @@ def test_an_enumeration_that_falls_short_of_its_target_count_is_noted_and_warned
     assert not [note for note in enumerate_.notes if note.startswith("capped:")]
     for site in ("s1", "s2"):
         assert any(
-            f"site {site}" in warning and "upper bound" in warning
+            f"site {site}" in warning
+            and f"{MOCK_ENUMERATOR_AVAILABLE_PRODUCTS} of the {asked_for}" in warning
+            and "ran out" in warning
             for warning in plan.warnings
         )
 
@@ -1136,6 +1140,41 @@ def test_partial_docking_failure_redocks_gap_and_finishes_with_gaps_on_mock(
     assert_run_invariant(workflow)
 
 
+def test_a_gap_round_makes_more_executions_than_the_plan_counted_on_mock(
+    run: tuple[str, str],
+    base: DeepOriginClient,
+    registered_protein: Protein,
+    unregistered_pocket: Any,
+    mock_faults: MockFaults,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The plan counts the first round of shards: docking a gap again adds executions and cost beyond it."""
+    failing: list[str] = []
+
+    def fail_two(outcome: Any) -> None:
+        failing.extend(outcome.table["ligand_id"].tolist()[:2])
+        mock_faults.docking_fail_ligands = set(failing)
+
+    after_registration(monkeypatch, fail_two)
+    workflow = docking_workflow(
+        run,
+        base,
+        registered_protein,
+        unregistered_pocket,
+        docking=DockingSettings(shard_size=SHARD_SIZE, max_gap_rounds=1),
+    )
+    plan = workflow.plan(unit_price=_QUOTE_PER_LIGAND)
+
+    workflow.run(max_cost=CAP)
+
+    made = len(docking_rows(run))
+    assert made > plan.n_shards, "the gap round is not in the plan's shard count"
+    assert workflow.status().committed_cost > plan.estimated_cost, (
+        "the estimate counts the first round only, so it is not a bound on spending"
+    )
+    assert workflow.status().has_gaps is True
+
+
 def test_annotation_leaves_an_existing_ligand_untouched_on_mock(
     run: tuple[str, str],
     base: DeepOriginClient,
@@ -1268,6 +1307,39 @@ def test_a_ligand_that_left_the_final_batch_is_named_again_when_it_returns_on_mo
         assert ligands[row["ligand_id"]]["tags"][LIGAND_TAG_RANK] == int(row["rank"])
     annotate = next(s for s in third._stages if s.stage == "annotate")
     assert (annotate.n_in, annotate.n_out, annotate.n_skipped) == (4, 4, 0)
+
+
+def test_a_run_labelled_with_its_own_candidate_prefix_retracts_nothing_on_mock(
+    run: tuple[str, str],
+    base: DeepOriginClient,
+    registered_protein: Protein,
+    unregistered_pocket: Any,
+) -> None:
+    """A run whose label is the prefix of its candidate ids does not read those neutral names as its own annotation."""
+    label = run[0][:8]
+    first = docking_workflow(
+        run, base, registered_protein, unregistered_pocket, run_name=label
+    )
+    batch = first.run(max_cost=CAP)
+    before = {item["id"]: item for item in project_ligands(run_client(*run))}
+
+    second = docking_workflow(
+        run, base, registered_protein, unregistered_pocket, run_name=label
+    )
+    again = second.run(max_cost=CAP)
+
+    assert set(again["ligand_id"]) == set(batch["ligand_id"])
+    annotate = next(s for s in second._stages if s.stage == "annotate")
+    assert not any(note.startswith("retracted") for note in annotate.notes), (
+        "nothing left the final batch, so nothing is taken back"
+    )
+    after = {item["id"]: item for item in project_ligands(run_client(*run))}
+    never_named = set(before) - set(batch["ligand_id"])
+    assert len(never_named) >= 2, "the run owns candidates outside the final batch"
+    for ligand_id in never_named:
+        assert after[ligand_id] == before[ligand_id], (
+            "a ligand this run never named is not written to"
+        )
 
 
 def merge_on_the_platform(

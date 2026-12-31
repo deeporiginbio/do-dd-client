@@ -163,18 +163,21 @@ def test_token_expiry_error_defaults_leave_the_numbers_unknown() -> None:
     assert error.user_message == "the token is about to expire"
 
 
-def test_token_expiry_error_keeps_the_numbers_stage_and_fix() -> None:
-    """The seconds left, the seconds required, the stage and the fix are kept as given."""
+def test_token_expiry_error_keeps_the_numbers_stage_status_and_fix() -> None:
+    """The seconds left, the seconds required, the stage, the state and the fix are kept as given."""
+    snapshot = object()
     error = TokenExpiryError(
         "too close to expiry",
         seconds_left=120.5,
         required=7200.0,
         stage="search",
+        status=snapshot,
         fix="build a new client",
     )
 
     assert (error.seconds_left, error.required) == (120.5, 7200.0)
     assert error.stage == "search"
+    assert error.status is snapshot
     assert error.footer == "build a new client"
     assert "build a new client" in str(error)
     with pytest.raises(WorkflowError, match="too close"):
