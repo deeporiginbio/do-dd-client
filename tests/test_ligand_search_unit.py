@@ -333,6 +333,16 @@ def test_payload_forwards_approve_amount() -> None:
     assert search._make_payload(approve_amount=25)["approveAmount"] == 25
 
 
+@pytest.mark.parametrize("amount", [0, 0.5])
+def test_a_cap_of_nothing_is_forwarded_and_is_not_a_quote_request(
+    amount: float,
+) -> None:
+    """Only a negative amount asks for a quote, which this tool has none of."""
+    search = LigandSearch(query=_query())
+
+    assert search._make_payload(approve_amount=amount)["approveAmount"] == amount
+
+
 def test_payload_forwards_the_execution_name() -> None:
     """The user-settable label is sent at the top level, never inside the inputs."""
     search = LigandSearch(query=_query())
@@ -710,6 +720,8 @@ def test_repr_names_the_libraries() -> None:
     assert "LigandSearch" in text
     assert "enamine_real_synthons" in text
     assert "lig-7" in text
+    assert " id=" not in text, "a search that was never submitted has no execution id"
+    assert "status=" not in text
 
 
 # -- what is sent, and how run() waits (recording client) ---------------------
@@ -803,8 +815,8 @@ def test_start_forwards_the_spend_cap() -> None:
     assert client.executions.create_calls[0]["data"]["approveAmount"] == 25
 
 
-@pytest.mark.parametrize("amount", [-1, -50])
-def test_start_quote_is_refused_before_anything_is_submitted(amount: int) -> None:
+@pytest.mark.parametrize("amount", [-1, -50, -0.01])
+def test_start_quote_is_refused_before_anything_is_submitted(amount: float) -> None:
     """Ligand search has no quote step, so a quote request fails fast.
 
     The platform runs a ligand search as soon as it is submitted, so a quote
@@ -1021,6 +1033,17 @@ def test_a_structured_status_reason_reports_its_message() -> None:
     assert "{" not in str(caught.value)
 
 
+def test_the_unfinished_message_names_the_search_when_the_payload_has_no_id() -> None:
+    """A payload with a status only is read as this search's own, so the error still says which one."""
+    search = LigandSearch.from_dto(_dto())
+    assert search.id == "exec-1"
+
+    with pytest.raises(DeepOriginException, match="exec-1") as caught:
+        search.get_results({"status": "Running"})
+
+    assert "Running" in str(caught.value)
+
+
 def test_the_unfinished_message_points_at_wait_first() -> None:
     """The unfinished-run error names the call that works in a script."""
     dto = {**_dto(), "status": "Running"}
@@ -1180,6 +1203,8 @@ def test_unconfirmed_ingestion_with_no_row_does_not_claim_nothing_was_published(
     assert "no results file" not in message
     assert "ingest" in message
     assert "get_results()" in message
+    assert "again in a moment" in message, "an unconfirmed ingestion invites a retry"
+    assert "will not change that" not in message, "and is not reported as failed"
     # An unconfirmed wait is worth repeating; the terminal wording is not used.
     assert "again in a moment" in message
     assert "will not change" not in message
@@ -1950,3 +1975,49 @@ def test_the_limit_docs_point_a_large_search_at_the_asynchronous_route() -> None
 
     assert "start" in section
     assert "wait" in section
+
+
+# -- the edges of the checks above -------------------------------------------------
+
+
+def test_more_libraries_than_a_search_takes_are_refused_for_their_number() -> None:
+    """The number is checked before duplicates, so a list of three is refused for its length."""
+    with pytest.raises(ValueError, match="At most 2 libraries"):
+        LigandSearch(
+            query=_query(), libraries=["onepot", "enamine_real_synthons", "onepot"]
+        )
+
+
+def test_repr_names_the_status_once_it_is_known() -> None:
+    """A search read back from the platform shows where it stands."""
+    search = LigandSearch.from_dto({**_dto(), "status": "Running"})
+
+    text = repr(search)
+    assert "status='Running'" in text
+    assert " id='exec-1'" in text
+
+
+def test_an_answer_that_is_not_an_execution_is_read_as_a_search_that_has_not_finished() -> (
+    None
+):
+    """Whatever the platform answers to a fetch, reading results does not fail on its shape.
+
+    An answer that holds no execution says nothing about the search, so it is
+    treated like one that has not finished.
+    """
+
+    class _Executions:
+        def get(self, execution_id: str) -> None:
+            return None
+
+    class _Client:
+        executions = _Executions()
+        project_id = "p"
+
+    search = LigandSearch.from_dto({**_dto(), "status": "Running"})
+    search.client = _Client()  # ty:ignore[invalid-assignment]
+
+    with pytest.raises(DeepOriginException, match="has not finished") as caught:
+        search.get_results()
+
+    assert "exec-1" in str(caught.value)
