@@ -3079,6 +3079,32 @@ def test_keyboard_interrupt_while_waiting_stops_the_workers_quietly(
     assert len(platform.of("confirm")) == 2
 
 
+def test_a_call_that_stops_on_an_error_returns_only_after_its_other_workers_have_left() -> (
+    None
+):
+    """The error of one worker reaches the caller only once the worker of the other shard has left its blocked wait."""
+    platform = FakePlatform()
+    platform.wait_script[:] = ["timeout"]
+    platform.wait_hooks[:] = [None, lambda: platform.released.wait(_WAIT)]
+    releaser = threading.Timer(0.3, platform.release)
+
+    def token_check() -> None:
+        if platform.of("wait"):
+            raise RuntimeError("the token check failed")
+
+    releaser.start()
+    try:
+        with pytest.raises(RuntimeError, match="the token check failed"):
+            run_dock(platform, candidates_of(8), token_check=token_check)
+        still_blocked = platform.active["wait"]
+    finally:
+        platform.release()
+        releaser.join(_WAIT)
+
+    assert still_blocked == 0, "the call raised while a worker was still in its wait"
+    await_workers()
+
+
 def test_keyboard_interrupt_from_the_token_check_is_converted_too() -> None:
     """An interrupt that arrives in the calling thread between requests is reported the same way."""
     platform = FakePlatform()
