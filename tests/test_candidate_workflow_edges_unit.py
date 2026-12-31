@@ -392,3 +392,67 @@ def test_cancel_reports_the_cancellation_and_reads_no_docking_results() -> None:
 
     assert not any("docking results" in note for note in status.notes)
     assert status.has_gaps is None
+
+
+# -- taking the annotation back from the ligands that left the final batch -----------------------
+
+
+def _second_call_with_a_smaller_batch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> SimpleNamespace:
+    """Run a call of four final candidates, then a call of the same run with two, and return the second."""
+    first = rig(monkeypatch, n=6, final_size=4, run_name="my-run")
+    first.workflow.run(max_cost=100.0)
+    return rig(
+        monkeypatch, n=6, final_size=2, run_name="my-run", platform=first.platform
+    )
+
+
+def _annotate_notes(setup: SimpleNamespace) -> tuple[str, ...]:
+    """Return the notes of the annotate stage of the last call."""
+    stage = next(s for s in setup.workflow._stages if s.stage == "annotate")
+    return tuple(stage.notes)
+
+
+def test_a_retraction_that_works_reports_no_failure(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """When every ligand that left the final batch is updated, nothing is said to have failed."""
+    second = _second_call_with_a_smaller_batch(monkeypatch)
+
+    with caplog.at_level(logging.WARNING, logger=candidate_workflow.logger.name):
+        second.workflow.run(max_cost=100.0)
+
+    notes = _annotate_notes(second)
+    assert "retracted:2" in notes
+    assert not any(note.startswith("retraction_failed") for note in notes)
+    assert not any(
+        "still carry the name and rank" in record.getMessage()
+        for record in caplog.records
+    )
+
+
+def test_a_retraction_the_platform_answers_in_part_counts_both_sides(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A ligand the platform names as updated is counted as taken back, and the others as not."""
+    second = _second_call_with_a_smaller_batch(monkeypatch)
+
+    def answer(updates: list[dict]) -> dict:
+        """Name only the first ligand of a retraction as updated; answer every other update in full."""
+        retraction = not str(updates[0]["set"]["name"]).startswith("my-run-")
+        kept = updates[:1] if retraction else updates
+        return {"data": [{"id": entry["id"]} for entry in kept]}
+
+    second.platform.entities.answer = answer
+
+    with caplog.at_level(logging.WARNING, logger=candidate_workflow.logger.name):
+        second.workflow.run(max_cost=100.0)
+
+    notes = _annotate_notes(second)
+    assert "retracted:1" in notes
+    assert "retraction_failed:1" in notes
+    assert any(
+        record.getMessage().startswith("1 ligand(s) that left the final batch")
+        for record in caplog.records
+    )
