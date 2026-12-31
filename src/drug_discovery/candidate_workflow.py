@@ -2407,6 +2407,34 @@ class CandidateWorkflow:
             self._require_probe_inputs_on_platform()
         return price
 
+    def _require_dockable_inputs(self) -> None:
+        """Check that the docking step will have the structure files it needs.
+
+        The tool docks against the structure file of the hit and of the
+        reference pose, and a structure built from a string alone has none, not
+        even once it is registered. The check is made before anything is done,
+        so a run that could never dock does not create ligands first.
+
+        Raises:
+            ValueError: If the hit or the reference pose has no structure file
+                on the platform and none to upload.
+        """
+        for name, entity in (
+            ("reference_ligand", self._reference_ligand),
+            ("reference_pose", self._reference_pose),
+        ):
+            if getattr(entity, "remote_path", None) is not None:
+                continue
+            if getattr(entity, "local_path", None) is not None:
+                continue
+            raise ValueError(
+                f"{name} has no structure file for the docking tool: neither "
+                f"{name}.remote_path nor a local file to upload is set, and a "
+                "structure made from a string alone never gets one, not even "
+                "once it is registered. Build it from a file, or read it back "
+                "from the platform, before the run. Nothing was done."
+            )
+
     def _require_probe_inputs_on_platform(self) -> None:
         """Check that the price probe has nothing to upload or register.
 
@@ -2879,7 +2907,8 @@ class CandidateWorkflow:
 
         Raises:
             ValueError: If ``max_cost`` or ``unit_price`` is not a finite number
-                above zero. Nothing was done.
+                above zero, or if the hit or the reference pose has no structure
+                file the docking tool could use. Nothing was done.
             TokenExpiryError: If the access token is too close to its expiry.
             ApprovalError: If the estimate, or the docking quotes, are above the
                 cap. Nothing was confirmed.
@@ -2903,6 +2932,7 @@ class CandidateWorkflow:
             if unit_price is None
             else _finite_number("unit_price", unit_price, positive=True)
         )
+        self._require_dockable_inputs()
         self._guard.check(self._guard.min_start_seconds)
         self._max_cost = cap
         free = self._free_state()

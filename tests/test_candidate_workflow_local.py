@@ -931,6 +931,30 @@ def test_run_end_to_end_on_mock(
     assert {dto["approveAmount"] for dto in docking} == {-1}
 
 
+def test_run_with_a_hit_that_has_no_structure_file_creates_nothing_on_mock(
+    run: tuple[str, str],
+    base: DeepOriginClient,
+    registered_protein: Protein,
+    unregistered_pocket: Any,
+) -> None:
+    """The docking tool needs the hit's file: the run says so before it registers a single ligand."""
+    workflow = docking_workflow(
+        run,
+        base,
+        registered_protein,
+        unregistered_pocket,
+        reference_ligand=Ligand.from_smiles(HIT),
+    )
+
+    with pytest.raises(ValueError, match="reference_ligand") as raised:
+        workflow.run(max_cost=CAP)
+
+    assert "Nothing was done" in str(raised.value)
+    assert project_ligands(run_client(*run)) == []
+    assert [dto for dto in stored(run) if is_free_step(dto)] == []
+    assert docking_rows(run) == []
+
+
 def after_registration(monkeypatch: pytest.MonkeyPatch, action: Any) -> None:
     """Call ``action(outcome)`` right after the real registration has finished, before docking starts."""
     real = candidate_workflow.register_ligands

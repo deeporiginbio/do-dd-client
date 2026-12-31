@@ -131,8 +131,10 @@ def base_client(**kwargs: Any) -> DeepOriginClient:
 
 
 def hit_ligand(smiles: str = HIT) -> Ligand:
-    """Return a ligand without a platform id."""
-    return Ligand.from_smiles(smiles)
+    """Return a ligand without a platform id, with a structure file a run can dock."""
+    ligand = Ligand.from_smiles(smiles)
+    ligand.remote_path = "ligands/hit.sdf"
+    return ligand
 
 
 def make_workflow(**overrides: Any) -> CandidateWorkflow:
@@ -145,7 +147,7 @@ def make_workflow(**overrides: Any) -> CandidateWorkflow:
         "protein": SimpleNamespace(id="protein-1"),
         "pocket": SimpleNamespace(),
         "reference_ligand": hit_ligand(),
-        "reference_pose": SimpleNamespace(),
+        "reference_pose": SimpleNamespace(remote_path="poses/hit.sdf"),
         "core": CORE,
         "core_format": "smiles",
         "budget": 20,
@@ -3400,6 +3402,42 @@ def test_plan_rejects_both_price_sources(monkeypatch: pytest.MonkeyPatch) -> Non
     assert calls == []
 
 
+@pytest.mark.parametrize(
+    ("inputs", "named"),
+    [
+        ({"reference_ligand": Ligand.from_smiles(HIT)}, "reference_ligand"),
+        ({"reference_pose": SimpleNamespace()}, "reference_pose"),
+        ({"reference_pose": SimpleNamespace(remote_path=None)}, "reference_pose"),
+    ],
+)
+def test_run_refuses_an_input_the_docking_tool_has_no_file_for_before_anything(
+    monkeypatch: pytest.MonkeyPatch, inputs: dict[str, Any], named: str
+) -> None:
+    """A run that could never dock creates no ligand and no execution: the check is the first thing it does."""
+    setup = rig(monkeypatch, n=3, **inputs)
+
+    with pytest.raises(ValueError, match=named) as raised:
+        setup.workflow.run(max_cost=100.0)
+
+    assert "Nothing was done" in str(raised.value)
+    assert setup.free_calls == []
+    assert setup.registration.calls == [] and setup.docking.calls == []
+    assert setup.platform.entities.requests == []
+
+
+def test_run_accepts_an_input_whose_file_is_still_local(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A structure with a local file is uploaded by the docking step, so the run goes on."""
+    local = Ligand.from_smiles(HIT)
+    local.local_path = "/somewhere/hit.sdf"
+    setup = rig(monkeypatch, n=3, reference_ligand=local)
+
+    setup.workflow.run(max_cost=100.0)
+
+    assert len(setup.docking.calls) == 1
+
+
 def test_plan_probe_requires_a_registered_hit(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -3452,6 +3490,7 @@ def test_plan_probe_refuses_a_hit_that_has_no_structure_file(
     """A hit registered from a SMILES string alone has no file for the docking tool, and the refusal comes before the free steps, not after them."""
     hit = hit_ligand()
     hit.id = "hit-ligand-1"
+    hit.remote_path = None
     calls = scripted_steps(monkeypatch, [], [])
     monkeypatch.setattr(
         candidate_workflow,
