@@ -56,6 +56,26 @@ def _resolve_request_page_size(
     return resolved
 
 
+def _page_records(response: Any) -> list[dict[str, Any]] | None:
+    """Return the records of one search page, or ``None`` when the body is not a page.
+
+    A page of the result-explorer search is a mapping with a list of records
+    under ``data``. Anything else (an error envelope answered with HTTP 200,
+    another shape, a body that is not a mapping) says nothing about what the
+    search matched, so it is not read as "no records".
+
+    Args:
+        response: A body the search endpoint answered with.
+
+    Returns:
+        The records, or ``None`` when the body is not a page of the search.
+    """
+    if not isinstance(response, dict):
+        return None
+    data = response.get("data")
+    return data if isinstance(data, list) else None
+
+
 def _build_result_type_filter(result_type: str | list[str]) -> dict[str, Any]:
     """Build a top-level ``result_type`` filter directive for result-explorer.
 
@@ -368,7 +388,12 @@ class Results:
                 body["cursor"] = cursor
 
             response = self._c.post_json(url, body=body)
-            all_data.extend(response.get("data", []))
+            records = _page_records(response)
+            if records is None:
+                # Not a page of the search: the caller is given the body as it
+                # came, so that it can tell "no records" from "no answer".
+                return all_data, response
+            all_data.extend(records)
 
             if limit is not None and len(all_data) >= limit:
                 all_data = all_data[:limit]
@@ -421,7 +446,10 @@ class Results:
                 body["sort"] = sort
 
             response = self._c.post_json(url, body=body)
-            page_data = response.get("data", [])
+            page_data = _page_records(response)
+            if page_data is None:
+                # Not a page of the search: see the cursor variant.
+                return all_data, response
             all_data.extend(page_data)
 
             if limit is not None and len(all_data) >= limit:
@@ -495,7 +523,12 @@ class Results:
 
         Returns:
             Dictionary with ``data`` (all records across pages) and ``meta``
-            from the final response.
+            from the final response. A body that is not a page of the search (a
+            mapping with a list of records under ``data``) is returned as it
+            came instead of being turned into an empty list of records, so that
+            a caller can tell "the search matched nothing" from "the search did
+            not answer". A caller that reads ``data`` with a default is no worse
+            off than before.
 
         Raises:
             ValueError: If ``result_type`` is passed both as a kwarg and inside
@@ -522,6 +555,12 @@ class Results:
             sort=sort,
             limit=limit,
         )
+        if _page_records(response) is None:
+            # The search did not answer with a page of records. Writing the
+            # records read so far into it would turn a broken answer into a
+            # claim about what the search matched, so it is handed back as it
+            # came instead.
+            return response if isinstance(response, dict) else {"data": None}
         response["data"] = all_data
         return response
 

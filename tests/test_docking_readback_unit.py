@@ -34,6 +34,7 @@ from deeporigin.exceptions import (
     PlatformRestrictionError,
     StageError,
 )
+from deeporigin.platform.results import Results
 from deeporigin.utils.constants import DOCKING_COST_TOLERANCE
 from tests.mock_server.faults import MockFaults
 
@@ -880,6 +881,93 @@ def test_read_scores_skips_rows_that_are_not_records() -> None:
     assert scores_by_ligand(frame) == {"a": 5.0}
 
 
+# -- read_scores: a malformed answer from the real result wrapper ------------------
+
+
+class ScriptedSearch:
+    """A platform client whose result-explorer search answers from a script.
+
+    It is what :class:`~deeporigin.platform.results.Results` is built on, so a
+    test can drive the real wrapper instead of a fake that already answers in
+    the normalised shape.
+    """
+
+    org_key = "test-org"
+    project_id = None
+
+    def __init__(self, bodies: list[Any]) -> None:
+        self.bodies = list(bodies)
+        self.calls: list[dict[str, Any]] = []
+
+    def post_json(self, url: str, *, body: dict[str, Any]) -> Any:
+        """Record the call and answer with the next scripted body."""
+        self.calls.append({"url": url, "body": copy.deepcopy(body)})
+        return self.bodies.pop(0) if self.bodies else {"data": [], "meta": {}}
+
+
+def real_results_client(bodies: list[Any]) -> SimpleNamespace:
+    """Return a client whose ``results`` is the real wrapper over a scripted search."""
+    search = ScriptedSearch(bodies)
+    client = SimpleNamespace(results=Results(search))
+    client.search = search
+    return client
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"items": [pose_row("a", 5.0)], "total": 1},
+        {"error": "boom", "statusCode": 500},
+        {"meta": {}},
+        {"data": None},
+        {"data": "oops"},
+        ["x"],
+    ],
+    ids=["other-key", "error-envelope", "meta-only", "null-data", "text-data", "list"],
+)
+def test_read_scores_stops_when_the_platform_answers_without_rows(body: Any) -> None:
+    """An answer that is not a listing of rows stops the read instead of reading as no scores."""
+    client = real_results_client([body])
+
+    with pytest.raises(StageError):
+        read(client, ["a"])
+
+
+def test_read_scores_reads_a_healthy_answer_through_the_result_wrapper() -> None:
+    """The guard lets a normal answer through: the same read returns the score it carries."""
+    client = real_results_client([{"data": [pose_row("a", 5.0)], "meta": {}}])
+
+    frame = read(client, ["a"])
+
+    assert scores_by_ligand(frame) == {"a": 5.0}
+
+
+def test_read_scores_reads_an_empty_listing_as_no_scores() -> None:
+    """An empty listing is an answer, not a malformed one: no error, no scores, both passes made."""
+    client = real_results_client([{"data": [], "meta": {}}, {"data": [], "meta": {}}])
+
+    frame = read(client, ["a"])
+
+    assert frame.empty
+    assert list(frame.columns) == OUTPUT_COLUMNS
+    assert len(client.search.calls) == 2
+
+
+def test_read_scores_stops_when_a_later_page_is_not_a_listing() -> None:
+    """A search that breaks after its first page is not read as the rows of that page."""
+    client = real_results_client(
+        [
+            {"data": [pose_row("a", 5.0)], "meta": {"nextCursor": "next"}},
+            {"items": [pose_row("b", 9.0)]},
+        ]
+    )
+
+    with pytest.raises(StageError):
+        read(client, ["a", "b"])
+
+    assert len(client.search.calls) == 2
+
+
 # -- read_scores: empty and invalid input ------------------------------------------
 
 
@@ -947,8 +1035,9 @@ def test_read_scores_rejects_ids_that_are_not_text(
 def executions(rows: list[dict[str, Any]]) -> pd.DataFrame:
     """Build the frame ``list_run_executions`` returns, from short row descriptions.
 
-    Each row needs ``status`` and may give ``quote``, ``step``, ``started_at`` and
-    ``started_known`` (defaults: a docking row whose ``startedAt`` is known).
+    Each row needs ``status`` and may give ``quote``, ``step``, ``started_at``,
+    ``started_known`` and ``confirmed`` (defaults: a docking row whose
+    ``startedAt`` is known and that carries no billing transaction).
     """
     full = []
     for i, row in enumerate(rows):
@@ -961,6 +1050,7 @@ def executions(rows: list[dict[str, Any]]) -> pd.DataFrame:
                 "created_at": f"2026-01-01T10:00:0{i % 10}.000Z",
                 "started_at": started_at,
                 "started_known": row.get("started_known", True),
+                "confirmed": row.get("confirmed", False),
                 "quote": row.get("quote", math.nan),
                 "step": row.get("step", EXECUTION_STEP_DOCK),
                 "index": str(i),
@@ -972,6 +1062,7 @@ def executions(rows: list[dict[str, Any]]) -> pd.DataFrame:
     frame = pd.DataFrame(full)
     frame["quote"] = frame["quote"].astype("float64")
     frame["started_known"] = frame["started_known"].astype("bool")
+    frame["confirmed"] = frame["confirmed"].astype("bool")
     return frame
 
 
@@ -1108,16 +1199,17 @@ def test_ledger_ignores_cancelled_never_started_quote() -> None:
     assert CostLedger.from_executions(rows, cap=None).committed == 0.0
 
 
-def test_ledger_counts_cancelled_started_and_unknown() -> None:
-    """A cancelled execution that started, or whose start is unknown, is counted."""
+def test_ledger_counts_a_cancelled_execution_that_ran_or_was_confirmed() -> None:
+    """A cancelled execution counts once it started or was confirmed, never before."""
     rows = executions(
         [
             {"status": "Cancelled", "quote": 5.0, "started_at": "2026-01-01T10:00:00Z"},
             {"status": "Cancelled", "quote": 7.0, "started_known": False},
+            {"status": "Cancelled", "quote": 9.0, "confirmed": True},
         ]
     )
 
-    assert CostLedger.from_executions(rows, cap=None).committed == 12.0
+    assert CostLedger.from_executions(rows, cap=None).committed == 14.0
 
 
 def test_cap_stop_then_raised_cap_does_not_double_count() -> None:
@@ -1328,7 +1420,7 @@ def test_ledger_total_equals_the_run_listing_total() -> None:
         _dto(run_id, "0", "Completed", 10.0),
         _dto(run_id, "1", "Quoted", 20.0),
         _dto(run_id, "2", "Cancelled", 30.0, started_at=None),
-        _dto(run_id, "3", "Cancelled", 40.0),
+        _dto(run_id, "3", "Cancelled", 40.0, started_at="2026-01-01T10:00:00.000Z"),
         _dto(run_id, "4", "Failed", 50.0, started_at="2026-01-01T10:00:00.000Z"),
     ]
     client = SimpleNamespace(
