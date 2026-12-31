@@ -2918,3 +2918,59 @@ def test_a_first_row_whose_structure_the_look_up_now_finds_as_existing_proves_th
     assert [len(call) for call in fake.creates] == [1, 3]
     assert keeps_its_name_and_tags(theirs)
     assert outcome.table["registration"].tolist() == [EXISTING] + [CREATED] * 3
+
+
+@pytest.mark.parametrize("listed", ["merge-first", "insert-first"])
+def test_a_merge_into_a_ligand_the_same_batch_made_is_not_a_foreign_merge(
+    listed: str,
+) -> None:
+    """The platform handled the second row first, so the first row's record is the merge, in either order of the answer."""
+    fake, candidates = two_spellings_of_one_new_molecule()
+    fake.fault = lambda rows: None
+
+    def create(*, rows: list[dict[str, Any]], retry: bool = True) -> dict[str, Any]:
+        fake.creates.append([dict(row) for row in rows])
+        fake.create_kwargs.append({"retry": retry})
+        record = fake.add(
+            rows[1]["smiles"],
+            session=None,
+            name=rows[1]["name"],
+            project_id=rows[1]["project_id"],
+        )
+        record["tags"] = {"app": "test", "session": fake.session}
+        insert = fake._public(record)
+        record["version"], record["name"] = 2, rows[0]["name"]
+        merge = fake._public(record)
+        data = [merge, insert] if listed == "merge-first" else [insert, merge]
+        return {"data": data, "meta": {"inserted": 1}}
+
+    fake.batch_create_ligands = create  # type: ignore[method-assign]
+
+    outcome = register(fake, candidates)
+
+    assert outcome.table["ligand_id"].nunique() == 1
+    assert sorted(outcome.table["registration"]) == [CREATED, EXISTING]
+    assert outcome.n_overwritten == 1
+
+
+@pytest.mark.usefixtures("single_row_first_chunk")
+def test_the_blind_stop_says_what_may_be_overwritten_and_promises_no_later_find() -> (
+    None
+):
+    """A look-up that cannot see what was written cannot find it later either, and the error does not say it can."""
+    fake = FakeEntities()
+    candidates = make_candidates(8)
+    for key in candidates["structure_key"]:
+        seeded_user_ligand(fake, key)
+    fake.unechoed = set(candidates["candidate_id"])
+    blind_to_everything(fake)
+
+    with pytest.raises(RegistrationError, match="left no ligand") as caught:
+        register(fake, candidates, chunk_size=500)
+
+    text = f"{caught.value} {caught.value.footer or ''}"
+    assert f"Up to {LIGAND_REGISTRATION_PROBE_ROWS} ligand(s)" in text
+    assert "n_overwritten does not count those" in text
+    assert "allow_merges=True" in text
+    assert "calling again finds them" not in text
+    assert "Nothing was overwritten by this check" not in text
