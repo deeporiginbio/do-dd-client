@@ -1774,3 +1774,20 @@ def test_two_run_ids_that_share_their_first_eight_characters_share_their_names()
     assert ids_of(list_run_executions(client, run_id=first, project_id=PROJECT)) == [
         "ours"
     ]
+
+
+def test_a_listing_that_never_ends_stops_the_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A platform that keeps serving new pages is given up on, not followed forever."""
+    monkeypatch.setattr(run_identity, "_PAGE_SIZE", 1)
+    monkeypatch.setattr(run_identity, "_MAX_PAGES", 2)
+    pages = [[make_dto(execution_id=f"e-{position}")] for position in range(3)]
+    platform = PagingPlatform(pages, count=99)
+    client = SimpleNamespace(executions=Executions(platform))  # type: ignore[arg-type]
+
+    with pytest.raises(StageError, match="did not end within 2 pages") as caught:
+        list_run_executions(client, run_id=RUN_ID, project_id=PROJECT)
+
+    assert "nothing was started or confirmed" in str(caught.value)
+    assert len(platform.requests) == 2
