@@ -5,7 +5,9 @@ from __future__ import annotations
 import copy
 import dataclasses
 import json
+import logging
 import math
+import re
 import sys
 import threading
 import time
@@ -16,6 +18,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from deeporigin.drug_discovery import sharded_docking
 from deeporigin.drug_discovery.run_identity import (
     EXECUTION_STEP_DOCK,
     EXECUTION_STEP_ENUM,
@@ -1957,3 +1960,115 @@ def test_ledger_rederive_is_safe_beside_reservations() -> None:
     assert errors == []
     assert ledger.committed == 3.0
     assert ledger.reserved == 0.0
+
+
+def test_the_room_under_the_cap_includes_the_tolerance(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A quote that reaches the cap plus the tolerance is allowed; one beyond it is not."""
+    monkeypatch.setattr(sharded_docking, "DOCKING_COST_TOLERANCE", 0.125)
+    ledger = CostLedger(1.0)
+
+    assert ledger.reserve(1.125) is True
+    assert ledger.remaining == 0.0
+    assert CostLedger(1.0).reserve(1.25) is False
+
+
+def test_what_is_left_within_the_tolerance_is_none_and_beyond_it_is_something(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The room left is snapped to nothing only when it is no more than the tolerance."""
+    monkeypatch.setattr(sharded_docking, "DOCKING_COST_TOLERANCE", 0.125)
+    inside = CostLedger(1.0)
+    beyond = CostLedger(1.0)
+    inside.reserve(0.875)
+    beyond.reserve(0.75)
+
+    assert inside.remaining == 0.0
+    assert beyond.remaining == 0.25
+
+
+def test_giving_back_what_was_not_reserved_is_logged_and_changes_nothing(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A release that matches no reservation is a mistake of the caller: it is reported, not applied."""
+    ledger = CostLedger(10.0)
+    ledger.reserve(4.0)
+
+    with caplog.at_level(logging.ERROR, logger=sharded_docking.logger.name):
+        ledger.release(4.0)
+
+    assert caplog.records == []
+
+    with caplog.at_level(logging.ERROR, logger=sharded_docking.logger.name):
+        ledger.release(4.0)
+
+    assert any(
+        "no such reservation is outstanding" in record.getMessage()
+        for record in caplog.records
+    )
+    assert ledger.reserved == 0.0
+
+
+class _NoPlatform:
+    """A client that fails the test when anything on it is used."""
+
+    def __getattr__(self, name: str) -> Any:
+        """Refuse every attribute."""
+        raise AssertionError(f"the platform was used: {name}")
+
+
+@pytest.mark.parametrize(
+    ("ligands", "executions"),
+    [([], ["exec-1"]), (["L1"], []), ([], [])],
+)
+def test_nothing_to_read_costs_no_platform_call(
+    ligands: list[str], executions: list[str]
+) -> None:
+    """With no ligand or no execution to read from there is nothing to ask the platform."""
+    got = read_scores(
+        _NoPlatform(),  # type: ignore[arg-type]
+        ligand_ids=ligands,
+        execution_ids=executions,
+        protein_id=PROTEIN,
+    )
+
+    assert got.empty
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "message"),
+    [
+        ({"effort": 0}, "effort must be 1 to 5, got 0"),
+        ({"effort": 6}, "effort must be 1 to 5, got 6"),
+        ({"batch_size": 0}, "batch_size must be at least 1, got 0"),
+        ({"shard_size": 0}, f"shard_size must be at least {MIN_SHARD_SIZE}, got 0"),
+        ({"max_parallel_shards": 0}, "max_parallel_shards must be at least 1, got 0"),
+        ({"max_gap_rounds": -1}, "max_gap_rounds must be at least 0, got -1"),
+    ],
+)
+def test_an_integer_setting_out_of_range_names_the_range_it_must_be_in(
+    kwargs: dict[str, int], message: str
+) -> None:
+    """A setting with an upper bound says "from to", one without says "at least", and both say what was given."""
+    with pytest.raises(ValueError, match=re.escape(message)):
+        DockingSettings(**kwargs)
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"effort": 1},
+        {"effort": 5},
+        {"batch_size": 1},
+        {"max_gap_rounds": 0},
+    ],
+)
+def test_an_integer_setting_at_the_edge_of_its_range_is_accepted(
+    kwargs: dict[str, int],
+) -> None:
+    """The bounds are inclusive."""
+    settings = DockingSettings(**kwargs)
+
+    for name, value in kwargs.items():
+        assert getattr(settings, name) == value
