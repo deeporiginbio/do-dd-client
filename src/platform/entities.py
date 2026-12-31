@@ -47,6 +47,34 @@ def _apply_entity_origin(
         set_dict["origin_entity_id"] = entity_id
 
 
+def _listing_records(response: Any) -> list[Any] | None:
+    """Return the records of one search page, or ``None`` when it is not a listing.
+
+    Args:
+        response: The body of one page of a search.
+
+    Returns:
+        The list under ``data``, or ``None`` when the body is not a mapping
+        with a list there.
+    """
+    records = response.get("data") if isinstance(response, dict) else None
+    return records if isinstance(records, list) else None
+
+
+def _not_a_listing(response: Any) -> dict[str, Any]:
+    """Return a page body that is not a listing, in the shape callers read.
+
+    Args:
+        response: The body of one page of a search.
+
+    Returns:
+        The body itself when it is a mapping, so that a caller which checks the
+        shape of ``data`` sees what came back; otherwise a mapping whose
+        ``data`` is not a list, which says the same thing.
+    """
+    return response if isinstance(response, dict) else {"data": None}
+
+
 def _writable_ligand_set_fields(set_dict: dict[str, Any]) -> dict[str, Any]:
     """Return a ligand create/update ``set`` payload without molprops fields.
 
@@ -476,15 +504,44 @@ class Entities:
             existing_props = filter_dict.get("props", [])
             filter_dict["props"] = existing_props + props
 
+        return self._all_pages(
+            filter_dict=filter_dict,
+            select=select,
+            sort=sort,
+            limit=limit,
+            offset=offset,
+        )
+
+    def _all_pages(
+        self,
+        *,
+        filter_dict: dict[str, Any],
+        select: list[str] | None,
+        sort: dict[str, str] | None,
+        limit: int | None,
+        offset: int | None,
+    ) -> dict:
+        """Read every page of a ligand search and return them as one answer.
+
+        Args:
+            filter_dict: The filter, already built.
+            select: Fields to select.
+            sort: Sort order.
+            limit: Largest total number of records, or ``None`` for all of them.
+            offset: Records to skip, on the first page only.
+
+        Returns:
+            The last page's body with ``data`` holding every record read. A
+            page that is not a listing stops the reading and is returned as it
+            came, so that a caller which checks the shape of ``data`` can tell
+            such an answer from an empty result.
+        """
         all_data: list[dict[str, Any]] = []
         cursor: str | None = None
-        is_first_page = True
         response: dict[str, Any] = {}
-
+        page_size = DEFAULT_SEARCH_PAGE_SIZE
         if limit is not None:
             page_size = min(limit, DEFAULT_SEARCH_PAGE_SIZE)
-        else:
-            page_size = DEFAULT_SEARCH_PAGE_SIZE
 
         while True:
             response = self.search(
@@ -492,17 +549,15 @@ class Entities:
                 cursor=cursor,
                 filter_dict=filter_dict,
                 limit=page_size,
-                offset=offset if is_first_page else None,
+                offset=offset,
                 select=select,
                 sort=sort,
             )
-            page = response.get("data") if isinstance(response, dict) else None
-            if not isinstance(page, list):
-                # Not a listing: an empty result would be a claim this answer
-                # does not make, so the body is handed back unchanged.
-                return response if isinstance(response, dict) else {"data": None}
+            offset = None
+            page = _listing_records(response)
+            if page is None:
+                return _not_a_listing(response)
             all_data.extend(page)
-            is_first_page = False
 
             if limit is not None and len(all_data) >= limit:
                 all_data = all_data[:limit]
