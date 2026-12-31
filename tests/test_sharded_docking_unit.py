@@ -1967,6 +1967,60 @@ def test_zero_pose_failure_of_a_started_cancelled_shard_counts_too() -> None:
     assert [len(c.ligands) for c in platform.of("create")][:2] == [8, 4]
 
 
+def test_a_failed_part_is_docked_again_at_half_its_own_size() -> None:
+    """A shard the platform made this call split is retried at half the part's size, not half the setting."""
+    platform = FakePlatform(max_create_ligands=8)
+    platform.verdict = verdict_for(
+        **{"r0-s0-0": Verdict("Failed", scored=[], reason=FAILURE)}
+    )
+
+    outcome = run_dock(
+        platform,
+        candidates_of(32),
+        settings=DockingSettings(shard_size=16),
+        max_cost=100.0,
+    )
+
+    retried = [
+        len(call.ligands) for call in platform.of("create") if "r1-" in call.name
+    ]
+    assert retried == [4, 4], "half of the eight that failed, not half of sixteen"
+    assert statuses_of(outcome) == ["scored"] * 32
+
+
+def test_a_failed_shard_smaller_than_the_setting_is_still_halved() -> None:
+    """With a shard size above the number of candidates, the retry halves what really failed."""
+    platform = FakePlatform()
+    platform.verdict = lambda dto, ids: (
+        Verdict("Failed", scored=[], reason=FAILURE) if len(ids) == 12 else Verdict()
+    )
+
+    outcome = run_dock(
+        platform,
+        candidates_of(12),
+        settings=DockingSettings(shard_size=500),
+        max_cost=100.0,
+    )
+
+    assert [len(call.ligands) for call in platform.of("create")] == [12, 6, 6]
+    assert statuses_of(outcome) == ["scored"] * 12
+
+
+def test_a_shard_that_fails_twice_at_the_smallest_size_stops_without_claiming_a_smaller_shard() -> (
+    None
+):
+    """At the smallest shard size the retry is the same size, so the stop says only that it failed before."""
+    platform = FakePlatform()
+    platform.verdict = lambda dto, ids: Verdict("Failed", scored=[], reason=FAILURE)
+
+    with pytest.raises(StageError) as info:
+        run_dock(platform, candidates_of(4), settings=DockingSettings(shard_size=4))
+
+    assert [len(call.ligands) for call in platform.of("create")] == [4, 4]
+    assert "smaller shard" not in info.value.user_message
+    assert "had already failed this way" in info.value.user_message
+
+
 def test_zero_pose_failure_never_halves_below_the_smallest_shard() -> None:
     """Half of 7 is 3, but the second try plans shards of 4: two shards, not three."""
     platform = FakePlatform()
@@ -1994,6 +2048,29 @@ def test_create_time_rejection_stops_with_stage_error_naming_the_execution() -> 
     assert "the tool rejected the inputs" in message
     assert "nothing was spent" in message
     assert platform.of("confirm") == []
+
+
+def test_a_rejected_create_says_to_use_a_new_run_id_with_the_shorter_list() -> None:
+    """Leaving ligands out changes the name of a shard, so the advice names a new run id, and following it works."""
+    platform = FakePlatform()
+    platform.create_script[:] = ["reject"]
+
+    with pytest.raises(StageError) as info:
+        run_dock(platform, candidates_of(8), settings=DockingSettings(shard_size=4))
+
+    fix = info.value.footer
+    assert "new run id" in fix
+    assert "Remove the ligand" in fix
+
+    shorter = candidates_of(8).iloc[1:]
+    with pytest.raises(RunMismatchError):
+        run_dock(platform, shorter, settings=DockingSettings(shard_size=4))
+
+    platform.run_id = "11111111-2222-4333-8444-555555555555"
+    platform.client._session = platform.run_id
+    outcome = run_dock(platform, shorter, settings=DockingSettings(shard_size=4))
+
+    assert statuses_of(outcome) == ["scored"] * 7
 
 
 def test_each_ligand_is_sent_with_its_own_structure_in_every_shard_and_round() -> None:
@@ -3321,19 +3398,44 @@ def halved_run() -> tuple[FakePlatform, DockOutcome]:
     return platform, outcome
 
 
-def test_a_shard_size_that_changes_the_halves_of_a_failed_shard_is_refused() -> None:
-    """Halving depends on the shard size, so another size would make other second tries."""
-    platform, _ = halved_run()
+def test_a_shard_size_that_plans_the_same_shards_adopts_the_halves_too() -> None:
+    """The halves follow the shard that failed, so a size that plans the same round adopts them and pays nothing."""
+    platform, first = halved_run()
+
+    again = run_dock(
+        platform,
+        candidates_of(8),
+        settings=DockingSettings(shard_size=16),
+        max_cost=100.0,
+    )
+
+    assert counts(platform) == (3, 3), "no create and no confirm"
+    assert again.committed_cost == first.committed_cost
+
+
+def test_a_shard_size_that_plans_another_round_zero_is_still_refused() -> None:
+    """A size that splits round 0 differently holds other ligands at a position that exists."""
+    platform = FakePlatform()
+    platform.verdict = lambda dto, ids: (
+        Verdict("Failed", scored=[], reason=FAILURE) if len(ids) == 16 else Verdict()
+    )
+    run_dock(
+        platform,
+        candidates_of(16),
+        settings=DockingSettings(shard_size=16),
+        max_cost=100.0,
+    )
+    before = counts(platform)
 
     with pytest.raises(RunMismatchError):
         run_dock(
             platform,
-            candidates_of(8),
-            settings=DockingSettings(shard_size=16),
+            candidates_of(16),
+            settings=DockingSettings(shard_size=8),
             max_cost=100.0,
         )
 
-    assert counts(platform) == (3, 3)
+    assert counts(platform) == before
 
 
 def test_another_shard_size_that_halves_the_failed_shard_the_same_way_pays_nothing_twice() -> (

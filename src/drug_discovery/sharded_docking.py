@@ -1922,7 +1922,9 @@ def _rejection_error(shard: _Shard, dto: Mapping[str, Any]) -> StageError:
         stage=_DOCK_STAGE,
         fix=(
             "Remove the ligand or ligands the checks name from the candidates and "
-            "call again."
+            "call again with a new run id: the candidates name every shard of a "
+            "run, so the same run id refuses a shorter list, and what this run id "
+            "has already paid for is not adopted by the new one."
         ),
     )
 
@@ -1957,6 +1959,7 @@ class _Driver:
         self._seen: set[str] = set()
         self._seen_lock = threading.Lock()
         self._zero_fail: dict[str, list[tuple[str | None, str]]] = {}
+        self._zero_fail_size: dict[str, int] = {}
         self._cap_reached = False
         self.scores: dict[str, dict[str, Any]] = {}
         self.unread: set[str] = set()
@@ -2238,11 +2241,15 @@ class _Driver:
         """Plan the shards of a round.
 
         Ligands whose last shard failed with no result at all are planned with
-        half the shard size (not below the smallest), the others at the full size.
-        The others come first, in the order given, and the ligands that failed
-        that way come after them, also in the order given. The shards are
-        numbered in that order and confirmed in it, so a cap that runs out
-        leaves undocked first the ligands that have already failed outright.
+        half the size of the shard that failed them (not below the smallest),
+        the others at the full size. The shard that failed can be smaller than
+        the setting, because there were fewer ligands than the setting holds or
+        because the platform made this call split it, and a retry at the size
+        that failed is no retry at all. The others come first, in the order
+        given, and the ligands that failed that way come after them, also in the
+        order given. The shards are numbered in that order and confirmed in it,
+        so a cap that runs out leaves undocked first the ligands that have
+        already failed outright.
 
         Args:
             round_no: The round.
@@ -2257,12 +2264,33 @@ class _Driver:
         shards: list[_Shard] = []
         for ids, shard_size in (
             (fresh, size),
-            (failed_before, max(MIN_SHARD_SIZE, size // 2)),
+            (failed_before, self._retry_size(failed_before)),
         ):
             for chunk in plan_shards(ids, shard_size):
                 base = f"r{round_no}-s{len(shards)}"
                 shards.append(_Shard(round=round_no, base=base, ligand_ids=chunk))
         return shards
+
+    def _retry_size(self, ligand_ids: list[str]) -> int:
+        """Return the shard size for ligands whose shard failed with no result.
+
+        It is half of the smallest shard that failed them, so that every one of
+        them is docked again in a smaller shard than the one that failed, and
+        never above half the shard size the caller asked for, nor below the
+        smallest shard.
+
+        Args:
+            ligand_ids: The ligands that failed that way, which may come from
+                shards of different sizes.
+
+        Returns:
+            The size to plan them with.
+        """
+        size = self._ctx.settings.shard_size
+        failed = [
+            self._zero_fail_size[x] for x in ligand_ids if x in self._zero_fail_size
+        ]
+        return max(MIN_SHARD_SIZE, min([size, *failed]) // 2)
 
     # creating and quoting
 
@@ -3334,7 +3362,8 @@ class _Driver:
         """Record a shard that failed with no result for any ligand.
 
         This is a failure of the run as a whole, not of a few molecules, so the
-        ligands are docked again once at half the size and not a second time.
+        ligands are docked again once, in shards of half the size of the one
+        that failed them, and not a second time.
 
         Args:
             shard: The failed shard.
@@ -3343,14 +3372,18 @@ class _Driver:
             StageError: If its ligands had already failed this way once.
         """
         reason = _reason_text(shard.status_reason)
+        failed_size = len(shard.ligand_ids)
         for ligand in shard.ligand_ids:
             self._zero_fail.setdefault(ligand, []).append((shard.execution_id, reason))
+            self._zero_fail_size[ligand] = min(
+                self._zero_fail_size.get(ligand, failed_size), failed_size
+            )
         again = [x for x in shard.ligand_ids if len(self._zero_fail[x]) >= 2]
         if again:
             history = sorted({str(i) for i, _ in self._zero_fail[again[0]]})
             raise StageError(
                 f"Docking failed with no result for any ligand of {shard.label}, "
-                "after the same ligands had already failed this way in a smaller "
+                "after the same ligands had already failed this way in an earlier "
                 f"shard. Executions: {', '.join(history)}. The platform says: {reason}",
                 stage=_DOCK_STAGE,
                 fix="Look at the executions' status reason before docking again.",
