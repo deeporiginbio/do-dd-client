@@ -2737,6 +2737,29 @@ def test_read_partial_holds_the_gap_round_until_every_shard_is_read() -> None:
     assert second.committed_cost == 12.0
 
 
+def test_a_round_that_cannot_be_read_in_the_last_round_does_not_promise_another_one() -> (
+    None
+):
+    """A ligand left without a pose in the last allowed round is not told to call again for another round."""
+    platform = FakePlatform()
+    platform.verdict = never_scored("L002", "L005")
+    platform.slow_ingestion = {"r0-s1"}
+
+    outcome = run_dock(
+        platform,
+        candidates_of(8),
+        on_ingestion_timeout="read_partial",
+        ingestion_timeout=0.05,
+        settings=DockingSettings(shard_size=4, max_gap_rounds=0),
+    )
+
+    assert statuses_of(outcome)[5] == "pending"
+    details = [d for d in outcome.dropped["detail"] if d.startswith("abcdefgh-000002")]
+    assert details == [
+        "abcdefgh-000002: no pose came back for this ligand after every round"
+    ]
+
+
 def test_read_partial_called_again_while_a_shard_is_unread_creates_nothing() -> None:
     """A repeat call that still cannot read the shard docks nothing again and pays nothing more."""
     platform = FakePlatform()
@@ -3804,6 +3827,51 @@ def test_a_shard_size_that_matches_no_part_of_a_split_is_refused_before_any_crea
     assert "r0-s0-0" in message and "up to 6 ligands" in message
     assert "Nothing was created or confirmed" in message
     assert caught.value.step == "dock"
+
+
+def test_a_resume_with_fewer_candidates_adopts_the_parts_of_an_earlier_split() -> None:
+    """Fewer candidates at a smaller shard size still find the parts a split left, and pay nothing twice."""
+    platform = FakePlatform(max_create_ligands=8)
+    run_dock(
+        platform,
+        candidates_of(32),
+        settings=DockingSettings(shard_size=16),
+        max_cost=100.0,
+    )
+    before = counts(platform)
+
+    outcome = run_dock(
+        platform,
+        candidates_of(32).iloc[:24],
+        settings=DockingSettings(shard_size=8),
+        max_cost=100.0,
+    )
+
+    assert counts(platform) == before
+    assert statuses_of(outcome) == ["scored"] * 24
+
+
+def test_a_resume_whose_first_half_changed_names_the_setting_to_restore() -> None:
+    """Changing the ligands of the first half of a shard is refused with the setting to restore, and nothing is sent."""
+    platform = FakePlatform(max_create_ligands=8)
+    first = candidates_of(16)
+    run_dock(platform, first, settings=DockingSettings(shard_size=16), max_cost=100.0)
+    before = counts(platform)
+    changed = first.copy()
+    changed["ligand_id"] = [
+        f"X{i:03d}" if i < 8 else v for i, v in enumerate(first["ligand_id"])
+    ]
+
+    with pytest.raises(RunMismatchError) as info:
+        run_dock(
+            platform,
+            changed,
+            settings=DockingSettings(shard_size=16),
+            max_cost=100.0,
+        )
+
+    assert "shard_size" in info.value.footer
+    assert counts(platform) == before
 
 
 def test_a_call_that_only_adopts_the_parts_of_a_split_is_not_refused() -> None:
