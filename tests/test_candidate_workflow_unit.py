@@ -7138,6 +7138,26 @@ def test_the_warning_about_candidates_docked_without_the_constraint_says_what_it
         assert said == []
 
 
+def test_the_ranked_view_is_numbered_from_zero_and_is_empty_when_nothing_is_ranked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The ranked candidates and the ones listed apart come back as one list from zero; with none, an empty table."""
+    specs = [{"score": 90.0, "constrained": False}, {"score": 50.0}] + [{}] * 4
+    scored = rig(monkeypatch, fake_docking=ScriptedDocking(specs))
+    scored.workflow.run(max_cost=100.0)
+
+    view = scored.workflow.ranked()
+
+    assert len(view) == 6 and view.index.tolist() == list(range(6))
+    assert view["pose_score"].tolist()[-1] == 90.0, "the free-docked one comes last"
+
+    failed = [{"status": "failed", "reason": "no_pose"}] * 6
+    nothing = rig(monkeypatch, fake_docking=ScriptedDocking(failed))
+    nothing.workflow.run(max_cost=100.0)
+
+    assert nothing.workflow.ranked().empty
+
+
 def test_all_free_docked_run_stops_with_an_explanation_and_annotates_nothing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
