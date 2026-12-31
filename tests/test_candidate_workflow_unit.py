@@ -693,6 +693,19 @@ def test_a_plan_and_a_status_are_equal_only_to_themselves(record: type) -> None:
     assert len({first, second}) == 2
 
 
+@pytest.mark.parametrize(
+    "record", [_Read, _FreeStep, _StepOutcome], ids=["read", "step", "outcome"]
+)
+def test_what_a_free_step_is_made_of_cannot_be_reassigned(record: type) -> None:
+    """A step, what it read and how it ended are built once: no field can be set again."""
+    names = [field.name for field in fields(record)]
+    built = record(**dict.fromkeys(names))
+
+    for name in names:
+        with pytest.raises(FrozenInstanceError):
+            setattr(built, name, 1)
+
+
 def test_each_search_mode_can_be_given_its_own_similarity_cutoff() -> None:
     """A mapping gives every mode its own cutoff; a plain number applies to all of them."""
     shared = SearchSettings()
