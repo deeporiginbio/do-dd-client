@@ -2995,6 +2995,53 @@ def test_shard_too_large_at_the_floor_is_an_error() -> None:
     assert platform.of("confirm") == []
 
 
+def test_a_shard_of_seven_is_at_the_floor_and_is_not_split_into_four_and_three() -> (
+    None
+):
+    """Seven is one below twice the smallest shard: splitting it would make a part under the floor."""
+    platform = FakePlatform(max_create_ligands=6)
+
+    with pytest.raises(StageError) as info:
+        run_dock(platform, candidates_of(7), settings=DockingSettings(shard_size=7))
+
+    assert "too small to split" in info.value.user_message
+    assert [len(call.ligands) for call in platform.of("create")] == [7]
+    assert platform.of("confirm") == []
+
+
+def test_a_shard_of_eight_is_the_smallest_one_that_is_split() -> None:
+    """One ligand more and the same refusal gives two parts of exactly the smallest size."""
+    platform = FakePlatform(max_create_ligands=6)
+
+    outcome = run_dock(
+        platform,
+        candidates_of(8),
+        settings=DockingSettings(shard_size=8),
+        max_cost=100.0,
+    )
+
+    assert [len(call.ligands) for call in platform.of("create")] == [8, 4, 4]
+    assert statuses_of(outcome) == ["scored"] * 8
+
+
+def test_the_first_half_of_an_odd_split_gets_the_extra_ligand() -> None:
+    """Which half an odd shard's extra ligand goes to fixes the parts' names, so it is pinned by membership."""
+    platform = FakePlatform(max_create_ligands=8)
+
+    outcome = run_dock(
+        platform,
+        candidates_of(9),
+        settings=DockingSettings(shard_size=9),
+        max_cost=100.0,
+    )
+
+    creates = platform.of("create")
+    assert [len(call.ligands) for call in creates] == [9, 5, 4]
+    assert creates[1].ligands == tuple(f"L{i:03d}" for i in range(5))
+    assert creates[2].ligands == tuple(f"L{i:03d}" for i in range(5, 9))
+    assert statuses_of(outcome) == ["scored"] * 9
+
+
 def test_create_timeout_adopts_the_execution_that_landed() -> None:
     """A create whose answer was lost is found by listing again, and adopted instead of created twice."""
     platform = FakePlatform()
@@ -3108,7 +3155,12 @@ def test_a_create_timeout_at_one_hundred_and_one_ligands_is_split() -> None:
         platform, candidates_of(101), settings=DockingSettings(shard_size=101)
     )
 
-    assert sorted(len(c.ligands) for c in platform.of("create")) == [50, 51, 101]
+    halves = [c for c in platform.of("create") if len(c.ligands) < 101]
+    assert [len(c.ligands) for c in halves] == [51, 50]
+    assert halves[0].ligands == tuple(f"L{i:03d}" for i in range(51)), (
+        "the first half holds the extra ligand, which fixes the parts' names"
+    )
+    assert halves[1].ligands == tuple(f"L{i:03d}" for i in range(51, 101))
     assert statuses_of(outcome) == ["scored"] * 101
 
 
@@ -3690,6 +3742,84 @@ def test_a_shard_size_that_matches_no_part_of_a_split_is_refused_before_any_crea
     assert "r0-s0-0" in message and "up to 6 ligands" in message
     assert "Nothing was created or confirmed" in message
     assert caught.value.step == "dock"
+
+
+def test_a_call_that_only_adopts_the_parts_of_a_split_is_not_refused() -> None:
+    """With nothing to create, paid executions that this layout does not cover do not stop the call."""
+    platform, _ = paid_parts_run()
+    before = counts(platform)
+
+    outcome = run_dock(
+        platform,
+        candidates_of(8),
+        settings=DockingSettings(shard_size=4),
+        max_cost=100.0,
+    )
+
+    assert counts(platform) == before, "nothing created and nothing confirmed"
+    assert statuses_of(outcome) == ["scored"] * 8
+
+
+def test_a_call_that_only_adopts_the_quotes_it_left_parked_is_not_refused() -> None:
+    """Adopting a parked quote creates nothing, so another call's paid execution does not stop the resume.
+
+    The first call leaves both quotes parked when the cap refuses the round, and
+    another call of the run has paid for work of its own in the meantime. The
+    resume has only quotes to adopt, so there is nothing it could dock twice.
+    """
+    platform = FakePlatform()
+    spend = platform.on_list(
+        spend_elsewhere(platform, 4.0), when=platform.quoted(2), nth=1
+    )
+    raises_approval(
+        platform, candidates_of(8), max_cost=5.0, cancel_quoted_on_stop=False
+    )
+    assert spend.fired
+    assert set(platform.statuses().values()) == {"Quoted", "Running"}
+    before = counts(platform)
+
+    outcome = run_dock(platform, candidates_of(8), max_cost=100.0)
+
+    assert len(platform.of("create")) == before[0], "the parked quotes were adopted"
+    assert len(platform.of("confirm")) == before[1] + 2
+    assert statuses_of(outcome) == ["scored"] * 8
+
+
+def two_level_split_run() -> FakePlatform:
+    """Dock 16 ligands as one shard that has to be split twice, down to four parts of 4."""
+    platform = FakePlatform(max_create_ligands=4)
+    run_dock(
+        platform,
+        candidates_of(16),
+        settings=DockingSettings(shard_size=16),
+        max_cost=100.0,
+    )
+    assert counts(platform) == (7, 4), counts(platform)
+    return platform
+
+
+def test_a_resume_after_a_two_level_split_adopts_the_parts_and_creates_only_the_rest() -> (
+    None
+):
+    """The parts of a part belong to a shard's layout too, so a resume that grows the run adopts them."""
+    platform = two_level_split_run()
+    made = len(platform.of("create"))
+
+    outcome = run_dock(
+        platform,
+        candidates_of(32),
+        settings=DockingSettings(shard_size=16),
+        max_cost=100.0,
+    )
+
+    assert statuses_of(outcome) == ["scored"] * 32
+    docked = {f"L{i:03d}" for i in range(16)}
+    again = [
+        call
+        for call in platform.of("create")[made:]
+        if docked.intersection(call.ligands)
+    ]
+    assert again == [], "no ligand of the adopted parts was created again"
 
 
 def test_a_larger_shard_size_after_a_split_is_refused_before_any_create() -> None:
