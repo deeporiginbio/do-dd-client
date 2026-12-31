@@ -13,17 +13,21 @@ import warnings
 import pandas as pd
 import pytest
 
+from deeporigin.drug_discovery import ligand_search
 from deeporigin.drug_discovery.ligand_search import LigandSearch
 from deeporigin.drug_discovery.structures.ligand import Ligand
 from deeporigin.exceptions import DeepOriginException, PlatformRestrictionError
 from deeporigin.platform.constants import TOOL_KEYS_AND_VERSIONS
 from deeporigin.utils.constants import (
+    LIGAND_SEARCH_CAPPED_LIMIT_MAX,
     LIGAND_SEARCH_DEFAULT_FINGERPRINT,
     LIGAND_SEARCH_DEFAULT_LIBRARIES,
     LIGAND_SEARCH_DEFAULT_LIMIT,
     LIGAND_SEARCH_DEFAULT_THRESHOLD,
+    LIGAND_SEARCH_LARGE_LIMIT_MIN_VERSION,
     LIGAND_SEARCH_RESULT_ROWS_LIMIT,
     LIGAND_SEARCH_RESULTS_CSV_COLUMNS,
+    SYNC_RUN_INGESTION_TIMEOUT_SECONDS,
 )
 
 _RESTRICTION_CODE = "MASON.TOOL_EXECUTION.TIER_LIMIT_EXCEEDED"
@@ -1158,9 +1162,8 @@ def _queued_search(*, ingestion: object, rows: list[dict]) -> LigandSearch:
     [
         TimeoutError("slow"),
         DeepOriginException(title="Stream refused", message="gateway said no"),
-        {"status": "Failed"},
     ],
-    ids=["timeout", "wait-failed", "ingestion-failed"],
+    ids=["timeout", "wait-failed"],
 )
 def test_unconfirmed_ingestion_with_no_row_does_not_claim_nothing_was_published(
     ingestion: object,
@@ -1380,3 +1383,504 @@ def test_the_queued_route_with_no_row_naming_a_csv_says_none_was_published() -> 
 
     with pytest.raises(DeepOriginException, match="published no results file"):
         search.get_results()
+
+
+# -- run() refuses to submit a second execution over a live one ---------------
+
+
+@pytest.mark.parametrize("status", ["Created", "Queued", "Running"])
+def test_run_refuses_to_resubmit_over_a_live_execution(status: str) -> None:
+    """A search that is still going is never submitted a second time."""
+    client = _recording_client()
+    search = _search(client)
+    search.update_from_dto({**_dto(), "status": status})
+
+    with pytest.raises(ValueError, match="already"):
+        search.run()
+
+    assert client.executions.create_calls == []
+    assert search.id == "exec-1"
+
+
+def test_the_resubmission_refusal_points_at_the_live_execution() -> None:
+    """The refusal names the execution and says what to call instead."""
+    client = _recording_client()
+    search = _search(client)
+    search.update_from_dto({**_dto(), "status": "Running"})
+
+    with pytest.raises(ValueError) as caught:
+        search.run()
+
+    message = str(caught.value)
+    assert "exec-1" in message
+    assert "wait()" in message
+    assert "duplicate()" in message
+
+
+@pytest.mark.parametrize("status", ["Completed", "Failed", "Cancelled"])
+def test_run_again_after_a_terminal_status_submits_once_more(status: str) -> None:
+    """A finished search may be re-run: only a live one is refused."""
+    client = _recording_client()
+    search = _search(client)
+    search.update_from_dto({**_dto(), "status": status})
+
+    search.run()
+
+    assert len(client.executions.create_calls) == 1
+
+
+def test_a_duplicate_of_a_live_search_can_still_be_run() -> None:
+    """The refusal is per instance: duplicate() gives a runnable copy."""
+    client = _recording_client()
+    search = _search(client)
+    search.update_from_dto({**_dto(), "status": "Running"})
+
+    copy = search.duplicate()
+    copy.client = client  # ty:ignore[invalid-assignment]
+    copy.run()
+
+    assert len(client.executions.create_calls) == 1
+    assert search.id == "exec-1"
+
+
+# -- the query leaving Deep Origin is announced at submission -----------------
+
+
+def test_run_warns_that_a_third_party_library_sees_the_query() -> None:
+    """Submitting a onepot search says so in the session, not only in a property."""
+    client = _recording_client()
+    search = _search(client, libraries=["onepot"], limit=100)
+
+    with pytest.warns(UserWarning, match="onepot"):
+        search.run()
+
+
+def test_start_warns_that_a_third_party_library_sees_the_query() -> None:
+    """The asynchronous route announces the egress too."""
+    client = _recording_client()
+    search = _search(client, libraries=["onepot"], limit=100)
+
+    with pytest.warns(UserWarning, match="onepot"):
+        search.start()
+
+
+def test_the_egress_warning_says_the_query_leaves_deep_origin() -> None:
+    """The warning names what leaves and where it goes."""
+    client = _recording_client()
+    search = _search(client, libraries=["enamine_real_synthons", "onepot"])
+
+    with pytest.warns(UserWarning) as caught:
+        search.run()
+
+    text = " ".join(str(w.message) for w in caught)
+    assert "onepot" in text
+    assert "enamine_real_synthons" not in text
+    assert "Deep Origin" in text
+
+
+def test_a_search_without_a_third_party_library_does_not_warn() -> None:
+    """The default search stays silent."""
+    client = _recording_client()
+    search = _search(client)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        search.run()
+
+
+# -- get_results() only reads this execution's payload ------------------------
+
+
+def test_get_results_refuses_another_executions_payload() -> None:
+    """A DTO that describes a different execution is refused, not trusted."""
+    client = _recording_client()
+    search = _search(client)
+    search.update_from_dto(_dto())
+    other = {**_completed_dto(), "executionId": "exec-2"}
+
+    with pytest.raises(ValueError, match="exec-2"):
+        search.get_results(other)
+
+    assert search.results_csv_path is None
+    assert search.row_count is None
+
+
+def test_get_results_accepts_this_executions_own_payload() -> None:
+    """The documented shortcut still works."""
+    client = _recording_client()
+    search = _search(client)
+    search.update_from_dto(_dto())
+
+    df = search.get_results(_completed_dto())
+
+    assert len(df) == 1
+    assert search.row_count == 42
+
+
+def test_get_results_accepts_a_payload_that_names_no_execution() -> None:
+    """A payload without an executionId cannot contradict this instance."""
+    client = _recording_client()
+    search = _search(client)
+    search.update_from_dto(_dto())
+    anonymous = {k: v for k, v in _completed_dto().items() if k != "executionId"}
+
+    assert len(search.get_results(anonymous)) == 1
+
+
+# -- duplicate() leaves no trace of the source run ----------------------------
+
+
+def test_duplicate_of_a_finished_search_has_no_execution_data() -> None:
+    """Reading lifecycle fields on a copy reports no data instead of raising."""
+    client = _recording_client()
+    search = _search(client)
+    search.run()
+
+    copy = search.duplicate()
+
+    assert copy.dto is None
+    assert copy.progress is None
+    assert copy.runtime is None
+    assert copy.created_at is None
+    assert copy.started_at is None
+    assert copy.completed_at is None
+    assert copy.session is None
+
+
+def test_duplicate_does_not_share_the_sources_watch_task() -> None:
+    """A copy must not be able to cancel a watch running on the source."""
+    client = _recording_client()
+    search = _search(client)
+    search.run()
+    search._watch_task = object()  # ty:ignore[invalid-assignment]
+
+    assert search.duplicate()._watch_task is None
+
+
+# -- rehydrating a stored execution cannot raise on odd stored values ---------
+
+
+def test_from_dto_keeps_only_string_libraries() -> None:
+    """A stored library list of objects still rehydrates into usable strings."""
+    search = LigandSearch.from_dto(_dto(libraries=[{"id": "onepot"}]))
+
+    assert all(isinstance(name, str) for name in search.libraries)
+    assert search.sends_query_to_third_party is False
+
+
+@pytest.mark.parametrize(
+    "libraries",
+    [[{"id": "onepot"}], [["onepot"]], [1], [None]],
+    ids=["dict", "list", "int", "none"],
+)
+def test_a_search_rehydrated_with_odd_libraries_is_refused_on_rerun(
+    libraries: list,
+) -> None:
+    """Re-running such a record fails validation rather than raising TypeError."""
+    search = LigandSearch.from_dto(_dto(libraries=libraries))
+
+    assert search.sends_query_to_third_party is False
+    with pytest.raises(ValueError, match="Unknown libraries"):
+        search._make_payload()
+
+
+def test_from_dto_does_not_parse_an_absurdly_long_stored_smiles(monkeypatch) -> None:
+    """A stored SMILES far longer than any real molecule is read as absent.
+
+    It is never handed to the structure parser, which is native code and can
+    fail in ways Python cannot catch.
+    """
+
+    def never(*args, **kwargs):
+        raise AssertionError("the stored SMILES must not reach the parser")
+
+    monkeypatch.setattr(Ligand, "from_smiles", staticmethod(never))
+
+    search = LigandSearch.from_dto(_dto(query={"smiles": "C" * 100_000}))
+
+    assert search.query is None
+
+
+def test_from_dto_still_parses_a_stored_smiles_at_the_length_bound(
+    monkeypatch,
+) -> None:
+    """The bound is above any real molecule: a long but bounded SMILES is parsed."""
+    seen: list[str] = []
+    real = Ligand.from_smiles
+
+    def record(value: str) -> Ligand:
+        seen.append(value)
+        return real(_QUERY_SMILES)
+
+    monkeypatch.setattr(Ligand, "from_smiles", staticmethod(record))
+    smiles = "C" * ligand_search._MAX_STORED_SMILES_LENGTH
+
+    search = LigandSearch.from_dto(_dto(query={"smiles": smiles}))
+
+    assert seen == [smiles]
+    assert search.query is not None
+
+
+# -- a malformed results summary is read defensively --------------------------
+
+
+@pytest.mark.parametrize(
+    "row_count", ["oops", None, [], {}], ids=["text", "absent", "list", "dict"]
+)
+def test_a_row_count_that_is_not_a_number_is_read_as_absent(row_count: object) -> None:
+    """A row count the tool did not fill in correctly does not raise out of get_results."""
+    pointer = LigandSearch._pointer_from_summary(
+        {"results_csv": "a/b.csv", "row_count": row_count}
+    )
+
+    assert pointer is not None
+    assert pointer["row_count"] is None
+
+
+def test_a_row_count_sent_as_text_is_read_as_an_int() -> None:
+    """A numeric string is converted, so row_count is always an int or None."""
+    pointer = LigandSearch._pointer_from_summary(
+        {"results_csv": "a/b.csv", "row_count": "7"}
+    )
+
+    assert pointer["row_count"] == 7
+    assert type(pointer["row_count"]) is int
+
+
+@pytest.mark.parametrize(
+    "csv_path", [["a/b.csv"], {"path": "a/b.csv"}, 7], ids=["list", "dict", "int"]
+)
+def test_a_results_path_that_is_not_text_names_no_results_file(
+    csv_path: object,
+) -> None:
+    """A non-string path is no pointer at all, rather than its repr."""
+    assert LigandSearch._pointer_from_summary({"results_csv": csv_path}) is None
+
+
+def test_a_null_truncated_falls_through_to_cap_hit() -> None:
+    """An explicit null ``truncated`` must not mask the ``cap_hit`` beside it."""
+    pointer = LigandSearch._pointer_from_summary(
+        {"csv_file_path": "a/b.csv", "truncated": None, "cap_hit": True}
+    )
+
+    assert pointer["cap_hit"] is True
+
+
+def test_truncated_still_wins_when_it_is_set() -> None:
+    """The create-call summary field is still preferred when it carries a value."""
+    pointer = LigandSearch._pointer_from_summary(
+        {"results_csv": "a/b.csv", "truncated": True, "cap_hit": False}
+    )
+
+    assert pointer["cap_hit"] is True
+
+
+# -- an ingestion that ended without success is terminal, not retryable -------
+
+
+def test_a_failed_ingestion_is_not_reported_as_try_again_later() -> None:
+    """Retrying would return the same error forever, so do not invite it."""
+    search = _queued_search(ingestion={"status": "Failed"}, rows=[])
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        with pytest.raises(DeepOriginException) as caught:
+            search.get_results()
+
+    message = str(caught.value)
+    assert "again in a moment" not in message
+    assert "exec-1" in message
+    assert "ingest" in message
+
+
+def test_a_failed_ingestion_that_still_published_a_row_is_read() -> None:
+    """A row that is there is used, whatever the ingestion status said."""
+    search = _queued_search(
+        ingestion={"status": "Failed"}, rows=[{"data": _result_row()}]
+    )
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        df = search.get_results()
+
+    assert len(df) == 1
+
+
+# -- run() waits only when it has to ------------------------------------------
+
+
+def test_run_does_not_wait_when_the_create_already_finished() -> None:
+    """A search that returns in the create call costs no extra poll."""
+    client = _recording_client()
+
+    _search(client).run()
+
+    assert client.executions.wait_calls == []
+
+
+def test_run_falls_back_to_the_create_payload_when_the_wait_returns_nothing() -> None:
+    """A wait that reports no payload must not lose the one the create returned.
+
+    Without the fallback the run reports an attribute error on ``None`` instead
+    of saying which execution is still going.
+    """
+
+    class _EmptyWait(_RecordingExecutions):
+        """Executions double whose wait returns no payload at all."""
+
+        def wait(self, executions: str, *, poll_interval: float, timeout) -> list[dict]:
+            self.wait_calls.append({"poll_interval": poll_interval, "timeout": timeout})
+            return []
+
+    created = {**_completed_dto(), "status": "Running"}
+    client = _RecordingClient(_EmptyWait(created=created))
+
+    with pytest.raises(DeepOriginException, match="has not finished") as caught:
+        _search(client).run()
+
+    assert client.executions.wait_calls != []
+    assert "exec-1" in str(caught.value)
+
+
+# -- a rejected input points at the tool version that accepts it --------------
+
+
+class _RejectingExecutions(_RecordingExecutions):
+    """Executions double whose create is refused by the platform."""
+
+    def __init__(self, *, error: Exception) -> None:
+        super().__init__(created=_completed_dto())
+        self.error = error
+
+    def create(self, *, tool_key: str, tool_version: str, data: dict) -> dict:
+        self.create_calls.append(
+            {"tool_key": tool_key, "tool_version": tool_version, "data": data}
+        )
+        raise self.error
+
+
+def _rejecting(error: Exception) -> _RecordingClient:
+    """Build a client double whose create raises ``error``."""
+    return _RecordingClient(_RejectingExecutions(error=error))
+
+
+def _bad_request() -> DeepOriginException:
+    """The platform's own rejection of a limit the registered tool will not take."""
+    return DeepOriginException(
+        title="Bad request",
+        message="limit: 50000 is greater than the maximum of 1000",
+        http_status=400,
+    )
+
+
+def test_a_rejected_large_limit_names_the_version_that_accepts_it() -> None:
+    """The opaque platform message is kept and the prerequisite spelled out."""
+    error = _bad_request()
+    client = _rejecting(error)
+    search = _search(client, limit=50_000)
+
+    with pytest.raises(DeepOriginException) as caught:
+        search.run()
+
+    message = str(caught.value)
+    assert LIGAND_SEARCH_LARGE_LIMIT_MIN_VERSION in message
+    assert "50000" in message
+    assert caught.value.__cause__ is error
+
+
+def test_start_names_the_version_that_accepts_a_large_limit_too() -> None:
+    """The asynchronous route gives the same hint."""
+    client = _rejecting(_bad_request())
+    search = _search(client, limit=50_000)
+
+    with pytest.raises(DeepOriginException) as caught:
+        search.start()
+
+    assert LIGAND_SEARCH_LARGE_LIMIT_MIN_VERSION in str(caught.value)
+
+
+def test_a_rejection_of_a_limit_the_oldest_tool_takes_is_passed_through() -> None:
+    """At the ceiling every registered release accepts, the hint would be wrong."""
+    error = _bad_request()
+    client = _rejecting(error)
+    search = _search(client, limit=LIGAND_SEARCH_CAPPED_LIMIT_MAX)
+
+    with pytest.raises(DeepOriginException) as caught:
+        search.run()
+
+    assert caught.value is error
+
+
+def test_the_first_limit_above_the_old_ceiling_gets_the_hint() -> None:
+    """One above that ceiling is the first value an older release refuses."""
+    client = _rejecting(_bad_request())
+    search = _search(client, limit=LIGAND_SEARCH_CAPPED_LIMIT_MAX + 1)
+
+    with pytest.raises(DeepOriginException) as caught:
+        search.run()
+
+    assert LIGAND_SEARCH_LARGE_LIMIT_MIN_VERSION in str(caught.value)
+
+
+def test_a_restriction_is_not_rewritten_as_a_tool_version_problem() -> None:
+    """A licensing or billing rejection keeps its own type and message."""
+    error = PlatformRestrictionError(
+        "This organization may not run this tool", action="Ask an administrator"
+    )
+    client = _rejecting(error)
+    search = _search(client, limit=50_000)
+
+    with pytest.raises(PlatformRestrictionError) as caught:
+        search.run()
+
+    assert caught.value is error
+
+
+def test_a_server_error_is_not_rewritten_as_a_tool_version_problem() -> None:
+    """Only the platform's input rejection can be about the registered version."""
+    error = DeepOriginException(title="Server error", message="boom", http_status=500)
+    client = _rejecting(error)
+    search = _search(client, limit=50_000)
+
+    with pytest.raises(DeepOriginException) as caught:
+        search.run()
+
+    assert caught.value is error
+
+
+# -- the documented wait behaviour matches the code ---------------------------
+
+
+def test_the_run_docs_describe_what_infinity_does_to_each_wait() -> None:
+    """Infinity is refused for one argument and accepted for the other."""
+    doc = re.sub(r"\s+", " ", LigandSearch.run.__doc__ or "").replace("`", "")
+    sentences = [s for s in re.split(r"(?<=[.;])\s+", doc) if "infinity" in s]
+
+    assert sentences
+    for sentence in sentences:
+        assert "poll_interval" in sentence
+        assert "timeout" in sentence
+
+
+def test_the_run_docs_say_reading_results_can_outlast_the_timeout() -> None:
+    """The queued route can spend the ingestion wait on top of ``timeout``."""
+    doc = LigandSearch.run.__doc__ or ""
+
+    assert "ingest" in doc
+    assert f"{SYNC_RUN_INGESTION_TIMEOUT_SECONDS:.0f}" in doc
+
+
+def test_the_limit_docs_name_the_tool_version_a_large_limit_needs() -> None:
+    """A caller reading the signature learns the prerequisite before running."""
+    doc = LigandSearch.__init__.__doc__ or ""
+
+    assert LIGAND_SEARCH_LARGE_LIMIT_MIN_VERSION in doc
+
+
+def test_the_limit_docs_point_a_large_search_at_the_asynchronous_route() -> None:
+    """The documented ceiling is what the tool accepts, not a promised runtime."""
+    doc = re.sub(r"\s+", " ", LigandSearch.__init__.__doc__ or "").replace("`", "")
+    section = doc[doc.index("limit:") : doc.index("tool_version:")]
+
+    assert "start" in section
+    assert "wait" in section

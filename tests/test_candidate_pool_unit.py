@@ -44,10 +44,12 @@ from deeporigin.utils.constants import (
     CANDIDATE_NOTATION_MARKER,
     CANDIDATE_PROPERTY_REASON_PREFIX,
     CANDIDATE_REASON_BELOW_BUDGET,
+    CANDIDATE_REASON_COST_CAP,
     CANDIDATE_REASON_DUPLICATE,
     CANDIDATE_REASON_EXCLUDED_KNOWN,
     CANDIDATE_REASON_FIXED_CORE_LOST,
     CANDIDATE_REASON_MISSING_PROPERTY,
+    CANDIDATE_REASON_NO_POSE,
     CANDIDATE_REASON_UNPARSABLE_STRUCTURE,
     CANDIDATE_REASON_UNSUPPORTED_NOTATION,
     CANDIDATE_REASONS,
@@ -223,6 +225,27 @@ def test_core_with_element_alternatives_is_part_of_the_core() -> None:
     assert sites == {"s1": (0,)}
 
 
+def test_a_group_bonded_to_the_core_twice_is_one_site() -> None:
+    """A fused or bridging group is one site, with every atom of it, as documented.
+
+    The group is bonded to the core at two atoms, so replacing it opens the
+    ring it closes; the decomposition reports such a group the same way.
+    """
+    bridged = attachment_sites("c1ccc2c(c1)OCO2", BENZENE)
+    fused = attachment_sites("C1CCc2ccccc2C1", BENZENE)
+
+    assert bridged == {"s1": (6, 7, 8)}
+    assert _symbols("c1ccc2c(c1)OCO2", bridged["s1"]) == ["O", "C", "O"]
+    assert fused == {"s1": (0, 1, 2, 9)}
+
+
+def test_a_fused_group_and_a_plain_substituent_are_separate_sites() -> None:
+    """A single-bond substituent next to a fused group is still its own site."""
+    sites = attachment_sites("Cc1ccc2c(c1)OCO2", BENZENE, allow_multiple_matches=True)
+
+    assert sites == {"s1": (0,), "s2": (7, 8, 9)}
+
+
 def test_no_substituent_raises() -> None:
     """A hit that is the core, or has only hydrogen outside it, has no site."""
     with pytest.raises(ValueError, match="no substituents outside the core"):
@@ -331,6 +354,11 @@ def test_unusable_core_raises_with_the_cause(
 
 
 def _search_results() -> pd.DataFrame:
+    """Three search hits whose property columns all hold different values.
+
+    No two property columns share a value, so a mapping that sends a column to
+    the wrong place changes what the table says instead of staying invisible.
+    """
     return pd.DataFrame(
         {
             "row_id": [1, 2, 3],
@@ -343,13 +371,57 @@ def _search_results() -> pd.DataFrame:
             "score_is_lower_bound": ["True", "False", ""],
             "vendor_molecular_weight": [170.6, 215.1, 154.2],
             "vendor_logp": [1.9, 2.1, 1.4],
-            "vendor_tpsa": [29.1, 29.1, 29.1],
-            "hbd": [1, 1, 1],
-            "hba": [1, 1, 1],
-            "rotatable_bonds": [1, 1, 1],
-            "heavy_atoms": [11, 11, 11],
+            "vendor_tpsa": [29.1, 31.2, 33.3],
+            "hbd": [1, 2, 3],
+            "hba": [4, 5, 6],
+            "rotatable_bonds": [7, 8, 9],
+            "heavy_atoms": [11, 12, 13],
         }
     )
+
+
+def test_adapter_source_columns_are_columns_the_tools_write() -> None:
+    """Every column the adapters read is one of the documented result columns.
+
+    The adapters fall back to an all-missing column for a source column that is
+    absent, so a column renamed on the tool side would otherwise be noticed
+    only as values that RDKit quietly recomputes, or as a score that disappears.
+    """
+    search_columns = set(constants.LIGAND_SEARCH_RESULTS_CSV_COLUMNS)
+    enumeration_columns = set(constants.ENUMERATOR_RESULTS_CSV_COLUMNS) | set(
+        constants.ENUMERATOR_RDKIT_DESCRIPTOR_COLUMNS
+    )
+
+    assert set(candidate_pool._SEARCH_COLUMNS) <= search_columns
+    assert set(candidate_pool._ENUMERATION_COLUMNS) <= enumeration_columns
+    assert "smiles" in search_columns & enumeration_columns
+
+
+def test_adapter_target_columns_are_columns_of_the_candidate_table() -> None:
+    """Every column the adapters write is one the table declares."""
+    targets = set(candidate_pool._SEARCH_COLUMNS.values()) | set(
+        candidate_pool._ENUMERATION_COLUMNS.values()
+    )
+
+    assert targets <= set(CANDIDATE_TABLE_DTYPES)
+
+
+def test_the_table_spells_the_structure_and_descriptor_names_the_tools_write() -> None:
+    """The table's structure and descriptor columns are the names the tools write.
+
+    The table spells its own names instead of unpacking the tool's column
+    tuples, so a name or an order that changes on the tool side fails here,
+    naming both spellings, rather than breaking the import of the constants.
+    """
+    descriptors = set(constants.ENUMERATOR_RDKIT_DESCRIPTOR_COLUMNS)
+    properties = {
+        column for column, dtype in CANDIDATE_TABLE_DTYPES.items() if dtype == "float64"
+    } - {"similarity", "source_score"}
+
+    assert properties == descriptors
+    assert "smiles" in constants.ENUMERATOR_RESULTS_CSV_COLUMNS
+    assert "smiles" in constants.LIGAND_SEARCH_RESULTS_CSV_COLUMNS
+    assert "smiles" in CANDIDATE_TABLE_DTYPES
 
 
 def test_search_adapter_renames_vendor_columns_and_dtypes() -> None:
@@ -363,11 +435,11 @@ def test_search_adapter_renames_vendor_columns_and_dtypes() -> None:
         assert str(out[column].dtype) == CANDIDATE_TABLE_DTYPES[column], column
     assert out["molecular_weight"].tolist() == [170.6, 215.1, 154.2]
     assert out["logp"].tolist() == [1.9, 2.1, 1.4]
-    assert out["tpsa"].tolist() == [29.1] * 3
-    assert out["hbond_donor_count"].tolist() == [1.0] * 3
-    assert out["hbond_acceptor_count"].tolist() == [1.0] * 3
-    assert out["rotatable_bond_count"].tolist() == [1.0] * 3
-    assert out["heavy_atoms"].tolist() == [11, 11, 11]
+    assert out["tpsa"].tolist() == [29.1, 31.2, 33.3]
+    assert out["hbond_donor_count"].tolist() == [1.0, 2.0, 3.0]
+    assert out["hbond_acceptor_count"].tolist() == [4.0, 5.0, 6.0]
+    assert out["rotatable_bond_count"].tolist() == [7.0, 8.0, 9.0]
+    assert out["heavy_atoms"].tolist() == [11, 12, 13]
     assert out["source_score"].tolist() == [0.9, 0.0, 0.7]
     assert out["source_row_id"].tolist() == [1, 2, 3]
     assert out["score_is_lower_bound"].tolist()[:2] == [True, False]
@@ -444,6 +516,36 @@ def test_search_adapter_rejects_bad_arguments_and_values() -> None:
         search_hits_to_candidates(twice, mode="ECFP4", parent_smiles=HIT)
 
 
+@pytest.mark.parametrize(
+    "value",
+    [float("inf"), float("-inf"), 1e30, 1.5, "abc"],
+    ids=["infinity", "minus infinity", "too large", "not whole", "not a number"],
+)
+def test_a_whole_number_column_that_cannot_hold_a_value_names_the_column(
+    value: object,
+) -> None:
+    """Every value a whole-number column cannot hold raises and names that column."""
+    results = _search_results().assign(row_id=[1, 2, value])
+
+    with pytest.raises(ValueError, match="source_row_id"):
+        search_hits_to_candidates(results, mode="ECFP4", parent_smiles=HIT)
+
+
+def test_a_text_column_holds_text_whatever_the_source_wrote() -> None:
+    """A source that writes numbers in a text column gives text, not numbers.
+
+    The table says its ``object`` columns hold text, and callers read them as
+    text: a library column of numbers would answer every string test with a
+    missing value instead.
+    """
+    results = _search_results().assign(library=[7, 8, 9])
+
+    out = search_hits_to_candidates(results, mode="ECFP4", parent_smiles=HIT)
+
+    assert out["library"].tolist() == ["7", "8", "9"]
+    assert out["library"].str.startswith("7").tolist() == [True, False, False]
+
+
 def test_search_adapter_reads_true_false_and_blank_flags_of_any_type() -> None:
     """The flag may be text, real booleans with gaps, or numbers."""
     base = _search_results()
@@ -475,23 +577,29 @@ def test_search_adapter_reads_true_false_and_blank_flags_of_any_type() -> None:
 
 
 def _enumeration_results() -> pd.DataFrame:
+    """Three enumerated products whose property columns all hold different values.
+
+    As for the search results, no two property columns share a value, and the
+    parent ligand is filled in on two of the rows, so a column that is carried
+    to the wrong place, or not carried at all, shows up in the table.
+    """
     return pd.DataFrame(
         {
             "row_id": [1, 2, 3],
             "smiles": [_para("Cl"), _para("Br"), _para("F")],
             "parent_smiles": [HIT, HIT, np.nan],
             "enumeration_mode": ["MMP"] * 3,
-            "parent_ligand_id": ["", "", ""],
+            "parent_ligand_id": ["lig-1", "lig-2", ""],
             "job_type": ["ANALOGUE"] * 3,
             "replace_ix": ["[11]", "[11]", "[11]"],
             "radius": [3, 3, 3],
             "formal_charge": [0, 0, 0],
             "molecular_weight": [170.6, 215.1, np.nan],
-            "hbond_donor_count": [1, 1, 1],
-            "hbond_acceptor_count": [1, 1, 1],
+            "hbond_donor_count": [1, 2, 3],
+            "hbond_acceptor_count": [4, 5, 6],
             "logp": [1.9, 2.1, 1.4],
-            "tpsa": [29.1, 29.1, 29.1],
-            "rotatable_bond_count": [1, 1, 1],
+            "tpsa": [29.1, 31.2, 33.3],
+            "rotatable_bond_count": [7, 8, 9],
         }
     )
 
@@ -520,8 +628,63 @@ def test_enumeration_adapter_keeps_names_and_marks_origin() -> None:
     )  # the missing cell takes the argument
     assert out["molecular_weight"].iloc[:2].tolist() == [170.6, 215.1]
     assert pd.isna(out["molecular_weight"].iloc[2])
+    assert out["parent_ligand_id"].tolist() == ["lig-1", "lig-2", ""]
     assert "formal_charge" not in out.columns
     assert "radius" not in out.columns
+
+
+@pytest.mark.parametrize(
+    ("source_column", "table_column"),
+    [
+        ("hbd", "hbond_donor_count"),
+        ("hba", "hbond_acceptor_count"),
+        ("rotatable_bonds", "rotatable_bond_count"),
+        ("vendor_molecular_weight", "molecular_weight"),
+        ("vendor_logp", "logp"),
+        ("vendor_tpsa", "tpsa"),
+        ("heavy_atoms", "heavy_atoms"),
+    ],
+)
+def test_search_adapter_puts_each_property_in_its_own_column(
+    source_column: str, table_column: str
+) -> None:
+    """Each vendor property reaches its own table column and no other.
+
+    The three count columns hold different values, so a map that swaps two of
+    them (donors for acceptors, say) is caught here instead of passing because
+    every count happened to be the same number.
+    """
+    results = _search_results()
+
+    out = search_hits_to_candidates(results, mode="ECFP4", parent_smiles=HIT)
+
+    assert out[table_column].tolist() == results[source_column].astype(float).tolist()
+
+
+@pytest.mark.parametrize(
+    "column",
+    [
+        "hbond_donor_count",
+        "hbond_acceptor_count",
+        "rotatable_bond_count",
+        "molecular_weight",
+        "logp",
+        "tpsa",
+    ],
+)
+def test_enumeration_adapter_puts_each_property_in_its_own_column(
+    column: str,
+) -> None:
+    """Each descriptor the enumerator writes reaches the column of that name."""
+    results = _enumeration_results()
+
+    out = enumeration_to_candidates(results, site="s1", parent_smiles=HIT)
+
+    expected = results[column].astype(float).tolist()
+    assert out[column].iloc[:2].tolist() == expected[:2]
+    assert (out[column].iloc[2] == expected[2]) or (
+        pd.isna(out[column].iloc[2]) and pd.isna(expected[2])
+    )
 
 
 def test_enumeration_adapter_empty_and_invalid_inputs() -> None:
@@ -629,6 +792,7 @@ def test_reason_and_stage_vocabulary_is_complete() -> None:
         "rank",
         "annotate",
     )
+    assert candidate_pool._STAGE_ASSEMBLE in CANDIDATE_STAGES
 
 
 def test_table_columns_and_dtypes_are_the_documented_ones_in_order() -> None:
@@ -824,7 +988,7 @@ def test_hit_and_exclude_set_are_removed_with_reason() -> None:
         )
     }
 
-    result = _run(sources, exclude=[known, "not a structure", 5, _para("I")])
+    result = _run(sources, exclude=[known, _para("I")])
     stage = _stage(result)
 
     assert sorted(result.candidates["smiles"]) == sorted([_para("Br"), _para("F")])
@@ -835,7 +999,77 @@ def test_hit_and_exclude_set_are_removed_with_reason() -> None:
     listed = result.dropped
     assert set(listed["reason"]) == {CANDIDATE_REASON_EXCLUDED_KNOWN}
     assert sorted(listed["detail"]) == ["", "the hit"]
-    assert any("2 entries could not be read" in note for note in stage.notes)
+
+
+class _Structure:
+    """A structure object, as a caller might hold one, that is not a SMILES string."""
+
+    def __init__(self, smiles: str) -> None:
+        self.smiles = smiles
+
+
+@pytest.mark.parametrize(
+    ("entry", "shown"),
+    [
+        ("not a structure", "'not a structure'"),
+        ("c1ccccc", "'c1ccccc'"),
+        ("", "''"),
+        ("   ", "'   '"),
+        (5, "5"),
+        (None, "None"),
+    ],
+)
+def test_exclude_entry_that_cannot_be_read_is_refused_with_its_position(
+    entry: object, shown: str
+) -> None:
+    """An entry that is not a readable structure stops the run instead of being ignored.
+
+    An ignored entry would leave the structure in the pool, so it would be
+    registered and docked although the caller asked never to propose it.
+    """
+    sources = {ENUM_S1: _enum([_para("Cl"), _para("Br")])}
+
+    with pytest.raises(ValueError, match="exclude") as excinfo:
+        _run(sources, exclude=[_para("Cl"), entry])
+
+    assert "1" in str(excinfo.value)
+    assert shown in str(excinfo.value)
+
+
+def test_exclude_entry_that_is_a_structure_object_is_refused() -> None:
+    """An object carrying a structure is not a SMILES string, so it is refused."""
+    sources = {ENUM_S1: _enum([_para("Cl"), _para("Br")])}
+    victim = _para("Cl")
+
+    with pytest.raises(ValueError, match="exclude"):
+        _run(sources, exclude=[_Structure(victim)])
+    with pytest.raises(ValueError, match="exclude"):
+        candidate_pool.checked_exclude([_Structure(victim)])
+
+
+def test_exclude_is_checked_before_any_structure_is_read() -> None:
+    """The entries are checked with the other arguments, before the pool is touched."""
+    frame = _enum([_para("Cl")])
+    before = frame.copy()
+
+    with pytest.raises(ValueError, match="exclude"):
+        _run({ENUM_S1: frame}, exclude=["not a structure"])
+
+    pd.testing.assert_frame_equal(frame, before)
+
+
+@pytest.mark.parametrize(
+    "spelling",
+    ["Clc1ccc(NC(C)=O)cc1", "CC(=O)Nc1ccc(Cl)cc1.Cl", "CC(=O)Nc1ccc(Cl)cc1"],
+)
+def test_exclude_still_accepts_a_structure_written_another_way(spelling: str) -> None:
+    """Only unreadable entries are refused; another spelling of the same structure works."""
+    sources = {ENUM_S1: _enum([_para("Cl"), _para("Br")])}
+
+    result = _run(sources, exclude=[spelling])
+
+    assert result.candidates["smiles"].tolist() == [_para("Br")]
+    assert _stage(result).reasons == {CANDIDATE_REASON_EXCLUDED_KNOWN: 1}
 
 
 @pytest.mark.parametrize(
@@ -892,6 +1126,65 @@ def test_property_completion_fills_only_missing_values() -> None:
     other = _run({ENUM_S1: _enum([smiles])}).candidates.iloc[0]
     assert other["molecular_weight"] == pytest.approx(Descriptors.MolWt(mol))
     assert other["heavy_atoms"] == mol.GetNumHeavyAtoms()
+
+
+def test_properties_of_a_salt_are_recomputed_for_the_structure_that_is_kept() -> None:
+    """A value a source states for the salt does not judge the desalted structure.
+
+    The counter-ion is dropped when the row is keyed, so the structure that is
+    proposed and docked is the free base; a window on the weight of the salt
+    would otherwise remove a free base that is well inside it.
+    """
+    salt = "CC(=O)Nc1ccc(Cl)cc1.Cl"
+    free_base = Chem.MolFromSmiles(normalize_structure(salt))
+    assert Descriptors.MolWt(free_base) < 200 < 206.07  # the salt is over the window
+    hits = pd.DataFrame(
+        {
+            "smiles": [salt],
+            "row_id": [1],
+            "score": [0.9],
+            "library": ["onepot"],
+            "vendor_molecular_weight": [206.07],
+            "hbd": [9.0],
+        }
+    )
+    source = search_hits_to_candidates(hits, mode="ECFP4", parent_smiles=HIT)
+    assert source["molecular_weight"].tolist() == [206.07]
+
+    result = _run(
+        {SEARCH_ECFP4: source},
+        property_filters=[PropertyFilter("molecular_weight", maximum=200)],
+    )
+
+    row = result.candidates.iloc[0]
+    assert row["structure_key"] == normalize_structure(salt)
+    assert row["molecular_weight"] == pytest.approx(Descriptors.MolWt(free_base))
+    assert row["hbond_donor_count"] == Lipinski.NumHDonors(free_base)
+
+
+def test_properties_of_a_charged_form_are_recomputed_for_the_neutral_key() -> None:
+    """Neutralizing a structure also makes the values the source stated stale."""
+    charged = "CC(=O)Nc1ccc(CC(=O)[O-])cc1"
+    neutral = Chem.MolFromSmiles(normalize_structure(charged))
+    frame = _enum([charged], molecular_weight=[500.0], hbond_donor_count=[0.0])
+
+    row = _run({ENUM_S1: frame}).candidates.iloc[0]
+
+    assert row["molecular_weight"] == pytest.approx(Descriptors.MolWt(neutral))
+    assert row["hbond_donor_count"] == Lipinski.NumHDonors(neutral)
+
+
+def test_properties_of_a_structure_written_another_way_are_kept() -> None:
+    """A structure written in another valid way is the same compound, so its values stand."""
+    written = "Clc1ccc(NC(C)=O)cc1"  # the same compound as _para("Cl")
+    assert normalize_structure(written) == normalize_structure(_para("Cl"))
+    assert written != normalize_structure(written)
+    frame = _enum([written], molecular_weight=[123.0], logp=[9.5])
+
+    row = _run({ENUM_S1: frame}, property_filters=()).candidates.iloc[0]
+
+    assert row["molecular_weight"] == 123.0
+    assert row["logp"] == 9.5
 
 
 def _with_properties(smiles: str, **values) -> pd.DataFrame:
@@ -984,6 +1277,46 @@ def test_missing_property_is_counted_not_silent() -> None:
     assert listed.loc[_para("Cl"), "detail"] == "missing source_score"
 
 
+def test_one_missing_value_counts_once_whatever_the_number_of_windows() -> None:
+    """Two windows on one column see one missing value, not one each.
+
+    Both windows report the same missing value for the row, so counting the
+    entries as written would say more rows failed than the stage removed, and
+    repeat the same words in the listed detail.
+    """
+    sources = {SEARCH_ECFP4: _search([_para("Cl"), _para("Br"), _para("F")])}
+    sources[SEARCH_ECFP4]["source_score"] = [np.nan, np.nan, 0.5]
+    windows = [
+        PropertyFilter("source_score", minimum=0.1),
+        PropertyFilter("source_score", maximum=0.9),
+    ]
+
+    result = _run(sources, property_filters=windows)
+    stage = _stage(result)
+
+    assert result.candidates["smiles"].tolist() == [_para("F")]
+    assert stage.reasons == {CANDIDATE_REASON_MISSING_PROPERTY: 2}
+    assert set(result.dropped["detail"]) == {"missing source_score"}
+    assert stage.notes == ()
+
+
+def test_a_row_outside_two_windows_is_still_counted_under_each() -> None:
+    """A row that really fails two different windows is listed and tallied under both."""
+    frames = [
+        _with_properties(_para("Cl"), molecular_weight=600.0, logp=6.0),
+        _with_properties(_para("Br"), molecular_weight=700.0),
+        _with_properties(_para("F")),
+    ]
+    sources = {f"enum:s{n}": frame for n, frame in enumerate(frames, 1)}
+
+    stage = _stage(_run(sources))
+
+    assert stage.reasons == {MOLECULAR_WEIGHT_WINDOW: 2}
+    note = stage.notes[0]
+    assert "failed molecular_weight <= 500: 2" in note
+    assert "failed logp <= 5: 1" in note
+
+
 def test_reason_codes_written_by_assembly_are_the_documented_words() -> None:
     """Every reason assembling writes is one of the first seven words, or a property window."""
     scored = _enum(
@@ -1068,6 +1401,74 @@ def test_fixed_core_scope_all() -> None:
     assert _stage(plain).reasons == {CANDIDATE_REASON_FIXED_CORE_LOST: 2}
     assert sorted(labelled.candidates["smiles"]) == sorted(plain.candidates["smiles"])
     assert sorted(as_smiles.candidates["smiles"]) == sorted(plain.candidates["smiles"])
+
+
+@pytest.mark.parametrize(
+    ("core", "message"),
+    [
+        ("[N,O]c1ccc(cc1)NC(C)=O", "element constraint"),
+        ("[Cl,Br]c1ccc(cc1)NC(C)=O", "element constraint"),
+        ("[!#1]c1ccc(cc1)NC(C)=O", "element constraint"),
+        ("[*:5]c1ccc([*:5])cc1", "more than one atom of the core"),
+        ("[*:1]c1ccc([1*])cc1", "one style"),
+        ("[*:1]c1ccc(*)cc1", "Label every attachment point"),
+        ("c1ccc(cc1)NC(C)=O.OC", "disconnected fragments"),
+    ],
+)
+def test_fixed_core_is_refused_for_the_reasons_a_decomposition_refuses_it(
+    core: str, message: str
+) -> None:
+    """A core the decomposition refuses is refused on the fixed-core path too.
+
+    A terminal query atom with element alternatives is an attachment point to
+    RDKit, so leaving it in would drop the constraint and keep rows that do not
+    carry the element written.
+    """
+    sources = {ENUM_S1: _enum([_para("Cl"), "Cc1ccc(C)cc1"])}
+
+    with pytest.raises(ValueError, match=message):
+        _run(sources, fixed_core=core, fixed_core_scope="all")
+    with pytest.raises(ValueError, match=message):
+        candidate_pool.checked_core(core, "smarts", "all")
+
+
+def test_fixed_core_with_a_terminal_element_alternative_does_not_keep_other_elements() -> (
+    None
+):
+    """The refusal of a terminal alternative keeps rows without that element out of the pool."""
+    sources = {ENUM_S1: _enum([_para("Cl"), "Cc1ccc(C)cc1", "Oc1ccc(C)cc1"])}
+
+    with pytest.raises(ValueError, match="element constraint"):
+        _run(sources, fixed_core="[N,O]c1ccccc1", fixed_core_scope="all")
+
+
+@pytest.mark.parametrize(
+    "core",
+    [
+        "Nc1ccccc1",
+        "[OH]c1ccccc1",
+        "[#6]c1ccccc1",
+        "[c,n]1ccccc1",
+        "[*:1]c1ccc([*:2])cc1",
+        "[H]c1ccc(cc1)NC(C)=O",
+    ],
+)
+def test_fixed_core_still_accepts_the_cores_a_decomposition_accepts(core: str) -> None:
+    """The added checks refuse only what the decomposition refuses.
+
+    A terminal atom with one element, an inner query atom with alternatives,
+    labelled attachment points and an explicit hydrogen are all usable.
+    """
+    assert candidate_pool.checked_core(core, "smarts", "all") is not None
+
+
+def test_fixed_core_with_an_explicit_hydrogen_matches_a_substituted_position() -> None:
+    """An explicit hydrogen in the core is no constraint, as in a decomposition."""
+    sources = {ENUM_S1: _enum([_para("Cl"), _para("Br")])}
+
+    result = _run(sources, fixed_core="[H]c1ccc(cc1)NC(C)=O", fixed_core_scope="all")
+
+    assert sorted(result.candidates["smiles"]) == sorted([_para("Cl"), _para("Br")])
 
 
 def test_fixed_core_is_not_applied_to_a_structure_that_a_search_also_found() -> None:
@@ -1207,7 +1608,12 @@ def test_coverage_share_takes_one_candidate_from_each_site() -> None:
 
 
 def test_cut_without_enumerated_rows_still_fills_the_budget() -> None:
-    """With search hits only, the share meant for site coverage goes to other strategies."""
+    """With search hits only, the coverage share is filled from the one group they share.
+
+    Coverage groups on the site label, and every row that no enumeration
+    produced carries the label ``search``, so the share is spent on the next
+    most similar rows and those rows are still labelled ``coverage``.
+    """
     smiles = [_para(x) for x in _SUBSTITUENTS] + [_meta(x) for x in _SUBSTITUENTS]
     sources = {
         SEARCH_ECFP4: _search(smiles, scores=list(np.linspace(0.9, 0.1, len(smiles))))
@@ -1219,6 +1625,30 @@ def test_cut_without_enumerated_rows_still_fills_the_budget() -> None:
     assert set(result.candidates["site"]) == {"search"}
     assert set(result.candidates["origin"]) == {"search"}
     assert _stage(result).reasons == {CANDIDATE_REASON_BELOW_BUDGET: len(smiles) - 7}
+    assert CANDIDATE_SITE_SEARCH_LABEL in set(result.candidates["site"])
+    assert "coverage" in set(result.candidates["selected_by"])
+
+
+def test_coverage_of_a_search_only_pool_is_the_next_most_similar_rows() -> None:
+    """With one coverage group the share adds nothing the similarity order would not.
+
+    Coverage is keyed on the enumeration site, not on a decomposition of the
+    pool, so a pool of library hits has one group and the share comes down to
+    taking the next rows by similarity.
+    """
+    smiles = [_para(x) for x in _SUBSTITUENTS] + [_meta(x) for x in _SUBSTITUENTS]
+    sources = {
+        SEARCH_ECFP4: _search(smiles, scores=list(np.linspace(0.9, 0.1, len(smiles))))
+    }
+
+    default = _run(sources, budget=6)
+    no_coverage = _run(
+        sources, budget=6, shares={"score": 0.7, "diversity": 0.3, "coverage": 0.0}
+    )
+
+    assert sorted(default.candidates["structure_key"]) == sorted(
+        no_coverage.candidates["structure_key"]
+    )
 
 
 def test_budget_larger_than_pool_takes_all() -> None:
@@ -1268,6 +1698,49 @@ def test_candidate_ids_follow_structure_key_order_not_source_order() -> None:
     assert table.loc[_ortho("Cl"), "candidate_id"] == f"{RUN_PREFIX}-000002"
 
 
+def test_candidate_ids_are_renumbered_when_the_pool_changes() -> None:
+    """An id names a row of one table: a pool with one row more renumbers the rest.
+
+    The ordinal is a position among the structures that were chosen, so it
+    moves when the set does. The structure key is what stays the same, and is
+    the identity to carry between two assemblies of one pool.
+    """
+    first = [_para(x) for x in _SUBSTITUENTS[:4]]
+    second = [*first, "CC(=O)Nc1ccc(B(O)O)cc1"]  # sorts before all four
+    assert sorted(normalize_structure(s) for s in second)[0] == normalize_structure(
+        second[-1]
+    )
+
+    before = _run({ENUM_S1: _enum(first)}).candidates.set_index("structure_key")
+    after = _run({ENUM_S1: _enum(second)}).candidates.set_index("structure_key")
+
+    shared = before.index
+    assert set(shared) < set(after.index)
+    assert (
+        before.loc[shared, "candidate_id"].tolist()
+        != after.loc[shared, "candidate_id"].tolist()
+    )
+    again = _run({ENUM_S1: _enum(first)}).candidates.set_index("structure_key")
+    assert again["candidate_id"].to_dict() == before["candidate_id"].to_dict()
+
+
+def test_two_run_ids_that_begin_alike_give_the_same_candidate_ids() -> None:
+    """Only the first characters of the run id are in an id, as the run id documents."""
+    sources = {ENUM_S1: _enum([_para("Cl"), _para("Br")])}
+
+    one = _run(sources, run_id="project1-run1")
+    two = _run(sources, run_id="project1-run2")
+
+    assert one.candidates["candidate_id"].tolist() == [
+        "project1-000001",
+        "project1-000002",
+    ]
+    assert (
+        two.candidates["candidate_id"].tolist()
+        == one.candidates["candidate_id"].tolist()
+    )
+
+
 def test_dock_order_puts_score_picks_first() -> None:
     """The docking order follows the strategy, then similarity, then the id."""
     result = _run(_pool_of_many(), budget=14)
@@ -1282,6 +1755,77 @@ def test_dock_order_puts_score_picks_first() -> None:
     for _, group in table.groupby(table["selected_by"].map(rank)):
         similarity = group["similarity"].tolist()
         assert similarity == sorted(similarity, reverse=True)
+
+
+def test_a_row_no_strategy_chose_is_docked_after_every_strategy() -> None:
+    """A row labelled ``fill`` comes after score, diversity and coverage.
+
+    The selection labels a row ``fill`` when every strategy ran dry while the
+    budget was not spent. Such a row is the least wanted of the batch, so it is
+    docked last, after the rows a strategy asked for.
+    """
+    selected = _run(_pool_of_many(), budget=8).candidates
+    labels = [
+        "fill",
+        "coverage",
+        "diversity",
+        "score",
+        "fill",
+        "coverage",
+        "all",
+        "fill",
+    ]
+    relabelled = selected.assign(
+        selected_by=labels, similarity=np.linspace(0.9, 0.2, len(selected))
+    )
+
+    table = candidate_pool._finalise(relabelled, RUN_PREFIX)
+
+    assert table["selected_by"].tolist() == [
+        "score",
+        "all",
+        "diversity",
+        "coverage",
+        "coverage",
+        "fill",
+        "fill",
+        "fill",
+    ]
+    assert table["dock_order"].tolist() == list(range(len(table)))
+
+
+def test_a_structure_key_that_cannot_be_read_back_is_dropped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A key RDKit cannot parse is removed and listed, not carried without a molecule.
+
+    The key comes back from the normalization, so this cannot be provoked with
+    an input structure; the parse of that one key is made to fail instead.
+    """
+    lost = normalize_structure(_para("Br"))
+    real = Chem.MolFromSmiles
+
+    class _OneKeyFails:
+        """Stand-in for the RDKit namespace where one structure does not parse."""
+
+        def __getattr__(self, name: str):
+            """Return the attribute of the real namespace."""
+            return getattr(Chem, name)
+
+        @staticmethod
+        def MolFromSmiles(text, *args, **kwargs):  # noqa: N802
+            """Parse as RDKit does, except for the one structure that must fail."""
+            return None if text == lost else real(text, *args, **kwargs)
+
+    monkeypatch.setattr(candidate_pool, "Chem", _OneKeyFails())
+
+    result = _run({ENUM_S1: _enum([_para("Cl"), _para("Br")])})
+
+    assert result.candidates["smiles"].tolist() == [_para("Cl")]
+    assert _stage(result).reasons == {CANDIDATE_REASON_UNPARSABLE_STRUCTURE: 1}
+    dropped = result.dropped
+    assert dropped["smiles"].tolist() == [_para("Br")]
+    assert dropped["detail"].tolist() == ["normalized structure could not be read back"]
 
 
 def _shuffled(frame: pd.DataFrame, seed: int) -> pd.DataFrame:
@@ -1322,6 +1866,48 @@ def test_the_seed_of_the_assembly_reaches_the_batch_selection(
     _run(_pool_of_many(), budget=15, seed=11)
 
     assert seen == [11]
+
+
+@pytest.mark.parametrize(
+    "shares",
+    [None, {"score": 0.1, "diversity": 0.8, "coverage": 0.1}],
+    ids=["default shares", "mostly diversity"],
+)
+def test_the_seed_does_not_change_which_candidates_come_back(shares) -> None:
+    """The seed cannot move a pick, whatever share the diversity strategy has.
+
+    The diversity pick starts from the most similar row and is determined from
+    there, and the other shares are ordered by similarity, so the documented
+    promise is that a seed repeats a call rather than samples another set.
+    """
+    sources = _pool_of_many()
+
+    selections = {
+        tuple(
+            sorted(
+                _run(sources, budget=12, seed=seed, shares=shares).candidates[
+                    "structure_key"
+                ]
+            )
+        )
+        for seed in (0, 1, 2, 7, CANDIDATE_MAX_SEED)
+    }
+
+    assert len(selections) == 1
+
+
+def test_a_different_budget_or_share_does_change_the_candidates() -> None:
+    """What the seed cannot do, the budget and the shares can."""
+    sources = _pool_of_many()
+
+    reference = sorted(_run(sources, budget=12).candidates["structure_key"])
+    smaller = sorted(_run(sources, budget=6).candidates["structure_key"])
+    other_shares = sorted(
+        _run(sources, budget=12, shares=SHARES).candidates["structure_key"]
+    )
+
+    assert smaller != reference
+    assert other_shares != reference
 
 
 def test_the_same_inputs_give_the_same_table_across_calls_with_other_seeds_set_between() -> (
@@ -1384,6 +1970,91 @@ def test_survivor_among_equal_rows_does_not_depend_on_row_order() -> None:
     }
 
     assert survivors == {sorted(spellings)[0]}
+
+
+def test_rows_tied_on_source_structure_and_row_id_still_order_the_same_way() -> None:
+    """Two rows of one source with the same structure and no row id are ordered by their values.
+
+    They differ only in a column the source supplied, so falling back to the
+    input order would let the row order decide which one survives and whether
+    it passes the property windows.
+    """
+    smiles = _para("Cl")
+    rows = pd.DataFrame(
+        {"smiles": [smiles, smiles], "molecular_weight": [100.0, 700.0]}
+    )
+
+    kept = []
+    for order in ([0, 1], [1, 0]):
+        frame = enumeration_to_candidates(
+            rows.iloc[order].reset_index(drop=True), site="s1", parent_smiles=HIT
+        )
+        result = _run({ENUM_S1: frame})
+        kept.append(result.candidates["molecular_weight"].tolist())
+
+    assert kept[0] == kept[1]
+
+
+def test_rows_tied_on_every_carried_column_give_the_same_table_in_any_order() -> None:
+    """Rows that are equal in every column the table carries are interchangeable."""
+    smiles = _para("Cl")
+    rows = pd.DataFrame({"smiles": [smiles, smiles, smiles]})
+
+    tables = [
+        _run(
+            {
+                ENUM_S1: enumeration_to_candidates(
+                    rows.iloc[list(order)].reset_index(drop=True),
+                    site="s1",
+                    parent_smiles=HIT,
+                )
+            }
+        ).candidates
+        for order in itertools.permutations(range(3))
+    ]
+
+    for table in tables[1:]:
+        pd.testing.assert_frame_equal(table, tables[0])
+
+
+def test_a_tie_broken_by_a_text_column_does_not_depend_on_row_order() -> None:
+    """A text column the source supplied breaks a tie the same way in any row order."""
+    smiles = _para("Cl")
+    rows = pd.DataFrame({"smiles": [smiles, smiles], "replace_ix": ["0,1", "2,3"]})
+
+    kept = []
+    for order in ([0, 1], [1, 0]):
+        frame = enumeration_to_candidates(
+            rows.iloc[order].reset_index(drop=True), site="s1", parent_smiles=HIT
+        )
+        kept.append(_run({ENUM_S1: frame}).candidates["replace_ix"].tolist())
+
+    assert kept[0] == kept[1] == ["0,1"]
+
+
+def test_order_independence_survives_a_property_window_on_the_tied_column() -> None:
+    """The row order cannot decide whether the surviving row passes a window."""
+    smiles = _para("Cl")
+    rows = pd.DataFrame(
+        {"smiles": [smiles, smiles], "molecular_weight": [100.0, 700.0]}
+    )
+    window = [PropertyFilter(column="molecular_weight", maximum=500.0)]
+
+    outcomes = []
+    for order in ([0, 1], [1, 0]):
+        frame = enumeration_to_candidates(
+            rows.iloc[order].reset_index(drop=True), site="s1", parent_smiles=HIT
+        )
+        try:
+            outcomes.append(
+                _run({ENUM_S1: frame}, property_filters=window)
+                .candidates["molecular_weight"]
+                .tolist()
+            )
+        except StageError as error:
+            outcomes.append(str(error))
+
+    assert outcomes[0] == outcomes[1]
 
 
 def test_missing_row_ids_sort_last() -> None:
@@ -1495,6 +2166,32 @@ def test_extension_notation_is_dropped_and_counted() -> None:
     assert BORONIC_ACID in kept
     assert TWO_COMPONENT_SALT in kept
     assert not result.candidates["structure_key"].str.contains(" |", regex=False).any()
+
+
+@pytest.mark.parametrize(
+    "written",
+    [
+        "CC(=O)Nc1ccc(Cl)cc1 |a:3|",
+        "CC(=O)Nc1ccc(Cl)cc1 |c:5,7,t:1|",
+        "CCO |(0,0,;1,0,;2,0,)|",
+        "CCO |$a;b;c$|",
+    ],
+    ids=["absolute stereo", "bond configuration", "coordinates", "atom values"],
+)
+def test_a_block_that_keying_strips_does_not_remove_a_structure(written: str) -> None:
+    """Only a block that survives keying removes a row, not every written block.
+
+    Coordinates, atom labels and values, an absolute stereo marker and
+    double-bond configurations say nothing that the key keeps, so the row is
+    kept under its plain structure.
+    """
+    key = normalize_structure(written)
+    assert " |" not in key
+
+    result = _run({ENUM_S1: _enum([written, _para("Br")])})
+
+    assert _stage(result).reasons == {}
+    assert key in result.candidates["structure_key"].tolist()
 
 
 # -- assemble: empty pools and invariants -------------------------------------------
@@ -1612,14 +2309,15 @@ def test_stage_counts_add_up_when_candidates_remain(case: str) -> None:
 
 def test_stage_count_rejects_inconsistent_counts() -> None:
     """The invariants are checked when a stage count is made."""
-    ok = StageCount("dock", 10, 6, 2, 1, 1, {"a": 2, "b": 2}, ("note",))
+    first, second = CANDIDATE_REASON_NO_POSE, CANDIDATE_REASON_COST_CAP
+    ok = StageCount("dock", 10, 6, 2, 1, 1, {first: 2, second: 2}, ("note",))
     assert ok.notes == ("note",)
     with pytest.raises(ValueError, match="10 rows in"):
-        StageCount("dock", 10, 6, 2, 1, 0, {"a": 3})
+        StageCount("dock", 10, 6, 2, 1, 0, {first: 3})
     with pytest.raises(ValueError, match="add up"):
-        StageCount("dock", 10, 6, 2, 1, 1, {"a": 1})
+        StageCount("dock", 10, 6, 2, 1, 1, {first: 1})
     with pytest.raises(ValueError, match="negative"):
-        StageCount("dock", 1, 2, 0, 0, -1, {"a": -1})
+        StageCount("dock", 1, 2, 0, 0, -1, {first: -1})
     with pytest.raises(ValueError, match="whole number"):
         StageCount("dock", 1.5, 1, 0, 0, 0, {})  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="whole number"):
@@ -1631,12 +2329,55 @@ def test_stage_count_rejects_inconsistent_counts() -> None:
         np.int64(1),
         0,
         0,
-        {"a": np.int64(1)},
+        {first: np.int64(1)},
         ["x"],  # type: ignore[arg-type]
     )
     assert type(coerced.n_in) is int
-    assert type(coerced.reasons["a"]) is int
+    assert type(coerced.reasons[first]) is int
     assert coerced.notes == ("x",)
+
+
+def test_stage_count_refuses_a_stage_or_a_reason_outside_the_vocabulary() -> None:
+    """A stage or a reason code that is not one of the documented words is refused.
+
+    The two tuples are what every step of a run reports against, and a reader
+    of the counts can only add up words it knows; a misspelling would otherwise
+    travel into the counts and the report as a reason of its own.
+    """
+    with pytest.raises(ValueError, match="stage"):
+        StageCount("docking", 1, 0, 1, 0, 0, {CANDIDATE_REASON_NO_POSE: 1})
+    with pytest.raises(ValueError, match="reason"):
+        StageCount("dock", 1, 0, 1, 0, 0, {"cost_capped": 1})
+    with pytest.raises(ValueError, match="reason"):
+        StageCount("dock", 1, 0, 1, 0, 0, {"logp <= 5": 1})
+
+    allowed = StageCount(
+        "dock",
+        2,
+        0,
+        2,
+        0,
+        0,
+        {
+            CANDIDATE_REASON_COST_CAP: 1,
+            f"{CANDIDATE_PROPERTY_REASON_PREFIX}logp <= 5": 1,
+        },
+    )
+
+    assert sum(allowed.reasons.values()) == 2
+    assert all(stage in CANDIDATE_STAGES for stage in (allowed.stage, "assemble"))
+
+
+def test_stage_count_reasons_cannot_be_changed_once_they_have_been_checked() -> None:
+    """The reasons are read-only, so the counts cannot stop adding up later."""
+    stage = StageCount("dock", 10, 8, 2, 0, 0, {CANDIDATE_REASON_NO_POSE: 2})
+
+    with pytest.raises(TypeError):
+        stage.reasons[CANDIDATE_REASON_COST_CAP] = 7  # type: ignore[index]
+
+    assert stage.reasons == {CANDIDATE_REASON_NO_POSE: 2}
+    assert dict(stage.reasons) == {CANDIDATE_REASON_NO_POSE: 2}
+    assert sum(stage.reasons.values()) == stage.n_dropped
 
 
 def test_reason_text_the_filter_writes_maps_to_reason_codes() -> None:
@@ -1694,6 +2435,7 @@ def _valid_sources() -> dict:
         ({"fixed_core": "c1ccc"}, "Could not parse"),
         ({"fixed_core": "[*:1]"}, "attachment"),
         ({"fixed_core": ACETAMIDE_CORE, "fixed_core_format": "inchi"}, "core_format"),
+        ({"fixed_core_format": "inchi"}, "core_format"),  # without a core as well
         ({"fixed_core_scope": "some"}, "fixed_core_scope"),
         ({"run_id": "short"}, "run_id"),
         ({"run_id": "under_score1"}, "run_id"),
@@ -1878,6 +2620,9 @@ def test_the_checks_that_the_workflow_reuses_are_public_and_refuse_what_they_sho
         candidate_pool.checked_filters(["not a window"])
     with pytest.raises(ValueError, match="fixed_core_scope"):
         candidate_pool.checked_core("C", "smarts", "nowhere")
+    with pytest.raises(ValueError, match="core_format"):
+        candidate_pool.checked_core(None, "inchi", "enumeration")
+    assert candidate_pool.checked_core(None, "smarts", "all") is None
     assert candidate_pool.checked_filters(None) is DEFAULT_PROPERTY_FILTERS
     assert candidate_pool.checked_exclude(None) == ()
 

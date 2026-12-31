@@ -254,14 +254,14 @@ Ligand IDs are **deterministic** — derived from a SHA-256 hash of the canonica
 
 ### Ligand batch create and search
 
-`POST /data-platform/{org}/ligands/batch/create` follows the platform's endpoint, so code that works against the mock does not rely on anything the platform does not promise:
+`POST /data-platform/{org}/ligands/batch/create` models the platform's endpoint as the SDK understands it. The behaviour below is that working model, read from the endpoint's schema and from how the SDK is written to survive it; it has not been checked against a live platform, so treat it as what the SDK assumes rather than as what the platform promises. Code that works against the mock is written for that assumption:
 
 - The whole batch is checked before anything is stored. Two rows that are the same structure (same canonical form, project and variant) fail the request with HTTP 409 and store nothing. A structure the database cannot read is skipped without an error and is absent from the answer. An empty `rows` list is HTTP 400.
 - A structure the project does not have yet is inserted with a new id (13 characters of the Crockford base32 alphabet), unless the row carries its own `id`. The row's `name`, `tags` and `project_id` are stored; a row without a `project_id` lands in the default mock project.
 - A structure the project already has is merged. When the row changes the name or the tags, the ligand gets a new `version` with the new values (its id stays); when the row changes neither, the ligand is returned as it is.
 - The answer lists the inserted records, then the updated ones, then the unchanged ones, each group in reverse input order, and `meta` counts `inserted`, `updated` and `already_existed`. It matches the rows neither in length nor in order, so code that binds ids by position or by count fails against the mock too. Rows are matched by the echoed `name`.
 
-A ligand search with a `project_id` filter matches only the ligands of exactly that project. The pre-loaded ligands belong to the default mock project, so a project of your own starts empty. A `props` entry with the operator `in` can filter on the stored `smiles` column as well as on `canonical_smiles`. `select` is honoured for ligands, a page is clamped to 1 to 1,000 rows, and `meta.nextCursor` pages through larger results.
+A ligand search with a `project_id` filter matches only the ligands of exactly that project. The pre-loaded ligands belong to the default mock project, so a project of your own starts empty. A `props` entry with the operator `in` can filter on the stored `smiles` column as well as on `canonical_smiles`. `select` is honoured for ligands, and `meta.nextCursor` pages through larger results. The mock clamps a page to 1 to 1,000 rows, which is the limit the SDK assumes the platform has; call sites that ask for more rows than that therefore get them page by page here, which is the point of the clamp, but the real page limit was not measured.
 
 ### Faults
 
@@ -341,5 +341,24 @@ The mock server implements the following endpoints:
 - File storage is in-memory and lost when the server stops
 - Tool executions return pre-recorded fixtures, not computed results
 - Rate limiting and other production features are not implemented
+
+### Enumerator simplifications
+
+The enumerator mock reproduces the shape of the served tool, not its chemistry.
+It follows the tool where a test could otherwise pin a promise the tool does not
+make: `cap_hit` is true only when a run returned as many products as
+`target_count` asked for, an `ANALOGUE` run deliberately delivers fewer products
+than requested while more remain reachable, a `REACTION` run on a single site
+keeps its partners in a fixed order whatever the seed, and an unset seed is
+derived from the execution id rather than collapsed into seed 0. It still
+differs from the tool in these ways:
+
+- Products are fragments bolted onto the parent, not CReM matched molecular
+  pairs or catalogue building blocks, and the pool is capped at
+  `MOCK_ENUMERATOR_AVAILABLE_PRODUCTS`
+- The short delivery of `ANALOGUE` is a fixed fraction
+  (`MOCK_ENUMERATOR_ANALOGUE_DELIVERY`), not the outcome of de-duplication
+- `AVAILABLE_REACTIONS` sites are synthesized from the parent SMILES, and a
+  `REACTION` request is not checked against them
 
 For production use, always use the real DeepOrigin Platform API.

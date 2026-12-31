@@ -175,37 +175,43 @@ class WorkflowError(DeepOriginException):
 class StageError(WorkflowError):
     """A stage could not finish.
 
-    The state of the work stays on the platform, so the run can be resumed by
-    calling it again with the same run id. Raised for an interrupt, a rejection
-    that is not specific to one ligand, an ingestion timeout, an empty pool and
-    similar stops.
+    Raised where one step of a run stops without a result to carry on with: an
+    empty pool, a rejection that is not specific to one row, an interrupt, a
+    timeout and similar stops. ``stage`` names the step and ``fix`` says what
+    the caller can do next.
+
+    What to do about it depends on the step, and the message says so. A step
+    that is a computation, such as assembling a pool, is simply called again
+    once its arguments or its sources are corrected; nothing was left behind.
     """
 
 
 class RegistrationError(WorkflowError):
     """Registering candidates as platform ligands stopped before any docking.
 
-    Raised before the first write when the project has no room for the new
-    ligands or when a look-up of the project's ligands cannot be trusted, after
-    a chunk whose create merged into an existing ligand, and after the last
-    write when too many candidates could not be matched to a ligand. Nothing is
-    lost either way: ligands that were created stay, and calling the
-    registration again finds them and sends nothing for them.
+    It is raised before the first write when the project has no room for the
+    new ligands, or when a look-up of the project's ligands cannot be trusted;
+    while the writing goes on, after a chunk whose create merged into an
+    existing ligand, after a single-row chunk whose ligand the look-up could
+    not find, and when a look-up answer stops being a listing part way
+    through; and after the last write when too many candidates could not be
+    matched to a ligand. Nothing is lost in any of these cases: ligands that
+    were created stay, and calling the registration again finds them and sends
+    nothing for them.
 
     Attributes:
         registered: Candidates that have a platform ligand (created or found)
-            when the stop came after the last write. It is 0 for the stop before
-            the first write, even though the look-ups for existing ligands have
-            already run by then.
+            when the stop came after the first write. It is 0 for a stop before
+            it, even though the look-ups for existing ligands have already run
+            by then.
         unresolved: Candidates that could not be matched to a ligand.
         remaining: Candidates that still have to be created: those in chunks
             that were never sent. It is set for the stop because the project has
-            no room for the new ligands, for a stop after a chunk that merged
-            into a ligand, and for a stop after a first write that the look-up
-            could not see. It is 0 for the other stops.
-        outcome: The partial result of a stop after the last write, or ``None``
-            for the stop before the first write. It is typed loosely because the
-            result type belongs to the code that raises the error.
+            no room for the new ligands and for every stop during the writing.
+            It is 0 for the other stops.
+        outcome: The partial result of a stop after the first write, or ``None``
+            for a stop before it. It is typed loosely because the result type
+            belongs to the code that raises the error.
     """
 
     def __init__(
