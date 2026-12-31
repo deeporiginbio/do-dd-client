@@ -4630,9 +4630,11 @@ def _is_annotation_name(name: Any, run_name: str) -> bool:
         run_name: The label of the run.
 
     Returns:
-        ``True`` when the name is ``<run_name>-<rank>`` with the rank written as
-        the annotation writes it: at least four digits, and more than four once
-        the rank passes 9999.
+        ``True`` when the name is ``<run_name>-<rank>`` with the rank written
+        exactly as the annotation writes it: four plain digits up to rank 9999,
+        and above that as many digits as the rank needs, with no leading zero.
+        A wider run of digits that is padded further, such as the ordinal of a
+        candidate id, is not a rank this run wrote.
     """
     if not isinstance(name, str):
         return False
@@ -4640,7 +4642,9 @@ def _is_annotation_name(name: Any, run_name: str) -> bool:
     if not name.startswith(prefix):
         return False
     rank = name[len(prefix) :]
-    return len(rank) >= _ANNOTATION_RANK_DIGITS and rank.isdigit()
+    if len(rank) < _ANNOTATION_RANK_DIGITS or not (rank.isascii() and rank.isdigit()):
+        return False
+    return len(rank) == _ANNOTATION_RANK_DIGITS or rank[0] != "0"
 
 
 def _retraction_update(

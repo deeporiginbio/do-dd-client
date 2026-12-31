@@ -1305,6 +1305,39 @@ def test_a_ligand_that_left_the_final_batch_is_named_again_when_it_returns_on_mo
     assert (annotate.n_in, annotate.n_out, annotate.n_skipped) == (4, 4, 0)
 
 
+def test_a_run_labelled_with_its_own_candidate_prefix_retracts_nothing_on_mock(
+    run: tuple[str, str],
+    base: DeepOriginClient,
+    registered_protein: Protein,
+    unregistered_pocket: Any,
+) -> None:
+    """A run whose label is the prefix of its candidate ids does not read those neutral names as its own annotation."""
+    label = run[0][:8]
+    first = docking_workflow(
+        run, base, registered_protein, unregistered_pocket, run_name=label
+    )
+    batch = first.run(max_cost=CAP)
+    before = {item["id"]: item for item in project_ligands(run_client(*run))}
+
+    second = docking_workflow(
+        run, base, registered_protein, unregistered_pocket, run_name=label
+    )
+    again = second.run(max_cost=CAP)
+
+    assert set(again["ligand_id"]) == set(batch["ligand_id"])
+    annotate = next(s for s in second._stages if s.stage == "annotate")
+    assert not any(note.startswith("retracted") for note in annotate.notes), (
+        "nothing left the final batch, so nothing is taken back"
+    )
+    after = {item["id"]: item for item in project_ligands(run_client(*run))}
+    never_named = set(before) - set(batch["ligand_id"])
+    assert len(never_named) >= 2, "the run owns candidates outside the final batch"
+    for ligand_id in never_named:
+        assert after[ligand_id] == before[ligand_id], (
+            "a ligand this run never named is not written to"
+        )
+
+
 def merge_on_the_platform(
     monkeypatch: pytest.MonkeyPatch, pairs: dict[str, str]
 ) -> None:

@@ -7312,6 +7312,8 @@ def test_a_ligand_a_run_never_annotated_is_not_written_to_when_the_batch_shrinks
         ("my-run-001", False),
         ("my-run-0001x", False),
         ("my-run-", False),
+        ("my-run-00001", False),
+        ("my-run-000007", False),
         (None, False),
     ],
 )
@@ -7320,6 +7322,14 @@ def test_an_annotated_name_is_recognised_at_every_width_of_the_rank(
 ) -> None:
     """The name the annotation writes is read back whatever the rank, and no other name is."""
     assert _is_annotation_name(name, "my-run") is recognised
+
+
+def test_the_neutral_name_of_a_candidate_is_not_read_as_an_annotated_name() -> None:
+    """A run labelled with the prefix of its own candidate ids does not read those ids as its annotation."""
+    run_id = "abcd1234-5678-90ab-cdef-1234567890ab"
+    candidate_id = f"{run_id[:8]}-000007"
+
+    assert _is_annotation_name(candidate_id, run_id[:8]) is False
 
 
 def test_a_rank_above_four_digits_is_written_and_read_back() -> None:
