@@ -673,7 +673,11 @@ class RunLimits:
         poll_interval_seconds: Seconds between status checks while waiting.
         max_unresolved_fraction: The largest share of the candidates that may
             end registration without a platform ligand, from 0 to 1. A larger
-            share stops the run before docking.
+            share stops the run before docking. Two unresolved candidates or
+            fewer never stop it, whatever the share they make up, so that a
+            small run is not stopped by one structure the platform cannot read;
+            ``0`` allows none at all. The same share decides whether a resumed
+            run may register again (see :meth:`CandidateWorkflow.run`).
         ligand_headroom: How many new ligands the project may take, or ``None``
             for no limit. Registering more than that stops the run before the
             first one is written.
@@ -2847,13 +2851,16 @@ class CandidateWorkflow:
         size is the exception, because the shards that cover the same ligands are
         adopted and the error is raised only when paid shards exist that the new
         layout does not account for and the call would create something. A
-        setting that defines the pool (``budget``, ``seed``, the shares,
-        ``exclude``, the property filters or the fixed core) is checked once the
-        run has docked: it is found before any ligand is registered when more
-        candidates than the registration tolerates have no ligand in the
-        project. A smaller change is left to the docking step, which refuses the
-        shards the run does not hold, and any new ligands are then already
-        registered. An interrupt while registering, ranking or annotating stops
+        setting that defines the pool (``budget``, the shares, ``exclude``, the
+        property filters or the fixed core) is checked once the run has docked:
+        it is found before any ligand is registered when more candidates than the
+        registration tolerates have no ligand in the project. The check reads
+        look-up misses, which a project that holds two candidates of the pool as
+        one molecule also produces, so an unchanged pool can be refused; the
+        message says so and names ``RunLimits.max_unresolved_fraction``, which
+        lets such a run go on without paying for its docking again. A smaller
+        change is left to the docking step, which refuses the shards the run does
+        not hold, and any new ligands are then already registered. An interrupt while registering, ranking or annotating stops
         with a message that names the run id, like the free steps and docking do.
         Keep one live call per run id. The candidate table, the dropped
         candidates and the stage counts stay on the instance after every stage,
@@ -2877,8 +2884,11 @@ class CandidateWorkflow:
             ApprovalError: If the estimate, or the docking quotes, are above the
                 cap. Nothing was confirmed.
             RegistrationError: If the project has no room for the new ligands
-                (``RunLimits.ligand_headroom``), or too many candidates could not
-                be matched to a ligand.
+                (``RunLimits.ligand_headroom``), if too many candidates could not
+                be matched to a ligand (``RunLimits.max_unresolved_fraction``),
+                if a create merged into a ligand this run had not met and
+                ``RunLimits.allow_ligand_merges`` is false, or if the platform's
+                answer to a look-up cannot be read as a listing of ligands.
             StageError: If a step failed or was interrupted, the scores come from
                 several tool versions, or every scored candidate was docked
                 without the constraint.
@@ -2908,6 +2918,7 @@ class CandidateWorkflow:
         ):
             self._require_same_pool(free.candidates, rows)
             registered = self._register(free.candidates)
+        self._warn_partial_layout(len(free.candidates), len(registered), rows)
         self._dock(registered, cap, rows)
         with self._stopping(
             _STAGE_RANK,
@@ -2953,19 +2964,53 @@ class CandidateWorkflow:
                 fix=f"Call run() again with the same run id: {resume}",
             ) from None
 
+    def _warn_partial_layout(
+        self, asked: int, registered: int, rows: pd.DataFrame
+    ) -> None:
+        """Say that the run's first docking layout leaves out candidates with no ligand.
+
+        The shards of a round are planned over the ligands the call has, and
+        their names hold a digest of them, so the layout a run is resumed against
+        is the one its first docking call made. A candidate that has no ligand
+        now, and that a later call does find, is not part of that layout and
+        cannot be added to it.
+
+        Args:
+            asked: The candidates the registration was given.
+            registered: The candidates that came back with a ligand.
+            rows: The run's executions at the start of the call.
+        """
+        docked = not rows.empty and (rows[_COL_STEP] == EXECUTION_STEP_DOCK).any()
+        if docked or registered >= asked:
+            return
+        logger.warning(
+            "%d of %d candidate(s) have no ligand and are left out of the "
+            "docking layout that run %s is about to make; a later call that does "
+            "find them cannot add them to it, and docking them needs a new run "
+            "id. They are listed in dropped",
+            asked - registered,
+            asked,
+            self._run_id,
+        )
+
     def _require_same_pool(self, candidates: pd.DataFrame, rows: pd.DataFrame) -> None:
         """Refuse to register candidates that are not the ones a docked run was made of.
 
         A run that already has a docking execution has registered all of its
         candidates, and the docking shards name the ligands they hold. Candidates
-        that now have no ligand in the project mean that a setting that defines
-        the pool was changed since, and registering them would add ligands to the
-        project that this run id can never dock. Only a look-up is made. The rule
-        on unresolved candidates is the registration's own, so a candidate that
-        could never be matched (a structure the database cannot parse) does not
-        stop a resumed run, and a change that leaves only that many candidates
-        without a ligand is left to the docking step, which refuses shards other
-        than the ones the run holds.
+        that now have no ligand in the project usually mean that a setting that
+        defines the pool was changed since, and registering them would add
+        ligands to the project that this run id can never dock. Only a look-up is
+        made, and a look-up miss has a second cause: a project that holds two
+        candidates of the pool as one molecule answers for one of their
+        structures and not for the other, however unchanged the pool is. The two
+        cannot be told apart before anything is written, so the message names
+        both and the share is the caller's to set. The rule on unresolved
+        candidates is the registration's own, so a candidate that could never be
+        matched (a structure the database cannot parse) does not stop a resumed
+        run, and a change that leaves only that many candidates without a ligand
+        is left to the docking step, which refuses shards other than the ones the
+        run holds.
 
         Args:
             candidates: The candidates this call would register.
@@ -2987,17 +3032,24 @@ class CandidateWorkflow:
         ):
             return
         raise RunMismatchError(
-            f"The candidates of this call are not the ones run {self._run_id} "
+            f"The candidates of this call may not be the ones run {self._run_id} "
             f"docked: {missing} of {len(candidates)} have no ligand in project "
             f"{self._project_id}, although the run already has docking "
-            "executions, so nothing was registered. A setting that defines the "
-            f"pool was changed since the run began: budget (now {self._budget}), "
-            f"seed (now {self._seed}), shares, exclude, the property filters or "
-            "the fixed core.",
+            "executions, so nothing was registered. Either a setting that "
+            "defines the pool was changed since the run began (budget, now "
+            f"{self._budget}, the shares, exclude, the property filters or the "
+            "fixed core), or the project holds those candidates under a "
+            "structure the look-up cannot match, which happens when the platform "
+            "treats two candidates of the pool as one molecule.",
             step=EXECUTION_STEP_DOCK,
             fix=(
-                "Call again with the settings of the first call, or start a new "
-                "run id for the new pool."
+                "Call again with the settings of the first call. If they are "
+                "unchanged, the look-up is the reason: raise "
+                "RunLimits(max_unresolved_fraction=...) above "
+                f"{missing / len(candidates):.2f} and call again with the same "
+                "run id, which registers them again and pays for no docking that "
+                "the run already holds. A new run id pays for the whole pool "
+                "again."
             ),
         )
 

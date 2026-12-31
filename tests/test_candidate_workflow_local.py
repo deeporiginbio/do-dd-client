@@ -55,6 +55,7 @@ from tests.ligand_registration_helpers import (
     run_client,
 )
 from tests.mock_server.faults import MockFaults
+from tests.mock_server.routers import data_platform
 from tests.test_sharded_docking_local import (
     candidates_of,
     docking_object,
@@ -1242,6 +1243,61 @@ def test_a_ligand_that_left_the_final_batch_is_named_again_when_it_returns_on_mo
         assert ligands[row["ligand_id"]]["tags"][LIGAND_TAG_RANK] == int(row["rank"])
     annotate = next(s for s in third._stages if s.stage == "annotate")
     assert (annotate.n_in, annotate.n_out, annotate.n_skipped) == (4, 4, 0)
+
+
+def merge_on_the_platform(
+    monkeypatch: pytest.MonkeyPatch, pairs: dict[str, str]
+) -> None:
+    """Make the mock's chemistry treat each key of ``pairs`` as the molecule of its value.
+
+    A platform whose cartridge standardises more than the client does holds two
+    candidates of a pool as one ligand, which is the case the registration
+    module describes. The client cannot tell the two apart.
+    """
+    real = data_platform._canonical_identity
+
+    def merged(smiles: str) -> str | None:
+        return real(pairs.get(smiles, smiles))
+
+    monkeypatch.setattr(data_platform, "_canonical_identity", merged)
+
+
+def test_a_resume_refused_because_candidates_share_a_ligand_names_the_way_out_on_mock(
+    run: tuple[str, str],
+    base: DeepOriginClient,
+    registered_protein: Protein,
+    unregistered_pocket: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Candidates the platform holds as one molecule are not found again, and the message says how to go on for free."""
+    first = docking_workflow(run, base, registered_protein, unregistered_pocket)
+    keys = list(first._free_state().candidates["structure_key"])
+    merge_on_the_platform(monkeypatch, {keys[-(i + 1)]: keys[i] for i in range(3)})
+    first.run(max_cost=CAP)
+    spent = first.status().committed_cost
+    executions = len(docking_rows(run))
+    assert first.candidates["ligand_id"].nunique() == len(first.candidates) - 3
+
+    second = docking_workflow(run, base, registered_protein, unregistered_pocket)
+    with pytest.raises(RunMismatchError) as raised:
+        second.run(max_cost=CAP)
+
+    assert "one molecule" in str(raised.value)
+    assert "max_unresolved_fraction" in raised.value.footer
+    assert len(docking_rows(run)) == executions, "nothing was created"
+
+    third = docking_workflow(
+        run,
+        base,
+        registered_protein,
+        unregistered_pocket,
+        limits=dataclasses.replace(_RUN_LIMITS, max_unresolved_fraction=1.0),
+    )
+    final = third.run(max_cost=CAP)
+
+    assert len(final) == FINAL_SIZE
+    assert len(docking_rows(run)) == executions, "the resume docked nothing again"
+    assert third.status().committed_cost == pytest.approx(spent)
 
 
 def test_run_prescreen_removes_a_boronic_acid_on_mock(

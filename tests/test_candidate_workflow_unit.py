@@ -5506,14 +5506,74 @@ def test_a_pool_that_a_docked_run_does_not_hold_is_refused_before_any_registrati
     text = str(raised.value)
     assert "4 of 6" in text and PROJECT in text
     assert RUN_ID in text
-    for name in ("budget (now 20)", "seed", "shares", "exclude", "property filters"):
+    for name in ("budget, now 20", "shares", "exclude", "property filters"):
         assert name in text, name
+    assert "seed" not in text, "the seed does not change the pool of this workflow"
+    assert "one molecule" in text, "the look-up is named as the other cause"
     assert raised.value.step == EXECUTION_STEP_DOCK
+    assert "max_unresolved_fraction" in raised.value.footer
     assert "new run id" in raised.value.footer
     assert setup.registration.calls == []
     assert setup.docking.calls == []
     assert len(setup.lookups.calls) == 1, "one look-up, nothing written"
     assert len(setup.workflow.candidates) == 6, "the free steps' result stays readable"
+
+
+def test_a_resume_refused_by_the_look_up_can_go_on_with_a_higher_tolerance(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The way out the message names costs nothing: the same call with the tolerance raised registers and docks."""
+    refused = rig(monkeypatch, n=6, rows=[docking_row()], missing=4)
+    with pytest.raises(RunMismatchError) as raised:
+        refused.workflow.run(max_cost=100.0)
+    assert "0.6" in raised.value.footer, "the fraction the call needs is named"
+
+    allowed = rig(
+        monkeypatch,
+        n=6,
+        rows=[docking_row()],
+        missing=4,
+        limits=RunLimits(max_unresolved_fraction=1.0),
+    )
+    allowed.workflow.run(max_cost=100.0)
+
+    assert len(allowed.registration.calls) == 1
+    assert len(allowed.docking.calls) == 1
+
+
+def test_a_first_docking_layout_without_every_candidate_is_warned_about(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A candidate that has no ligand yet is not in the layout the run is resumed against."""
+    setup = rig(
+        monkeypatch, n=6, fake_registration=ScriptedRegistration(unresolved=[5])
+    )
+
+    with caplog.at_level(logging.WARNING, logger=candidate_workflow.logger.name):
+        setup.workflow.run(max_cost=100.0)
+
+    warned = [
+        r.getMessage() for r in caplog.records if "docking layout" in r.getMessage()
+    ]
+    assert len(warned) == 1 and "1 of 6" in warned[0] and RUN_ID in warned[0]
+    assert len(setup.docking.calls[0]["candidates"]) == 5
+
+
+def test_a_resume_of_a_docked_run_does_not_warn_about_the_layout(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The warning is about the call that makes the layout, not about one that adopts it."""
+    setup = rig(
+        monkeypatch,
+        n=6,
+        rows=[docking_row()],
+        fake_registration=ScriptedRegistration(unresolved=[5]),
+    )
+
+    with caplog.at_level(logging.WARNING, logger=candidate_workflow.logger.name):
+        setup.workflow.run(max_cost=100.0)
+
+    assert not [r for r in caplog.records if "docking layout" in r.getMessage()]
 
 
 def test_a_docked_run_whose_candidates_all_have_ligands_registers_as_before(
