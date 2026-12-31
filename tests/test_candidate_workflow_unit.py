@@ -178,6 +178,10 @@ class FakeExecutions:
         self.calls: list[tuple[str, Any]] = []
         self.wait_status: Callable[[dict[str, Any]], str] | None = None
         self.wait_error: BaseException | None = None
+        self.wait_errors: list[BaseException] = []
+        """What the next waits raise, one entry each, before ``wait_error`` applies."""
+        self.on_wait: Callable[[], None] | None = None
+        """Called at the start of every wait, before it raises or answers."""
         self.cancel_errors: list[BaseException] = []
         self.get_status: str | None = None
 
@@ -218,6 +222,10 @@ class FakeExecutions:
         self.calls.append(
             ("wait", {"ids": ids, "timeout": timeout, "poll_interval": poll_interval})
         )
+        if self.on_wait is not None:
+            self.on_wait()
+        if self.wait_errors:
+            raise self.wait_errors.pop(0)
         if self.wait_error is not None:
             raise self.wait_error
         row = self.find(ids[0])
@@ -1168,6 +1176,58 @@ def test_runner_times_out_naming_the_step_and_keeps_the_execution_running() -> N
     assert step.name in str(raised.value)
     assert raised.value.stage == "search"
     assert "cancel" not in platform.executions.kinds()
+
+
+def wait_timeouts(platform: FakePlatform) -> list[float]:
+    """Return the timeout of every wait the runner made, in order."""
+    return [
+        call["timeout"] for kind, call in platform.executions.calls if kind == "wait"
+    ]
+
+
+def test_runner_keeps_waiting_in_a_new_slice_after_a_slice_times_out() -> None:
+    """A step longer than one slice is the normal case: the slice that times out must open the next one, not end the wait."""
+    step = step_of(EXECUTION_STEP_SEARCH, "ecfp4")
+    platform = FakePlatform([dto_of(step, status=RUNNING)])
+    platform.executions.wait_errors = [TimeoutError("the slice is over")]
+
+    [outcome] = runner_of(platform, timeout=3600.0).run([step])
+
+    assert outcome.result is not None
+    assert len(wait_timeouts(platform)) == 2
+
+
+def test_runner_waits_in_slices_and_never_asks_for_more_than_is_left() -> None:
+    """Each slice is a minute of the budget, and the last one is only what the budget still has."""
+    step = step_of(EXECUTION_STEP_SEARCH, "ecfp4")
+    platform = FakePlatform([dto_of(step, status=RUNNING)])
+    platform.executions.wait_errors = [TimeoutError("over"), TimeoutError("over")]
+
+    runner_of(platform, timeout=3600.0).run([step])
+    long_budget = wait_timeouts(platform)
+
+    short = FakePlatform([dto_of(step, status=RUNNING)])
+    short.executions.wait_errors = [TimeoutError("over")]
+    runner_of(short, timeout=10.0).run([step])
+    short_budget = wait_timeouts(short)
+
+    assert long_budget == [candidate_workflow._WAIT_SLICE_SECONDS] * 3
+    assert len(short_budget) == 2
+    assert all(0 < timeout <= 10.0 for timeout in short_budget)
+
+
+def test_runner_gives_up_between_slices_when_the_caller_has_left() -> None:
+    """A stop raised between two slices leaves at once: the next slice is never opened."""
+    step = step_of(EXECUTION_STEP_SEARCH, "ecfp4")
+    platform = FakePlatform([dto_of(step, status=RUNNING)])
+    stop = threading.Event()
+    platform.executions.wait_errors = [TimeoutError("the slice is over")]
+    platform.executions.on_wait = stop.set
+
+    with pytest.raises(_Stopped):
+        runner_of(platform, timeout=3600.0, stop=stop).run([step])
+
+    assert len(wait_timeouts(platform)) == 1
 
 
 def test_runner_leaves_at_once_when_it_is_told_to_stop() -> None:
