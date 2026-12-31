@@ -39,6 +39,7 @@ from deeporigin.drug_discovery.candidate_workflow import (
     RunLimits,
     SearchSettings,
     WorkflowStatus,
+    _FreeState,
     _FreeStep,
     _Read,
     _StepFactory,
@@ -681,9 +682,13 @@ def test_search_settings_refuse_bad_values(kwargs: dict[str, Any]) -> None:
 
 
 @pytest.mark.parametrize(
-    "record", [candidate_workflow.WorkflowPlan, WorkflowStatus], ids=["plan", "status"]
+    "record",
+    [candidate_workflow.WorkflowPlan, WorkflowStatus, _FreeState],
+    ids=["plan", "status", "free_state"],
 )
-def test_a_plan_and_a_status_are_equal_only_to_themselves(record: type) -> None:
+def test_a_plan_a_status_and_the_free_state_are_equal_only_to_themselves(
+    record: type,
+) -> None:
     """They hold a table, so two with the same fields are not equal and one can be kept in a set."""
     first = record(**{field.name: None for field in fields(record)})
     second = replace(first)
@@ -694,10 +699,12 @@ def test_a_plan_and_a_status_are_equal_only_to_themselves(record: type) -> None:
 
 
 @pytest.mark.parametrize(
-    "record", [_Read, _FreeStep, _StepOutcome], ids=["read", "step", "outcome"]
+    "record",
+    [_Read, _FreeStep, _StepOutcome, _FreeState],
+    ids=["read", "step", "outcome", "free_state"],
 )
 def test_what_a_free_step_is_made_of_cannot_be_reassigned(record: type) -> None:
-    """A step, what it read and how it ended are built once: no field can be set again."""
+    """A step, what it read, how it ended and what the free steps produced are built once: no field can be set again."""
     names = [field.name for field in fields(record)]
     built = record(**dict.fromkeys(names))
 
