@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import json
 import math
 import sys
 import threading
@@ -34,7 +35,11 @@ from deeporigin.exceptions import (
     PlatformRestrictionError,
     StageError,
 )
-from deeporigin.utils.constants import DOCKING_COST_TOLERANCE
+from deeporigin.platform.results import Results
+from deeporigin.utils.constants import (
+    DOCKING_COST_TOLERANCE,
+    EXECUTION_ID_QUERY_BATCH_SIZE,
+)
 from tests.mock_server.faults import MockFaults
 
 PROTEIN = "protein-1"
@@ -253,6 +258,9 @@ def test_docking_settings_defaults_are_frozen_and_keyword_only() -> None:
         ({"batch_size": True}, "batch_size"),
         ({"batch_size": 0}, "batch_size"),
         ({"constraint_energy": True}, "constraint_energy"),
+        ({"constraint_energy": 10**400}, "constraint_energy"),
+        ({"constraint_energy": -(10**400)}, "constraint_energy"),
+        ({"shard_timeout_seconds": 10**400}, "shard_timeout_seconds"),
         ({"constraint_energy": math.nan}, "constraint_energy"),
         ({"constraint_energy": "5"}, "constraint_energy"),
         ({"tool_version": 3}, "tool_version"),
@@ -306,6 +314,22 @@ def test_docking_settings_store_numpy_integers_as_plain_ints() -> None:
     assert settings.shard_size == 100
     with pytest.raises(ValueError, match="shard_size"):
         DockingSettings(shard_size=np.bool_(True))
+
+
+def test_docking_settings_store_numpy_floats_as_plain_floats() -> None:
+    """A NumPy float is kept as a ``float``, so a request body built from it can be serialised."""
+    settings = DockingSettings(
+        constraint_energy=np.float32(5.0), shard_timeout_seconds=np.float64(30.0)
+    )
+
+    assert type(settings.constraint_energy) is float
+    assert type(settings.shard_timeout_seconds) is float
+    assert json.dumps(
+        {
+            "constraint_energy": settings.constraint_energy,
+            "shard_timeout_seconds": settings.shard_timeout_seconds,
+        }
+    )
 
 
 # -- plan_shards ---------------------------------------------------------------
@@ -708,6 +732,24 @@ def test_read_scores_second_pass_finds_poses_without_best_flag() -> None:
     }
 
 
+def test_read_scores_scores_a_flagged_ligand_from_its_flagged_poses_alone() -> None:
+    """A ligand with a flagged pose is never asked again, so an unflagged higher pose is not read."""
+    rows = [
+        pose_row("a", 5.0, execution="e1", best=True),
+        pose_row("a", 9.0, execution="e2", best=False),
+        pose_row("b", 6.0, execution="e2", best=False),
+    ]
+    client = client_with(rows)
+
+    frame = read(client, ["a", "b"], execution_ids=["e1", "e2"])
+
+    assert scores_by_ligand(frame) == {"a": 5.0, "b": 6.0}
+    second = client.results.calls[1]
+    assert second["filter"]["ligand_id"] == {"in": ["b"]}, (
+        "only the ligands with no flagged pose are asked again"
+    )
+
+
 def test_read_scores_makes_no_second_pass_when_every_ligand_has_a_best_pose() -> None:
     """When the first answer scores every ligand, there is exactly one request."""
     client = client_with([pose_row("a", 5.0), pose_row("b", 6.0)])
@@ -770,12 +812,11 @@ def test_read_scores_uses_unlimited_paging() -> None:
         assert call["compute_job_id"] is None
         assert call["select"] == [
             "id",
-            "ligand_id",
             "compute_job_id",
             "tool_version",
             "measured_at",
             "data",
-        ]
+        ], "the ligand id is read from data, which every recorded row carries"
 
 
 # -- read_scores: the fallback for a refused operator -------------------------------
@@ -808,7 +849,7 @@ def test_read_scores_falls_back_when_in_operator_is_refused() -> None:
 
 
 def test_read_scores_remembers_that_the_in_operator_is_refused() -> None:
-    """After the first refusal, later batches go straight to one search per execution."""
+    """After the first refusal, later batches never try the operator again."""
     ligands = [f"l{i}" for i in range(501)]
     client = client_with(
         [pose_row(ligand, 1.0, execution="e1") for ligand in ligands],
@@ -820,8 +861,96 @@ def test_read_scores_remembers_that_the_in_operator_is_refused() -> None:
     operators = [
         next(iter(call["filter"]["compute_job_id"])) for call in client.results.calls
     ]
-    assert operators == ["in", "eq", "eq", "eq", "eq"]
+    assert operators == ["in", "eq", "eq"], "the operator is tried once, not per batch"
     assert len(frame) == 501
+
+
+def test_read_scores_batches_the_execution_ids_it_asks_for() -> None:
+    """The execution ids are chunked like the ligand ids, so one filter cannot grow without bound."""
+    executions_asked = [f"e{i}" for i in range(EXECUTION_ID_QUERY_BATCH_SIZE + 1)]
+    client = client_with([pose_row("a", 5.0, execution="e0")])
+
+    frame = read(client, ["a"], execution_ids=executions_asked)
+
+    chunks = [call["filter"]["compute_job_id"]["in"] for call in client.results.calls]
+    assert [len(chunk) for chunk in chunks] == [EXECUTION_ID_QUERY_BATCH_SIZE, 1]
+    assert [identifier for chunk in chunks for identifier in chunk] == executions_asked
+    assert scores_by_ligand(frame) == {"a": 5.0}
+
+
+def test_read_scores_joins_what_the_execution_chunks_found() -> None:
+    """A ligand scored in a later chunk of executions is read as well as one in the first."""
+    executions_asked = [f"e{i}" for i in range(EXECUTION_ID_QUERY_BATCH_SIZE + 1)]
+    last = executions_asked[-1]
+    client = client_with(
+        [
+            pose_row("a", 5.0, execution="e0"),
+            pose_row("b", 6.0, execution=last),
+        ]
+    )
+
+    frame = read(client, ["a", "b"], execution_ids=executions_asked)
+
+    assert scores_by_ligand(frame) == {"a": 5.0, "b": 6.0}
+
+
+def test_read_scores_reads_each_execution_once_when_the_in_operator_is_refused() -> (
+    None
+):
+    """The fallback does not multiply the ligand batches by the executions."""
+    ligands = [f"l{i}" for i in range(501)]
+    client = client_with(
+        [pose_row(ligand, 1.0, execution="e1") for ligand in ligands],
+        refuse_in=_refused(422),
+    )
+
+    frame = read(client, ligands, execution_ids=["e1", "e2"])
+
+    operators = [
+        next(iter(call["filter"]["compute_job_id"])) for call in client.results.calls
+    ]
+    assert operators == ["in", "eq", "eq"], "one request per execution, for the call"
+    assert all(
+        "ligand_id" not in call["filter"] for call in client.results.calls[1:]
+    ), "the fallback reads the execution whole and keeps the ligands it wants"
+    assert len(frame) == 501
+
+
+def test_read_scores_names_no_filter_it_cannot_know_was_refused(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A refusal is reported as what it is, with the platform's own words, and only once it is worked around."""
+    client = client_with([pose_row("a", 5.0)], refuse_in=_refused())
+
+    with caplog.at_level("WARNING", logger="deeporigin.drug_discovery.sharded_docking"):
+        read(client, ["a"])
+
+    assert len(caplog.records) == 1
+    message = caplog.records[0].getMessage()
+    assert "Unsupported operator 'in' for compute_job_id" in message
+    assert "refused the 'in' operator on compute_job_id" not in message
+
+
+def test_read_scores_does_not_remember_a_refusal_it_could_not_work_around() -> None:
+    """When the fallback is refused too, nothing is recorded about the filter."""
+    client = client_with([], refuse_in=_refused())
+    original = client.results.get
+
+    def refuse_everything(**kwargs: Any) -> Any:
+        original(**kwargs)
+        raise _refused()
+
+    client.results.get = refuse_everything  # type: ignore[method-assign]
+
+    with pytest.raises(DeepOriginException):
+        read(client, ["a"])
+
+    assert [
+        next(iter(call["filter"]["compute_job_id"])) for call in client.results.calls
+    ] == [
+        "in",
+        "eq",
+    ]
 
 
 @pytest.mark.parametrize(
@@ -878,6 +1007,93 @@ def test_read_scores_skips_rows_that_are_not_records() -> None:
     frame = read(client_with(rows, apply_filters=False), ["a"])
 
     assert scores_by_ligand(frame) == {"a": 5.0}
+
+
+# -- read_scores: a malformed answer from the real result wrapper ------------------
+
+
+class ScriptedSearch:
+    """A platform client whose result-explorer search answers from a script.
+
+    It is what :class:`~deeporigin.platform.results.Results` is built on, so a
+    test can drive the real wrapper instead of a fake that already answers in
+    the normalised shape.
+    """
+
+    org_key = "test-org"
+    project_id = None
+
+    def __init__(self, bodies: list[Any]) -> None:
+        self.bodies = list(bodies)
+        self.calls: list[dict[str, Any]] = []
+
+    def post_json(self, url: str, *, body: dict[str, Any]) -> Any:
+        """Record the call and answer with the next scripted body."""
+        self.calls.append({"url": url, "body": copy.deepcopy(body)})
+        return self.bodies.pop(0) if self.bodies else {"data": [], "meta": {}}
+
+
+def real_results_client(bodies: list[Any]) -> SimpleNamespace:
+    """Return a client whose ``results`` is the real wrapper over a scripted search."""
+    search = ScriptedSearch(bodies)
+    client = SimpleNamespace(results=Results(search))
+    client.search = search
+    return client
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"items": [pose_row("a", 5.0)], "total": 1},
+        {"error": "boom", "statusCode": 500},
+        {"meta": {}},
+        {"data": None},
+        {"data": "oops"},
+        ["x"],
+    ],
+    ids=["other-key", "error-envelope", "meta-only", "null-data", "text-data", "list"],
+)
+def test_read_scores_stops_when_the_platform_answers_without_rows(body: Any) -> None:
+    """An answer that is not a listing of rows stops the read instead of reading as no scores."""
+    client = real_results_client([body])
+
+    with pytest.raises(StageError):
+        read(client, ["a"])
+
+
+def test_read_scores_reads_a_healthy_answer_through_the_result_wrapper() -> None:
+    """The guard lets a normal answer through: the same read returns the score it carries."""
+    client = real_results_client([{"data": [pose_row("a", 5.0)], "meta": {}}])
+
+    frame = read(client, ["a"])
+
+    assert scores_by_ligand(frame) == {"a": 5.0}
+
+
+def test_read_scores_reads_an_empty_listing_as_no_scores() -> None:
+    """An empty listing is an answer, not a malformed one: no error, no scores, both passes made."""
+    client = real_results_client([{"data": [], "meta": {}}, {"data": [], "meta": {}}])
+
+    frame = read(client, ["a"])
+
+    assert frame.empty
+    assert list(frame.columns) == OUTPUT_COLUMNS
+    assert len(client.search.calls) == 2
+
+
+def test_read_scores_stops_when_a_later_page_is_not_a_listing() -> None:
+    """A search that breaks after its first page is not read as the rows of that page."""
+    client = real_results_client(
+        [
+            {"data": [pose_row("a", 5.0)], "meta": {"nextCursor": "next"}},
+            {"items": [pose_row("b", 9.0)]},
+        ]
+    )
+
+    with pytest.raises(StageError):
+        read(client, ["a", "b"])
+
+    assert len(client.search.calls) == 2
 
 
 # -- read_scores: empty and invalid input ------------------------------------------
@@ -948,8 +1164,9 @@ def executions(rows: list[dict[str, Any]]) -> pd.DataFrame:
     """Build the frame ``list_run_executions`` returns, from short row descriptions.
 
     Each row needs ``status`` and may give ``quote``, ``step``, ``started_at``,
-    ``started_known`` (defaults: a docking row whose ``startedAt`` is known) and
-    ``status_reason`` (default: none).
+    ``started_known``, ``confirmed`` and ``status_reason`` (defaults: a docking
+    row whose ``startedAt`` is known, that carries no billing transaction and
+    that has no status reason).
     """
     full = []
     for i, row in enumerate(rows):
@@ -962,6 +1179,7 @@ def executions(rows: list[dict[str, Any]]) -> pd.DataFrame:
                 "created_at": f"2026-01-01T10:00:0{i % 10}.000Z",
                 "started_at": started_at,
                 "started_known": row.get("started_known", True),
+                "confirmed": row.get("confirmed", False),
                 "quote": row.get("quote", math.nan),
                 "step": row.get("step", EXECUTION_STEP_DOCK),
                 "index": str(i),
@@ -973,11 +1191,12 @@ def executions(rows: list[dict[str, Any]]) -> pd.DataFrame:
     frame = pd.DataFrame(full)
     frame["quote"] = frame["quote"].astype("float64")
     frame["started_known"] = frame["started_known"].astype("bool")
+    frame["confirmed"] = frame["confirmed"].astype("bool")
     return frame
 
 
 def test_ledger_reserve_release_and_remaining() -> None:
-    """Reserving sets an amount aside, refuses what does not fit, and release gives it back."""
+    """Reserving sets an amount aside, refuses what does not fit, and release gives one back."""
     ledger = CostLedger(100.0)
 
     assert ledger.cap == 100.0
@@ -999,8 +1218,33 @@ def test_ledger_reserve_release_and_remaining() -> None:
     ledger.release(40.0)
     assert (ledger.reserved, ledger.remaining) == (60.0, 40.0)
     ledger.release(1000.0)
-    assert ledger.reserved == 0.0, "release never goes below zero"
+    assert ledger.reserved == 60.0, "what was never set aside cannot be given back"
+    ledger.release(60.0)
+    assert (ledger.reserved, ledger.remaining) == (0.0, 100.0)
     assert ledger.committed == 0.0
+
+
+def test_ledger_remaining_is_zero_at_the_cap_despite_rounding() -> None:
+    """Quotes that reach the cap with a rounding error leave no room, and no negative room."""
+    ledger = CostLedger(0.3)
+    ledger.reserve(0.1)
+    ledger.confirm(0.1)
+    ledger.reserve(0.2)
+    ledger.confirm(0.2)
+
+    assert ledger.committed > 0.3, "the sum of the quotes is just over the cap"
+    assert ledger.remaining == 0.0
+    assert ledger.reserve(0.0) is True, "the tolerance is read the same way here"
+    assert ledger.reserve(0.01) is False
+
+
+def test_ledger_remaining_still_shows_a_real_overspend() -> None:
+    """A run resumed with a cap below what it already spent shows the shortfall."""
+    ledger = CostLedger(10.0)
+
+    ledger.rederive(executions([{"status": "Completed", "quote": 12.0}]))
+
+    assert ledger.remaining == -2.0
 
 
 def test_ledger_without_a_cap_always_reserves() -> None:
@@ -1041,10 +1285,14 @@ def test_ledger_ignores_rounding_noise_at_the_cap() -> None:
 
 def test_the_cost_tolerance_covers_the_float_sum_of_twelve_prices() -> None:
     """The shared tolerance is wider than the noise in a sum of decimal prices and far below any price."""
-    total = sum([0.2] * 12)
+    prices = [0.23] * 12
+    running = 0.0
+    for price in prices:
+        running += price
 
-    assert total != 2.4, "a float sum of decimal prices is not exact"
-    assert total - 2.4 <= DOCKING_COST_TOLERANCE
+    assert running != 2.76, "a float sum of decimal prices is not exact"
+    assert sum(prices) != 2.76, "and compensating the sum does not make it exact"
+    assert running - 2.76 <= DOCKING_COST_TOLERANCE
     assert DOCKING_COST_TOLERANCE < 1e-6
 
 
@@ -1109,16 +1357,17 @@ def test_ledger_ignores_cancelled_never_started_quote() -> None:
     assert CostLedger.from_executions(rows, cap=None).committed == 0.0
 
 
-def test_ledger_counts_cancelled_started_and_unknown() -> None:
-    """A cancelled execution that started, or whose start is unknown, is counted."""
+def test_ledger_counts_a_cancelled_execution_that_ran_or_was_confirmed() -> None:
+    """A cancelled execution counts once it started or was confirmed, never before."""
     rows = executions(
         [
             {"status": "Cancelled", "quote": 5.0, "started_at": "2026-01-01T10:00:00Z"},
             {"status": "Cancelled", "quote": 7.0, "started_known": False},
+            {"status": "Cancelled", "quote": 9.0, "confirmed": True},
         ]
     )
 
-    assert CostLedger.from_executions(rows, cap=None).committed == 12.0
+    assert CostLedger.from_executions(rows, cap=None).committed == 14.0
 
 
 def test_cap_stop_then_raised_cap_does_not_double_count() -> None:
@@ -1256,6 +1505,87 @@ def test_ledger_confirms_add_up_and_never_free_reservations_below_zero() -> None
     assert ledger.rederive(no_executions()) == 12.0
 
 
+_LEDGER_LOGGER = "deeporigin.drug_discovery.sharded_docking"
+
+
+def test_ledger_release_of_an_amount_never_set_aside_keeps_the_other_reservations(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """An unmatched release frees nothing, so it cannot spend another shard's room."""
+    ledger = CostLedger(100.0)
+    assert ledger.reserve(60.0) is True
+    assert ledger.reserve(30.0) is True
+
+    with caplog.at_level("ERROR", logger=_LEDGER_LOGGER):
+        ledger.release(60.0)
+        ledger.release(60.0)
+
+    assert ledger.reserved == 30.0, "the second release frees nothing"
+    assert ledger.reserve(80.0) is False, "the live reservation still holds its room"
+    assert ledger.reserve(70.0) is True
+    assert len(caplog.records) == 1
+
+
+def test_ledger_release_of_each_reservation_frees_exactly_its_own_room() -> None:
+    """Two reservations of the same amount are given back one by one, not both at once."""
+    ledger = CostLedger(100.0)
+    ledger.reserve(40.0)
+    ledger.reserve(40.0)
+
+    ledger.release(40.0)
+
+    assert ledger.reserved == 40.0
+    ledger.release(40.0)
+    assert ledger.reserved == 0.0
+
+
+def test_ledger_confirm_of_an_amount_never_set_aside_keeps_the_other_reservations(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A confirm that no reservation matches is still spending, and frees nobody else's room."""
+    ledger = CostLedger(100.0)
+    ledger.reserve(60.0)
+    ledger.reserve(30.0)
+
+    with caplog.at_level("ERROR", logger=_LEDGER_LOGGER):
+        ledger.confirm(45.0)
+
+    assert (ledger.committed, ledger.reserved) == (45.0, 90.0)
+    assert ledger.reserve(0.5) is False
+    assert len(caplog.records) == 1
+
+
+def test_ledger_rederive_reports_the_reservations_it_clears(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Re-deriving in the middle of a wave throws live reservations away, and says so."""
+    ledger = CostLedger(100.0)
+    ledger.reserve(60.0)
+
+    with caplog.at_level("WARNING", logger=_LEDGER_LOGGER):
+        committed = ledger.rederive(
+            executions([{"status": "Completed", "quote": 20.0}])
+        )
+
+    assert (committed, ledger.reserved) == (20.0, 0.0)
+    assert len(caplog.records) == 1
+    assert "reservation" in caplog.records[0].getMessage()
+
+
+def test_ledger_rederive_is_quiet_when_nothing_is_outstanding(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A re-derivation between waves has nothing to throw away and says nothing."""
+    ledger = CostLedger(100.0)
+    ledger.reserve(60.0)
+    ledger.confirm(60.0)
+
+    with caplog.at_level("WARNING", logger=_LEDGER_LOGGER):
+        ledger.rederive(executions([{"status": "Completed", "quote": 60.0}]))
+
+    assert caplog.records == []
+
+
 @pytest.mark.parametrize("amount", [-1.0, math.nan, math.inf, True, "5", None])
 def test_ledger_confirm_rejects_bad_amounts(amount: Any) -> None:
     """A bad amount changes nothing."""
@@ -1312,16 +1642,22 @@ def test_ledger_does_not_warn_when_every_confirmed_execution_has_a_quote(
     assert caplog.records == []
 
 
-_REJECTED = {"code": "SubmissionFailed", "detail": [{"check_name": "element_check"}]}
+_REJECTED_AT_CREATE = {
+    "code": "SubmissionFailed",
+    "detail": [{"check_name": "element_check"}],
+}
 
 
-def test_ledger_does_not_warn_about_a_create_time_rejection(
+def test_ledger_does_not_warn_about_an_execution_that_was_never_quoted(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """A shard the platform rejected before quoting it costs nothing, so the log stays quiet."""
+    """A shard rejected at create time, and one not yet quoted, hide no spending."""
     rows = executions(
-        [{"status": "Failed", "status_reason": _REJECTED} for _ in range(3)]
-        + [{"status": "Completed", "quote": 6.0}]
+        [
+            {"status": "Failed", "status_reason": _REJECTED_AT_CREATE},
+            {"status": "Created"},
+            {"status": "Completed", "quote": 6.0},
+        ]
     )
 
     with caplog.at_level("WARNING", logger="deeporigin.drug_discovery.sharded_docking"):
@@ -1337,7 +1673,7 @@ def test_ledger_still_warns_about_a_failed_shard_that_was_not_a_rejection(
     """Only the create-time rejection is exempt: any other failed shard without a quote is reported."""
     rows = executions(
         [
-            {"status": "Failed", "status_reason": _REJECTED},
+            {"status": "Failed", "status_reason": _REJECTED_AT_CREATE},
             {"status": "Failed", "status_reason": "the engine stopped"},
             {
                 "status": "Failed",
@@ -1353,6 +1689,27 @@ def test_ledger_still_warns_about_a_failed_shard_that_was_not_a_rejection(
     messages = [record.getMessage() for record in caplog.records]
     assert len(messages) == 1
     assert messages[0].startswith("2 confirmed docking execution")
+
+
+def test_ledger_warns_about_an_execution_that_was_quoted_but_reads_no_quote(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A shard that is running, or that the listing shows as confirmed, is still reported."""
+    rows = executions(
+        [
+            {"status": "Running"},
+            {"status": "Created", "confirmed": True},
+            {"status": "Failed", "status_reason": "the engine stopped"},
+            {"status": "Completed", "quote": 6.0},
+        ]
+    )
+
+    with caplog.at_level("WARNING", logger="deeporigin.drug_discovery.sharded_docking"):
+        CostLedger.from_executions(rows, cap=None)
+
+    messages = [record.getMessage() for record in caplog.records]
+    assert len(messages) == 1
+    assert messages[0].startswith("3 confirmed docking execution")
 
 
 def test_ledger_reads_rows_that_have_no_status_reason_column(
@@ -1372,6 +1729,16 @@ def test_ledger_reads_rows_that_have_no_status_reason_column(
     assert messages[0].startswith("1 confirmed docking execution")
 
 
+@pytest.mark.parametrize("cap", [10**400, -(10**400)])
+def test_ledger_refuses_a_cap_too_large_for_a_float(cap: Any) -> None:
+    """A whole number no float can hold is refused as a cap, with the field named."""
+    with pytest.raises(ValueError, match="cap"):
+        CostLedger(cap)
+
+    with pytest.raises(ValueError, match="amount"):
+        CostLedger(100.0).reserve(10**400)
+
+
 def test_ledger_names_a_missing_column() -> None:
     """Rows that lack a column the total needs are refused with the column named."""
     rows = executions([{"status": "Completed", "quote": 1.0}]).drop(
@@ -1389,7 +1756,7 @@ def test_ledger_total_equals_the_run_listing_total() -> None:
         _dto(run_id, "0", "Completed", 10.0),
         _dto(run_id, "1", "Quoted", 20.0),
         _dto(run_id, "2", "Cancelled", 30.0, started_at=None),
-        _dto(run_id, "3", "Cancelled", 40.0),
+        _dto(run_id, "3", "Cancelled", 40.0, started_at="2026-01-01T10:00:00.000Z"),
         _dto(run_id, "4", "Failed", 50.0, started_at="2026-01-01T10:00:00.000Z"),
     ]
     client = SimpleNamespace(

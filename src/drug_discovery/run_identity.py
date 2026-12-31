@@ -17,27 +17,35 @@ carries on from them. This module is the pure core of that idea:
   as a result.
 
 Names are not unique on the platform and nothing locks them, so two executions
-can carry one name. The rules here order them (oldest first) and leave the
-handling of the younger twin to the caller.
+can carry one name. The rules here order them (oldest first), and the oldest is
+the one a resumed call adopts: a caller that has to do something about a younger
+twin reads the ordered rows itself, because the selection hands back one row.
 """
 
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Mapping
-from datetime import datetime
+from collections.abc import Callable, Mapping
+from datetime import date, datetime, time
+from enum import Enum
 import hashlib
 import json
 import logging
+from pathlib import PurePath
 import re
 from typing import TYPE_CHECKING, Any
+from uuid import UUID
 
 import numpy as np
 import pandas as pd
 
 from deeporigin.exceptions import RunMismatchError, StageError
 from deeporigin.platform.executions import quotation_total
-from deeporigin.utils.constants import EXECUTION_NAME_PREFIX, RUN_ID_PATTERN
+from deeporigin.utils.constants import (
+    EXECUTION_LIST_ORDER_CREATED_DESC,
+    EXECUTION_NAME_PREFIX,
+    RUN_ID_PATTERN,
+)
 
 if TYPE_CHECKING:
     from deeporigin.platform.client import DeepOriginClient
@@ -88,7 +96,12 @@ _SEPARATOR = ":"
 _NAME_FIELDS = 5
 _FORBIDDEN_IN_INDEX = re.compile(r"[\s:]")
 _PAGE_SIZE = 1000
+_MAX_PAGES = 1000
+_LIST_ORDER = EXECUTION_LIST_ORDER_CREATED_DESC
+"""The order every page of a listing is asked for, so that rows cannot move."""
 _COUNT = "count"
+_EXECUTION_ID_FIELD = "executionId"
+_BILLING_FIELD = "billingTransaction"
 
 _QUOTED = "Quoted"
 _FAILED = "Failed"
@@ -113,6 +126,7 @@ _STATUS = "status"
 _CREATED_AT = "created_at"
 _STARTED_AT = "started_at"
 _STARTED_KNOWN = "started_known"
+_CONFIRMED = "confirmed"
 _QUOTE = "quote"
 _STEP = "step"
 _INDEX = "index"
@@ -132,6 +146,7 @@ _EXECUTION_DTYPES: dict[str, str] = {
     _CREATED_AT: _TEXT,
     _STARTED_AT: _TEXT,
     _STARTED_KNOWN: "bool",
+    _CONFIRMED: "bool",
     _QUOTE: "float64",
     _STEP: _TEXT,
     _INDEX: _TEXT,
@@ -162,6 +177,14 @@ _RUN_DTYPES: dict[str, str] = {
 def validate_run_id(run_id: str) -> str:
     """Check the format of a run id.
 
+    Only the first 8 characters of a run id are carried by what the user sees:
+    the execution names, the names of the ligands a run registers and the tag
+    of the run. Two run ids of one project must therefore differ within those
+    8 characters, or the runs are told apart by their own bookkeeping but not
+    by anything a person or a name lookup reads. A ``str(uuid.uuid4())`` per
+    run gives that; a shared prefix such as ``analogue-a`` and ``analogue-b``
+    does not.
+
     Args:
         run_id: The run id: 8 to 64 characters, letters, digits and hyphens,
             the first 8 letters or digits (a ``str(uuid.uuid4())`` qualifies).
@@ -188,8 +211,16 @@ def _json_default(value: Any) -> Any:
 
     Returns:
         A dictionary for a mapping, a sorted list for a set, the plain Python
-        value for a NumPy scalar or array (so ``numpy.int64(3)`` hashes as ``3``),
-        and the text of the value for anything else.
+        value for a NumPy scalar or array (so ``numpy.int64(3)`` hashes as
+        ``3``), the ISO form of a date or a time, and the text of a path or a
+        UUID.
+
+    Raises:
+        TypeError: For anything else, because its text is not its content: an
+            object with the default representation carries the address it
+            happened to have, and one with a summary representation hides the
+            content that tells two of them apart. Either would make a step
+            adopt an execution built with other inputs, or never find its own.
     """
     if isinstance(value, Mapping):
         return dict(value)
@@ -199,7 +230,19 @@ def _json_default(value: Any) -> Any:
         return value.tolist()
     if isinstance(value, set | frozenset):
         return sorted(value, key=str)
-    return str(value)
+    if isinstance(value, Enum):
+        return value.value
+    if isinstance(value, datetime | date | time):
+        return value.isoformat()
+    if isinstance(value, PurePath | UUID):
+        return str(value)
+    raise TypeError(
+        f"a step's inputs cannot hold a value of type {type(value).__name__!r}: "
+        "its text is not its content, so two different values could be given "
+        "the same name and one value two names. Pass what defines the step as "
+        "text, numbers, booleans, None, lists, mappings, sets, NumPy values, "
+        "dates, paths or UUIDs."
+    )
 
 
 def param_hash(params: Mapping[str, Any]) -> str:
@@ -207,15 +250,22 @@ def param_hash(params: Mapping[str, Any]) -> str:
 
     The hash is the first 6 hex characters of the SHA-1 of the parameters as
     JSON with sorted keys and no spaces, so the same mapping in another key
-    order gives the same hash and any changed value gives another one. Values
-    that JSON cannot hold are written as text, except sets (sorted lists),
-    mappings and NumPy values (their plain Python equivalents).
+    order gives the same hash and any changed value gives another one. Besides
+    the JSON types it holds sets (as sorted lists), mappings, NumPy values (as
+    their plain Python equivalents), dates and times (ISO), paths and UUIDs (as
+    text). A value of any other type is refused rather than written as text,
+    because the text of an object is not its content.
 
     Args:
         params: The inputs that define the step.
 
     Returns:
         Six lower-case hexadecimal characters.
+
+    Raises:
+        TypeError: If a value is of a type whose text does not stand for its
+            content (a structure object, a frame, a series, an arbitrary
+            object).
     """
     canonical = json.dumps(
         dict(params),
@@ -251,7 +301,9 @@ def execution_name(
     The name reads ``cw:<run8>:<step>:<index>:<hash>``, where ``run8`` is the
     first 8 characters of the run id and ``hash`` is :func:`param_hash` of
     ``params``. It stays short for the documented indexes (a search mode, a
-    site label, or a docking batch such as ``r0-s3`` and ``r0-s3-01``).
+    site label, or a docking batch such as ``r0-s3`` and ``r0-s3-01``). Two run
+    ids that share their first 8 characters build the same names, which is why
+    the ids of one project must differ there (see :func:`validate_run_id`).
 
     Args:
         run_id: The run id (see :func:`validate_run_id`).
@@ -362,6 +414,7 @@ def _record(dto: Mapping[str, Any]) -> dict[str, Any] | None:
         _CREATED_AT: dto.get("createdAt"),
         _STARTED_AT: dto.get("startedAt"),
         _STARTED_KNOWN: "startedAt" in dto,
+        _CONFIRMED: bool(dto.get(_BILLING_FIELD)),
         _QUOTE: _quote_of(dto),
         _STEP: step,
         _INDEX: index,
@@ -398,7 +451,10 @@ def order_executions(frame: pd.DataFrame) -> pd.DataFrame:
     """Sort executions by creation time, then id, oldest first.
 
     The creation time is an ISO string on the platform and is compared as a
-    timestamp; a row without a readable one goes last.
+    timestamp; a row without a readable one goes last. The rows are taken by
+    position, so a frame whose index labels repeat (one built by concatenating
+    frames, or from rows that each kept their own label) is ordered and not
+    multiplied.
 
     Args:
         frame: Executions with ``created_at`` and ``execution_id`` columns.
@@ -406,35 +462,36 @@ def order_executions(frame: pd.DataFrame) -> pd.DataFrame:
     Returns:
         The rows in order, with a fresh integer index.
     """
+    rows = frame.reset_index(drop=True)
     stamps = pd.to_datetime(
-        frame[_CREATED_AT], utc=True, errors="coerce", format="ISO8601"
+        rows[_CREATED_AT], utc=True, errors="coerce", format="ISO8601"
     )
     order = (
-        frame.assign(_stamp=stamps)
+        rows.assign(_stamp=stamps)
         .sort_values(["_stamp", _EXECUTION_ID], kind="stable", na_position="last")
         .index
     )
-    return frame.loc[order].reset_index(drop=True)
+    return rows.loc[order].reset_index(drop=True)
 
 
-def _listed(response: Any) -> list[Mapping[str, Any]]:
-    """Return the execution rows of a list response, or stop when it cannot be trusted.
+def _page_rows(response: Any) -> tuple[list[Mapping[str, Any]], int | None]:
+    """Read one page of a listing, or stop when the page cannot be trusted.
 
-    An empty list is a listing: nothing exists. Anything that is not a mapping
-    with a list as ``data`` is not, and neither is an answer that holds fewer
-    rows than its own ``count`` says exist (a page smaller than the one asked
-    for). Reading either as "nothing, or less, exists" would make a run miss its
-    own executions and so miscount what it has spent.
+    An empty list is a page: nothing more exists. Anything that is not a mapping
+    with a list as ``data`` is not a page at all, and reading it as "nothing
+    exists" would make a run miss its own executions and so miscount what it
+    has spent.
 
     Args:
-        response: What ``client.executions.list`` returned.
+        response: What one ``client.executions.list`` call returned.
 
     Returns:
-        The ``data`` rows that are mappings.
+        The rows of the page that are mappings, and the number of executions the
+        platform counts for the filter (``None`` when it gave no usable count:
+        a missing one, a boolean, or text).
 
     Raises:
-        StageError: If the answer is not a mapping with a list as ``data``, or
-            has fewer rows than its ``count``.
+        StageError: If the answer is not a mapping with a list as ``data``.
     """
     data = response.get("data") if isinstance(response, Mapping) else None
     if not isinstance(data, list):
@@ -447,18 +504,102 @@ def _listed(response: Any) -> list[Mapping[str, Any]]:
             fix="Call again with the same run id once the listing answers.",
         )
     count = response.get(_COUNT)
-    if isinstance(count, int) and not isinstance(count, bool) and len(data) < count:
-        raise StageError(
-            f"The platform's list of executions holds {len(data)} of the {count} "
-            "executions it counts: it served a smaller page than the one asked "
-            f"for ({_PAGE_SIZE}). A run that cannot see all of its executions "
-            "cannot count what it has spent, so nothing was started or confirmed.",
-            fix=(
-                "Call again with the same run id; if this repeats, the platform's "
-                "page size is below the one the client asks for."
-            ),
+    known = isinstance(count, int) and not isinstance(count, bool)
+    return [row for row in data if isinstance(row, Mapping)], (count if known else None)
+
+
+def _distinct(rows: list[Mapping[str, Any]]) -> int:
+    """Count the executions of a merged listing, a repeated row once.
+
+    Args:
+        rows: The rows read so far, pages merged.
+
+    Returns:
+        The number of distinct execution ids, plus one for every row that
+        carries no id (such a row cannot be told from a repeat of another, so
+        dropping it would be reading a listing as shorter than it is).
+    """
+    ids = {
+        row.get(_EXECUTION_ID_FIELD)
+        for row in rows
+        if row.get(_EXECUTION_ID_FIELD) is not None
+    }
+    return len(ids) + sum(1 for row in rows if row.get(_EXECUTION_ID_FIELD) is None)
+
+
+def _short_listing(seen: int, count: int) -> StageError:
+    """Build the error for a listing that ends before the platform's own count.
+
+    Args:
+        seen: The executions the listing served, a repeated row counted once.
+        count: The executions the platform says exist for the filter.
+
+    Returns:
+        The error to raise.
+    """
+    return StageError(
+        f"The platform's list of executions holds {seen} of the {count} "
+        "executions it counts: its pages ran out before its own count was "
+        "reached. A run that cannot see all of its executions cannot count "
+        "what it has spent, so nothing was started or confirmed.",
+        fix=(
+            "Call again with the same run id; if this repeats, the platform is "
+            "serving fewer executions than it counts."
+        ),
+    )
+
+
+def _list_pages(client: DeepOriginClient, **filters: Any) -> list[Mapping[str, Any]]:
+    """Read every page of an executions listing.
+
+    The pages are asked for in an explicit order, so that a row cannot move
+    from one page to another between two requests and be served twice, or never.
+    What came back is counted by distinct execution id, so that a row served
+    twice can no longer stand in for one that was never served, and a listing
+    that ends before the platform's own count is refused instead of being read
+    as a shorter one.
+
+    Args:
+        client: A client of the platform.
+        **filters: The filters of the listing (``session``, ``project_id`` and
+            ``created_after``), as :meth:`executions.list` takes them.
+
+    Returns:
+        The rows of every page, in the order they were served.
+
+    Raises:
+        StageError: If a page is not a mapping with a list as ``data``, if the
+            pages end before the platform's own count is reached, or if the
+            listing does not end within :data:`_MAX_PAGES` pages.
+    """
+    rows: list[Mapping[str, Any]] = []
+    seen = 0
+    for page in range(_MAX_PAGES):
+        data, count = _page_rows(
+            client.executions.list(
+                page=page, page_size=_PAGE_SIZE, order=_LIST_ORDER, **filters
+            )
         )
-    return [row for row in data if isinstance(row, Mapping)]
+        rows.extend(data)
+        before, seen = seen, _distinct(rows)
+        if count is not None and seen >= count:
+            return rows
+        if seen == before:  # the page brought nothing the earlier pages had not
+            if count is None:
+                return rows
+            raise _short_listing(seen, count)
+        if count is None and len(data) < _PAGE_SIZE:
+            return rows
+    raise StageError(
+        f"The platform's list of executions did not end within {_MAX_PAGES} "
+        f"pages of {_PAGE_SIZE} ({seen} executions so far). A run that cannot "
+        "see all of its executions cannot count what it has spent, so nothing "
+        "was started or confirmed.",
+        fix=(
+            "Call again with the same run id; if this repeats, the run holds "
+            "more executions than one listing can read."
+        ),
+    )
 
 
 def _belongs_to(record: Mapping[str, Any], *, run_id: str, project_id: str) -> bool:
@@ -482,19 +623,70 @@ def _belongs_to(record: Mapping[str, Any], *, run_id: str, project_id: str) -> b
     )
 
 
+def _is_a_run_of_its_own(record: Mapping[str, Any], project_id: str) -> bool:
+    """Return whether a parsed row can stand for a run of the project on its own.
+
+    Args:
+        record: A row from :func:`_record`.
+        project_id: The project that was listed.
+
+    Returns:
+        ``True`` when the row carries a session that its own name agrees with,
+        under the rules :func:`_belongs_to` applies to a known run id. A row
+        with no session, or one wearing another run's name, belongs to no run.
+    """
+    session = record[_SESSION]
+    if not isinstance(session, str) or not session:
+        return False
+    return _belongs_to(record, run_id=session, project_id=project_id)
+
+
+def _own_rows(
+    rows: list[Mapping[str, Any]], keep: Callable[[dict[str, Any]], bool]
+) -> list[dict[str, Any]]:
+    """Parse the rows of a listing, keep the wanted ones and drop the repeats.
+
+    Args:
+        rows: The listed executions, pages merged.
+        keep: Whether a parsed row is wanted.
+
+    Returns:
+        One record per wanted execution, in the order of the listing. An
+        execution the listing served twice is kept once; a row that carries no
+        execution id cannot be told from a repeat and is always kept.
+    """
+    records: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for dto in rows:
+        record = _record(dto)
+        if record is None or not keep(record):
+            continue
+        execution_id = record[_EXECUTION_ID]
+        if execution_id is not None:
+            if execution_id in seen:
+                continue
+            seen.add(execution_id)
+        records.append(record)
+    return records
+
+
 def list_run_executions(
     client: DeepOriginClient, *, run_id: str, project_id: str
 ) -> pd.DataFrame:
     """List the executions a run has created, oldest first.
 
-    One request is made. The platform filters by session, but a row is only kept
-    when it also says so itself: its own ``session`` is the run id, its name
-    parses as one of ours with the run's first 8 characters, and it is not
-    recorded under another project. An execution that merely looks like ours,
-    or that has no session, is therefore never returned and never adopted. An
-    execution that the paged listing returned twice is kept once. An answer that
-    is not a list, or that holds fewer rows than it counts, stops the call
-    instead of being read as a shorter listing.
+    The listing is read page by page, in an explicit order, until the platform
+    has served every execution it counts for the run (one request per 1000
+    executions). The platform filters by session, but a row is only kept when it
+    also says so itself: its own ``session`` is the run id, its name parses as
+    one of ours with the run's first 8 characters, and it is not recorded under
+    another project. A row that carries no project at all is kept, since the
+    platform filtered the listing by project itself. An execution that merely
+    looks like ours, or that has no session, is therefore never returned and
+    never adopted. An execution that the paged listing served twice is kept
+    once. A page that is not a list, or a listing that ends before the
+    platform's own count, stops the call instead of being read as a shorter
+    listing.
 
     Args:
         client: A client of the platform.
@@ -506,37 +698,22 @@ def list_run_executions(
         ``name``, ``execution_id``, ``status``, ``created_at`` (the platform's
         ISO string), ``started_at`` (the platform's ``startedAt``, or ``None``),
         ``started_known`` (``True`` when the listing carries the ``startedAt``
-        key at all, whatever its value), ``quote`` (the quoted total as a float,
-        NaN when there is none), ``step``, ``index``, ``hash``, ``status_reason``
-        (the platform's value as given: a dictionary or ``None``) and
-        ``tool_key``.
+        key at all, whatever its value), ``confirmed`` (``True`` when the
+        listing carries a billing transaction, so the quote was confirmed),
+        ``quote`` (the quoted total as a float, NaN when there is none),
+        ``step``, ``index``, ``hash``, ``status_reason`` (the platform's value
+        as given: a dictionary, a string or ``None``) and ``tool_key``.
 
     Raises:
         ValueError: If ``run_id`` has the wrong format.
-        StageError: If the platform's answer is not a list of executions, or
-            holds fewer rows than it counts.
+        StageError: If a page of the platform's answer is not a list of
+            executions, or the listing ends before the platform's own count.
     """
     validate_run_id(run_id)
-    response = client.executions.list(
-        session=run_id,
-        project_id=project_id,
-        fetch_all_pages=True,
-        page_size=_PAGE_SIZE,
+    rows = _list_pages(client, session=run_id, project_id=project_id)
+    records = _own_rows(
+        rows, lambda record: _belongs_to(record, run_id=run_id, project_id=project_id)
     )
-    records: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    for dto in _listed(response):
-        record = _record(dto)
-        if record is None or not _belongs_to(
-            record, run_id=run_id, project_id=project_id
-        ):
-            continue
-        execution_id = record[_EXECUTION_ID]
-        if execution_id is not None:
-            if execution_id in seen:
-                continue
-            seen.add(execution_id)
-        records.append(record)
     logger.debug("run %s: %d executions of the run listed", run_id[:8], len(records))
     return order_executions(_frame(records, _RECORD_DTYPES))[list(_EXECUTION_DTYPES)]
 
@@ -545,12 +722,28 @@ def _started(row: Mapping[str, Any]) -> bool:
     """Return whether the platform shows that an execution started.
 
     Args:
-        row: An execution row with ``started_known`` and ``started_at``.
+        row: An execution row with ``started_at``.
 
     Returns:
-        ``True`` when the listing carried ``startedAt`` and it is not empty.
+        ``True`` when the listing carried a ``startedAt`` that is not empty. The
+        platform leaves the key out of a row whose start is null, so a row
+        without it did not start.
     """
-    return bool(row[_STARTED_KNOWN]) and not _is_missing(row[_STARTED_AT])
+    return not _is_missing(row[_STARTED_AT])
+
+
+def _flag(row: Mapping[str, Any] | pd.Series, column: str) -> bool:
+    """Read a boolean column of a row that may have been built by hand.
+
+    Args:
+        row: An execution row, as a mapping or a frame row.
+        column: The column to read.
+
+    Returns:
+        The value as a boolean, ``False`` when the row does not carry it.
+    """
+    value = row[column] if column in row else False
+    return bool(value) and not _is_missing(value)
 
 
 def counts_toward_cost(row: Mapping[str, Any] | pd.Series) -> bool:
@@ -558,14 +751,15 @@ def counts_toward_cost(row: Mapping[str, Any] | pd.Series) -> bool:
 
     A quote counts once it was confirmed, so a status that never left the quote
     (``Quoted``, ``FailedQuotation`` or ``InsufficientFunds``) does not. A
-    ``Cancelled`` execution counts only when it may have started: when the
-    listing shows ``startedAt`` set, or does not carry the key at all (unknown,
-    counted to stay on the safe side). One whose ``startedAt`` is present and
-    empty was cancelled before it ran, so it did not cost anything.
+    ``Cancelled`` execution counts only when the listing shows that it ran (a
+    ``startedAt``) or that it was confirmed (a billing transaction). One that
+    shows neither is a quote that was cancelled before it ran, which costs
+    nothing: the platform leaves ``startedAt`` out of such a row altogether, so
+    a missing key is a start that never happened and not an unknown one.
 
     Args:
-        row: An execution row with ``status``, ``started_known`` and
-            ``started_at``.
+        row: An execution row with ``status``, ``started_at`` and, when it was
+            built from a listing, ``confirmed``.
 
     Returns:
         ``True`` when the quote is part of the committed cost.
@@ -574,7 +768,7 @@ def counts_toward_cost(row: Mapping[str, Any] | pd.Series) -> bool:
     if status in _NOT_COMMITTED:
         return False
     if status == _CANCELLED:
-        return not bool(row[_STARTED_KNOWN]) or not _is_missing(row[_STARTED_AT])
+        return _started(row) or _flag(row, _CONFIRMED)
     return True
 
 
@@ -609,7 +803,7 @@ def _run_summary(session: str, rows: pd.DataFrame) -> dict[str, Any]:
     )
     return {
         _RUN_ID_COLUMN: session,
-        _RUN8_COLUMN: rows[_RUN8_COLUMN].iloc[0],
+        _RUN8_COLUMN: session[:_RUN8_LENGTH],
         "n_executions": len(rows),
         "first_created": rows[_CREATED_AT].iloc[0],
         "states": dict(sorted(states.items())),
@@ -626,42 +820,40 @@ def list_runs(
 ) -> pd.DataFrame:
     """List the candidate runs found in a project.
 
-    One request is made, with no session filter. Executions whose name is one of
-    ours are grouped by their session, which is the run id: this is how a run id
-    that was not written down can be found again. An execution that has no
-    session cannot be assigned to a run and is left out. Nothing is created or
-    cancelled.
+    The listing is read page by page, with no session filter. Executions whose
+    name is one of ours are grouped by their session, which is the run id: this
+    is how a run id that was not written down can be found again. A row is kept
+    under the same rules as :func:`list_run_executions` applies to one run: its
+    session must be the run id its name carries the first 8 characters of, and
+    it must not be recorded under another project; an execution the listing
+    served twice is counted once. An execution that has no session, or that
+    wears another run's name, cannot be assigned to a run and is left out.
+    Nothing is created or cancelled.
 
     Args:
         client: A client of the platform.
         project_id: The project to look in.
         created_after: Only executions created after this instant, as a
             timezone-aware ``datetime`` or an ISO string. All of them when
-            ``None``.
+            ``None``. Every figure of a run is then that of the executions
+            inside the window only: a run that began before the bound reports
+            fewer executions, a later ``first_created`` and a committed cost
+            below what it has really spent.
 
     Returns:
         One row per run, oldest first: ``run_id`` (the session), ``run8`` (the
-        first 8 characters as the names carry them), ``n_executions``,
-        ``first_created`` (the platform's ISO string of the oldest execution),
-        ``states`` (a dictionary from status to number of executions),
-        ``committed_cost`` (the quotes of the docking executions that were
-        confirmed, see :func:`counts_toward_cost`) and ``n_docking``.
+        first 8 characters of the run id, as the names carry them),
+        ``n_executions``, ``first_created`` (the platform's ISO string of the
+        oldest execution), ``states`` (a dictionary from status to number of
+        executions), ``committed_cost`` (the quotes of the docking executions
+        that were confirmed, see :func:`counts_toward_cost`) and ``n_docking``.
 
     Raises:
-        StageError: If the platform's answer is not a list of executions, or
-            holds fewer rows than it counts.
+        StageError: If a page of the platform's answer is not a list of
+            executions, or the listing ends before the platform's own count.
     """
-    response = client.executions.list(
-        project_id=project_id,
-        created_after=created_after,
-        fetch_all_pages=True,
-        page_size=_PAGE_SIZE,
-    )
-    records = [
-        record
-        for record in map(_record, _listed(response))
-        if record is not None and isinstance(record[_SESSION], str) and record[_SESSION]
-    ]
+    rows = _list_pages(client, project_id=project_id, created_after=created_after)
+    records = _own_rows(rows, lambda record: _is_a_run_of_its_own(record, project_id))
     frame = order_executions(_frame(records, _RECORD_DTYPES))
     runs = [
         _run_summary(str(session), rows)
@@ -757,6 +949,27 @@ def _adoptable_failure(row: Mapping[str, Any]) -> bool:
     return status == _CANCELLED and _started(row)
 
 
+def _is_dead_attempt(row: Mapping[str, Any]) -> bool:
+    """Return whether an execution is an attempt that left nothing behind.
+
+    Args:
+        row: An execution row.
+
+    Returns:
+        ``True`` for an execution that no call can adopt and that cost nothing:
+        one the tool rejected at create time, one whose quote failed or could
+        not be paid for, and one that was cancelled without ever running or
+        being confirmed. A ``Quoted`` execution is not one of them: its quote is
+        still there to confirm.
+    """
+    status = row[_STATUS]
+    if status == _FAILED:
+        return is_create_rejection(row[_STATUS_REASON])
+    if status == _CANCELLED:
+        return not _started(row) and not _flag(row, _CONFIRMED)
+    return status in (_FAILED_QUOTATION, _INSUFFICIENT_FUNDS)
+
+
 def select_execution(
     rows: pd.DataFrame,
     *,
@@ -769,17 +982,23 @@ def select_execution(
 
     The matches are the rows of ``rows`` with this ``step`` and ``index``.
 
-    - If a match has another hash and none has this hash, the inputs changed
-      since the run id was first used: :class:`RunMismatchError`.
+    - If no match has this hash and at least one of the matches is still worth
+      something to the run (it can be adopted, or its quote was confirmed), the
+      inputs changed since the run id was first used:
+      :class:`RunMismatchError`.
+    - If no match has this hash and every match is a dead attempt (one the tool
+      rejected at create time, a quote that failed or could not be paid for, or
+      one cancelled before it ran), there is nothing to protect: ``None``, and
+      the caller creates the step with the inputs it has now. This is how a
+      step whose inputs the tool refused is corrected without a new run id.
     - Otherwise the OLDEST match with this hash whose status is not ``Failed``,
       ``Cancelled``, ``FailedQuotation`` or ``InsufficientFunds`` is adopted.
     - With ``adopt_failed`` and no such match, a ``Failed`` match is returned
       for reading back (never re-creating it), except one that is a create-time
       rejection, which holds no result. A ``Cancelled`` match is returned only
-      when the listing proves that it started (``started_known`` and a
-      ``started_at``); one that never started (for example a quote that was
-      cancelled), one whose start is unknown, ``FailedQuotation`` and
-      ``InsufficientFunds`` are ignored.
+      when the listing proves that it started (a ``started_at``); one that
+      never started (for example a quote that was cancelled),
+      ``FailedQuotation`` and ``InsufficientFunds`` are ignored.
     - Otherwise ``None``. Without ``adopt_failed`` a failed or cancelled match
       is ignored too, and the caller creates the step again.
 
@@ -796,7 +1015,8 @@ def select_execution(
         The chosen row, or ``None``.
 
     Raises:
-        RunMismatchError: If the step exists under another hash only.
+        RunMismatchError: If the step exists under another hash only, and at
+            least one of those executions is still worth something to the run.
     """
     if rows.empty:
         return None
@@ -805,9 +1025,18 @@ def select_execution(
         return None
     same = order_executions(matches[matches[_HASH_COLUMN] == hash])
     if same.empty:
+        if all(_is_dead_attempt(row) for _, row in matches.iterrows()):
+            logger.debug(
+                "step %s (%s): %d dead attempt(s) under other inputs, creating it again",
+                step,
+                index,
+                len(matches),
+            )
+            return None
         raise RunMismatchError(
             f"step {step!r} ({index!r}) already exists in this run with other "
             "inputs: the inputs changed since this run id was first used.",
+            stage=step,
             step=step,
             index=index,
         )

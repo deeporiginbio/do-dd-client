@@ -131,6 +131,14 @@ A request without ``target_count`` keeps the two fixed products the mock has
 always returned, so tests written before the input existed are unchanged.
 """
 
+MOCK_ENUMERATOR_ANALOGUE_DELIVERY = (4, 5)
+"""Fraction of ``target_count`` an ANALOGUE run delivers, as ``(numerator, denominator)``.
+
+The served tool bounds an ANALOGUE run before it de-duplicates its products, so
+it returns fewer rows than requested while more products are still reachable,
+and the run then reports ``cap_hit`` false. The mock short-delivers by a fixed
+fraction so a test cannot assume exact delivery."""
+
 _MOCK_ENUMERATOR_FRAGMENTS: tuple[str, ...] = (
     "C",
     "CC",
@@ -149,6 +157,21 @@ _MOCK_ENUMERATOR_FRAGMENTS: tuple[str, ...] = (
     "CO",
     "S",
 )
+
+_MOCK_ENUMERATOR_REACTION_FRAGMENTS: tuple[str, ...] = (
+    "c1ccccc1",
+    "c1ccncc1",
+    "c1ccc(F)cc1",
+    "c1ccc(C)cc1",
+    "c1ccoc1",
+    "c1ccsc1",
+    "c1cc[nH]c1",
+    "c1ccc(OC)cc1",
+)
+"""Partners a mock REACTION enumeration couples to the parent.
+
+Kept apart from the MMP fragments so that a capped REACTION run and a capped
+MMP run on one parent return different molecules, as the served tool does."""
 """Small fragments the mock attaches to a parent; the first atom is the attachment."""
 
 MOCK_POSE_REJECTED_NAME = "mock-pose-rejected"
@@ -928,25 +951,55 @@ def _docking_ligand_score(ligand_id: str) -> float:
     )
 
 
+def _pose_file_path(
+    *,
+    protein_id: str | None,
+    execution_id: str,
+    ligand_id: str,
+    is_best: bool,
+) -> str:
+    """Return the remote path of one published pose.
+
+    Args:
+        protein_id: The protein the run docked against.
+        execution_id: The execution publishing the pose.
+        ligand_id: The ligand the pose belongs to.
+        is_best: Whether it is the ligand's best pose.
+
+    Returns:
+        A path no other pose of the mock uses.
+    """
+    protein = protein_id or "protein"
+    return (
+        f"docking/{protein}/{execution_id}/"
+        f"{ligand_id}-{'best' if is_best else 'alt'}.sdf"
+    )
+
+
 def _constrained_docking_pose_rows(
     *,
     ligand_rows: list[dict[str, Any]],
     template: dict[str, Any],
     protein_id: str | None,
     effort: Any,
+    execution_id: str,
 ) -> tuple[list[dict[str, Any]], bool]:
     """Build the pose rows a constrained docking run publishes, one set per ligand.
 
     Each ligand that publishes gets its best pose and one other pose. The score
     comes from the ligand id (higher is better), the energy is the negative of
     the score (lower is better), and the flag ``constrained`` is false for the
-    ligands in ``MOCK_FAULTS.docking_free_dock_ligands``.
+    ligands in ``MOCK_FAULTS.docking_free_dock_ligands``. Every pose names a
+    file of its own, built from the protein, the execution, the ligand and which
+    of the two poses it is, so that a caller that downloads the chosen pose of
+    each ligand cannot pass a test by reading one file for all of them.
 
     Args:
         ligand_rows: The ``ligands`` rows of the execution's inputs.
         template: A pose row whose other fields every published row copies.
         protein_id: The protein the run docked against.
         effort: The effort input of the run.
+        execution_id: The execution publishing the rows.
 
     Returns:
         The pose rows, and whether the run ends ``Failed`` (the fault
@@ -976,6 +1029,12 @@ def _constrained_docking_pose_rows(
                 **template,
                 "ligand_id": ligand_id,
                 "protein_id": protein_id,
+                "file_path": _pose_file_path(
+                    protein_id=protein_id,
+                    execution_id=execution_id,
+                    ligand_id=ligand_id,
+                    is_best=is_best,
+                ),
                 "pose_score": round(score, 6),
                 "binding_energy": round(-score, 6),
                 "best_pose": is_best,
@@ -1195,15 +1254,16 @@ def _synthesize_metabolism_outputs(
     return sites, molecules
 
 
-def _mock_enumerator_attachments(mol: Any) -> list[Any]:
+def _mock_enumerator_attachments(mol: Any, fragments: tuple[str, ...]) -> list[Any]:
     """Return every valid product of attaching one fragment to ``mol``.
 
-    Each fragment in ``_MOCK_ENUMERATOR_FRAGMENTS`` is bonded to each atom that
-    still carries a hydrogen, in atom order, and the result is kept only when
-    RDKit can sanitize it.
+    Each fragment of ``fragments`` is bonded to each atom that still carries a
+    hydrogen, in atom order, and the result is kept only when RDKit can
+    sanitize it.
 
     Args:
         mol: A sanitized RDKit molecule.
+        fragments: SMILES of the fragments to attach, in a fixed order.
 
     Returns:
         The sanitized products, in a fixed order.
@@ -1214,7 +1274,7 @@ def _mock_enumerator_attachments(mol: Any) -> list[Any]:
     for atom in mol.GetAtoms():
         if atom.GetTotalNumHs() == 0:
             continue
-        for fragment in _MOCK_ENUMERATOR_FRAGMENTS:
+        for fragment in fragments:
             combined = Chem.RWMol(Chem.CombineMols(mol, Chem.MolFromSmiles(fragment)))
             combined.AddBond(atom.GetIdx(), mol.GetNumAtoms(), Chem.BondType.SINGLE)
             try:
@@ -1225,7 +1285,11 @@ def _mock_enumerator_attachments(mol: Any) -> list[Any]:
     return products
 
 
-def _mock_enumerator_pool(parent_smiles: str, size: int) -> list[str]:
+def _mock_enumerator_pool(
+    parent_smiles: str,
+    size: int,
+    fragments: tuple[str, ...] = _MOCK_ENUMERATOR_FRAGMENTS,
+) -> list[str]:
     """Return up to ``size`` distinct, valid, deterministic products of a parent.
 
     Fragments are attached to the parent first, then to the products found so
@@ -1237,6 +1301,7 @@ def _mock_enumerator_pool(parent_smiles: str, size: int) -> list[str]:
     Args:
         parent_smiles: SMILES of the parent ligand.
         size: Number of products wanted.
+        fragments: SMILES of the fragments to attach; the MMP set by default.
 
     Returns:
         Distinct canonical SMILES; shorter than ``size`` only when the parent
@@ -1252,7 +1317,7 @@ def _mock_enumerator_pool(parent_smiles: str, size: int) -> list[str]:
         while current and len(pool) < size:
             following = []
             for mol in current:
-                for product in _mock_enumerator_attachments(mol):
+                for product in _mock_enumerator_attachments(mol, fragments):
                     key = Chem.MolToSmiles(product)
                     if key in seen:
                         continue
@@ -1265,21 +1330,103 @@ def _mock_enumerator_pool(parent_smiles: str, size: int) -> list[str]:
         return pool
 
 
-def _mock_enumerator_products(
-    job_type: str, inputs: dict[str, Any], smiles: str
-) -> tuple[list[str], bool]:
-    """Choose the products a mock enumeration returns and whether the cap bound.
+def _mock_enumerator_descriptors(smiles: str) -> dict[str, Any]:
+    """Return the RDKit descriptor columns of one product, computed from its SMILES.
 
-    Without ``target_count`` the original two products are returned and the cap
-    did not bind. With it, up to ``target_count`` of the
-    ``MOCK_ENUMERATOR_AVAILABLE_PRODUCTS`` products of the parent are returned,
-    picked with ``random.Random(seed or 0)`` so one seed always gives one
-    selection; the cap bound when fewer were requested than are available.
+    The served tool enriches every row from the molecule it wrote there, so the
+    mock does the same: a test that filters on a descriptor then filters real
+    chemistry. A product RDKit cannot parse gets empty values rather than a
+    number that does not describe it.
+
+    Args:
+        smiles: SMILES of the product in that row.
+
+    Returns:
+        A value per column of ``ENUMERATOR_RDKIT_DESCRIPTOR_COLUMNS``.
+    """
+    from rdkit import Chem
+    from rdkit.Chem import Crippen, Descriptors, rdMolDescriptors
+
+    mol = Chem.MolFromSmiles(smiles)
+    if mol is None:
+        return {
+            "molecular_weight": "",
+            "hbond_donor_count": "",
+            "hbond_acceptor_count": "",
+            "logp": "",
+            "tpsa": "",
+            "rotatable_bond_count": "",
+        }
+    return {
+        "molecular_weight": round(Descriptors.MolWt(mol), 3),
+        "hbond_donor_count": rdMolDescriptors.CalcNumHBD(mol),
+        "hbond_acceptor_count": rdMolDescriptors.CalcNumHBA(mol),
+        "logp": round(Crippen.MolLogP(mol), 3),
+        "tpsa": round(rdMolDescriptors.CalcTPSA(mol), 3),
+        "rotatable_bond_count": rdMolDescriptors.CalcNumRotatableBonds(mol),
+    }
+
+
+def _mock_enumerator_seed(inputs: dict[str, Any], execution_id: str) -> int:
+    """Resolve the sampling seed of one mock enumeration.
+
+    A seed the caller sent is used as it stands, 0 included. When none was sent
+    the tool derives one from the execution id, so two unseeded runs sample
+    differently; the mock derives it the same way.
+
+    Args:
+        inputs: The request ``inputs``.
+        execution_id: Id of the execution being built.
+
+    Returns:
+        The seed to hand to ``random.Random``.
+    """
+    seed = inputs.get("seed")
+    if seed is not None:
+        return int(seed)
+    digest = hashlib.sha256(execution_id.encode("utf-8")).hexdigest()
+    return int(digest[:8], 16)
+
+
+def _mock_enumerator_delivery(job_type: str, target: int) -> int:
+    """Return how many products a job type delivers for ``target``.
+
+    SCAFFOLD and REACTION fill the request while products remain; ANALOGUE
+    short-delivers by ``MOCK_ENUMERATOR_ANALOGUE_DELIVERY``, as the served tool
+    does when it bounds the run before de-duplicating.
+
+    Args:
+        job_type: ``SCAFFOLD``, ``ANALOGUE`` or ``REACTION``.
+        target: The requested ``target_count``.
+
+    Returns:
+        The number of products to take from the pool.
+    """
+    if job_type != "ANALOGUE":
+        return target
+    numerator, denominator = MOCK_ENUMERATOR_ANALOGUE_DELIVERY
+    return target * numerator // denominator
+
+
+def _mock_enumerator_products(
+    job_type: str, inputs: dict[str, Any], smiles: str, execution_id: str
+) -> tuple[list[str], bool]:
+    """Choose the products a mock enumeration returns and whether it reached its target.
+
+    Without ``target_count`` the original two products are returned. With it,
+    products are taken from the up to ``MOCK_ENUMERATOR_AVAILABLE_PRODUCTS``
+    reachable products of the parent, which for REACTION are coupled from a
+    separate partner set. ANALOGUE delivers fewer products than requested even
+    when more are reachable, and a REACTION run on a single site keeps its
+    partners in their own order whatever the seed. ``cap_hit`` says only that
+    the run reached ``target_count``, so a short run reports ``False`` while
+    products are left over.
 
     Args:
         job_type: ``SCAFFOLD``, ``ANALOGUE`` or ``REACTION``.
         inputs: The request ``inputs`` (``target_count`` and ``seed`` optional).
         smiles: SMILES of the parent ligand.
+        execution_id: Id of the execution, used when no seed was sent.
 
     Returns:
         The product SMILES in row order, and the ``cap_hit`` flag.
@@ -1290,11 +1437,21 @@ def _mock_enumerator_products(
             return ["c1ccc(-c2ccccc2)cc1", "c1ccc(-c2ccncc2)cc1"], False
         return ["Cc1ccccc1", "CCc1ccccc1"], False
 
-    pool = _mock_enumerator_pool(smiles, MOCK_ENUMERATOR_AVAILABLE_PRODUCTS)
-    cap_hit = int(target_count) < len(pool)
-    if not cap_hit:
-        return pool, False
-    return random.Random(inputs.get("seed") or 0).sample(pool, int(target_count)), True
+    is_reaction = job_type == "REACTION"
+    fragments = (
+        _MOCK_ENUMERATOR_REACTION_FRAGMENTS
+        if is_reaction
+        else _MOCK_ENUMERATOR_FRAGMENTS
+    )
+    pool = _mock_enumerator_pool(smiles, MOCK_ENUMERATOR_AVAILABLE_PRODUCTS, fragments)
+    target = int(target_count)
+    wanted = min(_mock_enumerator_delivery(job_type, target), len(pool))
+    if is_reaction and len(inputs.get("reaction_sites") or []) < 2:
+        products = pool[:wanted]
+    else:
+        seed = _mock_enumerator_seed(inputs, execution_id)
+        products = random.Random(seed).sample(pool, wanted)
+    return products, len(products) >= target
 
 
 def create_tools_router(
@@ -1532,6 +1689,10 @@ def create_tools_router(
                 "deeporigin.constrained-docking",
             ):
                 _inject_docking_tool_execution_results(execution)
+                # As on the sync paths: the rows land in the data platform a
+                # moment after the run finishes, so a caller that reads them
+                # without waiting for the ingestion finds none.
+                _defer_results_until_ingested(execution)
             if tool_key == "deeporigin.draco":
                 _inject_patent_tool_execution_results(execution)
             if tool_key == "deeporigin.metabolism":
@@ -3131,15 +3292,7 @@ def create_tools_router(
                 row["replace_ix"] = json.dumps(inputs.get("replace_ix", []))
                 row["radius"] = inputs.get("radius", 1)
                 row["max_fragment_size"] = inputs.get("max_fragment_size", 10)
-            descriptor_values = {
-                "molecular_weight": round(92.14 + i, 3),
-                "hbond_donor_count": 0,
-                "hbond_acceptor_count": 0,
-                "logp": round(1.5 + i * 0.1, 3),
-                "tpsa": 0.0,
-                "rotatable_bond_count": i,
-            }
-            for key, value in descriptor_values.items():
+            for key, value in _mock_enumerator_descriptors(product).items():
                 row[key] = value
             rows.append(row)
 
@@ -3178,7 +3331,7 @@ def create_tools_router(
             }
             return execution
 
-        products, cap_hit = _mock_enumerator_products(job_type, inputs, smiles)
+        products, cap_hit = _mock_enumerator_products(job_type, inputs, smiles, eid)
         csv_text = _synthesize_enumerator_csv(
             job_type=job_type,
             inputs=inputs,
@@ -3206,7 +3359,8 @@ def create_tools_router(
         ``MOCK_LIGAND_SEARCH_HITS_PER_LIBRARY`` hits with descending scores.
         REAL hits below ``threshold`` are dropped (onepot hits are not, as in
         the tool), the rest are merged and ranked best first, and ``limit`` is
-        applied once to the merged list.
+        applied once to the merged list. ``price_usd`` and ``supplier_risk``
+        are filled in for onepot (catalog) hits only, as the tool does.
         """
         from deeporigin.utils.constants import (
             LIGAND_SEARCH_DEFAULT_LIBRARIES,
@@ -3224,19 +3378,23 @@ def create_tools_router(
                 # The tool applies the threshold to REAL only.
                 if library == "enamine_real_synthons" and score < threshold:
                     continue
-                hits.append(
-                    {
-                        "smiles": f"{'C' * (k + 1)}C(=O)Nc1ccc(O)cc1",
-                        "inchikey": f"MOCK{lib_index}{k:09d}-UHFFFAOYSA-N",
-                        "library": library,
-                        "vendor_name": "Mock Vendor",
-                        "vendor_catalog_id": "",
-                        "result_type": (
-                            "catalog" if library == "onepot" else "reconstructed"
-                        ),
-                        "score": score,
-                    }
-                )
+                hit = {
+                    "smiles": f"{'C' * (k + 1)}C(=O)Nc1ccc(O)cc1",
+                    "inchikey": f"MOCK{lib_index}{k:09d}-UHFFFAOYSA-N",
+                    "library": library,
+                    "vendor_name": "Mock Vendor",
+                    "vendor_catalog_id": "",
+                    "result_type": (
+                        "catalog" if library == "onepot" else "reconstructed"
+                    ),
+                    "score": score,
+                }
+                if library == "onepot":
+                    # Only a catalog hit has a supplier to price: a
+                    # reconstructed product leaves both columns blank.
+                    hit["price_usd"] = round(10.0 + k, 2)
+                    hit["supplier_risk"] = "low" if k % 2 == 0 else "medium"
+                hits.append(hit)
         hits.sort(key=lambda h: -h["score"])
         return hits[:limit] if limit < len(hits) else hits
 
@@ -3553,6 +3711,27 @@ def create_tools_router(
         execution["dataPlatformStatus"] = "DataIngesting"
         execution["resultsHiddenUntilIngested"] = True
 
+    def _serve_pose_files(rows: list[dict[str, Any]], *, source: Any) -> None:
+        """Make every published pose downloadable, with the bytes of the fixture pose.
+
+        Each row names a file of its own, so the mock has to serve each of them:
+        the content is the one of the recorded pose the rows were built from.
+
+        Args:
+            rows: The published pose rows.
+            source: The ``file_path`` of the recorded pose, if it has one.
+        """
+        if not isinstance(source, str):
+            return
+        fixture_file = fixtures_dir / "files" / source.lstrip("/")
+        if not fixture_file.is_file():
+            return
+        content = fixture_file.read_bytes()
+        for row in rows:
+            path = row.get("file_path") if isinstance(row, dict) else None
+            if isinstance(path, str):
+                file_storage.setdefault(path, content)
+
     def _inject_docking_tool_execution_results(execution: dict[str, Any]) -> None:
         """Mirror docking fixture poses into ``results`` when an execution completes."""
         eid = execution.get("executionId")
@@ -3603,7 +3782,9 @@ def create_tools_router(
                     template=poses[0],
                     protein_id=protein_id,
                     effort=user_inputs.get("effort", 1),
+                    execution_id=eid,
                 )
+                _serve_pose_files(outputs["poses"], source=poses[0].get("file_path"))
                 if failed:
                     execution["status"] = "Failed"
                     execution["statusReason"] = {
@@ -4438,8 +4619,9 @@ def create_tools_router(
     ) -> dict[str, Any] | None:
         """Apply the confirm rules that are particular to constrained docking.
 
-        Like the platform, a confirm acts only on an execution that is still
-        ``Quoted``, so a second confirm of the same execution is refused. The
+        A confirm acts only on an execution that is still ``Quoted``, so a
+        second confirm of the same execution is refused. Whether the real
+        platform refuses it too is assumed, not verified. The
         mock reads the status and then changes it without a lock, so two
         confirms that arrive at the very same moment could both pass. The
         faults ``docking_confirm_status_once`` and
