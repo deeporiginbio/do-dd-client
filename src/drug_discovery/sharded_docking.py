@@ -2690,13 +2690,14 @@ class _Driver:
         """Plan the shards of a round.
 
         Ligands whose last shard failed with no result at all are planned with
-        half the size of the shard that failed them (not below the smallest),
-        the others at the full size. The shard that failed can be smaller than
-        the setting, because there were fewer ligands than the setting holds or
-        because the platform made this call split it, and a retry at the size
-        that failed is no retry at all. The others come first, in the order
-        given, and the ligands that failed that way come after them, also in the
-        order given. The shards are numbered in that order and confirmed in it,
+        half the size of the shard that failed them, the others at the full
+        size. Half is never below the smallest shard size, so a shard that
+        failed at that size or below it is docked again at that size, as it
+        was. The shard that failed can be smaller than the setting, because
+        there were fewer ligands than the setting holds or because the platform
+        made this call split it, so it is half of what failed that is used, not
+        half of the setting. The others come first, in the order given, and the
+        ligands that failed that way come after them, also in the order given. The shards are numbered in that order and confirmed in it,
         so a cap that runs out leaves undocked first the ligands that have
         already failed outright.
 
@@ -2724,9 +2725,11 @@ class _Driver:
         """Return the shard size for ligands whose shard failed with no result.
 
         It is half of the smallest shard that failed them, so that every one of
-        them is docked again in a smaller shard than the one that failed, and
-        never above half the shard size the caller asked for, nor below the
-        smallest shard.
+        them is docked again in a smaller shard than the one that failed
+        wherever a smaller one is possible, and never above half the shard size
+        the caller asked for. It is never below :data:`MIN_SHARD_SIZE`, so a
+        shard that failed at that size or below it is docked again at that
+        size: the retry then repeats the shape that failed, once.
 
         Args:
             ligand_ids: The ligands that failed that way, which may come from
@@ -4005,8 +4008,8 @@ class _Driver:
             leaves: The shards of the round.
 
         Raises:
-            StageError: If a shard that was planned at half the size failed again
-                with no result for any of its ligands.
+            StageError: If a shard failed with no result for any of its ligands
+                after those ligands had already failed that way once.
         """
         frame = read_scores(
             self._client,
@@ -4050,7 +4053,8 @@ class _Driver:
 
         This is a failure of the run as a whole, not of a few molecules, so the
         ligands are docked again once, in shards of half the size of the one
-        that failed them, and not a second time.
+        that failed them (a shard that was at the smallest size is docked again
+        at that size), and not a second time.
 
         Args:
             shard: The failed shard.
@@ -4627,9 +4631,9 @@ def dock_in_shards(
     5. Results are read by ligand. The ligands of a round that have no score are
        docked again in the next round, up to ``settings.max_gap_rounds`` times.
        A shard that failed with no result for any ligand is docked again once at
-       half the size, and a second time of the same is an error. Those ligands
-       are planned after the others of the round, so that a cap that runs out
-       leaves them undocked first.
+       half the size (not below the smallest shard size), and a second time of
+       the same is an error. Those ligands are planned after the others of the
+       round, so that a cap that runs out leaves them undocked first.
     6. A shard that the tool's input checks reject when it is created is
        stored as failed, never quoted, so finding the cause costs nothing. If
        every check that failed is about single ligands, the shard is split in

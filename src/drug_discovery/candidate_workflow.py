@@ -224,7 +224,18 @@ open.
 """
 _NOT_LIVE = _ENDED_ATTEMPT | {_CANCELLED}
 """Statuses of an execution that no longer stands for work of the run."""
-_CANCELLABLE_STATES = frozenset({"Created", _QUOTED, "Queued", "Running"})
+_CANCELLABLE_STATES = frozenset(
+    {
+        "Created",
+        _QUOTED,
+        "Queued",
+        "Running",
+        "Suspended",
+        "Finishing",
+        "PendingCallback",
+    }
+)
+"""Statuses of an execution that the platform still accepts a cancel for."""
 _HTTP_CONFLICT = 409
 
 _COL_NAME = "name"
@@ -1840,6 +1851,10 @@ class _StepFactory:
     ) -> tuple[dict[str, Any], _Read | None]:
         """Run the enumeration of one site, which returns when it is done.
 
+        The run is made with an approval of zero, as a search is: a tool that has
+        become a priced one parks as a quote, which the run then refuses, instead
+        of running under the approval rules of the organization.
+
         Args:
             indices: The atom indices of the site.
             name: The execution name.
@@ -1854,7 +1869,7 @@ class _StepFactory:
         enumerator = self.make_enumerator(indices)
         enumerator.name = name
         try:
-            frame = enumerator.run()
+            frame = enumerator.run(approve_amount=0)
         except PlatformRestrictionError:
             raise
         except DeepOriginException:
@@ -3906,7 +3921,8 @@ class CandidateWorkflow:
     def cancel(self) -> WorkflowStatus:
         """Cancel every execution of the run that can still be cancelled.
 
-        A parked quote, a created, queued or running execution is cancelled. An
+        A parked quote, and an execution that is created, queued, running,
+        suspended, finishing or waiting for a callback, is cancelled. An
         enumeration the service has taken cannot be cancelled and finishes by
         itself: it is listed in the notes. One parked as a quote has not been
         taken and nothing would finish it, so it is cancelled like any other
