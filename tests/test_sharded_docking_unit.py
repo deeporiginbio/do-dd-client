@@ -42,7 +42,7 @@ from deeporigin.drug_discovery.sharded_docking import (
     _settle_duplicates,
     dock_in_shards,
 )
-from deeporigin.drug_discovery.structures.pocket import Pocket
+from deeporigin.drug_discovery.structures.pocket import Pocket, PocketBox
 from deeporigin.exceptions import (
     ApprovalError,
     DeepOriginException,
@@ -932,6 +932,39 @@ def shard_with(status: str, *, started: bool = False) -> sharded_docking._Shard:
         status=status,
         started=started,
     )
+
+
+@pytest.mark.parametrize(
+    ("index", "could_be_a_part"),
+    [
+        ("r0-s1-0", True),
+        ("r0-s1-01", True),
+        ("r0-s1", False),
+        ("r0-s10-0", False),
+        ("r0-s0-0", False),
+        ("r1-s1-0", False),
+        (None, False),
+        (float("nan"), False),
+        (7, False),
+    ],
+)
+def test_a_position_could_be_a_part_of_a_shard_only_when_it_begins_like_the_shard(
+    index: object, could_be_a_part: bool
+) -> None:
+    """The quick test accepts the shard's position plus a dash and more, and takes anything else, whatever its type, for another run's."""
+    shard = sharded_docking._Shard(round=0, base="r0-s1", ligand_ids=["L000"])
+
+    assert shard.could_be_a_part(index) is could_be_a_part
+
+
+def test_a_position_could_be_a_part_of_a_split_shard_only_below_its_own_path() -> None:
+    """A part of the first half begins with the path of that half, so the second half's parts are not it."""
+    first_half = sharded_docking._Shard(
+        round=0, base="r0-s1", ligand_ids=["L000"], path="0"
+    )
+
+    assert first_half.could_be_a_part("r0-s1-01") is True
+    assert first_half.could_be_a_part("r0-s1-1") is False
 
 
 @pytest.mark.parametrize(
@@ -3759,6 +3792,37 @@ def test_the_batch_size_is_the_one_passed_setting_outside_a_shard_s_identity() -
     )
     assert "batch_size" not in params
     assert passed - {"batch_size"} <= set(params)
+
+
+def test_the_shards_dock_in_the_lab_frame_box_of_a_pocket_that_also_has_an_oriented_box() -> (
+    None
+):
+    """The tool is not handed a rotation, so an oriented box would put the search box in the wrong place."""
+    oriented = Pocket(
+        center=[1.0, 2.0, 3.0],
+        box_size_x=20.0,
+        box_size_y=21.0,
+        box_size_z=22.0,
+        box=PocketBox(
+            box_size_x=12.0,
+            box_size_y=13.0,
+            box_size_z=14.0,
+            rotation_deg=[10.0, 20.0, 30.0],
+        ),
+    )
+
+    params = sharded_docking._fixed_params(
+        entity(PROTEIN_ID),
+        oriented,
+        entity(REFERENCE_ID),
+        pose_entity("files/x", None),
+        DockingSettings(shard_size=4),
+    )
+
+    assert params["pocket"] == {
+        "center": [1.0, 2.0, 3.0],
+        "box": [20.0, 21.0, 22.0],
+    }
 
 
 @pytest.mark.parametrize("name", list(CHANGED_INPUTS))
