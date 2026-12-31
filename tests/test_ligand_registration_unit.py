@@ -1981,6 +1981,19 @@ def test_find_ligands_takes_the_smallest_id_when_several_match(
     assert frame["ligand_id"].tolist() == ["A0001"]
 
 
+def test_a_candidate_keeps_the_first_ligand_it_is_bound_to() -> None:
+    """Binding is first come, first kept: a second ligand offered to a bound candidate changes nothing the call records."""
+    registrar = ligand_registration._Registrar(
+        object(), project_id=PROJECT, run_id="abcdefgh", max_workers=1, total=2
+    )
+
+    registrar._bind("c-1", "L2", CREATED)
+    registrar._bind("c-1", "L1", EXISTING)
+    registrar._bind("c-2", "L3", EXISTING)
+
+    assert registrar.bound == {"c-1": ("L2", CREATED), "c-2": ("L3", EXISTING)}
+
+
 def test_find_ligands_scopes_by_project_and_ignores_unrelated_records() -> None:
     """Only the project's own ligands are returned, and only for the keys asked for."""
     fake = FakeEntities()
