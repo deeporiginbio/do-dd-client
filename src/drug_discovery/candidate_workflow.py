@@ -2091,7 +2091,8 @@ class CandidateWorkflow:
         assembled into at most ``budget`` candidates, and the candidates are
         screened locally for what the docking tool would reject. Nothing is
         registered and no paid execution is created. The results are kept, so a
-        second call repeats nothing.
+        second call repeats nothing: it makes no request for them, and the
+        access token has only to last for what the call itself does.
 
         A price estimate is given only when asked for: with ``unit_price`` (a price
         for docking one candidate, which you supply) or with ``probe_price=True``,
@@ -2125,7 +2126,8 @@ class CandidateWorkflow:
             PlatformRestrictionError: If the platform refuses a request.
         """
         price = self._checked_price_request(unit_price, probe_price)
-        self._guard.check(self._guard.min_start_seconds)
+        if self._free is None:
+            self._guard.check(self._guard.min_start_seconds)
         free = self._free_state()
         estimate, basis, notes = self._estimate(
             price, probe_price, len(free.candidates)

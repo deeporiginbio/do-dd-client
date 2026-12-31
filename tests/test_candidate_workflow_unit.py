@@ -2809,6 +2809,30 @@ def test_plan_applies_the_fixed_core_to_library_hits_when_the_scope_is_all(
     assert set(plan.candidates["smiles"]) == set(expected.candidates["smiles"])
 
 
+def test_second_plan_reads_the_kept_results_with_a_token_too_short_for_a_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The start-of-run check is about the hours of work a run starts: reading what is already kept makes no request and must not be refused."""
+    workflow = make_workflow(limits=RunLimits(min_token_seconds_at_start=7200.0))
+    holder = SimpleNamespace(token=unsigned_token(time.time() + 10**6))
+    workflow._guard = _TokenGuard(
+        holder, margin_seconds=900.0, min_start_seconds=7200.0
+    )
+    calls = scripted_steps(
+        monkeypatch, [outcome_of(search_step("MCS"), pool("O", 4))], []
+    )
+
+    first = workflow.plan()
+    holder.token = unsigned_token(time.time() + 3_600)
+    again = workflow.plan(unit_price=2.0)
+
+    assert calls == [1]
+    assert (
+        again.candidates["candidate_id"].tolist()
+        == first.candidates["candidate_id"].tolist()
+    )
+
+
 def test_second_plan_repeats_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
     """The results are kept: a second call does not run the steps again and gives the same candidates."""
     workflow = make_workflow()
