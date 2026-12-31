@@ -3,13 +3,16 @@
 import ast
 import builtins
 import dataclasses
+import inspect
 import json
 from pathlib import Path
 import re
 
 import pytest
 
+from deeporigin.drug_discovery.candidate_pool import attachment_sites
 from deeporigin.drug_discovery.candidate_workflow import (
+    CandidateWorkflow,
     DockingSettings,
     EnumerationSettings,
     RunLimits,
@@ -140,6 +143,42 @@ def test_the_mode_and_threshold_rows_say_what_a_catalogue_library_ignores():
     assert settings.threshold_for("ECFP4") == settings.threshold
     assert "searched once" in _table_row("SearchSettings", "modes")
     assert "catalogue library" in _table_row("SearchSettings", "threshold")
+
+
+HIT = "Cc1ccc(NC(=O)c2ccc(CN3CCN(C)CC3)cc2)cc1"
+CORE = "c1ccc(NC(=O)c2ccccc2)cc1"
+
+
+@pytest.mark.parametrize(
+    ("hit", "core", "message"),
+    [
+        (HIT, "c1ccncc1", "does not match the hit"),
+        (
+            "Cc1ccc(NC(=O)c2ccc(NC(=O)c3ccc(C)cc3)cc2)cc1",
+            CORE,
+            "more than one place",
+        ),
+        (f"{HIT}.c1ccccc1", CORE, "single component"),
+        (CORE, CORE, "no substituents outside the core"),
+    ],
+)
+def test_the_page_lists_every_way_the_core_and_the_hit_are_refused(hit, core, message):
+    """Every check the workflow makes on its core and its hit is on the page."""
+    with pytest.raises(ValueError, match=message):
+        attachment_sites(hit, core)
+
+
+def test_the_page_does_not_send_the_reader_to_an_argument_the_workflow_lacks():
+    """The advice in the ambiguity message is for the helper, and the page says so."""
+    text = PAGE.read_text(encoding="utf-8")
+    accepted = inspect.signature(CandidateWorkflow.__init__).parameters
+
+    assert "allow_multiple_matches" not in accepted
+    assert "allow_multiple_matches" in inspect.signature(attachment_sites).parameters
+    assert "more than one place" in text, "the ambiguous core is on the page"
+    sentence = text.split("more than one place", 1)[1].split("\n-", 1)[0]
+    assert "the workflow\n  does not" in sentence
+    assert "make the core more specific" in sentence
 
 
 def _names_stored(tree: ast.AST) -> set[str]:

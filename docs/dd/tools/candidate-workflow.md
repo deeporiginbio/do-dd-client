@@ -80,9 +80,21 @@ restarts, and a run that cannot find its earlier executions would quote and pay
 for the chain again. If you do lose it,
 [`find_runs`](#if-something-stops) lists the runs of a project.
 
-Building the workflow checks the arguments and makes no request. A wrong
-argument fails here with a `ValueError` that names it, so does a core that does
-not match the hit, and so does a hit with no group outside the core.
+Building the workflow checks the arguments and makes no request. Each of these
+fails here with a `ValueError`:
+
+- an argument that is of the wrong type or outside its range. The message names
+  it;
+- a core that does not match the hit;
+- a core that matches the hit in more than one place, so the atoms it covers
+  are ambiguous. The message offers `allow_multiple_matches=True`, which
+  [`attachment_sites`](#using-the-pieces-on-their-own) takes and the workflow
+  does not: make the core more specific, or call `attachment_sites` yourself to
+  see which match would be used;
+- a hit of more than one component, such as a mixture. A `Ligand` built from a
+  salt drops an inorganic counter-ion before the workflow sees it, so this is
+  about a hit whose components are both organic;
+- a hit with no group outside the core, which leaves nothing to enumerate.
 
 ## What costs money
 
