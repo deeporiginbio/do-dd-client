@@ -599,6 +599,13 @@ def test_the_page_says_run_ids_of_one_project_differ_within_their_first_eight_ch
     ) != execution_name(
         "9c2d4e63-1a5f-4b7c-8d38-6f2b8e4a0c91", "search", "ECFP4", params
     )
+    # a difference at the 8th character reaches the name, one at the 9th does not
+    assert execution_name("abcdefg1-x1y2", "search", "ECFP4", params) != (
+        execution_name("abcdefg2-x1y2", "search", "ECFP4", params)
+    )
+    assert execution_name("abcdefgh1xyz", "search", "ECFP4", params) == (
+        execution_name("abcdefgh2xyz", "search", "ECFP4", params)
+    )
 
 
 def test_the_page_says_the_take_back_goes_by_the_run_name():
