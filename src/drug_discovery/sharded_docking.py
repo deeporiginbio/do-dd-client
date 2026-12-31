@@ -808,7 +808,8 @@ def _committed_from(rows: pd.DataFrame) -> float:
 def _finite_number(value: Any) -> float | None:
     """Return ``value`` as a float when it is a finite real number, else ``None``.
 
-    A ``bool`` is not a number here. Zero is a number.
+    A ``bool`` is not a number here. Zero is a number. An integer too large for
+    any float is not a finite number either.
 
     Args:
         value: Any value read from a result row.
@@ -818,7 +819,10 @@ def _finite_number(value: Any) -> float | None:
     """
     if isinstance(value, bool) or not isinstance(value, numbers.Real):
         return None
-    number = float(value)
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
     return number if math.isfinite(number) else None
 
 

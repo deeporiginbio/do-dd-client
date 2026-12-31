@@ -523,11 +523,13 @@ def test_pose_row_without_score_is_not_scored() -> None:
         pose_row("e", "7.5"),
         pose_row("f", True),
         pose_row("g", [1.0]),
+        pose_row("i", 10**400),
+        pose_row("j", -(10**400)),
     ]
     rows = [*unscored, pose_row("h", 4.0)]
     client = client_with(rows)
 
-    frame = read(client, list("abcdefgh"))
+    frame = read(client, list("abcdefghij"))
 
     assert scores_by_ligand(frame) == {"h": 4.0}
 
@@ -564,9 +566,10 @@ def test_binding_energy_that_is_not_a_finite_number_reads_as_nan() -> None:
         pose_row("c", 5.0, energy="low"),
         pose_row("d", 5.0, energy=math.inf),
         pose_row("e", 5.0, energy=0.0),
+        pose_row("f", 5.0, energy=10**400),
     ]
 
-    frame = read(client_with(rows), list("abcde")).set_index("ligand_id")
+    frame = read(client_with(rows), list("abcdef")).set_index("ligand_id")
 
     assert frame["binding_energy"].isna().to_dict() == {
         "a": True,
@@ -574,6 +577,7 @@ def test_binding_energy_that_is_not_a_finite_number_reads_as_nan() -> None:
         "c": True,
         "d": True,
         "e": False,
+        "f": True,
     }
     assert frame.loc["e", "binding_energy"] == 0.0
 
