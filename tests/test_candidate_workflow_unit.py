@@ -3757,6 +3757,42 @@ def test_status_state_vocabulary(
     assert status_of(rows).state == expected
 
 
+def test_status_notes_a_free_step_the_platform_left_parked_as_a_quote() -> None:
+    """A search or an enumeration parked as a quote is work nothing will finish and nothing will confirm: the run looks finished, so a note has to say it is there."""
+    parked = make_dto(
+        run_id=RUN_ID,
+        step=EXECUTION_STEP_SEARCH,
+        index="ecfp4",
+        status=QUOTED,
+        quote=12.5,
+        session=RUN_ID,
+        project=PROJECT,
+    )
+
+    status = status_of([parked, dock_dto(COMPLETED, quote=1.0)])
+
+    assert status.state == "finished"
+    assert any("parked as quote" in note for note in status.notes)
+    assert any("cancel()" in note for note in status.notes)
+
+
+def test_status_says_nothing_about_a_free_step_that_ran() -> None:
+    """The note is about a parked quote only: a step that completed is not remarked on."""
+    done = make_dto(
+        run_id=RUN_ID,
+        step=EXECUTION_STEP_SEARCH,
+        index="ecfp4",
+        status=COMPLETED,
+        session=RUN_ID,
+        project=PROJECT,
+    )
+
+    status = status_of([done, dock_dto(QUOTED, quote=2.0)])
+
+    assert not any("parked as quote" in note for note in status.notes)
+    assert status.state == "awaiting_approval"
+
+
 def test_status_derives_cost_ledger_from_executions() -> None:
     """Confirmed quotes are committed, parked quotes are quoted, and a cancelled never-started quote is neither."""
     rows = [

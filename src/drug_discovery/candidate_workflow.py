@@ -716,7 +716,8 @@ class WorkflowStatus:
         executions: The run's executions as the platform lists them.
         ranking_basis: What candidates are ranked on.
         notes: Remarks: duplicate executions, executions that cannot be
-            cancelled, an unknown token expiry.
+            cancelled, a search or an enumeration the platform left parked as a
+            quote, an unknown token expiry.
     """
 
     run_id: str
@@ -1743,8 +1744,10 @@ def _execution_notes(rows: pd.DataFrame) -> list[str]:
 
     Returns:
         Remarks about executions that share a name, about enumerations that are
-        still running (they cannot be cancelled) and about a run that has only
-        made its free steps.
+        still running (they cannot be cancelled), about a search or an
+        enumeration the platform left parked as a quote (the state of the run
+        does not show one, because this workflow never confirms it) and about a
+        run that has only made its free steps.
     """
     if rows.empty:
         return []
@@ -1764,6 +1767,15 @@ def _execution_notes(rows: pd.DataFrame) -> list[str]:
         notes.append(
             f"{len(running)} enumeration(s) are still running and cannot be "
             "cancelled: they finish by themselves"
+        )
+    parked = rows[
+        (rows[_COL_STEP] != EXECUTION_STEP_DOCK) & (rows[_COL_STATUS] == _QUOTED)
+    ]
+    if not parked.empty:
+        notes.append(
+            f"{len(parked)} search or enumeration execution(s) are parked as "
+            "quotes: this workflow confirms none of them, so they cost nothing "
+            "where they are, and cancel() removes them"
         )
     if not (rows[_COL_STEP] == EXECUTION_STEP_DOCK).any():
         notes.append(
