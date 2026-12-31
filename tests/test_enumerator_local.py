@@ -630,10 +630,15 @@ def test_a_target_count_of_one_returns_one_product(
 
 
 @pytest.mark.parametrize("job_type", sorted(_RUN_BUILDERS))
-def test_the_seed_changes_nothing_when_no_product_is_dropped(
+def test_the_mock_returns_its_whole_pool_whatever_the_seed_when_the_count_is_beyond_it(
     client: DeepOriginClient, job_type: str
 ) -> None:
-    """With no surplus there is nothing to choose, so every seed returns the same rows."""
+    """The mock hands back its whole pool when the count is beyond it, so every seed returns the same rows.
+
+    This is a property of the mock. The served tool is not promised to do the
+    same for a short run of ``SCAFFOLD`` or ``ANALOGUE``: it seeds the
+    candidates it draws as well.
+    """
     _assert_tool_available(client)
     build = _RUN_BUILDERS[job_type]
     beyond = MOCK_ENUMERATOR_AVAILABLE_PRODUCTS + 5
