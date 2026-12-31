@@ -269,9 +269,11 @@ input changed, the names no longer match and the call raises `RunMismatchError`.
 The shard size is not part of the names, so a call whose layout plans the same
 shards (the parts of an earlier split included) adopts them and pays nothing
 twice. A size that plans different shards finds another shard at the same
-position and raises `RunMismatchError` before anything is created; the message
-names `shard_size`, because restoring it costs nothing while a new run id pays
-for every shard again.
+position and raises `RunMismatchError` before anything is created, unless every
+earlier attempt at that position is dead (rejected when it was created, a quote
+that failed, or one cancelled before it ran): then nothing is protected and the
+shard is created at the new size. The message names `shard_size`, because
+restoring it costs nothing while a new run id pays for every shard again.
 
 The settings that define the pool (`budget`, `shares`, `exclude`, the property
 filters and the fixed core) are checked too. Once the run has docked, a call
