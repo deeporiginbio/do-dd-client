@@ -2853,6 +2853,54 @@ def test_a_stored_rejection_of_a_lookup_and_a_molecule_is_not_tried_again() -> N
     assert "r0-s0" not in created_again, "the shard held a molecular rejection too"
 
 
+def _stored_failure(index: str, digest: str, reason: Any) -> pd.DataFrame:
+    """Return the listing of one docking execution that was stored as failed with ``reason``."""
+    return pd.DataFrame(
+        {
+            "step": [EXECUTION_STEP_DOCK],
+            "index": [index],
+            "hash": [digest],
+            "status": ["Failed"],
+            "status_reason": [reason],
+            "created_at": ["2026-01-01T10:00:00Z"],
+            "execution_id": ["exec-1"],
+        }
+    )
+
+
+def test_a_lone_ligand_is_sent_again_only_when_every_problem_of_its_rejection_can_clear() -> (
+    None
+):
+    """One problem that cannot clear keeps the stored rejection of a lone ligand, and a shard of several is always replayed."""
+    lone = sharded_docking._Shard(
+        round=0, base="r0-s0", ligand_ids=["L000"], digest="abc123"
+    )
+    pair = sharded_docking._Shard(
+        round=0, base="r0-s0", ligand_ids=["L000", "L001"], digest="abc123"
+    )
+    clears = rejection_reason(RESOLVE_LIGAND)
+    both = rejection_reason(RESOLVE_LIGAND, UNSUPPORTED_ELEMENT)
+
+    assert (
+        sharded_docking._stored_rejection(
+            lone, _stored_failure("r0-s0", "abc123", clears)
+        )
+        is None
+    )
+    assert (
+        sharded_docking._stored_rejection(
+            lone, _stored_failure("r0-s0", "abc123", both)
+        )
+        == both
+    )
+    assert (
+        sharded_docking._stored_rejection(
+            pair, _stored_failure("r0-s0", "abc123", clears)
+        )
+        == clears
+    )
+
+
 _UNREADABLE = "oc1ccoc1"
 """A structure the screen's parse accepts but the ligand class cannot read."""
 
