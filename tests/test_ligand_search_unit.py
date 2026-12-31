@@ -1950,3 +1950,47 @@ def test_the_limit_docs_point_a_large_search_at_the_asynchronous_route() -> None
 
     assert "start" in section
     assert "wait" in section
+
+
+# -- the edges of the checks above -------------------------------------------------
+
+
+def test_more_libraries_than_a_search_takes_are_refused_for_their_number() -> None:
+    """The number is checked before duplicates, so a list of three is refused for its length."""
+    with pytest.raises(ValueError, match="At most 2 libraries"):
+        LigandSearch(
+            query=_query(), libraries=["onepot", "enamine_real_synthons", "onepot"]
+        )
+
+
+def test_repr_names_the_status_once_it_is_known() -> None:
+    """A search read back from the platform shows where it stands."""
+    search = LigandSearch.from_dto({**_dto(), "status": "Running"})
+
+    assert "status='Running'" in repr(search)
+
+
+def test_an_answer_that_is_not_an_execution_is_read_as_a_search_that_has_not_finished() -> (
+    None
+):
+    """Whatever the platform answers to a fetch, reading results does not fail on its shape.
+
+    An answer that holds no execution says nothing about the search, so it is
+    treated like one that has not finished.
+    """
+
+    class _Executions:
+        def get(self, execution_id: str) -> None:
+            return None
+
+    class _Client:
+        executions = _Executions()
+        project_id = "p"
+
+    search = LigandSearch.from_dto({**_dto(), "status": "Running"})
+    search.client = _Client()  # ty:ignore[invalid-assignment]
+
+    with pytest.raises(DeepOriginException, match="has not finished") as caught:
+        search.get_results()
+
+    assert "exec-1" in str(caught.value)
