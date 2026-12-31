@@ -1956,13 +1956,25 @@ def test_found_ligands_frame_has_the_documented_columns_and_dtypes() -> None:
     assert pd.isna(frame.loc[2, "session"])
 
 
-def test_find_ligands_takes_the_smallest_id_when_several_match() -> None:
-    """The answer does not depend on the order the platform returns records in."""
+@pytest.mark.parametrize(
+    "ids",
+    [
+        ("A0001", "B0002", "C0003"),
+        ("A0001", "C0003", "B0002"),
+        ("B0002", "A0001", "C0003"),
+        ("B0002", "C0003", "A0001"),
+        ("C0003", "A0001", "B0002"),
+        ("C0003", "B0002", "A0001"),
+    ],
+)
+def test_find_ligands_takes_the_smallest_id_when_several_match(
+    ids: tuple[str, ...],
+) -> None:
+    """The answer does not depend on the order the platform returns records in: the smallest id is taken wherever it comes, first, between the others or last."""
     fake = FakeEntities()
-    late = fake.add(ETHANOL)
-    early = fake.add(ETHANOL)
-    early["id"], late["id"] = "A0001", "B0002"
-    fake.records.reverse()
+    for ligand_id in ids:
+        fake.add(ETHANOL)["id"] = ligand_id
+    assert [record["id"] for record in fake.records] == list(ids)
 
     frame = find_ligands(make_client(fake), [ETHANOL], project_id=PROJECT)
 
