@@ -26,7 +26,8 @@ So the steps are: look up what the project already has (and never send it), send
 the rest in sequential chunks, match each answer to its rows, give the rows that
 did not come back one more look-up, and report every row that still has no
 ligand instead of docking it. All state is on the platform: calling again with
-the same inputs finds what an earlier call created and sends nothing for it.
+the same inputs finds what an earlier call created and sends nothing for it, as
+long as the platform's look-up can see it.
 
 The look-up is what keeps a registration from overwriting a ligand somebody else
 made, so it is not trusted blindly. An answer that is not a list of ligands stops
@@ -171,7 +172,7 @@ _UNCONFIRMED = "unconfirmed"
 _LOOKUP_FIX = (
     "Nothing was overwritten by this check. Look at the platform's ligand "
     "search for this project before calling again: ligands that were created "
-    "stay, and calling again finds them."
+    "stay, and a call finds them only if the platform's look-up can see them."
 )
 _BLIND_FIX = (
     f"Up to {LIGAND_REGISTRATION_PROBE_ROWS} ligand(s) the project already had "
