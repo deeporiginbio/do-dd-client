@@ -1825,7 +1825,12 @@ class CandidateWorkflow:
                 ``run-`` and the first 8 characters of the run id.
             final_size: The size of the final batch, from 1 to ``budget``.
                 Defaults to 100, or ``budget`` when that is smaller.
-            seed: The seed of the selection, from 0 to 2147483647.
+            seed: The seed of the selection, from 0 to 2147483647. It only
+                varies a diversity pick that has no score to start from, and
+                every candidate of a run is scored by its similarity to the
+                hit, so changing it does not change the pool this workflow
+                produces. Change ``budget``, ``exclude``, the shares or the
+                property windows to get another selection.
             shares: How the budget is split between ``score``, ``diversity`` and
                 ``coverage``. Defaults to 0.5, 0.3 and 0.2.
             search: The library search settings.
@@ -2013,16 +2018,17 @@ class CandidateWorkflow:
             unit_price: The price of docking one candidate, a finite number above
                 zero, to multiply by the number of candidates.
             probe_price: Quote docking the registered hit to read a price. The
-                hit must have an id, the protein an id and the reference pose a
-                file on the platform.
+                hit must have an id and a structure file, the protein an id and
+                the reference pose a file on the platform.
 
         Returns:
             The plan.
 
         Raises:
             ValueError: If both price sources are given, ``unit_price`` is not a
-                finite number above zero, or ``probe_price`` is set and the hit,
-                the protein or the reference pose is not on the platform.
+                finite number above zero, or ``probe_price`` is set and the hit
+                (its id and its structure file), the protein or the reference
+                pose is not on the platform.
             TokenExpiryError: If the access token is too close to its expiry.
             StageError: If a search or enumeration failed for good, did not
                 finish in time or completed without its results becoming
@@ -2068,9 +2074,10 @@ class CandidateWorkflow:
 
         Raises:
             ValueError: If both sources are given, the price is not a finite number
-                above zero, or a probe is asked for and the hit, the protein or the
-                reference pose is not on the platform yet. A plan uploads and
-                registers nothing, so a probe cannot send them.
+                above zero, or a probe is asked for and the hit (its id and its
+                structure file), the protein or the reference pose is not on the
+                platform yet. A plan uploads and registers nothing, so a probe
+                cannot send them.
         """
         price = (
             None
@@ -2087,12 +2094,21 @@ class CandidateWorkflow:
         """Check that the price probe has nothing to upload or register.
 
         Raises:
-            ValueError: If the hit has no id, the protein has no id, or the
-                reference pose has no file on the platform.
+            ValueError: If the hit has no id or no file on the platform, the
+                protein has no id, or the reference pose has no file on the
+                platform.
         """
         if not getattr(self._reference_ligand, "id", None):
             raise ValueError(
                 "probe_price needs a registered hit: reference_ligand.id is not set"
+            )
+        if getattr(self._reference_ligand, "remote_path", None) is None:
+            raise ValueError(
+                "probe_price needs the structure file of the hit to be on the "
+                "platform already (reference_ligand.remote_path is not set): a "
+                "plan uploads and registers nothing, and docking the hit needs "
+                "its file. A hit made from a SMILES string alone has none even "
+                "once it is registered. Sync the hit first, or give unit_price."
             )
         if not getattr(self._protein, "id", None):
             raise ValueError(

@@ -2241,6 +2241,27 @@ def test_plan_names_a_failed_step_without_an_execution(
         workflow.plan()
 
 
+def test_another_seed_gives_the_same_pool_because_every_candidate_is_scored(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The diversity pick starts from the best-scoring candidate left, so the seed has nothing to vary here, as the argument says."""
+    rows = pool("O", 12)
+    pools = []
+    for seed in (0, 1, 2147483647):
+        scripted_steps(
+            monkeypatch,
+            [outcome_of(search_step("MCS"), rows)],
+            [outcome_of(step_of(EXECUTION_STEP_ENUM, "s1"), pool("F", 8))],
+        )
+        plan = make_workflow(budget=9, seed=seed).plan()
+        pools.append(plan.candidates["structure_key"].tolist())
+
+    assert len(pools[0]) == 9
+    assert pools[1] == pools[0]
+    assert pools[2] == pools[0]
+    assert len(set(plan.candidates["selected_by"])) > 1
+
+
 def test_plan_with_enumeration_off_records_a_disabled_stage(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2668,6 +2689,7 @@ def test_plan_probe_refuses_inputs_that_are_not_on_the_platform_before_any_reque
     """A plan uploads and registers nothing: a probe whose protein or pose would have to be sent is refused first."""
     hit = hit_ligand()
     hit.id = "hit-ligand-1"
+    hit.remote_path = "ligands/hit.sdf"
     calls = scripted_steps(monkeypatch, [], [])
     monkeypatch.setattr(
         candidate_workflow,
@@ -2684,6 +2706,34 @@ def test_plan_probe_refuses_inputs_that_are_not_on_the_platform_before_any_reque
         workflow.plan(probe_price=True)
 
     assert calls == []
+
+
+def test_plan_probe_refuses_a_hit_that_has_no_structure_file(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A hit registered from a SMILES string alone has no file for the docking tool, and the refusal comes before the free steps, not after them."""
+    hit = hit_ligand()
+    hit.id = "hit-ligand-1"
+    calls = scripted_steps(monkeypatch, [], [])
+    monkeypatch.setattr(
+        candidate_workflow,
+        "sync_inputs",
+        lambda *args: pytest.fail("nothing may be uploaded or registered by a plan"),
+    )
+    workflow = make_workflow(
+        reference_ligand=hit,
+        protein=SimpleNamespace(id="protein-1"),
+        reference_pose=SimpleNamespace(remote_path="poses/hit.sdf"),
+    )
+
+    with pytest.raises(ValueError, match="probe_price") as raised:
+        workflow.plan(probe_price=True)
+
+    assert "reference_ligand.remote_path" in str(raised.value)
+    assert calls == []
+
+    hit.remote_path = "ligands/hit.sdf"
+    workflow._require_probe_inputs_on_platform()
 
 
 def test_plan_estimate_uses_caller_unit_price_and_labels_it(
@@ -2849,6 +2899,7 @@ def probed_workflow(
     """Build a workflow with a registered hit whose free steps are scripted."""
     hit = hit_ligand()
     hit.id = "hit-ligand-1"
+    hit.remote_path = "ligands/hit.sdf"
     kwargs.setdefault("reference_pose", SimpleNamespace(remote_path="poses/hit.sdf"))
     workflow = make_workflow(reference_ligand=hit, **kwargs)
     scripted_steps(monkeypatch, [outcome_of(search_step("MCS"), pool("O", 5))], [])
@@ -2874,6 +2925,7 @@ def test_plan_creates_no_ligand_and_no_paid_execution(
     """The free steps run for real over a platform that has only executions: nothing is registered, uploaded, docked or confirmed."""
     hit = hit_ligand()
     hit.id = "hit-ligand-1"
+    hit.remote_path = "ligands/hit.sdf"
     workflow = make_workflow(
         reference_ligand=hit,
         reference_pose=SimpleNamespace(remote_path="poses/hit.sdf"),

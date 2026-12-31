@@ -681,6 +681,31 @@ def test_probe_price_with_a_pose_that_is_not_on_the_platform_creates_nothing(
     assert {dto["executionId"] for dto in stored(run)} == held
 
 
+def test_probe_price_with_a_hit_that_has_no_file_creates_nothing(
+    run: tuple[str, str],
+    base: DeepOriginClient,
+    registered_protein: Protein,
+    unregistered_pocket,
+) -> None:
+    """A registered hit still needs its structure file for the quote, and the refusal comes before the free steps run."""
+    hit, pose = reference_pair()
+    hit.remote_path = None
+    workflow = workflow_for(
+        run,
+        base,
+        protein=registered_protein,
+        pocket=unregistered_pocket,
+        reference_ligand=hit,
+        reference_pose=pose,
+    )
+    held = {dto["executionId"] for dto in stored(run)}
+
+    with pytest.raises(ValueError, match="reference_ligand.remote_path"):
+        workflow.plan(probe_price=True)
+
+    assert {dto["executionId"] for dto in stored(run)} == held
+
+
 def test_probe_price_quotes_the_registered_hit_and_never_confirms_it(
     run: tuple[str, str],
     base: DeepOriginClient,
