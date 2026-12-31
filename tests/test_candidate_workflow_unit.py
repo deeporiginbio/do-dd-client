@@ -2780,6 +2780,52 @@ def test_enumerator_cap_hit_is_noted(
     assert not any("site s2" in warning for warning in plan.warnings)
 
 
+@pytest.mark.parametrize(
+    ("target_count", "says", "does_not_say"),
+    [
+        pytest.param(
+            None,
+            ("tool's own limit", "no target_count was set", "target_count=..."),
+            ("asked for",),
+            id="no count was given",
+        ),
+        pytest.param(
+            3,
+            ("as many products as it was asked for",),
+            ("tool's own limit", "target_count"),
+            id="a count was given",
+        ),
+    ],
+)
+def test_a_capped_enumeration_warning_names_the_limit_that_was_reached(
+    monkeypatch: pytest.MonkeyPatch,
+    target_count: int | None,
+    says: tuple[str, ...],
+    does_not_say: tuple[str, ...],
+) -> None:
+    """Without a count the limit that cut the products short is the tool's, and the text says so.
+
+    A user who never set a count must not be told the site "returned as many
+    products as it was asked for": that points at a setting that was not used.
+    With a count the sentence stays as it was.
+    """
+    workflow = make_workflow(enumeration=EnumerationSettings(target_count=target_count))
+    scripted_steps(
+        monkeypatch,
+        [outcome_of(search_step("MCS"), pool("O", 4))],
+        [outcome_of(step_of(EXECUTION_STEP_ENUM, "s1"), pool("F", 3), cap_hit=True)],
+    )
+
+    plan = workflow.plan()
+
+    assert "capped:s1" in stage_named(plan, "enumerate").notes
+    (text,) = [warning for warning in plan.warnings if "site s1" in warning]
+    for part in says:
+        assert part in text
+    for part in does_not_say:
+        assert part not in text
+
+
 def library_rows(libraries: list[str], smiles: list[str]) -> _Read:
     """Return the results of a search whose rows name the library each hit came from."""
     frame = pd.DataFrame(
