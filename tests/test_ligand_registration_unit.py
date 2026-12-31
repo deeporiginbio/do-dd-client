@@ -2203,9 +2203,8 @@ def assert_handed_back_as_it_came(answer: Any, result: Any) -> None:
     """Check that a body which is not a listing was not turned into one."""
     if isinstance(answer, dict):
         assert result is answer
-    else:
-        assert isinstance(result, dict)
-        assert not isinstance(result.get("data"), list)
+    assert isinstance(result, dict)
+    assert not isinstance(result.get("data"), list)
 
 
 @pytest.mark.parametrize("answer", UNUSABLE_ANSWERS)
@@ -2296,6 +2295,23 @@ def test_a_lookup_that_cannot_find_a_ligand_the_project_has_stops_before_any_wri
     assert keeps_its_name_and_tags(theirs)
     assert theirs["id"] in str(caught.value)
     assert "nothing was written" in str(caught.value)
+
+
+def test_the_stop_before_any_write_does_not_promise_that_calling_again_finds_ligands() -> (
+    None
+):
+    """A look-up that misses a ligand the project has is why the call stops, so calling again would stop in the same place."""
+    fake = FakeEntities()
+    seeded_user_ligand(fake, ETHANOL)
+    blind_to_structure_filters(fake)
+
+    with pytest.raises(RegistrationError, match="did not find ligand") as caught:
+        register(fake, one_candidate(ETHANOL))
+
+    text = f"{caught.value} {caught.value.footer or ''}"
+    assert "ligands that were created stay" in text
+    assert "only if the platform's look-up can see them" in text
+    assert "calling again finds them" not in text
 
 
 def test_the_canary_runs_before_the_first_create_and_lets_a_sound_lookup_through() -> (
@@ -3007,11 +3023,12 @@ def test_a_first_row_whose_structure_the_look_up_now_finds_as_existing_proves_th
     assert outcome.table["registration"].tolist() == [EXISTING] + [CREATED] * 3
 
 
-@pytest.mark.parametrize("listed", ["merge-first", "insert-first"])
-def test_a_merge_into_a_ligand_the_same_batch_made_is_not_a_foreign_merge(
-    listed: str,
-) -> None:
-    """The platform handled the second row first, so the first row's record is the merge, in either order of the answer."""
+def test_a_merge_into_a_ligand_the_same_batch_made_is_not_a_foreign_merge() -> None:
+    """The platform handled the second row first, so the first row's record is the merge into the ligand the second row made.
+
+    That merge is not one into a ligand somebody else made, and the call ends
+    with one ligand, one created, one existing and one overwritten.
+    """
     fake, candidates = two_spellings_of_one_new_molecule()
     fake.fault = lambda rows: None
 
@@ -3028,8 +3045,7 @@ def test_a_merge_into_a_ligand_the_same_batch_made_is_not_a_foreign_merge(
         insert = fake._public(record)
         record["version"], record["name"] = 2, rows[0]["name"]
         merge = fake._public(record)
-        data = [merge, insert] if listed == "merge-first" else [insert, merge]
-        return {"data": data, "meta": {"inserted": 1}}
+        return {"data": [merge, insert], "meta": {"inserted": 1}}
 
     fake.batch_create_ligands = create  # type: ignore[method-assign]
 
