@@ -2118,6 +2118,70 @@ def test_enumerator_cap_hit_is_noted(
     assert not any("site s2" in warning for warning in plan.warnings)
 
 
+def library_rows(libraries: list[str], smiles: list[str]) -> _Read:
+    """Return the results of a search whose rows name the library each hit came from."""
+    frame = pd.DataFrame(
+        {
+            "smiles": pd.Series(smiles, dtype=object),
+            "library": pd.Series(libraries, dtype=object),
+        }
+    )
+    return _Read(frame, None)
+
+
+def test_a_library_that_came_back_with_no_row_is_named_in_the_stage_and_warned_about(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A search completes when one of its libraries falls over, so the libraries that answered are compared with the ones that were asked for."""
+    rows = pool("O", 3)
+    workflow = make_workflow(
+        search=SearchSettings(
+            modes=("MCS",), libraries=("enamine_real_synthons", "onepot")
+        )
+    )
+    outcome = _StepOutcome(
+        search_step("MCS"), library_rows(["enamine_real_synthons"] * 3, rows), False
+    )
+    scripted_steps(monkeypatch, [outcome], [])
+
+    plan = workflow.plan()
+
+    assert "no_rows:onepot" in stage_named(plan, "search").notes
+    assert "no_rows:enamine_real_synthons" not in stage_named(plan, "search").notes
+    assert any(
+        "onepot" in warning and "no rows" in warning for warning in plan.warnings
+    )
+
+
+def test_every_library_answering_leaves_no_note_and_a_result_without_the_column_is_left_alone(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Nothing is claimed about a result that does not say which library each row came from."""
+    rows = pool("O", 2)
+    settings = SearchSettings(
+        modes=("MCS",), libraries=("enamine_real_synthons", "onepot")
+    )
+    both = _StepOutcome(
+        search_step("MCS"),
+        library_rows(["enamine_real_synthons", "onepot"], rows),
+        False,
+    )
+    scripted_steps(monkeypatch, [both], [])
+
+    answered = make_workflow(search=settings).plan()
+
+    scripted_steps(monkeypatch, [outcome_of(search_step("MCS"), rows)], [])
+    unknown = make_workflow(search=settings).plan()
+
+    for plan in (answered, unknown):
+        assert not [
+            note
+            for note in stage_named(plan, "search").notes
+            if note.startswith("no_rows")
+        ]
+        assert not [warning for warning in plan.warnings if "no rows" in warning]
+
+
 def test_an_enumeration_that_returned_fewer_products_than_asked_for_says_so(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

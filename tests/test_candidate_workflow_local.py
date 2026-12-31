@@ -389,6 +389,28 @@ def test_empty_search_mode_on_mock(
     assert len(plan.candidates) > 0
 
 
+def test_a_library_that_returns_nothing_is_named_in_the_plan_on_mock(
+    run: tuple[str, str], base: DeepOriginClient, mock_faults: MockFaults
+) -> None:
+    """Both modes of the scored library come back empty while the catalogue answers: the plan says which library brought nothing."""
+    mock_faults.search_empty_modes = {"ECFP4", "MCS"}
+
+    plan = workflow_for(
+        run,
+        base,
+        search=SearchSettings(libraries=("enamine_real_synthons", "onepot")),
+    ).plan()
+
+    search = next(s for s in plan.stages if s.stage == "search")
+    assert "no_rows:enamine_real_synthons" in search.notes
+    assert "no_rows:onepot" not in search.notes
+    assert any(
+        "enamine_real_synthons" in warning and "no rows" in warning
+        for warning in plan.warnings
+    )
+    assert len(plan.candidates) > 0
+
+
 def test_resume_with_changed_parameters_is_refused_on_mock(
     run: tuple[str, str], base: DeepOriginClient
 ) -> None:

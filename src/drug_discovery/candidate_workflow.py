@@ -189,6 +189,8 @@ _COL_LIGAND_ID = "ligand_id"
 _COL_CONSTRAINED = "constrained"
 
 _COL_SMILES = "smiles"
+_COL_LIBRARY = "library"
+"""Column of a search result naming the library each hit came from."""
 _DROPPED_COLUMNS = (_COL_SMILES, "source", "stage", "reason", "detail")
 _TOOL_VERSION = "tool_version"
 _EXECUTION_ID = "executionId"
@@ -2215,7 +2217,15 @@ class CandidateWorkflow:
         )
         self._mark = time.perf_counter()
         searches, enumerations = self._run_free_steps()
-        self._record(_steps_stage(_STAGE_SEARCH, searches, "truncated"))
+        silent = _libraries_without_rows(searches, self._search.libraries)
+        self._record(
+            _steps_stage(
+                _STAGE_SEARCH,
+                searches,
+                "truncated",
+                extra_notes=[f"no_rows:{library}" for library in silent],
+            )
+        )
         if self._enumeration.enabled:
             self._record(
                 _steps_stage(
@@ -2228,7 +2238,7 @@ class CandidateWorkflow:
         else:
             self._record(StageCount(_STAGE_ENUMERATE, 0, 0, 0, 0, 0, {}, ("disabled",)))
         _raise_for_failures(searches + enumerations)
-        warnings.extend(self._free_step_warnings(enumerations))
+        warnings.extend(self._free_step_warnings(enumerations, silent))
         assembled = self._assemble(searches, enumerations)
         candidates, dropped = assembled.candidates, assembled.dropped
         self._record(assembled.stages[0])
@@ -2280,15 +2290,19 @@ class CandidateWorkflow:
         )
         self._mark = now
 
-    def _free_step_warnings(self, enumerations: Sequence[_StepOutcome]) -> list[str]:
+    def _free_step_warnings(
+        self, enumerations: Sequence[_StepOutcome], silent: Sequence[str] = ()
+    ) -> list[str]:
         """Collect what to know about the free steps before running.
 
         Args:
             enumerations: The outcomes of the enumerations.
+            silent: The libraries that were searched and returned no row.
 
         Returns:
             The warnings: enumerations that reached or fell short of the target
-            count, and a third-party library.
+            count, libraries that answered with nothing, and a third-party
+            library.
         """
         warnings = []
         asked_for = self._enumeration.target_count
@@ -2297,6 +2311,15 @@ class CandidateWorkflow:
             if text is not None:
                 warnings.append(text)
                 logger.warning("%s", text)
+        for library in silent:
+            text = (
+                f"the search of {library} came back with no rows at all: a "
+                "library that fails while a search runs is still reported as "
+                "complete, so its hits may be missing from this pool. Searching "
+                "it again needs a new run id"
+            )
+            warnings.append(text)
+            logger.warning("%s", text)
         if "onepot" in self._search.libraries:
             warnings.append(
                 "the structure of the hit is sent to a third party: onepot is searched"
@@ -2935,6 +2958,7 @@ def _steps_stage(
     cap_note: str,
     *,
     asked_for: int | None = None,
+    extra_notes: Sequence[str] = (),
 ) -> StageCount:
     """Count the free steps of one stage.
 
@@ -2947,6 +2971,7 @@ def _steps_stage(
             without reporting a cut-short result is noted as well: the count is
             an upper bound, so a short result cannot be told from a complete one
             by the tool's flag alone.
+        extra_notes: Notes about the stage as a whole, added after the others.
 
     Returns:
         The count: executions requested, completed with results read, failed, with
@@ -2968,6 +2993,7 @@ def _steps_stage(
             notes.append(f"below_target:{outcome.step.label}")
         if result.cap_hit:
             notes.append(f"{cap_note}:{outcome.step.label}")
+    notes.extend(extra_notes)
     return StageCount(
         stage,
         len(outcomes),
@@ -3006,6 +3032,37 @@ def _enumeration_warning(outcome: _StepOutcome, asked_for: int | None) -> str | 
             "not a promise, so the products are not every analogue of the site"
         )
     return None
+
+
+def _libraries_without_rows(
+    outcomes: Sequence[_StepOutcome], requested: Sequence[str]
+) -> tuple[str, ...]:
+    """Name the libraries that were searched and returned no row at all.
+
+    A search completes even when one of several libraries falls over during the
+    run, and the result then holds the other libraries' hits only. Nothing else
+    compares what came back with what was asked for.
+
+    Args:
+        outcomes: The outcomes of the searches.
+        requested: The libraries the settings asked for.
+
+    Returns:
+        The requested libraries that no row names, in the order they were
+        asked for; nothing when no result says which library its rows came
+        from.
+    """
+    answered: set[str] = set()
+    named = False
+    for outcome in outcomes:
+        frame = _rows_of(outcome)
+        if _COL_LIBRARY not in frame.columns:
+            continue
+        named = True
+        answered.update(str(value) for value in frame[_COL_LIBRARY].dropna().unique())
+    if not named:
+        return ()
+    return tuple(library for library in requested if library not in answered)
 
 
 def _below_target(result: _Read, asked_for: int | None) -> bool:
