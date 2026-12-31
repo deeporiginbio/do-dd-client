@@ -5112,6 +5112,19 @@ def test_the_outcome_of_docking_cannot_be_changed_by_the_caller() -> None:
         outcome.committed_cost = 0.0  # type: ignore[misc]
 
 
+def test_what_stays_the_same_for_the_whole_of_a_call_cannot_be_reassigned_during_it() -> (
+    None
+):
+    """The cap, the run id and the settings of a call are fixed: no field of its context can be set again."""
+    fields = {f.name: None for f in dataclasses.fields(sharded_docking._Context)}
+    context = sharded_docking._Context(**fields)
+
+    for name in fields:
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            setattr(context, name, 500.0)
+    assert {name: getattr(context, name) for name in fields} == fields
+
+
 @pytest.mark.parametrize(
     ("name", "execution_id", "label"),
     [
