@@ -674,6 +674,8 @@ class FakeDocking:
             status, reason = "InsufficientFunds", {"message": "no funds"}
         if action == "failed_quotation":
             status, reason = "FailedQuotation", {"message": "no quote"}
+        if action == "failed_at_create":
+            status, reason = "Failed", {"message": "the tool could not start"}
         dto = self.p.store(name, ligands, status=status, reason=reason)
         self.p.calls[-1].execution_id = dto["executionId"]
         if action == "no_quote" or (status == "Failed" and reason is not None):
@@ -1605,6 +1607,25 @@ def test_unquotable_shard_at_create_is_an_error_that_names_it() -> None:
         run_dock(platform, candidates_of(4))
 
     assert "FailedQuotation" in info.value.user_message
+    assert platform.of("confirm") == []
+
+
+def test_a_created_execution_that_failed_without_a_rejection_is_an_error_not_a_split() -> (
+    None
+):
+    """A Failed answer whose reason is not the platform's create-time rejection stops the call with that reason, and no ligand is looked for."""
+    platform = FakePlatform()
+    platform.create_script[:] = ["failed_at_create"]
+
+    with pytest.raises(StageError) as info:
+        run_dock(platform, candidates_of(4))
+
+    message = info.value.user_message
+    assert "reports it as Failed: the tool could not start." in message
+    assert "Nothing was confirmed by this call." in message
+    assert [len(call.ligands) for call in platform.of("create")] == [4], (
+        "the shard was not split to find ligands"
+    )
     assert platform.of("confirm") == []
 
 
