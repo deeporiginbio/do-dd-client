@@ -349,14 +349,17 @@ The executions list always sorts by `createdAt` descending and ignores the
 `order` query parameter, so a test cannot show on the mock what a client's
 explicit order buys it. It also fills in `startedAt`, `completedAt`,
 `billingTransaction` and `quotationResult` as `null` when a recorded fixture
-lacks them (`_normalize_execution`). The recorded DTOs are not uniform: the
-quote captures and the failed-create capture carry no `startedAt`,
-`completedAt` or `billingTransaction` key at all, while other recorded DTOs
-carry those fields with an explicit `null` (`completedAt` in
-`tests/fixtures/execution_example.json`, `quotationResult` in the protein-prep
-execution fixtures). Code that reads those fields therefore has to treat a
-missing key and a null the same way, and a unit test is the place to cover the
-shape the mock does not produce.
+lacks them (`_normalize_execution`). The recorded DTOs are not uniform: the two
+`Quoted` captures
+(`tests/fixtures/executions/abfe9819-4204-474e-af9f-c92a7f20a9cc.json` and
+`tests/fixtures/tool-runs/deeporigin.bulk-docking/quote.json`) carry no
+`startedAt`, `completedAt` or `billingTransaction` key at all, while other
+recorded DTOs carry a field with an explicit `null` (`completedAt` in
+`tests/fixtures/execution_example.json`, `quotationResult` in the two
+protein-prep execution fixtures). No capture of a cancelled execution exists, so
+what the platform sends for one is not shown here. Code that reads those fields
+therefore has to treat a missing key and a null the same way, and a unit test is
+the place to cover the shape the mock does not produce.
 
 ### Enumerator simplifications
 
