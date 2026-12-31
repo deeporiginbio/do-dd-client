@@ -1905,6 +1905,32 @@ def test_the_first_limit_above_the_old_ceiling_gets_the_hint() -> None:
     assert LIGAND_SEARCH_LARGE_LIMIT_MIN_VERSION in str(caught.value)
 
 
+def test_the_ceiling_of_a_search_on_one_capped_library_is_written_as_the_code_holds_it() -> (
+    None
+):
+    """The page and the docstrings write the ceiling out as a number, so it has to move with the constant."""
+    ceiling = f"{LIGAND_SEARCH_CAPPED_LIMIT_MAX:,}"
+    page = (
+        Path(__file__).resolve().parents[1]
+        / "docs"
+        / "dd"
+        / "tools"
+        / "ligand-search.md"
+    )
+    texts = {
+        "the page": page.read_text(encoding="utf-8"),
+        "the class docstring": inspect.getdoc(LigandSearch) or "",
+        "the cap_hit docstring": inspect.getdoc(LigandSearch.cap_hit) or "",
+    }
+    flat = {where: " ".join(text.split()) for where, text in texts.items()}
+
+    for where, text in flat.items():
+        assert (
+            f"more than the {ceiling} hits it can contribute to one search" in text
+        ), where
+    assert f"held to a lower ceiling of {ceiling}." in flat["the page"]
+
+
 def test_a_restriction_is_not_rewritten_as_a_tool_version_problem() -> None:
     """A licensing or billing rejection keeps its own type and message.
 
