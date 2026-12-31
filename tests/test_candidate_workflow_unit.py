@@ -546,6 +546,18 @@ def test_exclude_is_read_once_so_a_generator_is_not_consumed() -> None:
     assert tuple(workflow._exclude) == ("CCO", "CCN")
 
 
+@pytest.mark.parametrize(
+    ("argument", "value"),
+    [("shares", 5), ("exclude", 5), ("shares", "score"), ("exclude", object())],
+)
+def test_an_argument_of_the_wrong_type_is_refused_as_a_value_error(
+    argument: str, value: Any
+) -> None:
+    """Every bad argument of the constructor is a ValueError naming it, not the type error of the first thing that tried to use it."""
+    with pytest.raises(ValueError, match=argument):
+        make_workflow(**{argument: value})
+
+
 def test_fixed_core_defaults_to_the_core() -> None:
     """Without a fixed core of its own, enumerated candidates must keep the core."""
     assert make_workflow()._fixed_core == CORE
@@ -2872,6 +2884,14 @@ def test_plan_drops_the_enumerated_products_that_lose_the_fixed_core(
         budget=100, fixed_core=HYDROXYL_CORE, fixed_core_format="smiles"
     )
     assert set(plan.candidates["smiles"]) == set(expected.candidates["smiles"])
+
+
+def test_a_fixed_core_of_several_motifs_is_refused_at_construction() -> None:
+    """One fixed core is one connected substructure: asking for two motifs at once is refused, not silently read as one of them."""
+    with pytest.raises(ValueError, match="disconnected fragments"):
+        make_workflow(
+            budget=100, fixed_core="[OX2H1]c.[NX3H1]C(=O)CC", core_format="smarts"
+        )
 
 
 def test_plan_applies_the_fixed_core_to_library_hits_when_the_scope_is_all(

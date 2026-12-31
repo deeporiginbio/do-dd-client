@@ -91,9 +91,9 @@ class MockFaults:
             ligand search of the REAL library returns no hit at all: a search that
             completes with an empty result.
         listing_hidden_name_parts: Texts that, when found in the name of an
-            execution, leave it out of every execution listing (a read of the
-            execution by id still finds it): a listing that lags behind the
-            executions that exist.
+            execution, leave it out of the tools execution list (a read of the
+            execution by id, and the data-platform execution search, still find
+            it): a listing that lags behind the executions that exist.
     """
 
     registration_drop_canonical: set[str] = field(default_factory=set)

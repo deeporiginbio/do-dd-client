@@ -306,7 +306,7 @@ A ligand search with a `project_id` filter matches only the ligands of exactly t
 | `docking_preflight_reject_pocket` | When true, every constrained docking create is stored `Failed` before it is quoted with a problem that is not about a ligand: a rejection that splitting the request cannot help. |
 | `docking_preflight_skip_ligands` | Ligand ids the tool only blocks when the request holds one of them alone. A create of several is accepted and the ligand gets no pose; a create of that ligand alone is stored `Failed` with a `ligand_disconnected` problem that names it. |
 | `search_empty_modes` | Similarity modes (`ECFP4`, `MCS`) for which a ligand search of the REAL library completes with no hit at all. |
-| `listing_hidden_name_parts` | Texts that, when found in the name of an execution, leave it out of every execution listing, while a read of the execution by id still finds it: a listing that lags behind the executions that exist. |
+| `listing_hidden_name_parts` | Texts that, when found in the name of an execution, leave it out of the tools execution list (`GET /tools/{org}/tools/executions`), while a read of the execution by id, and the data-platform execution search, still find it: a listing that lags behind the executions that exist. |
 
 ```{.python notest}
 def test_registration_survives_a_lost_answer(mock_faults):

@@ -2,7 +2,8 @@
 
 :class:`CandidateWorkflow` is the one object a scientist calls. It chains tools
 that already exist (library search, analogue enumeration, local property and
-docking-input checks) so that the steps that cost nothing run first, every
+docking-input checks) so that everything that can be settled without paying for
+it is settled first, every
 candidate that leaves the chain is counted with a reason, and what a run would
 do and cost can be read before anything is registered or paid for:
 
@@ -23,13 +24,14 @@ inputs finds those executions and carries on from them, so a restarted kernel
 repeats nothing and pays for nothing twice. There is no state file: the platform
 is the only memory.
 
-At the time of writing only constrained docking has a price: the library
-searches, the enumerations and the local checks are free. The workflow does not
-rely on that. It never confirms a search or an enumeration itself, and one that
-the platform has parked as a quote is cancelled and refused. A search is created
-with an approve amount of 0. An enumeration is created without one, so a price
-on the enumerator would not be checked against the cap: the platform's own
-approval rules would apply. That was not checked against a live platform.
+The workflow confirms one kind of execution: the docking of the candidates that
+were chosen. It never confirms a library search or an enumeration, whatever the
+platform asks for one, and it never relies on what such a step is priced at
+today: a search or an enumeration the platform parks as a quote is cancelled
+and refused instead. A search is created with an approve amount of 0. An
+enumeration is created without one, so a price on the enumerator would not be
+checked against that cap: the platform's own approval rules would apply. That
+was not checked against a live platform.
 """
 
 from __future__ import annotations
@@ -388,6 +390,44 @@ def _text_tuple(name: str, value: Any) -> tuple[str, ...]:
     return tuple(value)
 
 
+def _checked_mapping(name: str, value: Any) -> Mapping[str, Any] | None:
+    """Return a mapping argument, or ``None``.
+
+    Args:
+        name: The argument name, for the error message.
+        value: The value to check.
+
+    Returns:
+        The value.
+
+    Raises:
+        ValueError: If it is neither ``None`` nor a mapping. Every argument of a
+            workflow is refused with a ``ValueError`` that names it, so the type
+            is checked before anything reads the value.
+    """
+    if value is not None and not isinstance(value, Mapping):
+        raise ValueError(f"{name} must be a mapping or None{_GOT}{value!r}")
+    return value
+
+
+def _checked_iterable(name: str, value: Any) -> Any:
+    """Return an argument that can be iterated over, or ``None``.
+
+    Args:
+        name: The argument name, for the error message.
+        value: The value to check.
+
+    Returns:
+        The value, which may be an iterator and is therefore not read here.
+
+    Raises:
+        ValueError: If it is neither ``None`` nor iterable.
+    """
+    if value is not None and not isinstance(value, Iterable):
+        raise ValueError(f"{name} must be an iterable or None{_GOT}{value!r}")
+    return value
+
+
 # -- settings --------------------------------------------------------------------
 
 
@@ -487,15 +527,18 @@ class EnumerationSettings:
 
     Attributes:
         enabled: Whether to enumerate at all. ``False`` skips the stage: no site
-            is sent to the tool.
+            is sent to the tool, and because no enumerator is built, the ranges
+            of the fields below are not checked either.
         job_type: The enumeration mode, ``ANALOGUE`` or ``SCAFFOLD``.
         target_count: The most products per site, from 1 to 10,000, or ``None``
             to send nothing and leave the tool's own limit in place. It is an
             upper bound, not a promise: a site can come back with fewer products
             while more exist, and the stage then carries a ``below_target``
             note instead of a ``capped`` one.
-        seed: The sampling seed, or ``None`` to send nothing and let the tool
-            choose one.
+        seed: The sampling seed of the enumeration, or ``None`` to send nothing
+            and let the tool choose one, which it derives from the execution.
+            The workflow's own ``seed`` does not reach the tool: set this one to
+            have a site sample the same products under another run id.
         radius: The environment radius of the enumeration, from 1 to 5.
         max_fragment_size: The most heavy atoms in an added fragment, from 1 to 15.
         max_parallel_sites: How many sites are enumerated at once. The service
@@ -518,7 +561,8 @@ class EnumerationSettings:
         Raises:
             ValueError: If a field is not valid. The ranges of the target count,
                 the seed, the radius and the fragment size are checked by the
-                enumerator object when the workflow is built.
+                enumerator object when the workflow is built, which happens only
+                when the stage is enabled.
         """
         if not isinstance(self.enabled, bool):
             raise ValueError(
@@ -557,7 +601,10 @@ class RunLimits:
 
     Attributes:
         ingestion_timeout_seconds: How long to wait for the platform to finish
-            storing the results of a step that was read back.
+            storing the rows of a docking execution, which is the step whose
+            results are read back from a table. A search and an enumeration
+            carry their results with the execution, so they do not wait for
+            this and raising it does not lengthen a plan.
         max_free_step_attempts: How many executions of a search or an
             enumeration may end without a result before it stops: 2 means one
             re-create. Every status a resume never adopts counts (the execution
@@ -960,7 +1007,9 @@ class _StepRunner:
             limits: The attempt and polling limits.
             timeout_seconds: How long to wait for one execution to finish.
             guard: The token guard, checked before every create.
-            stop: Set when the caller is leaving; waits end at once.
+            stop: Set when the caller is leaving. It is read between two wait
+                slices, so a wait ends within ``_WAIT_SLICE_SECONDS`` of it
+                being set, and no step is created after it.
         """
         self._client = client
         self._run_id = run_id
@@ -1233,8 +1282,8 @@ class _StepRunner:
     def _refuse_quote(self, step: _FreeStep, dto: Mapping[str, Any]) -> None:
         """Cancel and refuse an execution that is parked as a quote.
 
-        A free tool never parks. One that does has become a priced tool, and the
-        chain does not confirm it.
+        A step this chain runs without confirming it only parks when the
+        platform wants it approved, which this chain never does.
 
         Args:
             step: The step.
@@ -1850,11 +1899,10 @@ class CandidateWorkflow:
     repeating it. A new run id starts a new run. :meth:`find_runs` lists the runs
     of a project if the id was lost.
 
-    At the time of writing only docking has a price; searches, enumerations and
-    the local checks are free. A search or an enumeration that the platform parks
-    as a quote anyway is cancelled and refused, never confirmed by the workflow.
-    An enumeration is created without an approve amount (see the module
-    docstring).
+    Docking the chosen candidates is the only work this workflow confirms. A
+    search or an enumeration that the platform parks as a quote is cancelled and
+    refused, never confirmed here. An enumeration is created without an approve
+    amount (see the module docstring).
     """
 
     def __init__(
@@ -1919,8 +1967,9 @@ class CandidateWorkflow:
                 varies a diversity pick that has no score to start from, and
                 every candidate of a run is scored by its similarity to the
                 hit, so changing it does not change the pool this workflow
-                produces. Change ``budget``, ``exclude``, the shares or the
-                property windows to get another selection.
+                produces. It does not seed the enumeration either, which has
+                ``enumeration.seed`` of its own. Change ``budget``, ``exclude``,
+                the shares or the property windows to get another selection.
             shares: How the budget is split between ``score``, ``diversity`` and
                 ``coverage``. Defaults to 0.5, 0.3 and 0.2.
             search: The library search settings.
@@ -1929,7 +1978,11 @@ class CandidateWorkflow:
                 gives :data:`DEFAULT_PROPERTY_FILTERS`; an empty sequence applies
                 none.
             fixed_core: A core every enumerated candidate must contain. ``None``
-                means ``core``.
+                means ``core``. It is one connected substructure: a pattern of
+                several disconnected fragments is refused, so one run holds one
+                motif. It is applied here, to the candidates: it is not sent to
+                the docking tool, which works out its own common substructure
+                from the structures it is given.
             fixed_core_scope: ``"enumeration"`` applies the fixed core to
                 enumerated candidates, ``"all"`` to library hits too.
             exclude: Structures never to propose. The hit itself is always excluded.
@@ -1957,8 +2010,8 @@ class CandidateWorkflow:
             maximum=self._budget,
         )
         self._seed = _plain_int(_SEED, seed, minimum=0, maximum=CANDIDATE_MAX_SEED)
+        checked_shares(self._budget, _checked_mapping("shares", shares))
         self._shares = None if shares is None else dict(shares)
-        checked_shares(self._budget, self._shares)
         self._search = _checked_settings("search settings", search, SearchSettings)
         self._enumeration = _checked_settings(
             "enumeration settings", enumeration, EnumerationSettings
@@ -1972,7 +2025,7 @@ class CandidateWorkflow:
             "fixed_core_scope", fixed_core_scope, _SCOPES
         )
         self._property_filters = checked_filters(property_filters)
-        self._exclude = checked_exclude(exclude)
+        self._exclude = checked_exclude(_checked_iterable("exclude", exclude))
         self._fixed_core = core if fixed_core is None else fixed_core
         checked_core(self._fixed_core, self._core_format, self._fixed_core_scope)
         self._protein = protein
@@ -2386,8 +2439,9 @@ class CandidateWorkflow:
 
         Two worker threads of an explicit pool (never a ``with`` block, which would
         wait for the slowest worker on an interrupt) carry the two stages. An
-        interrupt sets the stop flag, so the waits end at once, and stops with a
-        message that names the run id.
+        interrupt sets the stop flag, which a worker reads between two wait
+        slices, so its wait ends within a slice of the interrupt, and stops with
+        a message that names the run id.
 
         Returns:
             The outcomes of the searches and of the enumerations.
