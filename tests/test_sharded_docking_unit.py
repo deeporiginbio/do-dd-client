@@ -3305,6 +3305,28 @@ def test_stage_invariant_holds_with_quarantined_ligands() -> None:
     assert "ligand_smiles_embed" in details and "ligand_pdbqt_metal_only" in details
 
 
+def test_the_result_read_leaves_out_the_executions_that_were_never_quoted() -> None:
+    """A create-time rejection can hold no pose, so its id is left out of the filter the read sends."""
+    platform = FakePlatform(rejections={"L003": UNSUPPORTED_ELEMENT})
+
+    run_dock(platform, candidates_of(8), settings=ISOLATING)
+
+    rejected = {dto["executionId"] for dto in stored_rejections(platform)}
+    assert len(rejected) == 4, "the shard and the halves that held the ligand"
+    asked = {
+        job
+        for call in platform.results.calls
+        for job in call["filter"].get("compute_job_id", {}).get("in", [])
+    }
+    assert asked, "the read names the executions it wants"
+    assert not asked & rejected
+    assert asked <= {
+        dto["executionId"]
+        for dto in platform.dtos.values()
+        if dto["executionId"] not in rejected
+    }
+
+
 def test_rejected_rows_without_a_quote_add_nothing_to_the_committed_cost() -> None:
     """The ledger counts only quotes that were confirmed: rejected executions have none."""
     platform = FakePlatform(
@@ -4833,6 +4855,86 @@ def test_a_resume_after_a_two_level_split_adopts_the_parts_and_creates_only_the_
         if docked.intersection(call.ligands)
     ]
     assert again == [], "no ligand of the adopted parts was created again"
+
+
+def test_a_resume_at_the_size_of_the_parts_creates_only_what_is_new() -> None:
+    """A shard whose ligands an earlier layout docked at another position is adopted, so only the new shard is created."""
+    platform = two_level_split_run()
+    made = len(platform.of("create"))
+
+    outcome = run_dock(
+        platform,
+        candidates_of(20),
+        settings=DockingSettings(shard_size=4),
+        max_cost=100.0,
+    )
+
+    assert statuses_of(outcome) == ["scored"] * 20
+    later = platform.of("create")[made:]
+    assert [set(call.ligands) for call in later] == [
+        {f"L{i:03d}" for i in range(16, 20)}
+    ], "the sixteen that were docked are adopted where the earlier layout put them"
+
+
+def test_a_shorter_list_at_the_size_of_the_parts_is_not_refused() -> None:
+    """A round holds a paid shard this call does not reach, but every shard it plans was docked under another layout, so nothing is created and nothing is refused."""
+    platform = two_level_split_run()
+    run_dock(
+        platform,
+        candidates_of(20),
+        settings=DockingSettings(shard_size=4),
+        max_cost=100.0,
+    )
+    before = counts(platform)
+
+    outcome = run_dock(
+        platform,
+        candidates_of(16),
+        settings=DockingSettings(shard_size=4),
+        max_cost=100.0,
+    )
+
+    assert counts(platform) == before, "nothing was created or confirmed again"
+    assert statuses_of(outcome) == ["scored"] * 16
+
+
+def test_a_shorter_list_after_an_isolation_is_not_refused() -> None:
+    """The round paid for a shard this call no longer reaches, but the shard it plans is found by its stored rejection and its paid parts, so nothing is created."""
+    platform = FakePlatform(rejections={"L003": UNSUPPORTED_ELEMENT})
+    run_dock(platform, candidates_of(16), settings=ISOLATING)
+    before = counts(platform)
+
+    outcome = run_dock(platform, candidates_of(8), settings=ISOLATING)
+
+    assert counts(platform) == before, "nothing was created or confirmed again"
+    assert statuses_of(outcome).count("scored") == 7
+    assert statuses_of(outcome)[3] == "failed"
+
+
+def test_a_run_that_grows_after_an_isolation_knows_the_parts_it_paid_for() -> None:
+    """The halves the isolation paid for go down to one ligand, and a later call's layout has to contain them."""
+    platform = FakePlatform(rejections={"L003": UNSUPPORTED_ELEMENT})
+    first = run_dock(platform, candidates_of(8), settings=ISOLATING)
+    assert first.committed_cost == pytest.approx(7.0)
+    sizes = sorted(
+        len(platform.ligands_of(platform.dtos[call.execution_id]))
+        for call in platform.of("confirm")
+    )
+    assert sizes == [1, 2, 4], "the parts that were paid for go below the shard floor"
+    made = len(platform.of("create"))
+
+    outcome = run_dock(platform, candidates_of(16), settings=ISOLATING)
+
+    assert statuses_of(outcome).count("scored") == 15
+    assert statuses_of(outcome)[3] == "failed"
+    docked = {f"L{i:03d}" for i in range(8)}
+    again = [
+        call
+        for call in platform.of("create")[made:]
+        if docked.intersection(call.ligands)
+    ]
+    assert again == [], "nothing of the first eight was created again"
+    assert outcome.committed_cost == pytest.approx(15.0)
 
 
 def test_a_larger_shard_size_after_a_split_is_refused_before_any_create() -> None:

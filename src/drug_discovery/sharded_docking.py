@@ -1684,6 +1684,11 @@ def _execution_ids_upto(rows: pd.DataFrame, last_round: int) -> list[str]:
     call that resumes a finished run see what the original call saw, so it plans
     the same later rounds and gives them the same names.
 
+    An execution that was never quoted never ran, so it can hold no pose. Its id
+    is left out: it would only pad the filter, and the fallback that reads one
+    execution at a time when the platform refuses the filter would search for it
+    on every read.
+
     Args:
         rows: The run's executions.
         last_round: The last round to include.
@@ -1700,6 +1705,7 @@ def _execution_ids_upto(rows: pd.DataFrame, last_round: int) -> list[str]:
             and execution_id not in ids
             and round_no is not None
             and round_no <= last_round
+            and not _never_quoted(row)
         ):
             ids.append(execution_id)
     return ids
