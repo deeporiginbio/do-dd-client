@@ -2770,3 +2770,41 @@ def test_the_listed_rows_of_all_the_removals_are_numbered_from_zero() -> None:
         CANDIDATE_REASON_EXCLUDED_KNOWN,
     }
     assert listed.index.tolist() == [0, 1, 2]
+
+
+@pytest.mark.parametrize("structure", [None, float("nan"), 7, b"CCO", ["CCO"]])
+def test_a_structure_that_is_not_text_has_no_canonical_form(structure: object) -> None:
+    """Only text is read as a structure: a missing value or any other type has no form."""
+    assert candidate_pool._canonical_form(structure) is None
+
+
+def test_a_canonical_form_is_the_structure_as_rdkit_writes_it() -> None:
+    """Two spellings of one molecule meet, and text that is no structure has no form."""
+    assert candidate_pool._canonical_form("OCC") == candidate_pool._canonical_form(
+        "CCO"
+    )
+    assert candidate_pool._canonical_form("not a structure") is None
+    assert candidate_pool._canonical_form("") == ""
+
+
+def test_stated_values_are_about_another_structure_when_the_given_one_is_missing() -> (
+    None
+):
+    """A row with no structure of its own cannot vouch for the values it states."""
+    key = candidate_pool._canonical_form("CCO")
+    frame = pd.DataFrame(
+        {
+            constants.CANDIDATE_STRUCTURE_KEY_COLUMN: [key, key, key],
+            "smiles": ["OCC", None, "CCN"],
+        }
+    )
+
+    got = candidate_pool._values_are_about_another_structure(frame)
+
+    assert got.tolist() == [False, True, True]
+
+
+def test_an_empty_reason_text_has_no_failures() -> None:
+    """A row that was not removed for a property has no entries to split."""
+    assert candidate_pool._property_failures("") == []
+    assert candidate_pool._property_failures("a; ; b; a") == ["a", "b"]
