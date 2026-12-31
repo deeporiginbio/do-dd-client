@@ -325,7 +325,12 @@ class DockingSettings:
         constraint_energy: Weight of the harmonic constraint, or ``None`` for the
             tool's default.
         batch_size: Number of ligands the tool works on at a time inside one
-            execution, or ``None`` for the tool's default.
+            execution, or ``None`` for the tool's default. It is the only
+            passed setting that is not part of a shard's identity, because it
+            changes how an execution works through its ligands and not what it
+            docks: a call that resumes a run with another value adopts the
+            executions that exist, which keep the value they were created with,
+            and only the shards this call creates get the new one.
         tool_version: The tool version to run, or ``None`` for the SDK's pin.
         mcs_smarts: A SMARTS pattern that replaces the maximum common
             substructure derived from the reference. Exclusive with
@@ -1478,6 +1483,9 @@ def _fixed_params(
         ligand (its id and file), reference pose (its file and result id),
         effort, constraint energy, tool version and the constraint override. A
         setting left unset is recorded as the tool class's default.
+        ``batch_size`` is deliberately not here: it is passed to the tool but
+        does not decide what a shard docks, so changing it does not refuse a
+        resume (see :class:`DockingSettings`).
     """
     center, box = resolve_docking_box_geometry(pocket, use_inferred_obb=False)
     defaults = _tool_defaults()

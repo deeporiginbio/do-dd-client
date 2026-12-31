@@ -91,6 +91,7 @@ class Call:
     pairs: tuple[tuple[str, str], ...] = ()
     retry: Any = None
     timeout: Any = None
+    batch_size: Any = None
 
 
 @dataclass
@@ -497,6 +498,7 @@ class FakeDocking:
                     ligands=ligands,
                     pairs=pairs,
                     execution_id=None,
+                    batch_size=self.kwargs.get("batch_size"),
                 )
             )
             action = self.p.create_script.pop(0) if self.p.create_script else "ok"
@@ -1871,6 +1873,33 @@ def test_a_short_listing_stops_the_call_before_any_confirm() -> None:
     assert platform.of("confirm") == []
 
 
+def test_a_listing_that_lags_once_stops_the_call_and_the_next_call_pays_nothing() -> (
+    None
+):
+    """The stop is free: a listing that hides a new execution once cancels its quotes, and calling again adopts them."""
+    platform = FakePlatform()
+
+    def lags(rows: list[dict[str, Any]], number: int) -> dict[str, Any]:
+        newest = max(rows, key=lambda row: str(row["executionId"]), default=None)
+        shown = [
+            row for row in rows if number != 3 or newest is None or row is not newest
+        ]
+        return {"data": shown, "count": len(shown)}
+
+    platform.list_answer = lags
+
+    with pytest.raises(StageError, match="does not show"):
+        run_dock(platform, candidates_of(9), max_cost=1000.0)
+
+    assert platform.of("confirm") == [], "nothing was confirmed behind the blind spot"
+    platform.list_answer = None
+
+    outcome = run_dock(platform, candidates_of(9), max_cost=1000.0)
+
+    assert statuses_of(outcome) == ["scored"] * 9
+    assert outcome.committed_cost == pytest.approx(9.0), "every ligand paid for once"
+
+
 def test_a_listing_that_loses_an_execution_it_showed_before_stops_the_call() -> None:
     """Executions are not removed while a run goes on, so a missing one is a blind listing."""
     platform = FakePlatform()
@@ -2109,7 +2138,9 @@ def test_a_candidate_table_of_rows_without_a_ligand_id_gives_an_empty_outcome() 
     assert platform.of("create") == []
     assert outcome.free_docked == 0
     assert outcome.stages[0].n_in == 0
-    assert len(outcome.dropped) == 0, "a candidate with no ligand id is not dropped here"
+    assert len(outcome.dropped) == 0, (
+        "a candidate with no ligand id is not dropped here"
+    )
 
 
 def test_create_time_rejection_stops_with_stage_error_naming_the_execution() -> None:
@@ -3232,6 +3263,30 @@ CHANGED_INPUTS = {
     "pocket_centre": {"pocket": moved_pocket()},
     "pocket_box": {"pocket": resized_pocket()},
 }
+
+
+def test_a_resume_with_another_batch_size_adopts_what_exists() -> None:
+    """batch_size is not part of a shard's identity: the resume adopts, and the shard keeps the value it was made with."""
+    platform = FakePlatform()
+    raises_approval(
+        platform,
+        candidates_of(4),
+        max_cost=1.0,
+        cancel_quoted_on_stop=False,
+        settings=DockingSettings(shard_size=4, batch_size=8),
+    )
+    sent = [call.batch_size for call in platform.of("create")]
+
+    outcome = run_dock(
+        platform,
+        candidates_of(4),
+        settings=DockingSettings(shard_size=4, batch_size=32),
+        max_cost=100.0,
+    )
+
+    assert sent == [8]
+    assert len(platform.of("create")) == 1, "the quote that exists is adopted"
+    assert statuses_of(outcome) == ["scored"] * 4
 
 
 @pytest.mark.parametrize("name", list(CHANGED_INPUTS))
