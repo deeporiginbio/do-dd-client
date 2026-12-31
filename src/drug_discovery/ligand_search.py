@@ -1025,11 +1025,11 @@ class LigandSearch(
         Stored inputs are not re-validated: this is a record of what ran. A
         ``threshold`` or ``limit`` that cannot be converted to a number, or
         ``libraries`` that is not a non-empty list, is read as absent and takes
-        the tool's default, and so is a query SMILES longer than 10,000
-        characters (which is not handed to the parser). Other stored values are
-        kept as stored, converted where they can be (a numeric string becomes a
-        number, and the library names and a non-string ``fingerprint`` go
-        through ``str``).
+        the tool's default. A query SMILES longer than 10,000 characters is not
+        handed to the parser and leaves :attr:`query` as ``None``. Other stored
+        values are kept as stored, converted where they can be (a numeric string
+        becomes a number, and the library names and a non-string ``fingerprint``
+        go through ``str``).
 
         Args:
             dto: Execution payload (same shape as ``client.executions.get``).
