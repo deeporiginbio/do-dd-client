@@ -1698,6 +1698,49 @@ def test_candidate_ids_follow_structure_key_order_not_source_order() -> None:
     assert table.loc[_ortho("Cl"), "candidate_id"] == f"{RUN_PREFIX}-000002"
 
 
+def test_candidate_ids_are_renumbered_when_the_pool_changes() -> None:
+    """An id names a row of one table: a pool with one row more renumbers the rest.
+
+    The ordinal is a position among the structures that were chosen, so it
+    moves when the set does. The structure key is what stays the same, and is
+    the identity to carry between two assemblies of one pool.
+    """
+    first = [_para(x) for x in _SUBSTITUENTS[:4]]
+    second = [*first, "CC(=O)Nc1ccc(B(O)O)cc1"]  # sorts before all four
+    assert sorted(normalize_structure(s) for s in second)[0] == normalize_structure(
+        second[-1]
+    )
+
+    before = _run({ENUM_S1: _enum(first)}).candidates.set_index("structure_key")
+    after = _run({ENUM_S1: _enum(second)}).candidates.set_index("structure_key")
+
+    shared = before.index
+    assert set(shared) < set(after.index)
+    assert (
+        before.loc[shared, "candidate_id"].tolist()
+        != after.loc[shared, "candidate_id"].tolist()
+    )
+    again = _run({ENUM_S1: _enum(first)}).candidates.set_index("structure_key")
+    assert again["candidate_id"].to_dict() == before["candidate_id"].to_dict()
+
+
+def test_two_run_ids_that_begin_alike_give_the_same_candidate_ids() -> None:
+    """Only the first characters of the run id are in an id, as the run id documents."""
+    sources = {ENUM_S1: _enum([_para("Cl"), _para("Br")])}
+
+    one = _run(sources, run_id="project1-run1")
+    two = _run(sources, run_id="project1-run2")
+
+    assert one.candidates["candidate_id"].tolist() == [
+        "project1-000001",
+        "project1-000002",
+    ]
+    assert (
+        two.candidates["candidate_id"].tolist()
+        == one.candidates["candidate_id"].tolist()
+    )
+
+
 def test_dock_order_puts_score_picks_first() -> None:
     """The docking order follows the strategy, then similarity, then the id."""
     result = _run(_pool_of_many(), budget=14)
@@ -2123,6 +2166,32 @@ def test_extension_notation_is_dropped_and_counted() -> None:
     assert BORONIC_ACID in kept
     assert TWO_COMPONENT_SALT in kept
     assert not result.candidates["structure_key"].str.contains(" |", regex=False).any()
+
+
+@pytest.mark.parametrize(
+    "written",
+    [
+        "CC(=O)Nc1ccc(Cl)cc1 |a:3|",
+        "CC(=O)Nc1ccc(Cl)cc1 |c:5,7,t:1|",
+        "CCO |(0,0,;1,0,;2,0,)|",
+        "CCO |$a;b;c$|",
+    ],
+    ids=["absolute stereo", "bond configuration", "coordinates", "atom values"],
+)
+def test_a_block_that_keying_strips_does_not_remove_a_structure(written: str) -> None:
+    """Only a block that survives keying removes a row, not every written block.
+
+    Coordinates, atom labels and values, an absolute stereo marker and
+    double-bond configurations say nothing that the key keeps, so the row is
+    kept under its plain structure.
+    """
+    key = normalize_structure(written)
+    assert " |" not in key
+
+    result = _run({ENUM_S1: _enum([written, _para("Br")])})
+
+    assert _stage(result).reasons == {}
+    assert key in result.candidates["structure_key"].tolist()
 
 
 # -- assemble: empty pools and invariants -------------------------------------------

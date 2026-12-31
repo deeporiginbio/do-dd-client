@@ -1014,9 +1014,13 @@ def assemble_candidates(
        structure two libraries or two search modes returned keeps the row with
        the larger number even though the two scales are not the same, and the
        property values of that row are the ones the windows below see.
-    3. A structure whose key carries a SMILES extension block, such as enhanced
-       stereo, is removed (``unsupported_notation``): stripping the block would
-       change what the stereo means.
+    3. A structure whose key still carries a SMILES extension block is removed
+       (``unsupported_notation``): stripping the block would change what the
+       structure means. Keying a row already drops the blocks that say nothing
+       about the compound (coordinates, atom labels and values, absolute stereo
+       and double-bond configurations), so in practice this removes the rows
+       that carry enhanced stereo, a racemate or a relative configuration,
+       which no tool downstream reads.
     4. ``origin`` and ``site`` are recomputed from ``sources``: ``origin`` is
        ``search`` if any source label starts with ``search:`` and ``enumeration``
        otherwise; ``site`` is the lexicographically first label of the form
@@ -1056,7 +1060,13 @@ def assemble_candidates(
         selected ones in sorted order, and ``dock_order`` is the priority in
         which to dock: ``selected_by`` ``score`` or ``all`` first, then
         ``diversity``, ``coverage`` and ``fill``, then higher ``similarity``,
-        then ``candidate_id``.
+        then ``candidate_id``. An id is a readable name for a row of the table
+        it comes with, and nothing more: because the ordinal is a position
+        among the chosen structures, a pool that differs by one row renumbers
+        the rows after it, and two run ids that begin with the same 8
+        characters give the same ids. What identifies a candidate between two
+        assemblies, or against anything built from an earlier one, is its
+        ``structure_key``.
 
     The result is the same for the same sources, hit, budget and shares,
     whatever the order of the rows and of the entries of ``sources``, and
@@ -1073,7 +1083,10 @@ def assemble_candidates(
         hit_smiles: The hit the candidates are compared with.
         budget: Most candidates to return, at least 1.
         run_id: Identifier of the run, 8 to 64 characters of letters, digits and
-            hyphens, the first 8 of them letters or digits.
+            hyphens, the first 8 of them letters or digits. Only those first 8
+            characters are carried into the candidate ids, so two runs whose
+            ids differ only after them write the same ids; a uuid4, or any
+            identifier that differs from the start, keeps them apart.
         seed: Seed of the selection, from 0 to ``CANDIDATE_MAX_SEED``. It is
             passed to the batch selection so that a resume repeats the same
             call, but it cannot change which candidates come back: the
@@ -1477,7 +1490,11 @@ def _collapse_duplicates(frame: pd.DataFrame, *, ledger: _Ledger) -> pd.DataFram
 
 
 def _drop_notation(frame: pd.DataFrame, *, ledger: _Ledger) -> pd.DataFrame:
-    """Remove structures whose key has a SMILES extension block."""
+    """Remove structures whose key still has a SMILES extension block.
+
+    Keying a row strips the blocks that do not change the compound, so what is
+    left here is enhanced stereo: a racemate or a relative configuration.
+    """
     flagged = frame[CANDIDATE_STRUCTURE_KEY_COLUMN].map(
         lambda key: CANDIDATE_NOTATION_MARKER in key
     )
@@ -1740,7 +1757,12 @@ def _cut_to_budget(
 
 
 def _finalise(selected: pd.DataFrame, run_prefix: str) -> pd.DataFrame:
-    """Number the selected rows, order them for docking and give them the table dtypes."""
+    """Number the selected rows, order them for docking and give them the table dtypes.
+
+    The number of a row is its position among the selected structures in
+    sorted order, so it names a row of this table and is not an identity that
+    survives another assembly of a pool that is not the same one.
+    """
     if selected.empty:
         return _empty_frame(CANDIDATE_TABLE_DTYPES)
     out = selected.copy()

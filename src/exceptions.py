@@ -173,10 +173,14 @@ class WorkflowError(DeepOriginException):
 class StageError(WorkflowError):
     """A stage could not finish.
 
-    The state of the work stays on the platform, so the run can be resumed by
-    calling it again with the same run id. Raised for an interrupt, a rejection
-    that is not specific to one ligand, an ingestion timeout, an empty pool and
-    similar stops.
+    Raised where one step of a run stops without a result to carry on with: an
+    empty pool, a rejection that is not specific to one row, an interrupt, a
+    timeout and similar stops. ``stage`` names the step and ``fix`` says what
+    the caller can do next.
+
+    What to do about it depends on the step, and the message says so. A step
+    that is a computation, such as assembling a pool, is simply called again
+    once its arguments or its sources are corrected; nothing was left behind.
     """
 
 
