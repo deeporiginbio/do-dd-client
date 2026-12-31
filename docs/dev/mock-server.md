@@ -163,7 +163,7 @@ This is the most complex part of the mock server. When client code runs a tool (
 
 ### 1. Building the execution DTO
 
-`run_tool` inspects the request body and the URL's `tool_key` and produces a tool execution DTO with `executionId`, `status`, `userInputs`, `jobOutputs`, `quotationResult`, `tool: {key, version}`, and `type: "ToolExecution"`. Like tools-service, it stores the request's `x-correlation-id` header as `correlationId` and the body's `session` on the execution, and the executions list honours a `correlationId` filter, so `executions.list(correlation_id=...)` finds a run by the id its create sent. The list also honours a `session` filter exactly, as the platform does: only executions whose stored session equals the filter are returned, and an execution created without a session is not returned for any session filter. The generic quote path (`_create_execution_dto`, below) stores the request's `name`, as `_create_blocking_run_dto` does, so a run that names its executions can find them again by name. Several tool keys are special-cased:
+`run_tool` inspects the request body and the URL's `tool_key` and produces a tool execution DTO with `executionId`, `status`, `userInputs`, `jobOutputs`, `quotationResult`, `tool: {key, version}`, and `type: "ToolExecution"`. Like tools-service, it stores the request's `x-correlation-id` header as `correlationId` and the body's `session` on the execution, and the executions list honours a `correlationId` filter, so `executions.list(correlation_id=...)` finds a run by the id its create sent. The list also honours a `session` filter exactly: only executions whose stored session equals the filter are returned, and an execution created without a session is not returned for any session filter (`tests/test_run_identity_local.py::test_mock_session_filter_is_exact` pins it on the mock; the platform's own filter is not reproduced here). The generic quote path (`_create_execution_dto`, below) stores the request's `name`, as `_create_blocking_run_dto` does, so a run that names its executions can find them again by name. Several tool keys are special-cased:
 
 - `deeporigin.docking` (single ligand, `sync=True`), `deeporigin.pocket-finder`, `deeporigin.system-prep`, `deeporigin.protein-prep` complete in one POST via `_create_blocking_run_dto` and inject their fixture-backed `jobOutputs` into the result-explorer pool. Protein Prep v2 branches on `inputs.action`: `recommend` loads `tool-runs/deeporigin.protein-prep/recommend.json`; `prepare` (or omitted action) loads `run.json`.
 - `deeporigin.mol-props-protonation` returns deterministic `protonation_states` from the request inputs (`_build_protonation_execution`).
@@ -341,6 +341,17 @@ The mock server implements the following endpoints:
 - File storage is in-memory and lost when the server stops
 - Tool executions return pre-recorded fixtures, not computed results
 - Rate limiting and other production features are not implemented
+
+### Execution listing simplifications
+
+The executions list always sorts by `createdAt` descending and ignores the
+`order` query parameter, so a test cannot show on the mock what a client's
+explicit order buys it. It also fills in `startedAt`, `completedAt`,
+`billingTransaction` and `quotationResult` as `null` when a recorded fixture
+lacks them (`_normalize_execution`), while the platform leaves a null field out
+of the DTO altogether: code that reads those fields has to treat a missing key
+and a null the same way, and a unit test is the place to cover the shape the
+mock does not produce.
 
 ### Enumerator simplifications
 
