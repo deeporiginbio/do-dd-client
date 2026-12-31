@@ -96,16 +96,50 @@ def _normalize_replace_ix(replace_ix: int | list[int] | None) -> list[int] | Non
     return list(replace_ix)
 
 
-def _optional_int(value: Any) -> int | None:
-    """Return ``value`` as an ``int``, keeping ``None`` as ``None``.
+def _restore_sampling_input(name: str, value: Any, execution_id: Any) -> int | None:
+    """Return a stored sampling input as a validated ``int``, keeping ``None`` as ``None``.
+
+    The constructor refuses a ``bool``, a non-integer and a value outside the
+    input's range; a stored record is held to the same rules, so a value the SDK
+    would not accept cannot return through rehydration and be sent again
+    verbatim. A value recorded as a string of digits is read as the number it
+    spells. The job-type rules are not applied here: a record may carry an input
+    the platform resolved for a mode that ignores it, and refusing to rehydrate
+    such an execution would help no one.
 
     Args:
-        value: A stored input value, or ``None`` when the input was not set.
+        name: Tool input name (``target_count`` or ``seed``), used in messages.
+        value: The stored value, or ``None`` when the input was not recorded.
+        execution_id: Id of the execution being rehydrated, named in messages.
 
     Returns:
         The integer value, or ``None`` when ``value`` is ``None``.
+
+    Raises:
+        ValueError: If the stored value is not an integer, is a ``bool``, or lies
+            outside the range the input accepts.
     """
-    return None if value is None else int(value)
+    if value is None:
+        return None
+    restored: Any = value
+    if isinstance(restored, str):
+        try:
+            restored = int(restored)
+        except ValueError:
+            restored = None
+    if isinstance(restored, bool) or not isinstance(restored, int):
+        raise ValueError(
+            f"Cannot rehydrate Enumerator: stored {name} {value!r} is not an "
+            f"integer (execution id {execution_id!r})."
+        )
+    minimum, maximum = _SAMPLING_RANGES[name]
+    if not (minimum <= restored <= maximum):
+        raise ValueError(
+            f"Cannot rehydrate Enumerator: stored {name} {value!r} is outside "
+            f"the accepted range {minimum} to {maximum} "
+            f"(execution id {execution_id!r})."
+        )
+    return restored
 
 
 def _check_int_range(name: str, value: int, *, minimum: int, maximum: int) -> None:
@@ -149,11 +183,11 @@ class Enumerator(Execution, SyncExecutableMixin):
         radius: CReM environment radius (MMP modes).
         max_fragment_size: Maximum heavy atoms in the added/replacement fragment (MMP modes).
         target_count: Upper bound on the number of products returned, or ``None``
-            to use the tool's own default limit.
+            to use the tool's own default limit. A run can return fewer.
         seed: Sampling seed that makes the retained subset repeatable, or ``None``
-            to let the tool choose one.
-        cap_hit: Whether the last run hit the platform enumeration cap (MMP/REACTION),
-            or ``None`` before a run or for ``AVAILABLE_REACTIONS``.
+            to let the tool choose one per execution.
+        cap_hit: Whether the last run returned as many products as it asked for
+            (MMP/REACTION), or ``None`` before a run or for ``AVAILABLE_REACTIONS``.
     """
 
     tool_key: str = TOOL_KEYS_AND_VERSIONS["enumerator"]["tool_key"]
@@ -189,12 +223,18 @@ class Enumerator(Execution, SyncExecutableMixin):
             max_fragment_size: Maximum heavy atoms in the added/replacement fragment
                 for MMP modes (1-15). Defaults to 10.
             target_count: Upper bound on the number of products returned (1-10,000).
-                When more products are available the retained subset is an
+                It is a bound, not a promise: ``ANALOGUE`` and ``REACTION`` can
+                return fewer products while more are still reachable, and a short
+                result does not mean the parent was exhausted. When more products
+                are available than are returned, the retained subset is an
                 arbitrary sample. Not sent when ``None``, in which case the tool
                 applies its own default limit. Not used by ``AVAILABLE_REACTIONS``.
             seed: Seed (0-4,294,967,295) for the sampling that picks the retained
-                products, so the same inputs and seed return the same set. Not sent
-                when ``None``. Not used by ``AVAILABLE_REACTIONS``.
+                products, so the same inputs, seed, tool version and fragment
+                library return the same set. It changes nothing when the bound
+                does not force a choice, including a single-site ``REACTION`` run.
+                Not sent when ``None``, in which case the tool chooses a seed per
+                execution. Not used by ``AVAILABLE_REACTIONS``.
             tool_version: Platform tool version to run. Settable so callers can pin
                 or upgrade independently of the SDK release.
             client: Optional API client. Uses the default if not provided.
@@ -369,7 +409,10 @@ class Enumerator(Execution, SyncExecutableMixin):
 
     @property
     def target_count(self) -> int | None:
-        """Upper bound on the products returned, or ``None`` when not set (read-only)."""
+        """Upper bound on the products returned, or ``None`` when not set (read-only).
+
+        A run can return fewer products than this, with more still reachable.
+        """
         return self._target_count
 
     @property
@@ -379,9 +422,12 @@ class Enumerator(Execution, SyncExecutableMixin):
 
     @property
     def cap_hit(self) -> bool | None:
-        """Whether the last MMP/REACTION run hit the platform enumeration cap.
+        """Whether the last MMP/REACTION run returned as many products as it asked for.
 
-        ``None`` before :meth:`run`, or for ``AVAILABLE_REACTIONS`` (which has no cap).
+        ``True`` when the run reached its ``target_count``, ``False`` otherwise -
+        including a short run that left products behind, so ``False`` does not
+        mean the parent was enumerated exhaustively. ``None`` before :meth:`run`,
+        or for ``AVAILABLE_REACTIONS`` (which returns every site it finds).
         """
         return self._cap_hit
 
@@ -577,7 +623,10 @@ class Enumerator(Execution, SyncExecutableMixin):
         Rehydrates the parent ligand and mode-specific inputs from ``userInputs``
         (falling back to ``inputs`` for older payloads). ``target_count`` and
         ``seed`` are restored when the execution recorded them and stay ``None``
-        otherwise; the execution ``name`` is restored by the base class.
+        otherwise; the execution ``name`` is restored by the base class. The
+        record holds the inputs as the platform resolved them, so a run that set
+        neither can come back carrying the tool's own default ``target_count``,
+        which :meth:`run` then sends explicitly.
 
         Args:
             dto: Execution payload (same shape as ``client.executions.get``).
@@ -587,8 +636,9 @@ class Enumerator(Execution, SyncExecutableMixin):
             An ``Enumerator`` with ``id``, pricing fields, and domain inputs set.
 
         Raises:
-            ValueError: If the stored inputs are missing a ligand SMILES or carry
-                a missing/unknown ``job_type``.
+            ValueError: If the stored inputs are missing a ligand SMILES, carry a
+                missing/unknown ``job_type``, or record a ``target_count`` or
+                ``seed`` that is not an integer within its accepted range.
         """
         instance = super().from_dto(dto, client=client)
         inputs: dict[str, Any] = dto.get("userInputs") or dto.get("inputs") or {}
@@ -618,7 +668,9 @@ class Enumerator(Execution, SyncExecutableMixin):
         instance._max_fragment_size = int(
             inputs.get("max_fragment_size", _DEFAULT_MAX_FRAGMENT_SIZE)
         )
-        instance._target_count = _optional_int(inputs.get(_TARGET_COUNT))
-        instance._seed = _optional_int(inputs.get(_SEED))
+        instance._target_count = _restore_sampling_input(
+            _TARGET_COUNT, inputs.get(_TARGET_COUNT), instance.id
+        )
+        instance._seed = _restore_sampling_input(_SEED, inputs.get(_SEED), instance.id)
         instance._cap_hit = None
         return instance

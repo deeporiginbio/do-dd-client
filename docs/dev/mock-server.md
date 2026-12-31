@@ -163,7 +163,7 @@ This is the most complex part of the mock server. When client code runs a tool (
 
 ### 1. Building the execution DTO
 
-`run_tool` inspects the request body and the URL's `tool_key` and produces a tool execution DTO with `executionId`, `status`, `userInputs`, `jobOutputs`, `quotationResult`, `tool: {key, version}`, and `type: "ToolExecution"`. Like tools-service, it stores the request's `x-correlation-id` header as `correlationId` and the body's `session` on the execution, and the executions list honours a `correlationId` filter, so `executions.list(correlation_id=...)` finds a run by the id its create sent. The list also honours a `session` filter exactly, as the platform does: only executions whose stored session equals the filter are returned, and an execution created without a session is not returned for any session filter. The generic quote path (`_create_execution_dto`, below) stores the request's `name`, as `_create_blocking_run_dto` does, so a run that names its executions can find them again by name. Several tool keys are special-cased:
+`run_tool` inspects the request body and the URL's `tool_key` and produces a tool execution DTO with `executionId`, `status`, `userInputs`, `jobOutputs`, `quotationResult`, `tool: {key, version}`, and `type: "ToolExecution"`. Like tools-service, it stores the request's `x-correlation-id` header as `correlationId` and the body's `session` on the execution, and the executions list honours a `correlationId` filter, so `executions.list(correlation_id=...)` finds a run by the id its create sent. The list also honours a `session` filter exactly: only executions whose stored session equals the filter are returned, and an execution created without a session is not returned for any session filter (`tests/test_run_identity_local.py::test_mock_session_filter_is_exact` pins it on the mock; the platform's own filter is not reproduced here). The generic quote path (`_create_execution_dto`, below) stores the request's `name`, as `_create_blocking_run_dto` does, so a run that names its executions can find them again by name. Several tool keys are special-cased:
 
 - `deeporigin.docking` (single ligand, `sync=True`), `deeporigin.pocket-finder`, `deeporigin.system-prep`, `deeporigin.protein-prep` complete in one POST via `_create_blocking_run_dto` and inject their fixture-backed `jobOutputs` into the result-explorer pool. Protein Prep v2 branches on `inputs.action`: `recommend` loads `tool-runs/deeporigin.protein-prep/recommend.json`; `prepare` (or omitted action) loads `run.json`.
 - `deeporigin.mol-props-protonation` returns deterministic `protonation_states` from the request inputs (`_build_protonation_execution`).
@@ -266,14 +266,14 @@ Ligand IDs are **deterministic** — derived from a SHA-256 hash of the canonica
 
 ### Ligand batch create and search
 
-`POST /data-platform/{org}/ligands/batch/create` follows the platform's endpoint, so code that works against the mock does not rely on anything the platform does not promise:
+`POST /data-platform/{org}/ligands/batch/create` models the platform's endpoint as the SDK understands it. The behaviour below is that working model, read from the endpoint's schema and from how the SDK is written to survive it; it has not been checked against a live platform, so treat it as what the SDK assumes rather than as what the platform promises. Code that works against the mock is written for that assumption:
 
 - The whole batch is checked before anything is stored. Two rows that are the same structure (same canonical form, project and variant) fail the request with HTTP 409 and store nothing. A structure the database cannot read is skipped without an error and is absent from the answer. An empty `rows` list is HTTP 400.
 - A structure the project does not have yet is inserted with a new id (13 characters of the Crockford base32 alphabet), unless the row carries its own `id`. The row's `name`, `tags` and `project_id` are stored; a row without a `project_id` lands in the default mock project.
 - A structure the project already has is merged. When the row changes the name or the tags, the ligand gets a new `version` with the new values (its id stays); when the row changes neither, the ligand is returned as it is.
 - The answer lists the inserted records, then the updated ones, then the unchanged ones, each group in reverse input order, and `meta` counts `inserted`, `updated` and `already_existed`. It matches the rows neither in length nor in order, so code that binds ids by position or by count fails against the mock too. Rows are matched by the echoed `name`.
 
-A ligand search with a `project_id` filter matches only the ligands of exactly that project. The pre-loaded ligands belong to the default mock project, so a project of your own starts empty. A `props` entry with the operator `in` can filter on the stored `smiles` column as well as on `canonical_smiles`. `select` is honoured for ligands, a page is clamped to 1 to 1,000 rows, and `meta.nextCursor` pages through larger results.
+A ligand search with a `project_id` filter matches only the ligands of exactly that project. The pre-loaded ligands belong to the default mock project, so a project of your own starts empty. A `props` entry with the operator `in` can filter on the stored `smiles` column as well as on `canonical_smiles`. `select` is honoured for ligands, and `meta.nextCursor` pages through larger results. The mock clamps a page to 1 to 1,000 rows, which is the limit the SDK assumes the platform has; call sites that ask for more rows than that therefore get them page by page here, which is the point of the clamp, but the real page limit was not measured.
 
 ### Faults
 
@@ -357,5 +357,35 @@ The mock server implements the following endpoints:
 - File storage is in-memory and lost when the server stops
 - Tool executions return pre-recorded fixtures, not computed results
 - Rate limiting and other production features are not implemented
+
+### Execution listing simplifications
+
+The executions list always sorts by `createdAt` descending and ignores the
+`order` query parameter, so a test cannot show on the mock what a client's
+explicit order buys it. It also fills in `startedAt`, `completedAt`,
+`billingTransaction` and `quotationResult` as `null` when a recorded fixture
+lacks them (`_normalize_execution`), while the platform leaves a null field out
+of the DTO altogether: code that reads those fields has to treat a missing key
+and a null the same way, and a unit test is the place to cover the shape the
+mock does not produce.
+
+### Enumerator simplifications
+
+The enumerator mock reproduces the shape of the served tool, not its chemistry.
+It follows the tool where a test could otherwise pin a promise the tool does not
+make: `cap_hit` is true only when a run returned as many products as
+`target_count` asked for, an `ANALOGUE` run deliberately delivers fewer products
+than requested while more remain reachable, a `REACTION` run on a single site
+keeps its partners in a fixed order whatever the seed, and an unset seed is
+derived from the execution id rather than collapsed into seed 0. It still
+differs from the tool in these ways:
+
+- Products are fragments bolted onto the parent, not CReM matched molecular
+  pairs or catalogue building blocks, and the pool is capped at
+  `MOCK_ENUMERATOR_AVAILABLE_PRODUCTS`
+- The short delivery of `ANALOGUE` is a fixed fraction
+  (`MOCK_ENUMERATOR_ANALOGUE_DELIVERY`), not the outcome of de-duplication
+- `AVAILABLE_REACTIONS` sites are synthesized from the parent SMILES, and a
+  `REACTION` request is not checked against them
 
 For production use, always use the real DeepOrigin Platform API.
