@@ -2269,7 +2269,10 @@ class _Driver:
 
         Returns:
             Those of them that have no score, were not left unread and were not
-            held back by the cap, in the order given.
+            held back by the cap, in the order given. A ligand left unread is
+            also what ends the rounds in ``_stop_after``, which is the rule that
+            keeps it from being docked again; it is left out here as well so
+            that this answer does not depend on that one.
         """
         return [
             ligand
@@ -3498,6 +3501,9 @@ class _Driver:
         failed_size = len(shard.ligand_ids)
         for ligand in shard.ligand_ids:
             self._zero_fail.setdefault(ligand, []).append((shard.execution_id, reason))
+            # A retry is planned at half the smallest size that failed, so a later
+            # failure is never larger; the smallest is kept so that this stays true
+            # if the planning of a retry changes.
             self._zero_fail_size[ligand] = min(
                 self._zero_fail_size.get(ligand, failed_size), failed_size
             )

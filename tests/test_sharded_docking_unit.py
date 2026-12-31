@@ -1997,6 +1997,28 @@ def test_failed_shard_with_partial_poses_keeps_scores_and_redocks_only_gap() -> 
     assert "rounds:2" in outcome.stages[0].notes
 
 
+def test_failed_shards_that_published_poses_never_count_as_a_failure_with_no_result() -> (
+    None
+):
+    """A failed shard that kept some poses is no zero-result failure: the gap shards are not halved and the call ends."""
+    platform = FakePlatform()
+    platform.verdict = verdict_for(
+        **{
+            "r0-s0": Verdict("Failed", scored=["L000", "L001"], reason=FAILURE),
+            "r1-s0": Verdict("Failed", scored=["L002"], reason=FAILURE),
+        }
+    )
+
+    outcome = run_dock(platform, candidates_of(4))
+
+    assert statuses_of(outcome) == ["scored"] * 4
+    sizes = [len(call.ligands) for call in platform.of("create")]
+    assert sizes == [4, 2, 1], (
+        "each gap round holds what is left, at the setting's size"
+    )
+    assert "rounds:3" in outcome.stages[0].notes
+
+
 def test_completed_shard_with_missing_ligands_is_a_gap() -> None:
     """A shard that finished as Completed can still have ligands without a pose: they are docked again."""
     platform = FakePlatform()
