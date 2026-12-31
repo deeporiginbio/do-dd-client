@@ -7570,6 +7570,21 @@ def test_candidates_outside_the_final_batch_are_not_annotated(
     assert sent == {f"{LIGAND_PREFIX}005", f"{LIGAND_PREFIX}004"}
 
 
+def test_the_final_batch_is_numbered_from_zero_and_has_the_columns_of_the_candidates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The batch is the rows with ``final`` true, best first, on a fresh index and with no stray column."""
+    setup = rig(monkeypatch, final_size=3)
+
+    final = setup.workflow.run(max_cost=100.0)
+
+    assert len(final) == 3
+    assert final.index.tolist() == [0, 1, 2]
+    assert list(final.columns) == list(setup.workflow.candidates.columns)
+    assert final["rank"].tolist() == [1, 2, 3]
+    assert final["final"].all()
+
+
 def test_a_ligand_shared_by_two_candidates_is_annotated_once(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
