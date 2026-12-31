@@ -415,6 +415,11 @@ class Entities:
         Returns:
             Dictionary containing all search results across pages, with ``data``
             holding the full list of records and ``meta`` from the final response.
+            A page whose body is not a mapping with a list under ``data`` is not
+            a listing and says nothing about what the entity holds, so that body
+            is returned as it came instead of being turned into an empty list of
+            records. A caller that must tell "none" from "no answer" therefore
+            has to check the shape of ``data`` itself.
 
         Raises:
             ValueError: If smiles_list is used together with smiles or
@@ -491,7 +496,12 @@ class Entities:
                 select=select,
                 sort=sort,
             )
-            all_data.extend(response.get("data", []))
+            page = response.get("data") if isinstance(response, dict) else None
+            if not isinstance(page, list):
+                # Not a listing: an empty result would be a claim this answer
+                # does not make, so the body is handed back unchanged.
+                return response if isinstance(response, dict) else {"data": None}
+            all_data.extend(page)
             is_first_page = False
 
             if limit is not None and len(all_data) >= limit:

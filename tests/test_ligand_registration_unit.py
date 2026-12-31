@@ -29,6 +29,7 @@ from deeporigin.exceptions import (
     RegistrationError,
     WorkflowError,
 )
+from deeporigin.platform.entities import Entities
 from deeporigin.utils.constants import (
     CANDIDATE_REASON_REGISTRATION_UNRESOLVED,
     CANDIDATE_REGISTRATION_CREATED,
@@ -2064,6 +2065,67 @@ def test_an_empty_listing_is_a_listing() -> None:
     fake = FakeEntities()
 
     frame = find_ligands(make_client(fake), [ETHANOL], project_id=PROJECT)
+
+    assert frame.empty
+
+
+class PagedEntities(Entities):
+    """The real ligand search in front of a scripted answer for every page.
+
+    The tests that use it need the normalisation the wrapper does between the
+    HTTP answer and the registration, which the in-memory fake above skips.
+    """
+
+    def __init__(self, answer: Any) -> None:
+        """Answer every page with ``answer`` and count the pages asked for."""
+        super().__init__(SimpleNamespace(org_key="org"))
+        self.answer = answer
+        self.pages = 0
+
+    def search(self, entity: str, **kwargs: Any) -> Any:
+        """Answer one page without going near the network."""
+        self.pages += 1
+        return self.answer
+
+    def batch_create_ligands(
+        self, *, rows: list[dict[str, Any]], retry: bool = True
+    ) -> dict[str, Any]:
+        """Refuse to write: no test here may reach a create."""
+        raise AssertionError("a create was sent although the look-up is unusable")
+
+
+@pytest.mark.parametrize("answer", UNUSABLE_ANSWERS)
+def test_the_real_ligand_search_does_not_turn_an_unusable_answer_into_an_empty_project(
+    answer: Any,
+) -> None:
+    """The wrapper must not fabricate the list of records the guard reads.
+
+    An HTTP 200 whose body is not a listing (an error envelope, another shape,
+    an empty object from a gateway) reaches the registration as it is, so the
+    look-up guard sees it and stops before anything is written.
+    """
+    entities = PagedEntities(answer)
+
+    with pytest.raises(RegistrationError, match="not a list of ligands"):
+        register_ligands(
+            SimpleNamespace(entities=entities, _session=RUN_ID),
+            one_candidate(ETHANOL),
+            project_id=PROJECT,
+            run_id=RUN_ID,
+        )
+
+    assert entities.pages == 1
+
+
+def test_the_real_ligand_search_still_pages_a_listing() -> None:
+    """A listing is read as before: the guard must not fire on a good answer."""
+    entities = PagedEntities({"data": [], "meta": {}})
+
+    frame = find_ligands(
+        SimpleNamespace(entities=entities, _session=RUN_ID),
+        [ETHANOL],
+        project_id=PROJECT,
+    )
 
     assert frame.empty
 
