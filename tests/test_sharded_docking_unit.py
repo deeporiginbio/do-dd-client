@@ -48,6 +48,7 @@ from deeporigin.exceptions import (
     PlatformRestrictionError,
     StageError,
 )
+from deeporigin.platform.constants import TERMINAL_STATES
 from tests.ligand_registration_helpers import alcohols
 from tests.mock_server.faults import MockFaults
 from tests.test_docking_readback_unit import _ABSENT, FakeResults, pose_row
@@ -398,11 +399,18 @@ class FakeExecutions:
         return copy.deepcopy(dto)
 
     def cancel(self, execution_id: str) -> dict[str, Any]:
-        """Cancel a quote; anything else is left as it is."""
+        """Cancel anything that is not already over, as the real client does.
+
+        The real client returns early only for an execution in a terminal state
+        other than ``Quoted``; everything else, a running and paid execution
+        included, is asked to stop. The fake does the same, so that a cancel
+        that should never have been sent shows up as a lost result and not only
+        as an unexpected call.
+        """
         with self.p.lock:
             self.p.calls.append(Call("cancel", execution_id))
             dto = self.p.dtos[execution_id]
-            if dto["status"] == "Quoted":
+            if dto["status"] not in TERMINAL_STATES - {"Quoted"}:
                 dto["status"] = "Cancelled"
             return copy.deepcopy(dto)
 
@@ -795,6 +803,47 @@ def test_a_refused_round_leaves_a_paid_shard_that_does_not_finish_pending() -> N
     )
 
     assert statuses_of(error.outcome) == ["pending"] * 4 + ["skipped"] * 8
+
+
+def test_a_refused_round_never_cancels_a_paid_shard_that_is_still_running() -> None:
+    """A cancel for a running, paid execution would throw away work that was paid for.
+
+    The platform stops anything that is not over yet, a running execution
+    included, so the stop may only ask it of the quotes this call parked. The
+    shard an earlier call paid for is still Running and its wait times out, which
+    is the moment the stop runs with that shard in hand.
+    """
+    platform = FakePlatform()
+    run_dock(platform, candidates_of(4), max_cost=10.0)
+    (paid,) = platform.statuses()
+    platform.dtos[paid]["status"] = "Running"
+    platform.wait_script = ["timeout"] * 5
+
+    error = raises_approval(
+        platform,
+        candidates_of(12),
+        max_cost=10.0,
+        settings=DockingSettings(shard_size=4, shard_timeout_seconds=0.05),
+    )
+
+    assert statuses_of(error.outcome) == ["pending"] * 4 + ["skipped"] * 8
+    cancelled = [call.execution_id for call in platform.of("cancel")]
+    assert paid not in cancelled, "the paid shard was asked to stop"
+    assert platform.statuses()[paid] == "Running", "and it is still running"
+
+
+def test_a_refused_round_cancels_the_quotes_it_parked_and_nothing_else() -> None:
+    """The stop asks the platform to drop exactly the two quotes of this round, not the finished shard."""
+    platform = FakePlatform()
+    run_dock(platform, candidates_of(4), max_cost=10.0)
+    (paid,) = platform.statuses()
+
+    raises_approval(platform, candidates_of(12), max_cost=10.0)
+
+    parked = [platform.exec_id("r0-s1"), platform.exec_id("r0-s2")]
+    assert [call.execution_id for call in platform.of("cancel")] == parked
+    assert platform.statuses()[paid] == "Completed"
+    assert [platform.statuses()[one] for one in parked] == ["Cancelled"] * 2
 
 
 def test_a_no_pose_ligand_of_a_paid_shard_in_a_refused_round_says_the_cap_stopped_it() -> (
