@@ -1019,7 +1019,7 @@ def test_select_does_not_mistake_a_neighbouring_step_for_a_mismatch() -> None:
 
 
 def test_select_adopts_the_matching_hash_when_another_hash_exists_too() -> None:
-    """An earlier attempt with other inputs does not block a step that has its own execution."""
+    """An earlier attempt with other inputs does not block a step that has its own execution to adopt."""
     rows = frame(
         make_dto(execution_id="old-inputs", params={"ligands": ["z"]}, created=T0),
         make_dto(execution_id="current", created=T1, status=RUNNING),
@@ -1030,8 +1030,11 @@ def test_select_adopts_the_matching_hash_when_another_hash_exists_too() -> None:
         make_dto(execution_id="old-inputs", params={"ligands": ["z"]}, created=T0),
         make_dto(execution_id="current-failed", created=T1, status=FAILED),
     )
-    assert pick(only_failed) is None
     assert pick(only_failed, adopt_failed=True)["execution_id"] == "current-failed"
+    # With nothing of its own to adopt, the step cannot be created again beside an
+    # attempt of other inputs that ran: that would pay for the work a second time.
+    with pytest.raises(RunMismatchError):
+        pick(only_failed)
 
 
 def test_select_returns_none_without_a_match() -> None:
@@ -1728,6 +1731,102 @@ def test_select_refuses_when_one_of_several_other_attempts_is_still_worth_someth
 
     with pytest.raises(RunMismatchError):
         pick(rows)
+
+
+@pytest.mark.parametrize(
+    "own_status", [CANCELLED, FAILED_QUOTATION, INSUFFICIENT_FUNDS]
+)
+@pytest.mark.parametrize(
+    ("other_status", "other_started"),
+    [(QUOTED, ABSENT), (RUNNING, STARTED), (COMPLETED, STARTED)],
+)
+@pytest.mark.parametrize("adopt_failed", [False, True])
+def test_select_refuses_a_dead_attempt_of_its_own_hash_beside_other_inputs_worth_something(
+    own_status: str,
+    other_status: str,
+    other_started: Any,
+    adopt_failed: bool,
+) -> None:
+    """An attempt of these inputs that never ran must not hide an execution of other inputs that is paid for or can be adopted.
+
+    The run is then back at inputs it used before: it docked and paid under
+    the other ones, so creating this step again would pay a second time.
+    """
+    rows = frame(
+        make_dto(execution_id="own-dead", status=own_status, created=T0),
+        make_dto(
+            execution_id="other",
+            params=OTHER_PARAMS,
+            status=other_status,
+            started=other_started,
+            created=T1,
+        ),
+    )
+
+    with pytest.raises(RunMismatchError) as caught:
+        pick(rows, adopt_failed=adopt_failed)
+
+    assert (caught.value.step, caught.value.index) == (EXECUTION_STEP_DOCK, INDEX)
+
+
+@pytest.mark.parametrize("adopt_failed", [False, True])
+def test_select_creates_the_step_again_when_every_attempt_of_both_inputs_is_dead(
+    adopt_failed: bool,
+) -> None:
+    """Dead attempts under this hash and under another leave nothing to protect."""
+    rows = frame(
+        make_dto(execution_id="own-dead", status=CANCELLED, created=T0),
+        make_dto(
+            execution_id="other-dead",
+            params=OTHER_PARAMS,
+            status=FAILED_QUOTATION,
+            created=T1,
+        ),
+    )
+
+    assert pick(rows, adopt_failed=adopt_failed) is None
+
+
+def test_select_adopts_its_own_live_execution_beside_a_paid_one_of_other_inputs() -> (
+    None
+):
+    """What the run can adopt under these inputs is taken, whatever else the position holds."""
+    rows = frame(
+        make_dto(execution_id="own-quote", status=QUOTED, created=T0, quote=10.0),
+        make_dto(
+            execution_id="other-paid",
+            params=OTHER_PARAMS,
+            status=COMPLETED,
+            started=STARTED,
+            created=T1,
+        ),
+    )
+
+    assert pick(rows)["execution_id"] == "own-quote"
+
+
+def test_select_reads_back_its_own_paid_failure_beside_a_paid_one_of_other_inputs() -> (
+    None
+):
+    """A paid attempt of these inputs that failed is read back, never created again and never refused."""
+    rows = frame(
+        make_dto(
+            execution_id="own-failed",
+            status=FAILED,
+            started=STARTED,
+            reason="a pod died",
+            created=T0,
+        ),
+        make_dto(
+            execution_id="other-paid",
+            params=OTHER_PARAMS,
+            status=COMPLETED,
+            started=STARTED,
+            created=T1,
+        ),
+    )
+
+    assert pick(rows, adopt_failed=True)["execution_id"] == "own-failed"
 
 
 def test_select_adopts_its_own_hash_beside_a_rejected_attempt() -> None:

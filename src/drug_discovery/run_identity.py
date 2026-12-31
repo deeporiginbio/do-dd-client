@@ -983,23 +983,28 @@ def select_execution(
 
     The matches are the rows of ``rows`` with this ``step`` and ``index``.
 
-    - If no match has this hash and at least one of the matches is still worth
-      something to the run (it can be adopted, or its quote was confirmed), the
-      inputs changed since the run id was first used:
-      :class:`RunMismatchError`.
-    - If no match has this hash and every match is a dead attempt (one the tool
-      rejected at create time, a quote that failed or could not be paid for, or
-      one cancelled before it ran), there is nothing to protect: ``None``, and
-      the caller creates the step with the inputs it has now. This is how a
-      step whose inputs the tool refused is corrected without a new run id.
-    - Otherwise the OLDEST match with this hash whose status is not ``Failed``,
-      ``Cancelled``, ``FailedQuotation`` or ``InsufficientFunds`` is adopted.
+    - The OLDEST match with this hash whose status is not ``Failed``,
+      ``Cancelled``, ``FailedQuotation`` or ``InsufficientFunds`` is adopted,
+      whatever else the position holds.
     - With ``adopt_failed`` and no such match, a ``Failed`` match is returned
       for reading back (never re-creating it), except one that is a create-time
       rejection, which holds no result. A ``Cancelled`` match is returned only
       when the listing proves that it started (a ``started_at``); one that
       never started (for example a quote that was cancelled),
       ``FailedQuotation`` and ``InsufficientFunds`` are ignored.
+    - If nothing is adopted and at least one match with another hash is still
+      worth something to the run (it can be adopted, or its quote was
+      confirmed), the inputs changed since the run id was first used:
+      :class:`RunMismatchError`. A dead attempt of this very hash does not
+      excuse it: a run that docked under other inputs, was called again with
+      the ones it has now and found only cancelled quotes of its own, would
+      otherwise create the step again and pay a second time for what the other
+      inputs already paid for.
+    - If every match with another hash is a dead attempt (one the tool
+      rejected at create time, a quote that failed or could not be paid for, or
+      one cancelled before it ran), there is nothing to protect: ``None``, and
+      the caller creates the step with the inputs it has now. This is how a
+      step whose inputs the tool refused is corrected without a new run id.
     - Otherwise ``None``. Without ``adopt_failed`` a failed or cancelled match
       is ignored too, and the caller creates the step again.
 
@@ -1016,8 +1021,9 @@ def select_execution(
         The chosen row, or ``None``.
 
     Raises:
-        RunMismatchError: If the step exists under another hash only, and at
-            least one of those executions is still worth something to the run.
+        RunMismatchError: If nothing of this hash can be adopted and at least
+            one execution of the step under another hash is still worth
+            something to the run.
     """
     if rows.empty:
         return None
@@ -1025,22 +1031,6 @@ def select_execution(
     if matches.empty:
         return None
     same = order_executions(matches[matches[_HASH_COLUMN] == hash])
-    if same.empty:
-        if all(_is_dead_attempt(row) for _, row in matches.iterrows()):
-            logger.debug(
-                "step %s (%s): %d dead attempt(s) under other inputs, creating it again",
-                step,
-                index,
-                len(matches),
-            )
-            return None
-        raise RunMismatchError(
-            f"step {step!r} ({index!r}) already exists in this run with other "
-            "inputs: the inputs changed since this run id was first used.",
-            stage=step,
-            step=step,
-            index=index,
-        )
     live = same[~same[_STATUS].isin(_NEVER_ADOPTED)]
     if not live.empty:
         return live.iloc[0]
@@ -1048,4 +1038,20 @@ def select_execution(
         for _, row in same.iterrows():
             if _adoptable_failure(row):
                 return row
+    other = matches[matches[_HASH_COLUMN] != hash]
+    if not all(_is_dead_attempt(row) for _, row in other.iterrows()):
+        raise RunMismatchError(
+            f"step {step!r} ({index!r}) already exists in this run with other "
+            "inputs: the inputs changed since this run id was first used.",
+            stage=step,
+            step=step,
+            index=index,
+        )
+    if same.empty:
+        logger.debug(
+            "step %s (%s): %d dead attempt(s) under other inputs, creating it again",
+            step,
+            index,
+            len(other),
+        )
     return None
