@@ -1062,7 +1062,7 @@ def test_an_unreadable_exclude_entry_is_named_in_a_short_message(entry: object) 
 def test_an_unreadable_exclude_entry_is_quoted_up_to_a_limit_and_cut_beyond_it() -> (
     None
 ):
-    """An entry is shown as written up to the limit; past it the start is shown and the rest is cut."""
+    """An entry is shown as written up to the limit; past it the text is cut to the limit and marked with an ellipsis."""
     limit = candidate_pool._ENTRY_SHOWN
 
     def message(entry: object) -> str:
@@ -1229,6 +1229,26 @@ def test_properties_of_a_structure_written_another_way_are_kept() -> None:
 
     assert row["molecular_weight"] == 123.0
     assert row["logp"] == 9.5
+
+
+def test_properties_of_a_structure_keyed_without_its_atom_maps_are_recomputed() -> None:
+    """The key is compared as text, so dropping atom maps replaces the stated values.
+
+    The compound is the same, so the values that are computed are the ones the
+    source would have given; what is pinned is that a value stated for a text
+    that is not the key is not trusted, which is what the documentation says.
+    """
+    mapped = "[CH3:1]C(=O)Nc1ccc(Cl)cc1"
+    plain = Chem.MolFromSmiles(_para("Cl"))
+    assert normalize_structure(mapped) == normalize_structure(_para("Cl"))
+    assert Chem.MolToSmiles(Chem.MolFromSmiles(mapped)) != normalize_structure(mapped)
+    frame = _enum([mapped], molecular_weight=[999.0], logp=[9.5])
+
+    row = _run({ENUM_S1: frame}, property_filters=()).candidates.iloc[0]
+
+    assert row["structure_key"] == normalize_structure(_para("Cl"))
+    assert row["molecular_weight"] == pytest.approx(Descriptors.MolWt(plain))
+    assert row["logp"] == pytest.approx(Crippen.MolLogP(plain))
 
 
 def _with_properties(smiles: str, **values) -> pd.DataFrame:

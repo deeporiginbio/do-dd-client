@@ -239,7 +239,9 @@ def _heavy_atom_count(mol: Chem.Mol) -> int:
 
 
 # Descriptors completed with RDKit where a source did not supply them, and
-# recomputed for a row whose key is another compound than the one supplied.
+# recomputed for a row whose key differs from RDKit's canonical SMILES of the
+# structure the source sent (a component removed, a charge neutralised, atom
+# maps dropped).
 _DESCRIPTORS: dict[str, Callable[[Chem.Mol], float | int]] = {
     _MOLECULAR_WEIGHT: Descriptors.MolWt,
     _LOGP: Crippen.MolLogP,
@@ -1068,11 +1070,12 @@ def assemble_candidates(
     6. The hit and the structures in ``exclude`` are removed
        (``excluded_known``), each matched on its normalised structure.
     7. Descriptors that a row lacks are computed with RDKit from its
-       ``structure_key``. A value the source supplied is kept, unless keying
-       the row gave another compound than the source sent (a salt or solvent
-       component removed, a charge neutralised): the supplied value is then
-       about a structure that is not the one proposed, so every descriptor of
-       that row is computed from the key instead.
+       ``structure_key``. A value the source supplied is kept, unless the key
+       differs from RDKit's canonical SMILES of the structure the source sent
+       (a salt or solvent component removed, a charge neutralised, atom maps
+       dropped): the supplied value is then taken to be about a structure that
+       is not the one proposed, so every descriptor of that row is computed
+       from the key instead.
     8. Property windows are applied. A row that fails one is removed under the
        first window it fails, in the order of the windows
        (``property:<window>``), and ``detail`` lists every window it fails; a
@@ -1666,10 +1669,11 @@ def _values_are_about_another_structure(frame: pd.DataFrame) -> np.ndarray:
     """Say, for each row, whether the values a source gave describe another structure.
 
     A source states its properties for the structure it sent. Keying the row
-    normalises that structure, and where the normalisation gives a different
-    compound - a salt or solvent component removed, a charge neutralised - the
-    row is proposed, filtered and docked as that compound, so the stated values
-    are not about it.
+    normalises that structure, and where the key then differs from RDKit's
+    canonical SMILES of what was sent - a salt or solvent component removed, a
+    charge neutralised, atom maps dropped - the row is proposed, filtered and
+    docked as the keyed structure, so the stated values are taken not to be
+    about it.
     """
     keys = frame[CANDIDATE_STRUCTURE_KEY_COLUMN].tolist()
     given = frame[_SMILES].tolist()
