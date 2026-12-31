@@ -795,6 +795,33 @@ def test_a_refused_round_leaves_a_paid_shard_that_does_not_finish_pending() -> N
     assert statuses_of(error.outcome) == ["pending"] * 4 + ["skipped"] * 8
 
 
+def test_a_no_pose_ligand_of_a_paid_shard_in_a_refused_round_says_the_cap_stopped_it() -> (
+    None
+):
+    """Only round 0 ran, so the detail must not say that every round left the ligand without a pose."""
+    platform = FakePlatform()
+    platform.verdict = never_scored("L001")
+    run_dock(
+        platform,
+        candidates_of(4),
+        settings=DockingSettings(shard_size=4),
+        max_cost=100.0,
+    )
+
+    error = raises_approval(
+        platform,
+        candidates_of(8),
+        settings=DockingSettings(shard_size=4),
+        max_cost=5.0,
+    )
+
+    detail = [text for text in error.outcome.dropped["detail"] if "000001" in text]
+    assert len(detail) == 1
+    assert "after every round" not in detail[0]
+    assert "spending cap was reached" in detail[0]
+    assert "raise max_cost" in detail[0]
+
+
 def test_the_advice_after_a_cap_stop_is_one_that_works() -> None:
     """The text says to raise the cap, which docks the same candidates, and other candidates are refused once a shard is paid."""
     platform = FakePlatform()
@@ -1461,6 +1488,26 @@ def test_younger_foreign_duplicate_is_left_running_and_reported() -> None:
     )
 
 
+def test_a_duplicate_settled_in_an_early_round_is_still_counted_at_the_end() -> None:
+    """A twin that round 0 cancelled is dead by the last round, but the note still reports it."""
+    platform = FakePlatform()
+    platform.verdict = never_scored("L002")
+
+    def another_driver_confirmed_first() -> None:
+        platform.clone(platform.exec_id("r0-s1"), created_at=EARLIER, status="Running")
+
+    twin = platform.on_list(another_driver_confirmed_first, when=platform.quoted(2))
+
+    outcome = run_dock(
+        platform, candidates_of(8), settings=DockingSettings(shard_size=4)
+    )
+
+    assert twin.fired
+    assert len(platform.of("cancel")) == 1, "our younger quote was cancelled"
+    assert "rounds:3" in outcome.stages[0].notes, "later rounds ran after the settle"
+    assert "duplicates:1" in outcome.stages[0].notes
+
+
 def test_second_driver_sees_first_drivers_confirmed_quotes() -> None:
     """A second call counts what the first confirmed, adopts it, and confirms only what is missing."""
     platform = FakePlatform()
@@ -2032,6 +2079,37 @@ def test_zero_pose_failure_never_halves_below_the_smallest_shard() -> None:
     sizes = [len(c.ligands) for c in platform.of("create")]
     assert sizes[0] == 7
     assert sorted(sizes[1:]) == [3, 4], "two shards from a size of 4"
+
+
+def test_a_candidate_table_with_no_rows_gives_an_empty_outcome() -> None:
+    """Filtering every candidate away docks nothing and returns an empty outcome, not a pandas error."""
+    platform = FakePlatform()
+
+    outcome = run_dock(platform, candidates_of(3).iloc[0:0])
+
+    assert statuses_of(outcome) == []
+    assert len(outcome.dropped) == 0
+    assert outcome.free_docked == 0
+    assert outcome.committed_cost == 0.0
+    assert not outcome.has_gaps
+    assert platform.of("create") == [] and platform.of("confirm") == []
+    stage = outcome.stages[0]
+    assert (stage.n_in, stage.n_out, stage.n_failed, stage.n_skipped) == (0, 0, 0, 0)
+
+
+def test_a_candidate_table_of_rows_without_a_ligand_id_gives_an_empty_outcome() -> None:
+    """A table whose rows all lack a ligand id docks nothing: the masks stay boolean."""
+    platform = FakePlatform()
+    candidates = candidates_of(3).copy()
+    candidates["ligand_id"] = ""
+
+    outcome = run_dock(platform, candidates)
+
+    assert statuses_of(outcome) == ["skipped"] * 3
+    assert platform.of("create") == []
+    assert outcome.free_docked == 0
+    assert outcome.stages[0].n_in == 0
+    assert len(outcome.dropped) == 0, "a candidate with no ligand id is not dropped here"
 
 
 def test_create_time_rejection_stops_with_stage_error_naming_the_execution() -> None:

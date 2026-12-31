@@ -1317,11 +1317,13 @@ class DockOutcome:
             pose). A candidate without a ``ligand_id`` is never docked: it keeps
             the status it came with, or is ``skipped`` with the reason
             ``registration_unresolved``.
-        dropped: The candidates that ended ``failed``, ``skipped`` or ``pending``
-            with a reason, with the columns ``smiles``, ``source``, ``stage``,
-            ``reason`` and ``detail`` (all of ``object`` dtype). The detail of a
-            ``failed`` candidate says so when the spending cap ended the rounds
-            before it was docked again.
+        dropped: The candidates that have a ligand id and ended ``failed``,
+            ``skipped`` or ``pending`` with a reason, with the columns
+            ``smiles``, ``source``, ``stage``, ``reason`` and ``detail`` (all of
+            ``object`` dtype). A candidate whose registration left it without a
+            ligand id is not here, although ``table`` marks it ``skipped``: the
+            registration stage reports it. The detail of a ``failed`` candidate
+            says when a further round was held back, and by what.
         stages: One :class:`~deeporigin.drug_discovery.candidate_pool.StageCount`
             for the docking stage. Its rows in are the candidates that have a
             ligand id; ``n_failed`` counts those without a pose after every round
@@ -1620,16 +1622,20 @@ def _settle_duplicates(
     return keep, cancel
 
 
-def _count_younger(rows: pd.DataFrame) -> int:
-    """Count the live docking executions that have an older live one of their name.
+def _younger_ids(rows: pd.DataFrame) -> set[str]:
+    """Return the live docking executions that have an older live one of their name.
 
     Args:
         rows: The run's executions.
 
     Returns:
-        The number of younger duplicates, whoever created them.
+        The ids of the younger duplicates, whoever created them.
     """
-    return sum(len(group) - 1 for group in _live_groups(rows).values())
+    return {
+        execution_id
+        for group in _live_groups(rows).values()
+        for execution_id, _ in group[1:]
+    }
 
 
 # -- docking in shards: the call's fixed inputs ----------------------------------
@@ -1971,6 +1977,7 @@ class _Driver:
         self.n_shards = 0
         self.n_splits = 0
         self.n_duplicates = 0
+        self._duplicate_ids: set[str] = set()
 
     # plumbing
 
@@ -2797,7 +2804,10 @@ class _Driver:
         """Let only the oldest execution of each name proceed, and refresh the shards.
 
         This driver's younger quotes of a name that already has an older live
-        execution are cancelled now, before any confirm. Each shard is then
+        execution are cancelled now, before any confirm. Every twin that was
+        seen is kept in the count, which a later round cannot lower: one that
+        this driver cancelled is dead by the next listing, and a round that
+        meets none does not undo a round that met one. Each shard is then
         pointed at the execution that proceeds and takes its status from the
         listing, so a quote that another driver confirmed in the meantime is no
         longer taken for one that is still parked.
@@ -2809,7 +2819,8 @@ class _Driver:
         keep, cancel = _settle_duplicates(rows, self._own_ids)
         for execution_id in cancel:
             self._cancel_id(execution_id)
-        self.n_duplicates = _count_younger(rows)
+        self._duplicate_ids |= _younger_ids(rows)
+        self.n_duplicates = len(self._duplicate_ids)
         by_id = rows.set_index(_EXECUTION_ID, drop=False)
         for shard in shards:
             chosen = keep.get(shard.name, shard.execution_id)
@@ -2884,7 +2895,9 @@ class _Driver:
         under a higher cap, and all of them are read here; they are not reported
         as left undocked. Nothing is created or confirmed. A shard that does not
         finish in time, or whose results cannot be read, does not hide the
-        refusal: its ligands without a score are pending.
+        refusal: its ligands without a score are pending. A ligand of a shard
+        that was read and that has no pose is one the cap kept a further round
+        from docking again, not one that every round left without a pose.
 
         Args:
             paid: The shards of the round whose execution was confirmed.
@@ -2918,8 +2931,11 @@ class _Driver:
         for record in frame.to_dict("records"):
             self.scores[record[_LIGAND_ID]] = record
         for shard in readable:
+            missing = [x for x in shard.ligand_ids if x not in self.scores]
             if shard.unread:
-                self.unread.update(x for x in shard.ligand_ids if x not in self.scores)
+                self.unread.update(missing)
+            else:
+                self.unretried.update(missing)
 
     def _await_paid(self, shard: _Shard) -> None:
         """Wait for a paid shard of a refused round, and leave a late one unread.
@@ -3144,7 +3160,11 @@ class _Driver:
 
         The answer must show a status other than ``Quoted``. An answer that does
         not is read again once from the platform. If the call raised and the
-        execution is still only a quote, the confirm is sent once more.
+        execution is still only a quote, the confirm is sent once more. The
+        resend reads the execution first, so it is sent only while nothing has
+        started; that a platform would in any case refuse a confirm of an
+        execution past ``Quoted`` is what the mock does, and is assumed here
+        rather than checked against a running platform.
 
         Args:
             shard: A parked shard.
@@ -3594,7 +3614,7 @@ def _dropped_frame(
         ``skipped`` or ``pending``), with the columns ``smiles``, ``source``,
         ``stage``, ``reason`` and ``detail``.
     """
-    has_id = ~candidates[_LIGAND_ID].map(_is_blank)
+    has_id = _has_ligand_id(candidates)
     mask = has_id & table[CANDIDATE_DOCK_REASON_COLUMN].notna()
     rows = table[mask]
     who = _column_or_none(rows, _CANDIDATE_ID, _LIGAND_ID)
@@ -3615,6 +3635,22 @@ def _dropped_frame(
     ).astype(object)
 
 
+def _has_ligand_id(candidates: pd.DataFrame) -> pd.Series:
+    """Return which candidates carry a ligand id, as a boolean mask.
+
+    ``Series.map`` over an empty column keeps that column's dtype, so the mask
+    of a table with no rows would not be a boolean one, and a frame indexed
+    with it reads it as a list of column names instead of a mask.
+
+    Args:
+        candidates: The candidates that were passed in.
+
+    Returns:
+        A boolean mask over the candidates, ``True`` where the ligand id is set.
+    """
+    return ~candidates[_LIGAND_ID].map(_is_blank).astype(bool)
+
+
 def _free_docked(candidates: pd.DataFrame, table: pd.DataFrame) -> int:
     """Count the scored candidates whose pose was docked without the constraint.
 
@@ -3626,7 +3662,7 @@ def _free_docked(candidates: pd.DataFrame, table: pd.DataFrame) -> int:
         The number of scored rows whose ``dock_constrained`` is ``False``. A row
         whose flag is missing is not counted.
     """
-    docked = table[~candidates[_LIGAND_ID].map(_is_blank)]
+    docked = table[_has_ligand_id(candidates)]
     scored = docked[CANDIDATE_DOCK_STATUS_COLUMN] == CANDIDATE_DOCK_STATUS_SCORED
     return int(docked[CANDIDATE_DOCK_CONSTRAINED_COLUMN][scored].eq(False).sum())
 
@@ -3647,7 +3683,7 @@ def _stage_count(
         dropped). Failed rows have no pose, skipped rows were left undocked for
         the cap or are pending only because their result is not readable yet.
     """
-    docked = table[~candidates[_LIGAND_ID].map(_is_blank)]
+    docked = table[_has_ligand_id(candidates)]
     reasons = docked[CANDIDATE_DOCK_REASON_COLUMN].value_counts()
     by_reason = {
         reason: int(reasons.get(reason, 0))

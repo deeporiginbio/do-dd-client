@@ -4530,8 +4530,9 @@ def create_tools_router(
     ) -> dict[str, Any] | None:
         """Apply the confirm rules that are particular to constrained docking.
 
-        Like the platform, a confirm acts only on an execution that is still
-        ``Quoted``, so a second confirm of the same execution is refused. The
+        A confirm acts only on an execution that is still ``Quoted``, so a
+        second confirm of the same execution is refused. Whether the real
+        platform refuses it too is assumed, not verified. The
         mock reads the status and then changes it without a lock, so two
         confirms that arrive at the very same moment could both pass. The
         faults ``docking_confirm_status_once`` and

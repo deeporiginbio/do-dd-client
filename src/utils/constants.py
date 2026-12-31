@@ -920,7 +920,11 @@ CANDIDATE_DOCK_STATUS_FAILED = "failed"
 """Docking status: the candidate was docked and no pose came back."""
 
 CANDIDATE_DOCK_STATUS_SKIPPED = "skipped"
-"""Docking status: the candidate was deliberately not docked (the spending cap)."""
+"""Docking status: the candidate was deliberately not docked.
+
+Either the spending cap left no room for its shard, or it has no ligand id of
+its own, so there was nothing to dock. ``dock_reason`` says which.
+"""
 
 CANDIDATE_DOCK_STATUS_PENDING = "pending"
 """Docking status: the candidate has no result yet, or its result is not readable yet."""

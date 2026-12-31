@@ -567,7 +567,7 @@ def test_dock_ingestion_timeout_modes_on_mock(
 def test_mock_refuses_to_confirm_an_execution_that_is_not_quoted(
     client, registered_protein, unregistered_pocket, run
 ) -> None:
-    """Like the platform, the mock confirms a docking quote once: a second confirm is refused."""
+    """The mock confirms a docking quote once: a second confirm is refused, as the platform is assumed to do."""
     dock_with(client, registered_protein, unregistered_pocket, run, candidates_of(4))
     execution_id = docking_executions(client, run)[0]["executionId"]
 
