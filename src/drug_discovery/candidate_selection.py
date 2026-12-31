@@ -155,7 +155,10 @@ class PropertyFilter:
 
     A bound is compared in the precision of the column it is applied to: on a
     ``float32`` column a bound is rounded to the nearest value that column can
-    hold, since a finer one is not a boundary any of its values could fall on.
+    hold, since a finer one is not a boundary any of its values could fall on,
+    and a column of whole numbers is compared exactly however large they are.
+    A column of whole numbers that also has a missing value is the exception:
+    it is read as ``float64``, so values above 2**53 compare approximately.
 
     Attributes:
         column: Name of the DataFrame column to test.
@@ -1201,13 +1204,23 @@ def _column_values(converted: pd.Series) -> np.ndarray:
     Widening every column to ``float64`` changes the numbers it holds: a
     ``float32`` 4.2 becomes 4.199999809, just below a bound of 4.2 written as an
     ordinary float, and a whole number above 2**53 cannot be held at all. The
-    column's own dtype is kept where it can carry the values and the
-    missing-value marker; anything else, a nullable extension dtype included,
-    falls back to ``float64``.
+    column's own precision is kept wherever it can carry the values and the
+    missing-value marker, for a nullable or arrow-backed column as much as for a
+    plain one. Only two kinds of column still widen to ``float64``: a column of
+    whole numbers that has a missing value, since no whole number stands for
+    one, and a column numbers were read into as objects.
     """
     dtype = converted.dtype
-    if isinstance(dtype, np.dtype) and dtype.kind in "fiu":
-        return converted.to_numpy(dtype=dtype)
+    if isinstance(dtype, np.dtype):
+        if dtype.kind in "fiu":
+            return converted.to_numpy(dtype=dtype)
+        return converted.to_numpy(dtype="float64", na_value=np.nan)
+    width = getattr(dtype, "numpy_dtype", None)
+    if isinstance(width, np.dtype):
+        if width.kind == "f":
+            return converted.to_numpy(dtype=width, na_value=np.nan)
+        if width.kind in "iu" and not converted.isna().any():
+            return converted.to_numpy(dtype=width)
     return converted.to_numpy(dtype="float64", na_value=np.nan)
 
 

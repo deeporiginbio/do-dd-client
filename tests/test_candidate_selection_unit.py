@@ -3028,6 +3028,47 @@ def test_a_bound_far_outside_a_whole_number_column_is_not_an_error() -> None:
     )
 
 
+def test_a_nullable_float_column_is_compared_at_its_own_width() -> None:
+    """A column read as a nullable float keeps the rows sitting on its bounds."""
+    df = _pool(["C", "CC", "CCC"], logp=np.array([4.2, 0.1, 500.1], dtype="float32"))
+    df["logp"] = df["logp"].astype("Float32")
+
+    at_the_minimum = filter_by_properties(
+        df, [PropertyFilter("logp", minimum=4.2)], on_missing="keep"
+    )
+    assert at_the_minimum["smiles"].tolist() == ["C", "CCC"]
+
+    at_the_maximum = filter_by_properties(
+        df,
+        [PropertyFilter("logp", maximum=500.1)],
+        on_missing="keep",
+        reason_column="why",
+    )
+    assert at_the_maximum["why"].tolist() == ["", "", ""]
+
+
+def test_a_nullable_whole_number_column_is_compared_exactly() -> None:
+    """Above 2**53 a nullable column of whole numbers is still exact."""
+    limit = 2**53
+    df = _pool(["C", "CC"], count=pd.array([limit, limit + 1], dtype="Int64"))
+    out = filter_by_properties(
+        df, [PropertyFilter("count", maximum=limit)], on_missing="keep"
+    )
+    assert out["smiles"].tolist() == ["C"]
+
+
+def test_a_missing_value_in_a_nullable_column_is_still_missing() -> None:
+    """Keeping the column's own width does not lose the missing-value marker."""
+    df = _pool(["C", "CC"], logp=pd.array([4.2, None], dtype="Float32"))
+    assert filter_by_properties(
+        df, [PropertyFilter("logp", minimum=4.2)], on_missing="drop"
+    )["smiles"].tolist() == ["C"]
+    with pytest.raises(ValueError, match="'logp' is missing"):
+        filter_by_properties(
+            df, [PropertyFilter("logp", minimum=4.2)], on_missing="error"
+        )
+
+
 # -- dates are not property values --------------------------------------------
 
 
