@@ -3,7 +3,9 @@
 A docking run needs a platform id for every ligand: a ligand that only has a
 structure is skipped by the docking tool, and the run still ends as succeeded
 with no result for it. This module gives every candidate such an id, and does
-it safely, because the platform's batch create is a thin primitive:
+it safely, because the platform's batch create is a thin primitive. The
+working model of that primitive, which the mock server implements and which
+this module is written to survive, is:
 
 - Its answer is not one record per row and not in the order of the rows, so
   records are matched back to rows by the name the row carried, never by
@@ -13,6 +15,12 @@ it safely, because the platform's batch create is a thin primitive:
   rejected: the existing ligand is merged into a new version whose name and tags
   are overwritten by the new row.
 - A request that times out may or may not have landed.
+
+That model was read from the endpoint's schema, not measured on a live
+platform, so every step below checks what came back instead of trusting it: a
+batch that is rejected as a whole, a record that never arrives and a ligand
+that turns up at a version above the first are all handled, whichever of them
+the platform really does.
 
 So the steps are: look up what the project already has (and never send it), send
 the rest in sequential chunks, match each answer to its rows, give the rows that
@@ -46,6 +54,22 @@ particular a ligand the project already had under another spelling, which a
 create call merged into (so its name and tags now carry this run's session), is
 ``existing``: it was not made by the run and must not be renamed or re-tagged
 by it.
+
+The rule is careful in one direction. A ligand the run itself created, and that
+a second candidate of the same run then merged into, is at version 2 with no
+name tag, which is the state of a ligand of somebody else that the run merged
+into. A call that reads it through a look-up instead of through the echo of its
+own create -- a second call with the same run id -- therefore reports it
+``existing`` as well. So a repeated call can report fewer ``created``
+candidates than the call that made them, and a step that only acts on
+``created`` ligands, such as annotating them, leaves those out. Nothing is
+written wrongly by this: the cost is that a ligand of the run is treated as one
+the project already had.
+
+The name a registration writes is the candidate id it was given, and it is
+written once: a ligand that a later call finds is bound, never renamed. A
+candidate id that changes between calls therefore leaves the name of the
+earlier call in the project.
 """
 
 from __future__ import annotations
@@ -276,8 +300,9 @@ def _answer_records(response: Any, project_id: str) -> list[Any]:
         raise RegistrationError(
             f"The platform's answer to a look-up of the ligands of project "
             f"{project_id} is not a list of ligands, so the registration cannot "
-            "tell which structures the project already has. It stopped instead "
-            "of sending them.",
+            "tell which structures the project already has. It stopped. "
+            "Candidates that already had a ligand keep it, and the counts of "
+            "this error are not filled in for this stop.",
             fix=_LOOKUP_FIX,
         )
     return data
@@ -461,6 +486,7 @@ class _Registrar:
         self.merge_stopped_after = 0
         self.blind_after: tuple[int, str] | None = None
         self.n_unsent = 0
+        """Rows of the chunks that were not sent, kept up to date as they go out."""
         self.n_unconfirmed = 0
         self.lookup_proven = False
         self._ligand_ids: set[str] = set()
@@ -914,21 +940,20 @@ class _Registrar:
             )
             chunk = rows[sent : sent + size]
             number += 1
+            sent += len(chunk)
+            self.n_unsent = len(rows) - sent
             started = time.perf_counter()
             overwritten = self.n_overwritten
             foreign = self.n_foreign_merges
             self.send(chunk)
             self.n_chunks += 1
-            sent += len(chunk)
             self._log_chunk(number, chunk, started, overwritten)
             if stop_on_merge and self.n_foreign_merges > foreign:
                 self.merge_stopped_after = number
-                self.n_unsent = len(rows) - sent
                 return
             if probing and sent < len(rows):
                 probing = self._keep_probing(chunk[0], number)
                 if self.blind_after is not None:
-                    self.n_unsent = len(rows) - sent
                     return
 
 
@@ -1213,10 +1238,41 @@ def _merge_error(
         outcome=outcome,
         fix=(
             "Find out why the look-up did not find these structures before "
-            "calling again: the merged ligands are found now and are used as "
-            "they are. Pass allow_merges=True to accept merges."
+            "calling again. A call whose look-up can see the merged ligands "
+            "finds them and uses them as they are; one whose look-up still "
+            "misses them under the structure text that was sent merges into "
+            "them again and stops in the same place, so that cause has to be "
+            "found, or merges accepted with allow_merges=True."
         ),
     )
+
+
+def _with_progress(
+    error: RegistrationError,
+    outcome: RegistrationOutcome,
+    registrar: _Registrar,
+) -> RegistrationError:
+    """Give a stop raised during the writing the counts of what was done.
+
+    A look-up answer that is not a listing stops the call wherever it is read,
+    which may be after chunks have been written. The error is built where the
+    answer is read, and that place knows nothing about the progress of the
+    call, so the counts and the partial outcome are filled in here.
+
+    Args:
+        error: The error that was raised.
+        outcome: What the registration had produced when it stopped.
+        registrar: The registrar, for the rows that were never sent.
+
+    Returns:
+        The same error, with its counts set.
+    """
+    stage = outcome.stages[0]
+    error.registered = stage.n_out
+    error.unresolved = stage.n_failed
+    error.remaining = registrar.n_unsent
+    error.outcome = outcome
+    return error
 
 
 def _blind_error(
@@ -1322,7 +1378,11 @@ def register_ligands(
         chunk_size: Rows per create request, 1 to 1000.
         ligand_headroom: How many new ligands the project may take, or ``None``
             for no limit. More new ligands than that stop the call before the
-            first write.
+            first write. The number compared against it is the candidates the
+            look-up did not match, which is an upper bound on what is created:
+            a candidate the project already holds under a spelling the look-up
+            cannot see is counted among them, although it merges into that
+            ligand rather than adding one.
         max_unresolved_fraction: Largest share of the candidates that may stay
             unresolved, 0 to 1. A larger share raises, except that up to
             :data:`~deeporigin.utils.constants.LIGAND_REGISTRATION_UNRESOLVED_TOLERATED`
@@ -1382,23 +1442,31 @@ def register_ligands(
     to_create = registrar.adopt(rows)
     if ligand_headroom is not None and len(to_create) > ligand_headroom:
         raise RegistrationError(
-            f"{len(to_create)} new ligands would be created in project "
+            f"Up to {len(to_create)} new ligands would be created in project "
             f"{project_id}, above the headroom of {ligand_headroom}; nothing was "
-            "written.",
+            "written. The number counts every candidate the look-up did not "
+            "match, so a candidate the project holds under a spelling the "
+            "look-up cannot see is counted among them, although creating it "
+            "merges into that ligand instead of adding one.",
             registered=0,
             unresolved=0,
             remaining=len(to_create),
             fix="Register fewer candidates, or make room in the project first.",
         )
     logger.info(
-        "registering %d new ligands in project %s (%d already exist)",
+        "registering up to %d new ligands in project %s (%d already exist)",
         len(to_create),
         project_id,
         len(rows) - len(to_create),
     )
     if to_create:
         registrar.check_lookup()
-    registrar.register(to_create, chunk_size, stop_on_merge=not allow_merges)
+    try:
+        registrar.register(to_create, chunk_size, stop_on_merge=not allow_merges)
+    except RegistrationError as error:
+        if error.outcome is None:
+            _with_progress(error, _outcome(candidates, registrar), registrar)
+        raise
     outcome = _outcome(candidates, registrar)
     if registrar.merge_stopped_after:
         raise _merge_error(outcome, registrar)

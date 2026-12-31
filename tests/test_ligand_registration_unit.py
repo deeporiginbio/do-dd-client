@@ -779,6 +779,23 @@ def test_registration_error_names_the_first_ten_unresolved_candidates() -> None:
 # -- headroom, empty input and validation -----------------------------------------------
 
 
+def test_headroom_counts_candidates_held_under_another_spelling_as_an_upper_bound() -> (
+    None
+):
+    """The headroom check counts rows the look-up missed, which may merge rather than create."""
+    fake = FakeEntities()
+    fake.identity_of = {ETHANOL: "ethanol", ETHANOL_OTHER_SPELLING: "ethanol"}
+    seeded_user_ligand(fake, ETHANOL_OTHER_SPELLING)
+
+    with pytest.raises(RegistrationError) as caught:
+        register(fake, one_candidate(ETHANOL), ligand_headroom=0)
+
+    message = str(caught.value)
+    assert "Up to 1 new ligands" in message
+    assert "look-up cannot see is counted among them" in message
+    assert fake.creates == []
+
+
 def test_headroom_exceeded_registers_nothing() -> None:
     """More new ligands than the headroom stop the call before the first write."""
     fake = FakeEntities()
@@ -974,6 +991,38 @@ def test_annotated_ligand_stays_owned_after_version_bump() -> None:
     outcome = register(fake, candidates)
 
     assert outcome.table.loc[0, "registration"] == CREATED
+
+
+def test_a_second_call_reports_a_ligand_of_the_run_that_was_merged_into_as_existing() -> (
+    None
+):
+    """The careful ownership rule costs the run its own ligand on a repeat call.
+
+    Two spellings of one molecule leave the ligand this run made at version 2
+    with no name tag, which is the state of a ligand of somebody else that the
+    run merged into. A second call with the same run id reads it through a
+    look-up instead of through the echo of its own create, so it reports it
+    ``existing``, and a step that only acts on ``created`` ligands leaves it
+    out. The module documents this; the test is here so that a change of the
+    rule is a deliberate one.
+    """
+    fake = FakeEntities()
+    fake.identity_of = {ETHANOL: "ethanol", ETHANOL_OTHER_SPELLING: "ethanol"}
+    candidates = pd.DataFrame(
+        {
+            "candidate_id": ["abcdefgh-000000", "abcdefgh-000001"],
+            "structure_key": [ETHANOL, ETHANOL_OTHER_SPELLING],
+            "source": ["search:ecfp4"] * 2,
+        }
+    )
+
+    first = register(fake, candidates, chunk_size=1)
+    again = register(fake, candidates, chunk_size=1)
+
+    assert first.table["registration"].tolist() == [CREATED, EXISTING]
+    assert again.table["registration"].tolist() == [EXISTING, EXISTING]
+    assert "created:0" in again.stages[0].notes
+    assert again.table["ligand_id"].tolist() == first.table["ligand_id"].tolist()
 
 
 def test_marker_without_this_session_does_not_make_a_ligand_owned() -> None:
@@ -2566,6 +2615,62 @@ def test_calling_again_after_a_merge_stop_adopts_the_merged_ligand_and_goes_on()
     assert outcome.table.loc[0, "ligand_id"] == theirs["id"]
     assert (outcome.table["registration"] != UNRESOLVED).all()
     assert theirs["version"] == 2
+
+
+def test_calling_again_after_a_merge_stop_stops_again_while_the_look_up_misses() -> (
+    None
+):
+    """When the cause is the spelling, calling again merges again: the remedy says so.
+
+    A merge overwrites the name and the tags of the ligand, never the structure
+    text it is stored under, so a look-up that missed it under the text the row
+    carries misses it again. The remedy of the error must not promise that the
+    merged ligands are found by the next call.
+    """
+    fake, candidates, theirs = spelling_clash_fake()
+
+    with pytest.raises(RegistrationError) as first:
+        register(fake, candidates, chunk_size=1)
+    with pytest.raises(RegistrationError) as again:
+        register(fake, candidates, chunk_size=1)
+
+    assert str(first.value) == str(again.value)
+    assert theirs["version"] == 3  # merged into once per call
+    fix = str(again.value)
+    assert "still misses them" in fix
+    assert "allow_merges=True" in fix
+
+
+def test_a_look_up_that_stops_being_a_listing_after_a_chunk_carries_the_progress() -> (
+    None
+):
+    """A stop during the writing reports what was written, as the exception promises.
+
+    The error is built where the answer is read, which knows nothing about the
+    chunks that already went out, so the counts and the partial outcome are
+    filled in before it leaves the call.
+    """
+    fake = FakeEntities()
+    candidates = make_candidates(6)
+    plain = fake.search_ligands
+    answered = iter(range(3))
+
+    def search(**kwargs: Any) -> Any:
+        if next(answered, None) is None:
+            return {"data": "no"}
+        return plain(**kwargs)
+
+    fake.search_ligands = search  # type: ignore[method-assign]
+
+    with pytest.raises(RegistrationError, match="not a list of ligands") as caught:
+        register(fake, candidates, chunk_size=2)
+
+    error = caught.value
+    assert [len(call) for call in fake.creates] == [2]
+    assert (error.registered, error.unresolved, error.remaining) == (2, 4, 4)
+    assert isinstance(error.outcome, RegistrationOutcome)
+    assert error.outcome.table["registration"].tolist()[:2] == [CREATED, CREATED]
+    assert "instead of sending them" not in str(error)
 
 
 def test_a_merge_into_a_ligand_an_earlier_candidate_of_the_call_made_does_not_stop() -> (
