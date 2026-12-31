@@ -342,7 +342,9 @@ class DockingSettings:
             :data:`MIN_SHARD_SIZE`.
         max_parallel_shards: How many confirmed executions run at once. At least 1.
         max_gap_rounds: How many times ligands without a score are docked
-            again. 0 means never.
+            again. 0 means never. A round whose executions all completed and
+            which leaves not one ligand of the run with a score is not followed
+            by another: the results may be unreadable rather than missing.
         shard_timeout_seconds: How long to wait for one execution to finish,
             greater than zero.
     """
@@ -1384,6 +1386,12 @@ _DETAIL_HELD_BY_UNREAD = (
     "no pose came back for this ligand, and it was not docked again because a "
     "shard of its round could not be read yet: call again with the same run id"
 )
+_DETAIL_NONE_READ = (
+    "no pose came back for this ligand or for any other ligand of the run, "
+    "although every execution of its round completed, so it was not docked "
+    "again: the results may be unreadable rather than missing, so look at them "
+    "before docking again"
+)
 _DETAIL_BY_REASON = {
     CANDIDATE_REASON_NO_POSE: "no pose came back for this ligand after every round",
     CANDIDATE_REASON_COST_CAP: "not docked: it would have taken the run over the spending cap",
@@ -2061,12 +2069,14 @@ class _Driver:
         self._zero_fail: dict[str, list[tuple[str | None, str]]] = {}
         self._zero_fail_size: dict[str, int] = {}
         self._cap_reached = False
+        self._round_read_nothing = False
         self.scores: dict[str, dict[str, Any]] = {}
         self.unread: set[str] = set()
         self.capped: set[str] = set()
         self.refused: set[str] = set()
         self.unretried: set[str] = set()
         self.unread_blocked: set[str] = set()
+        self.none_read: set[str] = set()
         self.n_rounds = 0
         self.n_shards = 0
         self.n_splits = 0
@@ -2248,7 +2258,9 @@ class _Driver:
             that were not skipped or left pending. If the cap was reached before
             the last round, the ligands that a further round would have docked
             again are also kept in ``unretried``; if a shard of the round could
-            not be read, they are kept in ``unread_blocked``.
+            not be read, they are kept in ``unread_blocked``; if every execution
+            of the round completed and not one ligand of the run has a score,
+            they are kept in ``none_read``.
         """
         pending = list(ligand_ids)
         for round_no in range(self._ctx.settings.max_gap_rounds + 1):
@@ -2292,6 +2304,12 @@ class _Driver:
         dock a ligand whose result merely was not ingested and leave the run
         unable to continue under its own run id.
 
+        A round whose executions all completed and were read, and after which not
+        one ligand of the run has a score, also ends the rounds. Docking the same
+        ligands again would repeat the work that was paid for, and what is more
+        likely wrong is the reading of the results than the docking. A failed
+        shard with no result is another case, handled by ``_note_zero_result``.
+
         Args:
             round_no: The round that was just read.
             docked: The ligands of that round.
@@ -2308,6 +2326,16 @@ class _Driver:
         if any(ligand in self.unread for ligand in docked):
             if not last:
                 self.unread_blocked = set(gaps)
+            return True
+        if self._round_read_nothing and gaps:
+            logger.warning(
+                "dock: every execution of round %d completed and was read, and not "
+                "one ligand of the run has a score. The results may be unreadable "
+                "rather than missing: look at them before docking again.",
+                round_no,
+            )
+            if not last:
+                self.none_read = set(gaps)
             return True
         return False
 
@@ -3456,6 +3484,11 @@ class _Driver:
             self.scores[record[_LIGAND_ID]] = record
         for shard in leaves:
             self._note_shard(shard)
+        # A shard that was not read or was held back by the cap has ended the rounds
+        # before this is looked at (see ``_stop_after``); only the status is checked.
+        self._round_read_nothing = not self.scores and all(
+            shard.status == _COMPLETED for shard in leaves
+        )
 
     def _note_shard(self, shard: _Shard) -> None:
         """Note what a shard's ligands came to after the read.
@@ -3569,6 +3602,7 @@ class _Verdicts:
     pending: frozenset[str]
     unretried: frozenset[str]
     unread_blocked: frozenset[str]
+    none_read: frozenset[str]
     exec_round: dict[str, int]
 
 
@@ -3706,6 +3740,8 @@ def _detail_of(reason: str, ligand_id: Any, verdicts: _Verdicts) -> str:
         return _DETAIL_NOT_RETRIED
     if ligand_id in verdicts.unread_blocked:
         return _DETAIL_HELD_BY_UNREAD
+    if ligand_id in verdicts.none_read:
+        return _DETAIL_NONE_READ
     return _DETAIL_BY_REASON[reason]
 
 
@@ -3943,8 +3979,8 @@ def _verdicts(driver: _Driver, rows: pd.DataFrame) -> _Verdicts:
     Returns:
         The scores, the ligands skipped for the cap, the ligands whose result is
         not readable yet, the ligands that were left without a pose because the
-        cap or a shard that could not be read ended the rounds, and the round of
-        every execution.
+        cap, a shard that could not be read or a round that scored nothing ended
+        the rounds, and the round of every execution.
     """
     return _Verdicts(
         scores=driver.scores,
@@ -3952,6 +3988,7 @@ def _verdicts(driver: _Driver, rows: pd.DataFrame) -> _Verdicts:
         pending=frozenset(driver.unread),
         unretried=frozenset(driver.unretried),
         unread_blocked=frozenset(driver.unread_blocked),
+        none_read=frozenset(driver.none_read),
         exec_round=_execution_rounds(rows),
     )
 

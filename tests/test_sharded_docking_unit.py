@@ -2112,6 +2112,102 @@ def test_gap_rounds_are_bounded() -> None:
     assert len(once.of("create")) == 1
 
 
+def test_a_round_that_completes_with_no_score_at_all_is_not_docked_again(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Every execution completed and not one ligand of the run has a score: the gap rounds are not paid for, and the run says why."""
+    platform = FakePlatform()
+    platform.verdict = lambda dto, ids: Verdict("Completed", scored=[])
+
+    with caplog.at_level("WARNING", logger="deeporigin.drug_discovery.sharded_docking"):
+        outcome = run_dock(platform, candidates_of(12))
+
+    assert [len(call.ligands) for call in platform.of("create")] == [4, 4, 4], (
+        "only the first round was docked"
+    )
+    assert len(platform.of("confirm")) == 3
+    assert outcome.committed_cost == pytest.approx(12.0)
+    assert statuses_of(outcome) == ["failed"] * 12
+    assert "rounds:1" in outcome.stages[0].notes
+    assert set(outcome.dropped["reason"]) == {"no_pose"}
+    assert all("unreadable rather than missing" in d for d in outcome.dropped["detail"])
+    assert any(
+        "may be unreadable rather than missing" in record.getMessage()
+        for record in caplog.records
+        if record.levelname == "WARNING"
+    )
+
+
+def test_a_call_again_after_a_round_that_read_nothing_docks_nothing_new() -> None:
+    """The same run id adopts the executions that completed, reads them again and pays for nothing more."""
+    platform = FakePlatform()
+    platform.verdict = lambda dto, ids: Verdict("Completed", scored=[])
+    run_dock(platform, candidates_of(12))
+    created, confirmed = len(platform.of("create")), len(platform.of("confirm"))
+
+    again = run_dock(platform, candidates_of(12))
+
+    assert len(platform.of("create")) == created
+    assert len(platform.of("confirm")) == confirmed
+    assert again.committed_cost == pytest.approx(12.0)
+    assert statuses_of(again) == ["failed"] * 12
+
+
+def test_a_completed_shard_with_no_score_is_docked_again_when_another_shard_scored() -> (
+    None
+):
+    """The stop is for a run that scored nothing at all: one shard with no score among scored ones is a gap like any other."""
+    platform = FakePlatform()
+    platform.verdict = verdict_for(**{"r0-s0": Verdict("Completed", scored=[])})
+
+    outcome = run_dock(platform, candidates_of(8))
+
+    second_round = [c for c in platform.of("create") if ":r1-s" in str(c.name)]
+    assert len(second_round) == 1
+    assert set(second_round[0].ligands) == {"L000", "L001", "L002", "L003"}
+    assert statuses_of(outcome) == ["scored"] * 8
+    assert "rounds:2" in outcome.stages[0].notes
+
+
+def test_a_failed_shard_next_to_a_completed_one_with_no_score_is_still_docked_again() -> (
+    None
+):
+    """Only a round in which every execution completed ends the rounds: the retry of a shard that failed outright is kept."""
+    platform = FakePlatform()
+    platform.verdict = verdict_for(
+        **{
+            "r0-s0": Verdict("Completed", scored=[]),
+            "r0-s1": Verdict("Failed", scored=[], reason=FAILURE),
+        }
+    )
+
+    outcome = run_dock(platform, candidates_of(8))
+
+    second_round = [c for c in platform.of("create") if ":r1-s" in str(c.name)]
+    docked_again = sorted(ligand for c in second_round for ligand in c.ligands)
+    assert docked_again == [f"L{number:03d}" for number in range(8)]
+    assert statuses_of(outcome) == ["scored"] * 8
+    assert "rounds:2" in outcome.stages[0].notes
+
+
+def test_a_round_with_no_score_and_no_gap_round_to_hold_back_keeps_the_usual_detail() -> (
+    None
+):
+    """With max_gap_rounds=0 nothing is held back, so the candidates keep the usual detail of a ligand that came back without a pose."""
+    platform = FakePlatform()
+    platform.verdict = lambda dto, ids: Verdict("Completed", scored=[])
+
+    outcome = run_dock(
+        platform,
+        candidates_of(4),
+        settings=DockingSettings(shard_size=4, max_gap_rounds=0),
+    )
+
+    assert len(platform.of("create")) == 1
+    assert statuses_of(outcome) == ["failed"] * 4
+    assert all("after every round" in d for d in outcome.dropped["detail"])
+
+
 # -- a listing that cannot be trusted ----------------------------------------------
 
 
