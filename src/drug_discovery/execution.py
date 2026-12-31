@@ -59,7 +59,14 @@ if TYPE_CHECKING:
 
 QuoteMode = Literal["sync", "async"]
 
-__all__ = ["Execution", "QuoteMode"]
+IngestionOutcome = Literal["confirmed", "unconfirmed", "failed"]
+"""What a wait for data-platform result ingestion ended up observing.
+
+``"confirmed"``: ingestion finished successfully. ``"unconfirmed"``: the wait
+timed out or could not be made, so ingestion may still finish. ``"failed"``:
+ingestion itself ended without success, so waiting longer changes nothing."""
+
+__all__ = ["Execution", "IngestionOutcome", "QuoteMode"]
 
 _ADOPT_CLIENT_PROJECT_AFTER_FROM_DTO: ContextVar[bool] = ContextVar(
     "adopt_client_project_after_from_dto",
@@ -573,7 +580,7 @@ class Execution:
         if result:
             self.update_from_dto(result)
 
-    def _wait_for_result_ingestion(self) -> bool:
+    def _wait_for_result_ingestion(self) -> IngestionOutcome:
         """Block until data platform has ingested this execution's result rows.
 
         A sync ``run()`` returns as soon as the tool finishes, but its result
@@ -589,10 +596,9 @@ class Execution:
         them.
 
         Returns:
-            ``True`` when ingestion finished successfully, ``False`` when the
-            wait timed out or failed or ingestion did not succeed. Callers with
-            no other source for their results use it to tell "not ingested yet"
-            from "nothing was produced".
+            An :data:`IngestionOutcome`. Callers with no other source for their
+            results use it to tell "not ingested yet" (retrying may help) from
+            "ingestion failed" (it will not) and from "nothing was produced".
         """
         exec_id = self._ensure_id()
         executions_client: Any = self.client.executions
@@ -608,7 +614,7 @@ class Execution:
                 "results may be incomplete or lack data-platform ids.",
                 stacklevel=3,
             )
-            return False
+            return "unconfirmed"
         except DeepOriginException as error:
             warnings.warn(
                 f"Could not wait for data platform to ingest results for execution "
@@ -616,7 +622,7 @@ class Execution:
                 "lack data-platform ids.",
                 stacklevel=3,
             )
-            return False
+            return "unconfirmed"
         status = normalize_platform_status(row.get("status"))
         if not is_success_status(status):
             warnings.warn(
@@ -625,8 +631,8 @@ class Execution:
                 "data-platform ids.",
                 stacklevel=3,
             )
-            return False
-        return True
+            return "failed"
+        return "confirmed"
 
     def wait(
         self,

@@ -11,7 +11,8 @@ from __future__ import annotations
 import _thread
 import base64
 from collections.abc import Callable, Iterator, Sequence
-from dataclasses import replace
+from dataclasses import FrozenInstanceError, replace
+import inspect
 import json
 import logging
 import signal
@@ -56,7 +57,9 @@ from deeporigin.drug_discovery.candidate_workflow import (
     _Stopped,
     _TokenGuard,
 )
+from deeporigin.drug_discovery.enumerator import Enumerator
 from deeporigin.drug_discovery.ligand_registration import RegistrationOutcome
+from deeporigin.drug_discovery.ligand_search import LigandSearch
 from deeporigin.drug_discovery.run_identity import (
     EXECUTION_STEP_DOCK,
     EXECUTION_STEP_ENUM,
@@ -76,9 +79,12 @@ from deeporigin.exceptions import (
 )
 from deeporigin.platform import DeepOriginClient
 from deeporigin.utils.constants import (
+    CANDIDATE_BUDGET_MAX,
     CANDIDATE_DEFAULT_BUDGET_SHARES,
     CANDIDATE_DOCK_TABLE_DTYPES,
+    CANDIDATE_TABLE_DTYPES,
     DOCKING_SUPPORTED_ELEMENTS,
+    LIGAND_SEARCH_CAPPED_LIMIT_MAX,
     LIGAND_TAG_PARENT,
     LIGAND_TAG_RANK,
     LIGAND_TAG_RUN_NAME,
@@ -87,6 +93,8 @@ from tests.test_run_identity_unit import (
     CANCELLED,
     COMPLETED,
     FAILED,
+    FAILED_QUOTATION,
+    INSUFFICIENT_FUNDS,
     QUOTED,
     RUNNING,
     make_dto,
@@ -124,8 +132,10 @@ def base_client(**kwargs: Any) -> DeepOriginClient:
 
 
 def hit_ligand(smiles: str = HIT) -> Ligand:
-    """Return a ligand without a platform id."""
-    return Ligand.from_smiles(smiles)
+    """Return a ligand without a platform id, with a structure file a run can dock."""
+    ligand = Ligand.from_smiles(smiles)
+    ligand.remote_path = "ligands/hit.sdf"
+    return ligand
 
 
 def make_workflow(**overrides: Any) -> CandidateWorkflow:
@@ -138,7 +148,7 @@ def make_workflow(**overrides: Any) -> CandidateWorkflow:
         "protein": SimpleNamespace(id="protein-1"),
         "pocket": SimpleNamespace(),
         "reference_ligand": hit_ligand(),
-        "reference_pose": SimpleNamespace(),
+        "reference_pose": SimpleNamespace(remote_path="poses/hit.sdf"),
         "core": CORE,
         "core_format": "smiles",
         "budget": 20,
@@ -193,6 +203,10 @@ class FakeExecutions:
         self.calls: list[tuple[str, Any]] = []
         self.wait_status: Callable[[dict[str, Any]], str] | None = None
         self.wait_error: BaseException | None = None
+        self.wait_errors: list[BaseException] = []
+        """What the next waits raise, one entry each, before ``wait_error`` applies."""
+        self.on_wait: Callable[[], None] | None = None
+        """Called at the start of every wait, before it raises or answers."""
         self.cancel_errors: list[BaseException] = []
         self.get_status: str | None = None
 
@@ -233,6 +247,10 @@ class FakeExecutions:
         self.calls.append(
             ("wait", {"ids": ids, "timeout": timeout, "poll_interval": poll_interval})
         )
+        if self.on_wait is not None:
+            self.on_wait()
+        if self.wait_errors:
+            raise self.wait_errors.pop(0)
         if self.wait_error is not None:
             raise self.wait_error
         row = self.find(ids[0])
@@ -362,6 +380,7 @@ def test_run_id_format_is_validated(run_id: Any) -> None:
         ({"budget": 0}, "budget"),
         ({"budget": True}, "budget"),
         ({"budget": 2.5}, "budget"),
+        ({"budget": CANDIDATE_BUDGET_MAX + 1}, "budget"),
         ({"final_size": 0}, "final_size"),
         ({"final_size": 21}, "final_size"),
         ({"seed": -1}, "seed"),
@@ -377,6 +396,7 @@ def test_run_id_format_is_validated(run_id: Any) -> None:
         ({"run_name": " "}, "run_name"),
         ({"fixed_core": "not a core ("}, "core"),
         ({"property_filters": "logp"}, "filter"),
+        ({"project_id": "   "}, "project id is required"),
     ],
 )
 def test_constructor_validates_arguments(
@@ -387,9 +407,26 @@ def test_constructor_validates_arguments(
         make_workflow(**overrides)
 
 
-@pytest.mark.parametrize("ligand", [SimpleNamespace(smiles=None), SimpleNamespace()])
+def test_the_budget_is_bounded_on_both_sides_and_the_bound_is_itself_accepted() -> None:
+    """A run registers and docks one ligand per candidate, so the budget has a ceiling; the ceiling itself is a valid budget."""
+    assert make_workflow(budget=CANDIDATE_BUDGET_MAX)._budget == CANDIDATE_BUDGET_MAX
+    assert make_workflow(budget=1)._budget == 1
+
+    with pytest.raises(ValueError, match="at most"):
+        make_workflow(budget=CANDIDATE_BUDGET_MAX + 1)
+
+
+@pytest.mark.parametrize(
+    "ligand",
+    [
+        SimpleNamespace(smiles=None),
+        SimpleNamespace(),
+        SimpleNamespace(smiles="   "),
+        SimpleNamespace(smiles=12),
+    ],
+)
 def test_hit_without_smiles_is_refused(ligand: Any) -> None:
-    """The hit needs a structure to search for and to enumerate."""
+    """The hit needs a structure to search for and to enumerate: blank text is none."""
     with pytest.raises(ValueError, match="SMILES"):
         make_workflow(reference_ligand=ligand)
 
@@ -457,6 +494,26 @@ def test_nothing_is_staged_before_a_stage_has_run() -> None:
     assert "extra" not in workflow.candidates.columns
 
 
+def test_the_columns_of_the_candidate_table_only_grow(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A column the table has before a stage is still there after it: no column of a fresh table disappears."""
+    setup = rig(monkeypatch, n=3)
+    fresh = list(setup.workflow.candidates.columns)
+    assert fresh == list(CANDIDATE_TABLE_DTYPES)
+
+    setup.workflow.plan()
+    planned = list(setup.workflow.candidates.columns)
+    setup.workflow.run(max_cost=100.0)
+    ran = list(setup.workflow.candidates.columns)
+
+    assert planned == fresh
+    assert ran[: len(planned)] == planned
+    assert {"ligand_id", "registration", "rank", "final"} <= set(ran)
+    assert set(_empty_candidates().columns) == set(ran)
+    assert list(setup.workflow.ranked().columns) == list(_empty_candidates().columns)
+
+
 def test_run_client_carries_session_and_project_not_the_base_clients() -> None:
     """Every step runs on a client of its own whose session is the run id."""
     base = base_client()
@@ -479,6 +536,7 @@ def test_run_client_copies_timeout_and_retry_settings() -> None:
     base.max_retry_delay = 9.0
     base.tag = "a-tag"
     base.billing_tag = "a-billing-tag"
+    base.record = True
 
     run_client = make_workflow(client=base)._client
 
@@ -486,6 +544,7 @@ def test_run_client_copies_timeout_and_retry_settings() -> None:
     assert run_client.max_retries == 7
     assert run_client.retry_backoff_factor == 0.25
     assert run_client.max_retry_delay == 9.0
+    assert run_client.record is True
     assert run_client.tag == "a-tag"
     assert run_client.billing_tag == "a-billing-tag"
     assert run_client.base_url == base.base_url
@@ -524,12 +583,14 @@ def test_run_client_is_shared_per_run_id_and_takes_the_callers_current_settings(
     base = base_client()
     first = make_workflow(client=base)._client
     base.max_retries = 9
+    base.record = True
     base._client.timeout = httpx.Timeout(41.0)
 
     second = make_workflow(client=base)._client
 
     assert second is first
     assert second.max_retries == 9
+    assert second.record is True
     assert second._client.timeout == httpx.Timeout(41.0)
 
 
@@ -564,6 +625,18 @@ def test_exclude_is_read_once_so_a_generator_is_not_consumed() -> None:
     assert tuple(workflow._exclude) == ("CCO", "CCN")
 
 
+@pytest.mark.parametrize(
+    ("argument", "value"),
+    [("shares", 5), ("exclude", 5), ("shares", "score"), ("exclude", object())],
+)
+def test_an_argument_of_the_wrong_type_is_refused_as_a_value_error(
+    argument: str, value: Any
+) -> None:
+    """Every bad argument of the constructor is a ValueError naming it, not the type error of the first thing that tried to use it."""
+    with pytest.raises(ValueError, match=argument):
+        make_workflow(**{argument: value})
+
+
 def test_fixed_core_defaults_to_the_core() -> None:
     """Without a fixed core of its own, enumerated candidates must keep the core."""
     assert make_workflow()._fixed_core == CORE
@@ -596,10 +669,22 @@ def test_every_site_is_checked_against_the_job_type_at_construction() -> None:
 
 
 def test_disabled_enumeration_needs_no_enumerator_check() -> None:
-    """With enumeration off its settings are not sent anywhere, so they are not checked."""
-    workflow = make_workflow(enumeration=EnumerationSettings(enabled=False))
+    """With enumeration off its settings are not sent anywhere, so they are not checked.
+
+    The settings are the ones the check refuses for this hit: a scaffold takes
+    one attachment atom and the second site has three.
+    """
+    scaffold_a_site_cannot_take = EnumerationSettings(
+        enabled=False, job_type="SCAFFOLD"
+    )
+
+    workflow = make_workflow(
+        reference_ligand=hit_ligand("Cc1ccc(N(C)C)cc1"),
+        enumeration=scaffold_a_site_cannot_take,
+    )
 
     assert workflow._enumeration.enabled is False
+    assert [len(atoms) for atoms in workflow._sites.values()] == [1, 3]
 
 
 def test_a_hit_that_is_not_a_ligand_is_refused_with_a_message_that_names_it() -> None:
@@ -653,6 +738,52 @@ def test_search_settings_refuse_bad_values(kwargs: dict[str, Any]) -> None:
         SearchSettings(**kwargs)
 
 
+def test_each_search_mode_can_be_given_its_own_similarity_cutoff() -> None:
+    """A mapping gives every mode its own cutoff; a plain number applies to all of them."""
+    shared = SearchSettings()
+    per_mode = SearchSettings(threshold={"ECFP4": 0.4, "MCS": 0.7})
+
+    assert shared.threshold_for("ECFP4") == shared.threshold_for("MCS")
+    assert per_mode.threshold_for("ECFP4") == 0.4
+    assert per_mode.threshold_for("MCS") == 0.7
+    assert dict(per_mode.threshold) == {"ECFP4": 0.4, "MCS": 0.7}
+
+
+def test_a_cutoff_per_mode_reaches_the_search_object_and_only_its_own_step() -> None:
+    """Each search is built and named with its own cutoff, so one mode's change leaves the other's step alone."""
+    client = base_client()
+    client.project_id = PROJECT
+    shared = SearchSettings(threshold=0.4)
+    per_mode = SearchSettings(threshold={"ECFP4": 0.4, "MCS": 0.7})
+
+    searches = {
+        mode: factory_of(client, search=per_mode).make_search(mode)
+        for mode in ("ECFP4", "MCS")
+    }
+
+    assert (searches["ECFP4"].threshold, searches["MCS"].threshold) == (0.4, 0.7)
+    for mode, same in (("ECFP4", True), ("MCS", False)):
+        changed = factory_of(client, search=per_mode).search_step(mode).digest
+        assert (
+            changed == factory_of(client, search=shared).search_step(mode).digest
+        ) is same
+
+
+@pytest.mark.parametrize(
+    "threshold",
+    [
+        {"ECFP4": 0.4},
+        {"ECFP4": 0.4, "MCS": 0.7, "TANIMOTO": 0.5},
+        {"ECFP4": 0.4, "MCS": float("inf")},
+        {"ECFP4": 0.4, "MCS": None},
+    ],
+)
+def test_a_cutoff_mapping_must_name_every_mode_with_a_number(threshold: Any) -> None:
+    """A mapping that leaves a mode out, names an unknown one or holds a value that is not a number is refused."""
+    with pytest.raises(ValueError, match="search.threshold"):
+        SearchSettings(threshold=threshold)
+
+
 def test_numpy_whole_numbers_are_made_plain_ints() -> None:
     """The tool classes refuse NumPy integers, so the settings convert them."""
     search = SearchSettings(limit=np.int64(50))
@@ -692,6 +823,8 @@ def test_enumeration_settings_refuse_bad_values(kwargs: dict[str, Any]) -> None:
         {"min_token_seconds_at_start": float("inf")},
         {"poll_interval_seconds": 0},
         {"ingestion_timeout_seconds": float("nan")},
+        {"ingestion_timeout_seconds": 0},
+        {"ingestion_timeout_seconds": -1.0},
     ],
 )
 def test_run_limits_refuse_bad_values(kwargs: dict[str, Any]) -> None:
@@ -709,6 +842,34 @@ def test_run_limits_defaults() -> None:
     assert limits.min_token_seconds_at_start == 7200.0
     assert limits.poll_interval_seconds == 5.0
     assert limits.ingestion_timeout_seconds > 0
+
+
+@pytest.mark.parametrize("cls", [SearchSettings, EnumerationSettings, RunLimits])
+def test_settings_cannot_be_changed_and_take_no_value_by_position(cls: Any) -> None:
+    """A run reads its settings while it works, and a step name carries them: they are fixed when they are built, and every one of them is named."""
+    settings = cls()
+    first = next(iter(vars(settings)))
+
+    with pytest.raises(FrozenInstanceError):
+        setattr(settings, first, getattr(settings, first))
+    with pytest.raises(TypeError):
+        cls(1)
+
+
+def test_the_workflow_takes_every_argument_by_keyword() -> None:
+    """Nothing is given by position, so an argument added later can never change what an existing call means."""
+    parameters = list(inspect.signature(CandidateWorkflow).parameters.values())
+
+    assert parameters
+    assert all(
+        parameter.kind is inspect.Parameter.KEYWORD_ONLY for parameter in parameters
+    ), [
+        parameter.name
+        for parameter in parameters
+        if parameter.kind is not inspect.Parameter.KEYWORD_ONLY
+    ]
+    with pytest.raises(TypeError):
+        CandidateWorkflow(SimpleNamespace())  # type: ignore[misc]
 
 
 # -- the token guard -------------------------------------------------------------
@@ -797,6 +958,60 @@ def test_token_close_to_expiry_stops_before_any_create(
 
     assert calls == []
     assert raised.value.required == 7200.0
+
+
+def scripted_pool(monkeypatch: pytest.MonkeyPatch, n: int = 3) -> list[int]:
+    """Make ``plan`` return ``n`` candidates from one search, without running a step."""
+    step = step_of(EXECUTION_STEP_SEARCH, "mcs")
+    return scripted_steps(monkeypatch, [outcome_of(step, pool("O", n))], [])
+
+
+def test_the_default_limits_are_the_ones_the_run_checks_its_token_against(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The limits reach the guard: by default a run starts only with its 7,200 s plus the 900 s margin of token left."""
+    workflow = make_workflow()
+    workflow._client.token = unsigned_token(time.time() + 7_500)
+    calls = scripted_pool(monkeypatch)
+
+    with pytest.raises(TokenExpiryError) as raised:
+        workflow.plan()
+
+    assert calls == []
+    assert raised.value.required == 7200.0
+    assert "8100 s" in str(raised.value)
+
+
+def test_a_token_that_outlasts_the_default_limits_starts_the_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The other side of the boundary: a token above the requirement and the margin starts."""
+    workflow = make_workflow()
+    workflow._client.token = unsigned_token(time.time() + 9_000)
+    scripted_pool(monkeypatch)
+
+    assert len(workflow.plan().candidates) == 3
+
+
+def test_limits_of_the_callers_own_are_the_ones_the_run_checks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Both limits are read from the settings, not hard-coded: 1,000 s of token is enough for 500 plus 400 and not for 700 plus 400."""
+    scripted_pool(monkeypatch)
+    enough = make_workflow(
+        limits=RunLimits(token_margin_seconds=400.0, min_token_seconds_at_start=500.0)
+    )
+    enough._client.token = unsigned_token(time.time() + 1_000)
+    short = make_workflow(
+        limits=RunLimits(token_margin_seconds=400.0, min_token_seconds_at_start=700.0)
+    )
+    short._client.token = unsigned_token(time.time() + 1_000)
+
+    assert len(enough.plan().candidates) == 3
+    with pytest.raises(TokenExpiryError) as raised:
+        short.plan()
+
+    assert raised.value.required == 700.0
 
 
 # -- the step runner -------------------------------------------------------------
@@ -889,6 +1104,8 @@ def test_free_step_in_quoted_state_is_refused() -> None:
     assert platform.executions.kinds().count("cancel") == 1
     assert platform.executions.rows[0]["status"] == CANCELLED
     assert raised.value.stage == "search"
+    assert "not confirmed" in str(raised.value)
+    assert "was cancelled" in str(raised.value)
 
 
 def test_runner_refuses_a_step_that_parks_while_it_is_waited_for() -> None:
@@ -907,16 +1124,20 @@ def test_runner_refuses_a_step_that_parks_while_it_is_waited_for() -> None:
 def test_runner_still_refuses_when_the_cancel_of_the_quote_fails(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """A cancel that fails is logged, and the refusal is raised all the same."""
+    """A cancel that fails is logged, the refusal is raised all the same, and the message does not claim the quote is gone."""
     step = step_of(EXECUTION_STEP_SEARCH, "ecfp4")
     platform = FakePlatform([dto_of(step, status=QUOTED)])
     platform.executions.cancel_errors = [DeepOriginException(message="cannot cancel")]
 
     with caplog.at_level(logging.WARNING, logger=candidate_workflow.logger.name):
-        with pytest.raises(ApprovalError):
+        with pytest.raises(ApprovalError) as raised:
             runner_of(platform).run([step])
 
     assert "could not cancel the parked quote" in caplog.text
+    assert "not confirmed" in str(raised.value)
+    assert "was cancelled" not in str(raised.value)
+    assert "could not be cancelled" in str(raised.value)
+    assert platform.executions.rows[0]["status"] == QUOTED
 
 
 def create_that_adds(
@@ -1023,6 +1244,103 @@ def test_runner_creates_the_second_attempt_after_one_failure_on_the_platform() -
 
     assert outcome.result is not None
     assert outcome.adopted is False
+    assert platform.executions.kinds().count("create") == 1
+
+
+def test_a_failed_attempt_of_one_step_leaves_the_other_steps_attempts_alone() -> None:
+    """Two searches that failed once each: the attempts are counted per step, so both are created again."""
+    platform = FakePlatform()
+    ecfp4 = step_of(EXECUTION_STEP_SEARCH, "ecfp4")
+    mcs = step_of(EXECUTION_STEP_SEARCH, "mcs")
+    platform.executions.rows.extend(
+        [dto_of(ecfp4, status=FAILED), dto_of(mcs, status=FAILED)]
+    )
+    steps = [
+        _FreeStep(
+            **{**vars(step), "create": create_that_adds(platform, step, COMPLETED)}
+        )
+        for step in (ecfp4, mcs)
+    ]
+
+    outcomes = runner_of(platform).run(steps)
+
+    assert [outcome.result is not None for outcome in outcomes] == [True, True]
+    assert platform.executions.kinds().count("create") == 2
+
+
+def test_a_failed_attempt_under_other_inputs_leaves_this_steps_attempts_alone() -> None:
+    """A failed execution of the same step under an older hash was another request, so it is not one of this step's attempts."""
+    platform = FakePlatform()
+    step = step_of(EXECUTION_STEP_SEARCH, "ecfp4")
+    other_inputs = make_dto(
+        run_id=RUN_ID,
+        step=EXECUTION_STEP_SEARCH,
+        index="ecfp4",
+        params={"hit": OTHER_HIT, "mode": "ECFP4"},
+        status=FAILED,
+        session=RUN_ID,
+        project=PROJECT,
+    )
+    platform.executions.rows.extend([other_inputs, dto_of(step, status=FAILED)])
+    step = _FreeStep(
+        **{**vars(step), "create": create_that_adds(platform, step, COMPLETED)}
+    )
+
+    [outcome] = runner_of(platform).run([step])
+
+    assert outcome.result is not None
+    assert platform.executions.kinds().count("create") == 1
+
+
+@pytest.mark.parametrize("status", [FAILED, FAILED_QUOTATION, INSUFFICIENT_FUNDS])
+def test_runner_counts_every_ended_attempt_the_platform_shows(status: str) -> None:
+    """An execution that ended in a status a resume never adopts used up an attempt, whichever of them it is."""
+    platform = FakePlatform()
+    step = step_of(EXECUTION_STEP_SEARCH, "ecfp4")
+    platform.executions.rows.append(dto_of(step, status=status))
+    platform.executions.rows.append(dto_of(step, status=status))
+
+    [outcome] = runner_of(platform).run([step])
+
+    assert outcome.result is None
+    assert platform.executions.kinds().count("create") == 0
+    assert len(outcome.failures) == 2
+
+
+@pytest.mark.parametrize("status", [FAILED_QUOTATION, INSUFFICIENT_FUNDS])
+def test_runner_leaves_one_attempt_after_one_ended_execution(status: str) -> None:
+    """One ended execution is one attempt of the two: the other is created, and that is the last one."""
+    platform = FakePlatform()
+    step = step_of(EXECUTION_STEP_SEARCH, "ecfp4")
+    platform.executions.rows.append(dto_of(step, status=status))
+    step = _FreeStep(
+        **{**vars(step), "create": create_that_adds(platform, step, status)}
+    )
+
+    [outcome] = runner_of(platform).run([step])
+
+    assert outcome.result is None
+    assert platform.executions.kinds().count("create") == 1
+
+
+def test_a_step_with_no_attempt_left_needs_a_higher_limit_to_be_created_again() -> None:
+    """What the stop tells the caller has to be true: the same limits create nothing at all, a higher one creates the step again."""
+    platform = FakePlatform()
+    step = step_of(EXECUTION_STEP_SEARCH, "ecfp4")
+    platform.executions.rows.append(dto_of(step, status=FAILED))
+    platform.executions.rows.append(dto_of(step, status=FAILED))
+    step = _FreeStep(
+        **{**vars(step), "create": create_that_adds(platform, step, COMPLETED)}
+    )
+
+    [stopped] = runner_of(platform).run([step])
+    [retried] = runner_of(
+        platform,
+        limits=RunLimits(max_free_step_attempts=3, poll_interval_seconds=0.01),
+    ).run([step])
+
+    assert stopped.result is None
+    assert retried.result is not None
     assert platform.executions.kinds().count("create") == 1
 
 
@@ -1140,6 +1458,23 @@ def test_runner_refuses_a_step_that_exists_under_other_inputs() -> None:
     assert platform.executions.kinds() == ["list"]
 
 
+def test_an_enumeration_is_waited_for_under_the_search_timeout() -> None:
+    """The enumerations have no wait of their own: an adopted enumeration that keeps running is bounded by the same setting, and the message names it."""
+    step = step_of(EXECUTION_STEP_ENUM, "s1")
+    platform = FakePlatform([dto_of(step, status=RUNNING)])
+    platform.executions.wait_error = TimeoutError("still running")
+
+    with pytest.raises(StageError, match="keeps running") as raised:
+        runner_of(platform, timeout=0.05).run([step])
+
+    assert raised.value.stage == "enumerate"
+    assert step.name in str(raised.value)
+    assert "search.timeout_seconds" in str(raised.value)
+    assert wait_timeouts(platform) and all(
+        timeout <= 0.05 for timeout in wait_timeouts(platform)
+    )
+
+
 def test_runner_times_out_naming_the_step_and_keeps_the_execution_running() -> None:
     """A step that does not finish in time stops the stage with a message that says it keeps running."""
     step = step_of(EXECUTION_STEP_SEARCH, "ecfp4")
@@ -1154,6 +1489,58 @@ def test_runner_times_out_naming_the_step_and_keeps_the_execution_running() -> N
     assert "cancel" not in platform.executions.kinds()
 
 
+def wait_timeouts(platform: FakePlatform) -> list[float]:
+    """Return the timeout of every wait the runner made, in order."""
+    return [
+        call["timeout"] for kind, call in platform.executions.calls if kind == "wait"
+    ]
+
+
+def test_runner_keeps_waiting_in_a_new_slice_after_a_slice_times_out() -> None:
+    """A step longer than one slice is the normal case: the slice that times out must open the next one, not end the wait."""
+    step = step_of(EXECUTION_STEP_SEARCH, "ecfp4")
+    platform = FakePlatform([dto_of(step, status=RUNNING)])
+    platform.executions.wait_errors = [TimeoutError("the slice is over")]
+
+    [outcome] = runner_of(platform, timeout=3600.0).run([step])
+
+    assert outcome.result is not None
+    assert len(wait_timeouts(platform)) == 2
+
+
+def test_runner_waits_in_slices_and_never_asks_for_more_than_is_left() -> None:
+    """Each slice is a minute of the budget, and the last one is only what the budget still has."""
+    step = step_of(EXECUTION_STEP_SEARCH, "ecfp4")
+    platform = FakePlatform([dto_of(step, status=RUNNING)])
+    platform.executions.wait_errors = [TimeoutError("over"), TimeoutError("over")]
+
+    runner_of(platform, timeout=3600.0).run([step])
+    long_budget = wait_timeouts(platform)
+
+    short = FakePlatform([dto_of(step, status=RUNNING)])
+    short.executions.wait_errors = [TimeoutError("over")]
+    runner_of(short, timeout=10.0).run([step])
+    short_budget = wait_timeouts(short)
+
+    assert long_budget == [candidate_workflow._WAIT_SLICE_SECONDS] * 3
+    assert len(short_budget) == 2
+    assert all(0 < timeout <= 10.0 for timeout in short_budget)
+
+
+def test_runner_gives_up_between_slices_when_the_caller_has_left() -> None:
+    """A stop raised between two slices leaves at once: the next slice is never opened."""
+    step = step_of(EXECUTION_STEP_SEARCH, "ecfp4")
+    platform = FakePlatform([dto_of(step, status=RUNNING)])
+    stop = threading.Event()
+    platform.executions.wait_errors = [TimeoutError("the slice is over")]
+    platform.executions.on_wait = stop.set
+
+    with pytest.raises(_Stopped):
+        runner_of(platform, timeout=3600.0, stop=stop).run([step])
+
+    assert len(wait_timeouts(platform)) == 1
+
+
 def test_runner_leaves_at_once_when_it_is_told_to_stop() -> None:
     """A stop flag ends the wait without another request."""
     step = step_of(EXECUTION_STEP_SEARCH, "ecfp4")
@@ -1165,6 +1552,101 @@ def test_runner_leaves_at_once_when_it_is_told_to_stop() -> None:
         runner_of(platform, stop=stop).run([step])
 
     assert "wait" not in platform.executions.kinds()
+
+
+def test_a_result_that_cannot_be_read_stops_the_stage_naming_the_run_and_the_execution() -> (
+    None
+):
+    """A step that completed but whose results do not come back is a stage error, not a bare lower-layer error."""
+    step = step_of(EXECUTION_STEP_SEARCH, "ecfp4")
+    dto = dto_of(step)
+    platform = FakePlatform([dto])
+    step = _FreeStep(
+        **{
+            **vars(step),
+            "read": _raise_read_failure,
+        }
+    )
+
+    with pytest.raises(StageError) as raised:
+        runner_of(platform).run([step])
+
+    message = str(raised.value)
+    assert RUN_ID in message
+    assert step.name in message
+    assert dto["executionId"] in message
+    assert "not ready" in message
+    assert raised.value.stage == "search"
+    assert "cancel" not in platform.executions.kinds()
+
+
+def test_a_read_failure_of_an_enumeration_names_its_own_stage() -> None:
+    """The stage of the error is the stage of the step, so the message points at the right half of the run."""
+    step = step_of(EXECUTION_STEP_ENUM, "s1")
+    platform = FakePlatform([dto_of(step)])
+    step = _FreeStep(**{**vars(step), "read": _raise_read_failure})
+
+    with pytest.raises(StageError) as raised:
+        runner_of(platform).run([step])
+
+    assert raised.value.stage == "enumerate"
+    assert raised.value.footer
+
+
+def _raise_read_failure(dto: dict[str, Any]) -> _Read:
+    """Fail as the result read of a completed step does when its rows are not stored yet."""
+    raise DeepOriginException(
+        title="Ligand search results not ready",
+        message="Call get_results() again in a moment.",
+    )
+
+
+def test_a_step_is_not_even_listed_or_created_once_the_caller_has_left() -> None:
+    """The stop flag ends a step before it is looked up, so an abandoned call creates nothing."""
+    platform = FakePlatform()
+    stop = threading.Event()
+    stop.set()
+    step = _FreeStep(
+        **{
+            **vars(step_of(EXECUTION_STEP_SEARCH, "ecfp4")),
+            "create": lambda: pytest.fail("no execution should be created"),
+        }
+    )
+
+    with pytest.raises(_Stopped):
+        runner_of(platform, stop=stop).run([step])
+
+    assert platform.executions.kinds() == []
+
+
+def test_the_next_site_is_not_enumerated_once_the_caller_has_left() -> None:
+    """A site that finishes while the call is being abandoned is the last one created."""
+    workflow = make_workflow()
+    platform = FakePlatform()
+    stop = threading.Event()
+    created: list[str] = []
+
+    class StoppingFactory:
+        """Builds enumeration steps whose create ends the call."""
+
+        def enumeration_step(self, site: str, atoms: Sequence[int]) -> _FreeStep:
+            """Return a step that records its site, stops the call and completes."""
+            step = step_of(EXECUTION_STEP_ENUM, site)
+
+            def create() -> tuple[dict[str, Any], _Read]:
+                created.append(site)
+                stop.set()
+                dto = dto_of(step)
+                platform.executions.rows.append(dto)
+                return dto, _Read(pd.DataFrame({"smiles": ["CCO"]}), None)
+
+            return _FreeStep(**{**vars(step), "create": create})
+
+    with pytest.raises(_Stopped):
+        workflow._enumeration_stage(runner_of(platform, stop=stop), StoppingFactory())
+
+    assert created == ["s1"]
+    assert len(workflow._sites) > 1
 
 
 # -- the settings reach the step runner ------------------------------------------
@@ -1349,8 +1831,38 @@ def test_search_hash_follows_the_inputs_that_change_the_results() -> None:
     assert digest(limit=10) != base
     assert digest(libraries=("onepot",)) != base
     assert digest(tool_version="9.9.9") != base
-    assert digest(libraries=tuple(reversed(SearchSettings().libraries))) == base
     assert digest(timeout_seconds=1.0) == base
+
+
+def test_the_steps_of_a_run_do_not_depend_on_the_order_the_libraries_were_given_in(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A resume that names the same libraries the other way round is the same request, so it must find the steps it made and pay for none of them again."""
+    both = ("onepot", "enamine_real_synthons")
+
+    def names(libraries: tuple[str, ...]) -> list[str]:
+        factory = factory_of(base_client(), search=SearchSettings(libraries=libraries))
+        return sorted(factory.search_step(mode).name for mode in factory.search_modes())
+
+    assert names(both) == names(tuple(reversed(both)))
+
+    # The libraries of one step are sorted into the hash. Only one of the two
+    # libraries is scored by a fingerprint today, so the two orders reach the
+    # sort as one-element lists unless both count as scored.
+    monkeypatch.setattr(
+        candidate_workflow, "LIGAND_SEARCH_CAPPED_LIBRARIES", frozenset()
+    )
+    scored = factory_of(base_client(), search=SearchSettings(libraries=both))
+
+    def digest_of(libraries: tuple[str, ...]) -> str:
+        return (
+            factory_of(base_client(), search=SearchSettings(libraries=libraries))
+            .search_step("MCS")
+            .digest
+        )
+
+    assert len(scored._libraries_for("MCS")) == 2
+    assert digest_of(both) == digest_of(tuple(reversed(both)))
 
 
 def test_search_hash_follows_the_hit() -> None:
@@ -1443,13 +1955,63 @@ def test_search_is_created_under_its_name_with_an_approval_of_zero(
     assert read is None
 
 
+def bodies_sent(monkeypatch: pytest.MonkeyPatch, cls: type) -> list[dict[str, Any]]:
+    """Record the create body of a tool class and stop the create there.
+
+    The platform stores an absent spend cap and a cap of zero the same way, so
+    what was sent can only be seen on the body itself.
+    """
+    sent: list[dict[str, Any]] = []
+
+    def record(self: Any, *, data: dict[str, Any]) -> dict[str, Any]:
+        sent.append(data)
+        raise DeepOriginException(message="the body is all this test wants")
+
+    monkeypatch.setattr(cls, "_create_execution", record)
+    return sent
+
+
+def test_an_enumeration_is_created_without_a_spending_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """No cap is sent with an enumeration, so a priced enumerator parks as a quote the run refuses instead of running under a cap of its own."""
+    sent = bodies_sent(monkeypatch, Enumerator)
+    client = base_client()
+    client.project_id = PROJECT
+    step = factory_of(client).enumeration_step("s1", (0, 1, 2, 3))
+
+    with pytest.raises(DeepOriginException):
+        step.create()
+
+    assert len(sent) == 1
+    assert "approveAmount" not in sent[0]
+
+
+def test_a_search_is_created_with_a_spending_cap_of_zero_on_the_wire(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The search's cap of zero is sent, not left out: an absent cap and a cap of zero look the same once the platform has stored them."""
+    sent = bodies_sent(monkeypatch, LigandSearch)
+    client = base_client()
+    client.project_id = PROJECT
+    step = factory_of(client).search_step("MCS")
+
+    with pytest.raises(DeepOriginException):
+        step.create()
+
+    assert len(sent) == 1
+    assert sent[0]["approveAmount"] == 0
+
+
 def test_search_object_gets_the_settings_and_only_the_tool_version_that_was_set() -> (
     None
 ):
     """The search is built from the settings, and the SDK's pin applies unless a version was chosen."""
     client = base_client()
     client.project_id = PROJECT
-    settings = SearchSettings(libraries=("onepot",), limit=40, threshold=0.55)
+    settings = SearchSettings(
+        libraries=("enamine_real_synthons",), limit=40, threshold=0.55
+    )
 
     plain = factory_of(client, search=settings).make_search("ECFP4")
     pinned = factory_of(
@@ -1463,7 +2025,7 @@ def test_search_object_gets_the_settings_and_only_the_tool_version_that_was_set(
 
 
 def test_search_object_searches_the_hit_in_the_libraries_that_were_chosen() -> None:
-    """The query is the hit and the libraries are the chosen ones, in the order given: they decide who receives the hit."""
+    """The query is the hit, and a library that scores by fingerprint is searched apart from one that does not."""
     client = base_client()
     client.project_id = PROJECT
     libraries = ("onepot", "enamine_real_synthons")
@@ -1471,13 +2033,75 @@ def test_search_object_searches_the_hit_in_the_libraries_that_were_chosen() -> N
     chosen = factory_of(client, search=SearchSettings(libraries=libraries)).make_search(
         "MCS"
     )
+    catalog = factory_of(
+        client, search=SearchSettings(libraries=libraries)
+    ).make_search(None)
     default = factory_of(client).make_search("MCS")
 
-    assert chosen.libraries == list(libraries)
+    assert chosen.libraries == ["enamine_real_synthons"]
+    assert catalog.libraries == ["onepot"]
     assert chosen.query.smiles == HIT
+    assert catalog.query.smiles == HIT
     assert chosen.fingerprint == "MCS"
     assert default.libraries == list(SearchSettings().libraries)
-    assert default.libraries != chosen.libraries
+
+
+def test_a_library_that_ignores_the_mode_is_searched_once_whatever_the_modes_are() -> (
+    None
+):
+    """A catalogue library runs its own similarity search, so repeating it per mode would send the hit to the third party twice for nothing."""
+    client = base_client()
+    client.project_id = PROJECT
+
+    both = factory_of(
+        client,
+        search=SearchSettings(libraries=("enamine_real_synthons", "onepot")),
+    )
+    catalog_only = factory_of(client, search=SearchSettings(libraries=("onepot",)))
+    one_mode = factory_of(
+        client,
+        search=SearchSettings(
+            modes=("MCS",), libraries=("enamine_real_synthons", "onepot")
+        ),
+    )
+
+    assert both.search_modes() == ["ECFP4", "MCS", None]
+    assert catalog_only.search_modes() == [None]
+    assert one_mode.search_modes() == ["MCS", None]
+    assert factory_of(client).search_modes() == ["ECFP4", "MCS"]
+
+
+def test_the_catalogue_step_is_named_and_labelled_by_its_library_not_by_a_mode() -> (
+    None
+):
+    """Its rows are not scored by a fingerprint, so the step that holds them does not claim one."""
+    client = base_client()
+    client.project_id = PROJECT
+    factory = factory_of(
+        client, search=SearchSettings(libraries=("enamine_real_synthons", "onepot"))
+    )
+
+    step = factory.search_step(None)
+
+    assert parse_execution_name(step.name)[1:3] == (EXECUTION_STEP_SEARCH, "onepot")
+    assert step.label == "ONEPOT"
+    assert step.digest != factory.search_step("ECFP4").digest
+    assert step.digest != factory.search_step("MCS").digest
+
+
+def test_the_catalogue_step_keeps_the_limit_its_library_accepts() -> None:
+    """A limit that only the scored library can fill is cut to what a catalogue-only search takes."""
+    client = base_client()
+    client.project_id = PROJECT
+    settings = SearchSettings(
+        libraries=("enamine_real_synthons", "onepot"), limit=5_000
+    )
+
+    scored = factory_of(client, search=settings).make_search("MCS")
+    catalog = factory_of(client, search=settings).make_search(None)
+
+    assert scored.limit == 5_000
+    assert catalog.limit == LIGAND_SEARCH_CAPPED_LIMIT_MAX
 
 
 def test_enumerator_gets_only_the_settings_that_were_set() -> None:
@@ -1517,6 +2141,48 @@ def test_enumerator_gets_the_hit_the_job_type_the_radius_the_size_and_every_site
     assert (scaffold.radius, scaffold.max_fragment_size) == (3, 7)
 
 
+def test_hydration_never_moves_the_project_of_the_shared_client(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The other worker thread reads the client's project while this one rebuilds, so the rebuild must not be able to move it, not even for an instant."""
+    client = base_client()
+    client.project_id = PROJECT
+    seen: list[Any] = []
+
+    class Moves:
+        """A tool class whose rebuild moves the project of the client it is given."""
+
+        @staticmethod
+        def from_dto(dto: dict[str, Any], *, client: Any) -> Any:
+            client.project_id = None
+            seen.append(client.project_id)
+            client.project_id = dto["projectId"]
+            return SimpleNamespace(client=client)
+
+    factory = factory_of(client)
+    shared = []
+
+    def watch(*_: Any, **__: Any) -> None:
+        shared.append(client.project_id)
+
+    class Watched(Moves):
+        """Records what another worker would read while the rebuild runs."""
+
+        @staticmethod
+        def from_dto(dto: dict[str, Any], *, client: Any) -> Any:
+            rebuilt = Moves.from_dto(dto, client=client)
+            watch()
+            return rebuilt
+
+    rebuilt = factory._hydrate(Watched, {"projectId": OTHER_PROJECT})
+
+    assert shared == [PROJECT], "the shared client moved while a step was rebuilt"
+    assert client.project_id == PROJECT
+    assert rebuilt.client is not client
+    assert rebuilt.client.project_id == PROJECT
+    assert seen == [None]
+
+
 def test_hydration_puts_the_clients_project_back(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1548,6 +2214,56 @@ def test_hydration_puts_the_clients_project_back(
     with pytest.raises(ValueError, match="bad execution"):
         factory._hydrate(Fails, {})
     assert client.project_id == PROJECT
+
+
+def test_two_rebuilds_at_the_same_time_neither_block_nor_move_the_shared_client() -> (
+    None
+):
+    """The two stages rebuild tool objects on their own threads: each works on a copy, so one rebuild waits for nothing and is invisible to the other."""
+    client = base_client()
+    client.project_id = PROJECT
+    factory = factory_of(client)
+    inside = threading.Event()
+    carry_on = threading.Event()
+
+    class Parks:
+        """A tool class whose rebuild moves the project and stays there."""
+
+        @staticmethod
+        def from_dto(dto: dict[str, Any], *, client: Any) -> Any:
+            client.project_id = dto["projectId"]
+            inside.set()
+            carry_on.wait(TIMEOUT)
+            return SimpleNamespace(client=client)
+
+    class Moves:
+        """A tool class whose rebuild moves the project of the client it is given."""
+
+        @staticmethod
+        def from_dto(dto: dict[str, Any], *, client: Any) -> Any:
+            client.project_id = dto["projectId"]
+            return SimpleNamespace(client=client)
+
+    parked: list[Any] = []
+    worker = threading.Thread(
+        target=lambda: parked.append(
+            factory._hydrate(Parks, {"projectId": OTHER_PROJECT})
+        )
+    )
+    worker.start()
+    assert inside.wait(TIMEOUT), "the first rebuild never started"
+    seen = client.project_id
+
+    second = factory._hydrate(Moves, {"projectId": OTHER_PROJECT})
+
+    carry_on.set()
+    worker.join(TIMEOUT)
+    assert not worker.is_alive()
+    assert seen == PROJECT, "the shared client moved while a step was rebuilt"
+    assert client.project_id == PROJECT
+    assert second.client is not client
+    assert parked[0].client is not second.client
+    assert second.client.project_id == PROJECT
 
 
 @pytest.mark.parametrize(
@@ -1943,6 +2659,138 @@ def test_enumerator_cap_hit_is_noted(
     assert not any("site s2" in warning for warning in plan.warnings)
 
 
+def library_rows(libraries: list[str], smiles: list[str]) -> _Read:
+    """Return the results of a search whose rows name the library each hit came from."""
+    frame = pd.DataFrame(
+        {
+            "smiles": pd.Series(smiles, dtype=object),
+            "library": pd.Series(libraries, dtype=object),
+        }
+    )
+    return _Read(frame, None)
+
+
+def test_a_library_that_came_back_with_no_row_is_named_in_the_stage_and_warned_about(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A search completes when one of its libraries falls over, so the libraries that answered are compared with the ones that were asked for."""
+    rows = pool("O", 3)
+    workflow = make_workflow(
+        search=SearchSettings(
+            modes=("MCS",), libraries=("enamine_real_synthons", "onepot")
+        )
+    )
+    outcome = _StepOutcome(
+        search_step("MCS"), library_rows(["enamine_real_synthons"] * 3, rows), False
+    )
+    scripted_steps(monkeypatch, [outcome], [])
+
+    plan = workflow.plan()
+
+    assert "no_rows:onepot" in stage_named(plan, "search").notes
+    assert "no_rows:enamine_real_synthons" not in stage_named(plan, "search").notes
+    assert any(
+        "onepot" in warning and "no rows" in warning for warning in plan.warnings
+    )
+
+
+def test_every_library_answering_leaves_no_note_and_a_result_without_the_column_is_left_alone(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Nothing is claimed about a result that does not say which library each row came from."""
+    rows = pool("O", 2)
+    settings = SearchSettings(
+        modes=("MCS",), libraries=("enamine_real_synthons", "onepot")
+    )
+    both = _StepOutcome(
+        search_step("MCS"),
+        library_rows(["enamine_real_synthons", "onepot"], rows),
+        False,
+    )
+    scripted_steps(monkeypatch, [both], [])
+
+    answered = make_workflow(search=settings).plan()
+
+    scripted_steps(monkeypatch, [outcome_of(search_step("MCS"), rows)], [])
+    unknown = make_workflow(search=settings).plan()
+
+    for plan in (answered, unknown):
+        assert not [
+            note
+            for note in stage_named(plan, "search").notes
+            if note.startswith("no_rows")
+        ]
+        assert not [warning for warning in plan.warnings if "no rows" in warning]
+
+
+def test_an_enumeration_that_returned_fewer_products_than_asked_for_says_so(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The target count is an upper bound: a site that came back short is noted and warned about, even though the tool did not call it capped."""
+    workflow = make_workflow(enumeration=EnumerationSettings(target_count=4))
+    scripted_steps(
+        monkeypatch,
+        [outcome_of(search_step("MCS"), pool("O", 4))],
+        [
+            outcome_of(step_of(EXECUTION_STEP_ENUM, "s1"), pool("F", 3), cap_hit=False),
+            outcome_of(
+                step_of(EXECUTION_STEP_ENUM, "s2"), pool("Cl", 4), cap_hit=False
+            ),
+        ],
+    )
+
+    plan = workflow.plan()
+
+    notes = stage_named(plan, "enumerate").notes
+    assert "below_target:s1" in notes
+    assert "below_target:s2" not in notes
+    assert any(
+        "site s1" in warning and "3 of the 4" in warning for warning in plan.warnings
+    )
+    assert not any("site s2" in warning for warning in plan.warnings)
+
+
+def test_no_target_count_and_an_empty_site_leave_the_shortfall_note_out(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Without a target count there is nothing to fall short of, and a site that returned nothing is already named by its own note."""
+    scripted_steps(
+        monkeypatch,
+        [outcome_of(search_step("MCS"), pool("O", 4))],
+        [
+            outcome_of(step_of(EXECUTION_STEP_ENUM, "s1"), [], cap_hit=False),
+            outcome_of(
+                step_of(EXECUTION_STEP_ENUM, "s2"), pool("Cl", 1), cap_hit=False
+            ),
+        ],
+    )
+
+    open_ended = make_workflow().plan()
+
+    assert not [
+        note
+        for note in stage_named(open_ended, "enumerate").notes
+        if note.startswith("below_target")
+    ]
+
+    scripted_steps(
+        monkeypatch,
+        [outcome_of(search_step("MCS"), pool("O", 4))],
+        [
+            outcome_of(step_of(EXECUTION_STEP_ENUM, "s1"), [], cap_hit=False),
+            outcome_of(
+                step_of(EXECUTION_STEP_ENUM, "s2"), pool("Cl", 1), cap_hit=False
+            ),
+        ],
+    )
+    bounded = make_workflow(enumeration=EnumerationSettings(target_count=2)).plan()
+
+    notes = stage_named(bounded, "enumerate").notes
+    assert "empty_result:s1" in notes
+    assert "below_target:s1" not in notes
+    assert "below_target:s2" in notes
+
+
 def test_plan_stops_with_the_reasons_when_a_step_failed_for_good(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1969,6 +2817,10 @@ def test_plan_stops_with_the_reasons_when_a_step_failed_for_good(
 
     assert "timeout" in str(raised.value)
     assert "MCS" in str(raised.value)
+    assert "limits.max_free_step_attempts" in str(raised.value)
+    assert "Call plan() again" not in str(raised.value), (
+        "the attempts are used up, so a plain repeat creates nothing"
+    )
     search = next(s for s in workflow._stages if s.stage == "search")
     assert (search.n_in, search.n_out, search.n_failed) == (2, 1, 1)
     assert search.reasons == {"execution_failed": 1}
@@ -1996,6 +2848,27 @@ def test_plan_names_a_failed_step_without_an_execution(
 
     with pytest.raises(StageError, match="no execution was created"):
         workflow.plan()
+
+
+def test_another_seed_gives_the_same_pool_because_every_candidate_is_scored(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The diversity pick starts from the best-scoring candidate left, so the seed has nothing to vary here, as the argument says."""
+    rows = pool("O", 12)
+    pools = []
+    for seed in (0, 1, 2147483647):
+        scripted_steps(
+            monkeypatch,
+            [outcome_of(search_step("MCS"), rows)],
+            [outcome_of(step_of(EXECUTION_STEP_ENUM, "s1"), pool("F", 8))],
+        )
+        plan = make_workflow(budget=9, seed=seed).plan()
+        pools.append(plan.candidates["structure_key"].tolist())
+
+    assert len(pools[0]) == 9
+    assert pools[1] == pools[0]
+    assert pools[2] == pools[0]
+    assert len(set(plan.candidates["selected_by"])) > 1
 
 
 def test_plan_with_enumeration_off_records_a_disabled_stage(
@@ -2037,6 +2910,126 @@ def test_plan_returns_the_prescreened_cut_set_and_counts_the_prescreen(
     assert any("local docking-input screen removed 1 of 5" in w for w in plan.warnings)
     assert "local docking-input screen" in caplog.text
     assert len(plan.candidates) == 4
+
+
+def test_a_screen_that_removes_nothing_is_not_warned_about(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A pool the docking tool would take whole gives the caller nothing to read: the warning belongs to a screen that removed something."""
+    workflow = make_workflow()
+    scripted_steps(monkeypatch, [outcome_of(search_step("MCS"), pool("O", 4))], [])
+
+    with caplog.at_level(logging.WARNING, logger=candidate_workflow.logger.name):
+        plan = workflow.plan()
+
+    prescreen = stage_named(plan, "prescreen")
+    assert (prescreen.n_in, prescreen.n_out, prescreen.n_dropped) == (4, 4, 0)
+    assert not any("docking-input screen" in warning for warning in plan.warnings)
+    assert "docking-input screen" not in caplog.text
+
+
+def test_a_plan_after_a_plan_that_stopped_counts_every_stage_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The stages of a call are that call's own: a plan made after one that stopped does not add its counts to the ones already there."""
+    workflow = make_workflow()
+    scripted_steps(
+        monkeypatch,
+        [outcome_of(search_step("MCS"), None, failures=("exec-1: ended Failed",))],
+        [],
+    )
+    with pytest.raises(StageError):
+        workflow.plan()
+    scripted_steps(monkeypatch, [outcome_of(search_step("MCS"), pool("O", 3))], [])
+
+    plan = workflow.plan()
+
+    assert [stage.stage for stage in plan.stages] == [
+        "decompose",
+        "search",
+        "enumerate",
+        "assemble",
+        "prescreen",
+    ]
+    assert [stage.stage for stage in workflow._stages] == [
+        stage.stage for stage in plan.stages
+    ]
+
+
+def test_the_plan_hands_out_a_copy_of_the_sites(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The sites are the run's own map of what it decomposed: a caller reading the plan cannot change what the run enumerates."""
+    workflow = make_workflow()
+    scripted_steps(monkeypatch, [outcome_of(search_step("MCS"), pool("O", 3))], [])
+    plan = workflow.plan()
+    sites = dict(plan.sites)
+
+    plan.sites["s1"] = ()  # type: ignore[index]
+    plan.sites["s3"] = (99,)  # type: ignore[index]
+
+    assert dict(workflow._sites) == sites
+    assert dict(workflow.plan().sites) == sites
+
+
+def test_a_plan_cannot_be_changed_after_it_was_made(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A plan is the record of one call, and what it says is what was decided: it is not a form to fill in."""
+    workflow = make_workflow()
+    scripted_steps(monkeypatch, [outcome_of(search_step("MCS"), pool("O", 3))], [])
+
+    plan = workflow.plan()
+
+    with pytest.raises(FrozenInstanceError):
+        plan.n_shards = 99  # type: ignore[misc]
+    with pytest.raises(FrozenInstanceError):
+        plan.estimated_cost = 1.0  # type: ignore[misc]
+
+
+def test_an_enumeration_that_failed_for_good_stops_the_plan_in_its_own_stage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The stage of the error is the stage that failed, so the advice is about the step the caller has to look at."""
+    workflow = make_workflow()
+    scripted_steps(
+        monkeypatch,
+        [outcome_of(search_step("MCS"), pool("O", 3))],
+        [
+            outcome_of(
+                step_of(EXECUTION_STEP_ENUM, "s1"),
+                None,
+                failures=("exec-9: ended Failed (out of memory)",),
+            )
+        ],
+    )
+
+    with pytest.raises(StageError, match="out of memory") as raised:
+        workflow.plan()
+
+    assert raised.value.stage == "enumerate"
+
+
+def test_a_prescreen_drop_is_listed_with_the_structure_as_it_was_written(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Both halves of the dropped table name the structure the same way, so a row can be found by the text the search returned."""
+    as_written = "OB(O)c1ccc(NC(C)=O)cc1"
+    workflow = make_workflow()
+    scripted_steps(
+        monkeypatch,
+        [outcome_of(search_step("MCS"), [*pool("O", 4), as_written])],
+        [],
+    )
+
+    plan = workflow.plan()
+
+    dropped = workflow.dropped
+    assert as_written != BORON
+    assert (dropped["stage"] == "prescreen").sum() == 1
+    assert as_written in dropped["smiles"].tolist()
+    assert BORON not in dropped["smiles"].tolist()
+    assert as_written not in plan.candidates["smiles"].tolist()
 
 
 def test_plan_skips_the_screen_when_asked(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2291,6 +3284,14 @@ def test_plan_drops_the_enumerated_products_that_lose_the_fixed_core(
     assert set(plan.candidates["smiles"]) == set(expected.candidates["smiles"])
 
 
+def test_a_fixed_core_of_several_motifs_is_refused_at_construction() -> None:
+    """One fixed core is one connected substructure: asking for two motifs at once is refused, not silently read as one of them."""
+    with pytest.raises(ValueError, match="disconnected fragments"):
+        make_workflow(
+            budget=100, fixed_core="[OX2H1]c.[NX3H1]C(=O)CC", core_format="smarts"
+        )
+
+
 def test_plan_applies_the_fixed_core_to_library_hits_when_the_scope_is_all(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2316,6 +3317,30 @@ def test_plan_applies_the_fixed_core_to_library_hits_when_the_scope_is_all(
         fixed_core_scope="all",
     )
     assert set(plan.candidates["smiles"]) == set(expected.candidates["smiles"])
+
+
+def test_second_plan_reads_the_kept_results_with_a_token_too_short_for_a_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The start-of-run check is about the hours of work a run starts: reading what is already kept makes no request and must not be refused."""
+    workflow = make_workflow(limits=RunLimits(min_token_seconds_at_start=7200.0))
+    holder = SimpleNamespace(token=unsigned_token(time.time() + 10**6))
+    workflow._guard = _TokenGuard(
+        holder, margin_seconds=900.0, min_start_seconds=7200.0
+    )
+    calls = scripted_steps(
+        monkeypatch, [outcome_of(search_step("MCS"), pool("O", 4))], []
+    )
+
+    first = workflow.plan()
+    holder.token = unsigned_token(time.time() + 3_600)
+    again = workflow.plan(unit_price=2.0)
+
+    assert calls == [1]
+    assert (
+        again.candidates["candidate_id"].tolist()
+        == first.candidates["candidate_id"].tolist()
+    )
 
 
 def test_second_plan_repeats_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2398,6 +3423,42 @@ def test_plan_rejects_both_price_sources(monkeypatch: pytest.MonkeyPatch) -> Non
     assert calls == []
 
 
+@pytest.mark.parametrize(
+    ("inputs", "named"),
+    [
+        ({"reference_ligand": Ligand.from_smiles(HIT)}, "reference_ligand"),
+        ({"reference_pose": SimpleNamespace()}, "reference_pose"),
+        ({"reference_pose": SimpleNamespace(remote_path=None)}, "reference_pose"),
+    ],
+)
+def test_run_refuses_an_input_the_docking_tool_has_no_file_for_before_anything(
+    monkeypatch: pytest.MonkeyPatch, inputs: dict[str, Any], named: str
+) -> None:
+    """A run that could never dock creates no ligand and no execution: the check is the first thing it does."""
+    setup = rig(monkeypatch, n=3, **inputs)
+
+    with pytest.raises(ValueError, match=named) as raised:
+        setup.workflow.run(max_cost=100.0)
+
+    assert "Nothing was done" in str(raised.value)
+    assert setup.free_calls == []
+    assert setup.registration.calls == [] and setup.docking.calls == []
+    assert setup.platform.entities.requests == []
+
+
+def test_run_accepts_an_input_whose_file_is_still_local(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A structure with a local file is uploaded by the docking step, so the run goes on."""
+    local = Ligand.from_smiles(HIT)
+    local.local_path = "/somewhere/hit.sdf"
+    setup = rig(monkeypatch, n=3, reference_ligand=local)
+
+    setup.workflow.run(max_cost=100.0)
+
+    assert len(setup.docking.calls) == 1
+
+
 def test_plan_probe_requires_a_registered_hit(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2425,6 +3486,7 @@ def test_plan_probe_refuses_inputs_that_are_not_on_the_platform_before_any_reque
     """A plan uploads and registers nothing: a probe whose protein or pose would have to be sent is refused first."""
     hit = hit_ligand()
     hit.id = "hit-ligand-1"
+    hit.remote_path = "ligands/hit.sdf"
     calls = scripted_steps(monkeypatch, [], [])
     monkeypatch.setattr(
         candidate_workflow,
@@ -2441,6 +3503,35 @@ def test_plan_probe_refuses_inputs_that_are_not_on_the_platform_before_any_reque
         workflow.plan(probe_price=True)
 
     assert calls == []
+
+
+def test_plan_probe_refuses_a_hit_that_has_no_structure_file(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A hit registered from a SMILES string alone has no file for the docking tool, and the refusal comes before the free steps, not after them."""
+    hit = hit_ligand()
+    hit.id = "hit-ligand-1"
+    hit.remote_path = None
+    calls = scripted_steps(monkeypatch, [], [])
+    monkeypatch.setattr(
+        candidate_workflow,
+        "sync_inputs",
+        lambda *args: pytest.fail("nothing may be uploaded or registered by a plan"),
+    )
+    workflow = make_workflow(
+        reference_ligand=hit,
+        protein=SimpleNamespace(id="protein-1"),
+        reference_pose=SimpleNamespace(remote_path="poses/hit.sdf"),
+    )
+
+    with pytest.raises(ValueError, match="probe_price") as raised:
+        workflow.plan(probe_price=True)
+
+    assert "reference_ligand.remote_path" in str(raised.value)
+    assert calls == []
+
+    hit.remote_path = "ligands/hit.sdf"
+    workflow._require_probe_inputs_on_platform()
 
 
 def test_plan_estimate_uses_caller_unit_price_and_labels_it(
@@ -2606,6 +3697,7 @@ def probed_workflow(
     """Build a workflow with a registered hit whose free steps are scripted."""
     hit = hit_ligand()
     hit.id = "hit-ligand-1"
+    hit.remote_path = "ligands/hit.sdf"
     kwargs.setdefault("reference_pose", SimpleNamespace(remote_path="poses/hit.sdf"))
     workflow = make_workflow(reference_ligand=hit, **kwargs)
     scripted_steps(monkeypatch, [outcome_of(search_step("MCS"), pool("O", 5))], [])
@@ -2631,6 +3723,7 @@ def test_plan_creates_no_ligand_and_no_paid_execution(
     """The free steps run for real over a platform that has only executions: nothing is registered, uploaded, docked or confirmed."""
     hit = hit_ligand()
     hit.id = "hit-ligand-1"
+    hit.remote_path = "ligands/hit.sdf"
     workflow = make_workflow(
         reference_ligand=hit,
         reference_pose=SimpleNamespace(remote_path="poses/hit.sdf"),
@@ -2771,6 +3864,29 @@ def test_probe_passes_the_docking_settings_that_were_set(
     assert "tool_version" not in kwargs
 
 
+@pytest.mark.parametrize(
+    ("setting", "value"),
+    [
+        ("batch_size", 10),
+        ("tool_version", "9.9.9"),
+        ("mcs_smarts", "c1ccccc1"),
+        ("mcs_smiles", CORE),
+    ],
+)
+def test_every_setting_the_price_of_a_docking_depends_on_reaches_the_probe(
+    monkeypatch: pytest.MonkeyPatch,
+    probe: type[FakeDocking],
+    setting: str,
+    value: Any,
+) -> None:
+    """A version or a substructure changes what the docking does, so a quote read without one is a quote for another run."""
+    workflow = probed_workflow(monkeypatch, docking=DockingSettings(**{setting: value}))
+
+    workflow.plan(probe_price=True)
+
+    assert probe.instances[0].kwargs[setting] == value
+
+
 def test_probe_that_reads_zero_gives_no_estimate_and_says_why(
     monkeypatch: pytest.MonkeyPatch, probe: type[FakeDocking]
 ) -> None:
@@ -2850,19 +3966,47 @@ def test_probe_that_did_not_park_is_cancelled_and_refused(
     assert ("cancel", None) in probe.instances[0].calls
 
 
+@pytest.mark.parametrize(
+    "error",
+    [
+        DeepOriginException(message="gone"),
+        ValueError("Cannot cancel: job is in 'Failed' state"),
+        httpx.ConnectError("connection reset"),
+    ],
+    ids=["platform", "state", "transport"],
+)
 def test_probe_cancel_failure_is_logged_not_raised(
     monkeypatch: pytest.MonkeyPatch,
     probe: type[FakeDocking],
     caplog: pytest.LogCaptureFixture,
+    error: Exception,
 ) -> None:
-    """A quote that cannot be cancelled costs nothing, so the plan still returns its estimate."""
-    probe.cancel_error = DeepOriginException(message="gone")
+    """A quote that cannot be cancelled costs nothing, so the plan still returns its estimate, whichever way the cancel refused."""
+    probe.cancel_error = error
     workflow = probed_workflow(monkeypatch)
 
     with caplog.at_level(logging.WARNING, logger=candidate_workflow.logger.name):
         plan = workflow.plan(probe_price=True)
 
     assert plan.estimate_basis == "probe quote"
+    assert "could not cancel the price probe" in caplog.text
+
+
+def test_a_probe_that_ended_keeps_its_own_error_when_the_cancel_refuses_it(
+    monkeypatch: pytest.MonkeyPatch,
+    probe: type[FakeDocking],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A probe that ended cannot be cancelled: the caller must still read why the probe itself stopped the plan."""
+    probe.status = FAILED
+    probe.cancel_error = ValueError("Cannot cancel: job is in 'Failed' state")
+    workflow = probed_workflow(monkeypatch)
+
+    with caplog.at_level(logging.WARNING, logger=candidate_workflow.logger.name):
+        with pytest.raises(StageError, match="did not park as a quote") as raised:
+            workflow.plan(probe_price=True)
+
+    assert raised.value.stage == "dock"
     assert "could not cancel the price probe" in caplog.text
 
 
@@ -3099,6 +4243,42 @@ def test_status_state_vocabulary(
     assert status_of(rows).state == expected
 
 
+def test_status_notes_a_free_step_the_platform_left_parked_as_a_quote() -> None:
+    """A search or an enumeration parked as a quote is work nothing will finish and nothing will confirm: the run looks finished, so a note has to say it is there."""
+    parked = make_dto(
+        run_id=RUN_ID,
+        step=EXECUTION_STEP_SEARCH,
+        index="ecfp4",
+        status=QUOTED,
+        quote=12.5,
+        session=RUN_ID,
+        project=PROJECT,
+    )
+
+    status = status_of([parked, dock_dto(COMPLETED, quote=1.0)])
+
+    assert status.state == "finished"
+    assert any("parked as quote" in note for note in status.notes)
+    assert any("cancel()" in note for note in status.notes)
+
+
+def test_status_says_nothing_about_a_free_step_that_ran() -> None:
+    """The note is about a parked quote only: a step that completed is not remarked on."""
+    done = make_dto(
+        run_id=RUN_ID,
+        step=EXECUTION_STEP_SEARCH,
+        index="ecfp4",
+        status=COMPLETED,
+        session=RUN_ID,
+        project=PROJECT,
+    )
+
+    status = status_of([done, dock_dto(QUOTED, quote=2.0)])
+
+    assert not any("parked as quote" in note for note in status.notes)
+    assert status.state == "awaiting_approval"
+
+
 def test_status_derives_cost_ledger_from_executions() -> None:
     """Confirmed quotes are committed, parked quotes are quoted, and a cancelled never-started quote is neither."""
     rows = [
@@ -3157,6 +4337,21 @@ def test_status_counts_only_parked_docking_quotes_as_quoted() -> None:
     assert with_docking.state == "awaiting_approval"
 
 
+@pytest.mark.parametrize("missing", [None, "", "not a number"])
+def test_a_parked_quote_without_a_readable_price_does_not_hide_the_others(
+    missing: Any,
+) -> None:
+    """A quote whose price cannot be read is not a reason to report the total as unknown: what is known is still added up."""
+    status = status_of(
+        [
+            dock_dto(QUOTED, quote=4.0, index="r0-s0"),
+            dock_dto(QUOTED, quote=missing, index="r0-s1"),
+        ]
+    )
+
+    assert status.quoted_cost == pytest.approx(4.0)
+
+
 def test_status_notes_what_the_totals_do_not_show() -> None:
     """Duplicate names, an enumeration that cannot be cancelled and a run with no docking are noted."""
     enum = make_dto(
@@ -3186,6 +4381,77 @@ def test_status_notes_what_the_totals_do_not_show() -> None:
         "a listing that shows nothing is not proof that nothing exists"
     )
     assert "lags or hides" in listing_note
+
+
+def search_dto(status: str, index: str = "ecfp4") -> dict[str, Any]:
+    """Return the execution a platform lists for a search of one mode."""
+    return make_dto(
+        run_id=RUN_ID,
+        step=EXECUTION_STEP_SEARCH,
+        index=index,
+        params=SEARCH_PARAMS,
+        status=status,
+        session=RUN_ID,
+        project=PROJECT,
+    )
+
+
+def test_an_attempt_that_failed_and_its_retry_are_not_a_duplicate_name() -> None:
+    """A step that was created again carries the name of the attempt that failed: only one of the two is live."""
+    notes = status_of(
+        [search_dto(FAILED), search_dto(COMPLETED), dock_dto(COMPLETED)]
+    ).notes
+
+    assert not any("more than one live execution" in note for note in notes), notes
+
+
+def test_two_live_executions_with_names_of_their_own_are_not_duplicates() -> None:
+    """The note counts names used twice, not executions."""
+    notes = status_of(
+        [search_dto(COMPLETED), enum_dto(COMPLETED), dock_dto(COMPLETED)]
+    ).notes
+
+    assert not any("more than one live execution" in note for note in notes), notes
+
+
+def test_a_running_search_is_not_reported_as_an_enumeration_that_cannot_be_cancelled() -> (
+    None
+):
+    """Only an enumeration the service has taken finishes by itself: a running search can be cancelled."""
+    notes = status_of(
+        [search_dto(RUNNING), enum_dto(COMPLETED), dock_dto(COMPLETED)]
+    ).notes
+
+    assert not any("cannot be cancelled" in note for note in notes), notes
+
+
+def test_a_run_whose_listing_shows_a_docking_execution_is_not_told_there_is_none() -> (
+    None
+):
+    """One docking row is enough: the note is about a listing that shows the free steps alone."""
+    notes = status_of([search_dto(COMPLETED), dock_dto(COMPLETED)]).notes
+
+    assert not any("no docking execution" in note for note in notes), notes
+
+
+def test_a_run_with_no_execution_at_all_is_not_told_it_has_only_made_its_free_steps() -> (
+    None
+):
+    """A listing with nothing in it says nothing about what was run."""
+    status = status_of([])
+
+    assert status.state == "not_started"
+    assert not any("no docking execution" in note for note in status.notes)
+
+
+def test_a_status_cannot_be_changed_after_it_was_read() -> None:
+    """A status is what the platform showed at the moment it was read, not a place to keep a guess in."""
+    status = status_of([dock_dto(COMPLETED, quote=1.0)])
+
+    with pytest.raises(FrozenInstanceError):
+        status.state = "finished"  # type: ignore[misc]
+    with pytest.raises(FrozenInstanceError):
+        status.committed_cost = 0.0  # type: ignore[misc]
 
 
 def test_status_says_when_the_token_has_no_readable_expiry() -> None:
@@ -3266,6 +4532,33 @@ def test_deep_status_with_every_candidate_scored_has_no_gap(
     assert dock.reasons == {}
 
 
+def test_deep_status_reads_the_scores_of_the_docking_executions_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A score is read for the run's docking executions and for each candidate once: a free step is not a source of poses, and a candidate docked twice is one candidate."""
+    scores = pd.DataFrame(
+        {
+            "ligand_id": ["L1", "L2"],
+            "pose_score": [1.0, 2.0],
+            "constrained": [True, True],
+        }
+    )
+    workflow, seen = deep_workflow(monkeypatch, scores)
+    workflow._table = pd.DataFrame(
+        {"smiles": ["CCO", "CCN", "CCO"], "ligand_id": ["L1", "L2", "L1"]}
+    )
+    docking = dock_dto(COMPLETED, quote=1.0)
+    rows = [search_dto(COMPLETED), enum_dto(COMPLETED), docking]
+
+    status = status_of(rows, deep=True, workflow=workflow)
+
+    assert seen["execution_ids"] == [docking["executionId"]]
+    assert seen["ligand_ids"] == ["L1", "L2"]
+    assert status.has_gaps is False
+    dock = next(stage for stage in status.stages if stage.stage == "dock")
+    assert (dock.n_in, dock.n_out) == (2, 2)
+
+
 def test_deep_status_leaves_the_answers_unknown_and_says_why(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -3284,6 +4577,23 @@ def test_deep_status_leaves_the_answers_unknown_and_says_why(
     empty._table = pd.DataFrame({"smiles": ["CCO"], "ligand_id": [None]})
     nothing = status_of([dock_dto(COMPLETED)], deep=True, workflow=empty)
     assert any("has a ligand id yet" in note for note in nothing.notes)
+
+
+@pytest.mark.parametrize("protein", [SimpleNamespace(id=None), SimpleNamespace(id="")])
+def test_deep_status_of_a_run_whose_protein_never_reached_the_platform(
+    protein: Any,
+) -> None:
+    """A run that stopped before the protein was synced can still be looked at: the read is skipped with a note instead of raising."""
+    workflow = make_workflow(protein=protein)
+    workflow._table = pd.DataFrame(
+        {"smiles": ["CCO", "CCN"], "ligand_id": ["L1", "L2"]}
+    )
+
+    status = status_of([dock_dto(COMPLETED, quote=1.0)], deep=True, workflow=workflow)
+
+    assert status.has_gaps is None and status.free_docked is None
+    assert any("protein" in note for note in status.notes)
+    assert "dock" not in [stage.stage for stage in status.stages]
 
 
 # -- cancel ----------------------------------------------------------------------
@@ -3328,6 +4638,46 @@ def test_cancel_cancels_cancellable_and_reports_direct_executions() -> None:
     )
     assert status.state == "running"
     assert status.quoted_cost == 0.0
+
+
+def enum_dto(status: str, index: str = "s1") -> dict[str, Any]:
+    """Return the execution a platform lists for an enumeration of one site."""
+    return make_dto(
+        run_id=RUN_ID,
+        step=EXECUTION_STEP_ENUM,
+        index=index,
+        status=status,
+        session=RUN_ID,
+        project=PROJECT,
+    )
+
+
+def test_cancel_cancels_an_enumeration_that_is_parked_as_a_quote() -> None:
+    """A parked enumeration is not running, nothing finishes it by itself, and the workflow cancels such a quote elsewhere: cancel() must cancel it too."""
+    parked = enum_dto(QUOTED)
+    workflow = make_workflow()
+    workflow._client = FakePlatform([parked])
+
+    status = workflow.cancel()
+
+    cancelled = [
+        target for kind, target in workflow._client.executions.calls if kind == "cancel"
+    ]
+    assert cancelled == [parked["executionId"]]
+    assert not any("finishes by itself" in note for note in status.notes)
+
+
+@pytest.mark.parametrize("status", [RUNNING, QUEUED, CREATED])
+def test_cancel_leaves_an_enumeration_that_has_not_been_quoted(status: str) -> None:
+    """An enumeration that the service has taken is not cancelled, and the note says so."""
+    started = enum_dto(status)
+    workflow = make_workflow()
+    workflow._client = FakePlatform([started])
+
+    status_after = workflow.cancel()
+
+    assert "cancel" not in workflow._client.executions.kinds()
+    assert any("finishes by itself" in note for note in status_after.notes)
 
 
 def test_cancel_rereads_on_conflict() -> None:
@@ -3382,6 +4732,58 @@ def test_cancel_notes_a_failure_and_carries_on_with_the_others(
     assert workflow._client.executions.kinds().count("cancel") == 2
     assert sum("could not be cancelled" in note for note in status.notes) == 1
     assert "could not cancel" in caplog.text
+
+
+def test_cancel_carries_on_when_the_platform_cannot_be_reached_for_one_execution(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A connection that drops on one cancel is a note, not the end of the loop: the other executions are still cancelled."""
+    first = dock_dto(QUOTED, quote=2.0, index="r0-s0")
+    second = dock_dto(RUNNING, index="r0-s1")
+    workflow = make_workflow()
+    workflow._client = FakePlatform([first, second])
+    workflow._client.executions.cancel_errors = [httpx.ConnectError("connection reset")]
+
+    with caplog.at_level(logging.WARNING, logger=candidate_workflow.logger.name):
+        status = workflow.cancel()
+
+    cancelled = [
+        target for kind, target in workflow._client.executions.calls if kind == "cancel"
+    ]
+    assert cancelled == [first["executionId"], second["executionId"]]
+    assert (
+        workflow._client.executions.find(second["executionId"])["status"] == CANCELLED
+    )
+    assert sum("could not be cancelled" in note for note in status.notes) == 1
+    assert any("connection reset" in note for note in status.notes)
+    assert "could not cancel" in caplog.text
+
+
+def test_a_parked_quote_is_still_refused_when_the_platform_cannot_be_reached(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The designed refusal is what the caller sees, not the transport error of the cancel that went with it."""
+    step = step_of(EXECUTION_STEP_SEARCH, "ecfp4")
+    platform = FakePlatform([dto_of(step, status=QUOTED)])
+    platform.executions.cancel_errors = [httpx.ConnectError("connection reset")]
+
+    with caplog.at_level(logging.WARNING, logger=candidate_workflow.logger.name):
+        with pytest.raises(ApprovalError):
+            runner_of(platform).run([step])
+
+    assert "could not cancel the parked quote" in caplog.text
+
+
+def test_cancel_does_not_turn_an_unexpected_error_into_a_note() -> None:
+    """Only a refusal of the platform and a connection that drops are notes: anything else is a fault of this code and must reach the caller."""
+    workflow = make_workflow()
+    workflow._client = FakePlatform([dock_dto(QUOTED, quote=2.0)])
+    workflow._client.executions.cancel_errors = [
+        TypeError("cancel() takes no argument")
+    ]
+
+    with pytest.raises(TypeError, match="takes no argument"):
+        workflow.cancel()
 
 
 def test_cancel_gives_up_after_two_conflicts() -> None:
@@ -3524,6 +4926,14 @@ class FakeEntities:
         """Return every update entry that was sent, in order."""
         return [entry for request in self.requests for entry in request["updates"]]
 
+    @property
+    def state(self) -> dict[str, dict[str, Any]]:
+        """Return what each ligand carries after every update: the last write wins."""
+        state: dict[str, dict[str, Any]] = {}
+        for entry in self.updates:
+            state.setdefault(entry["id"], {}).update(entry["set"])
+        return state
+
     def batch_update(
         self,
         entity: str,
@@ -3568,6 +4978,7 @@ class ScriptedRegistration:
         error: BaseException | None = None,
         error_with_outcome: str | None = None,
         on_call: Callable[[], None] | None = None,
+        platform: Any = None,
     ) -> None:
         """Say which positions are existing ligands, unresolved, or share another one's ligand."""
         self.existing = set(existing)
@@ -3576,7 +4987,28 @@ class ScriptedRegistration:
         self.error = error
         self.error_with_outcome = error_with_outcome
         self.on_call = on_call
+        self.platform = platform
         self.calls: list[dict[str, Any]] = []
+
+    def owned_names(
+        self, table: pd.DataFrame, ids: Sequence[str | None]
+    ) -> dict[str, str]:
+        """Return the name each owned ligand carries on the platform, as a look-up would read it.
+
+        The fake platform keeps what the earlier calls wrote, so a candidate
+        whose ligand an earlier call renamed is reported under that name.
+        """
+        if self.platform is None:
+            return {}
+        written = self.platform.entities.state
+        names: dict[str, str] = {}
+        for position, (candidate_id, ligand_id) in enumerate(
+            zip(table["candidate_id"], ids, strict=True)
+        ):
+            name = written.get(str(ligand_id), {}).get("name")
+            if position not in self.existing and isinstance(name, str):
+                names[str(candidate_id)] = name
+        return names
 
     def outcome(self, candidates: pd.DataFrame) -> RegistrationOutcome:
         """Build the registration of ``candidates`` as scripted."""
@@ -3615,7 +5047,9 @@ class ScriptedRegistration:
             {"registration_unresolved": len(lost)} if len(lost) else {},
             (f"created:{labels.count(CREATED_LABEL)}",),
         )
-        return RegistrationOutcome(table, dropped, (stage,), 0)
+        return RegistrationOutcome(
+            table, dropped, (stage,), 0, self.owned_names(table, ids)
+        )
 
     def __call__(
         self, client: Any, candidates: pd.DataFrame, **kwargs: Any
@@ -3674,6 +5108,30 @@ def dock_table(
     return table
 
 
+def dropped_frame(rows: pd.DataFrame) -> pd.DataFrame:
+    """Build the dropped rows of a docking, as the real one lists them.
+
+    Every candidate that has a ligand and ended without a score is listed, with
+    the structure under the key the docking stage reads and a detail that names
+    the candidate.
+    """
+    return pd.DataFrame(
+        {
+            "smiles": rows["structure_key"],
+            "source": rows["source"],
+            "stage": "dock",
+            "reason": rows["dock_reason"],
+            "detail": [
+                f"{candidate}: {reason}"
+                for candidate, reason in zip(
+                    rows["candidate_id"], rows["dock_reason"], strict=True
+                )
+            ],
+        },
+        columns=["smiles", "source", "stage", "reason", "detail"],
+    ).astype(object)
+
+
 class ScriptedDocking:
     """Stands in for ``dock_in_shards``: it scores rows by position and records its calls."""
 
@@ -3724,7 +5182,7 @@ class ScriptedDocking:
         )
         return DockOutcome(
             table=table,
-            dropped=table[status != "scored"].iloc[:, :0],
+            dropped=dropped_frame(table[status != "scored"]),
             stages=(stage,),
             committed_cost=1.5,
             executions=pd.DataFrame(),
@@ -3774,6 +5232,7 @@ def rig(
     fake_docking: ScriptedDocking | None = None,
     rows: list[dict[str, Any]] | None = None,
     missing: int = 0,
+    platform: RunPlatform | None = None,
     **overrides: Any,
 ) -> SimpleNamespace:
     """Build a workflow whose free steps, registration and docking are scripted.
@@ -3781,6 +5240,8 @@ def rig(
     The workflow assembles ``n`` real candidates; its client is a fake platform
     that lists ``rows`` and records every ligand update. The look-up that a
     resumed run makes finds every candidate but the last ``missing`` ones.
+    Passing the ``platform`` of an earlier rig makes a second call of the same
+    run on a new instance, which finds what the first call wrote.
     """
     workflow = make_workflow(**overrides)
     free_calls = scripted_steps(
@@ -3792,7 +5253,8 @@ def rig(
     monkeypatch.setattr(candidate_workflow, "dock_in_shards", docking)
     lookups = ScriptedLookup(missing=missing)
     monkeypatch.setattr(candidate_workflow, "find_ligands", lookups)
-    workflow._client = RunPlatform(rows)
+    workflow._client = platform if platform is not None else RunPlatform(rows)
+    registration.platform = workflow._client
     return SimpleNamespace(
         workflow=workflow,
         registration=registration,
@@ -4039,6 +5501,27 @@ def test_an_estimate_clearly_above_the_cap_is_still_refused_by_the_tolerance_mar
     assert setup.registration.calls == []
 
 
+def test_the_amount_an_approval_stop_carries_is_the_one_held_against_the_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stop on an estimate carries the estimate and says so; one on quotes carries the quotes."""
+    setup = rig(monkeypatch, n=6)
+
+    with pytest.raises(ApprovalError) as estimate:
+        setup.workflow.run(max_cost=5.0, unit_price=1.0)
+
+    assert estimate.value.quoted == pytest.approx(6.0)
+    assert "estimate" in str(estimate.value)
+    assert (estimate.value.committed, estimate.value.cap) == (0.0, 5.0)
+
+    quoted = rig(monkeypatch, n=6, fake_docking=ScriptedDocking(approval_error=True))
+    with pytest.raises(ApprovalError) as refused:
+        quoted.workflow.run(max_cost=5.0)
+
+    assert refused.value.quoted == pytest.approx(99.0)
+    assert "estimate" not in str(refused.value)
+
+
 def test_the_advice_after_an_estimate_stop_says_what_a_run_id_allows(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -4128,14 +5611,78 @@ def test_a_pool_that_a_docked_run_does_not_hold_is_refused_before_any_registrati
     text = str(raised.value)
     assert "4 of 6" in text and PROJECT in text
     assert RUN_ID in text
-    for name in ("budget (now 20)", "seed", "shares", "exclude", "property filters"):
+    for name in ("budget, now 20", "shares", "exclude", "property filters"):
         assert name in text, name
+    assert "seed" not in text, "the seed does not change the pool of this workflow"
+    assert "one molecule" in text, "the look-up is named as the other cause"
     assert raised.value.step == EXECUTION_STEP_DOCK
+    assert "max_unresolved_fraction" in raised.value.footer
     assert "new run id" in raised.value.footer
     assert setup.registration.calls == []
     assert setup.docking.calls == []
     assert len(setup.lookups.calls) == 1, "one look-up, nothing written"
     assert len(setup.workflow.candidates) == 6, "the free steps' result stays readable"
+
+
+def test_a_resume_refused_by_the_look_up_can_go_on_with_a_higher_tolerance(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The way out the message names costs nothing: the same call with the tolerance raised registers and docks."""
+    refused = rig(monkeypatch, n=6, rows=[docking_row()], missing=4)
+    with pytest.raises(RunMismatchError) as raised:
+        refused.workflow.run(max_cost=100.0)
+    assert "0.6" in raised.value.footer, "the fraction the call needs is named"
+
+    allowed = rig(
+        monkeypatch,
+        n=6,
+        rows=[docking_row()],
+        missing=4,
+        limits=RunLimits(max_unresolved_fraction=1.0),
+    )
+    allowed.workflow.run(max_cost=100.0)
+
+    assert len(allowed.registration.calls) == 1
+    assert len(allowed.docking.calls) == 1
+    assert allowed.lookups.calls == [], (
+        "a check that can never refuse makes no look-up of its own"
+    )
+
+
+def test_a_first_docking_layout_without_every_candidate_is_warned_about(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A candidate that has no ligand yet is not in the layout the run is resumed against."""
+    setup = rig(
+        monkeypatch, n=6, fake_registration=ScriptedRegistration(unresolved=[5])
+    )
+
+    with caplog.at_level(logging.WARNING, logger=candidate_workflow.logger.name):
+        setup.workflow.run(max_cost=100.0)
+
+    warned = [
+        r.getMessage() for r in caplog.records if "docking layout" in r.getMessage()
+    ]
+    assert len(warned) == 1 and "1 of 6" in warned[0] and RUN_ID in warned[0]
+    assert "exclude=" in warned[0] and "new run id" in warned[0]
+    assert len(setup.docking.calls[0]["candidates"]) == 5
+
+
+def test_a_resume_of_a_docked_run_does_not_warn_about_the_layout(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The warning is about the call that makes the layout, not about one that adopts it."""
+    setup = rig(
+        monkeypatch,
+        n=6,
+        rows=[docking_row()],
+        fake_registration=ScriptedRegistration(unresolved=[5]),
+    )
+
+    with caplog.at_level(logging.WARNING, logger=candidate_workflow.logger.name):
+        setup.workflow.run(max_cost=100.0)
+
+    assert not [r for r in caplog.records if "docking layout" in r.getMessage()]
 
 
 def test_a_docked_run_whose_candidates_all_have_ligands_registers_as_before(
@@ -5173,6 +6720,38 @@ def test_ingestion_pending_rows_are_not_gaps_and_not_ranked(
     }
 
 
+def test_a_run_that_leaves_candidates_pending_says_so(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A final batch smaller than final_size because results are not readable yet is not silent."""
+    specs = [{"status": "pending", "reason": "ingestion_pending"}] * 5
+    setup = rig(monkeypatch, n=6, final_size=3, fake_docking=ScriptedDocking(specs))
+
+    with caplog.at_level(logging.WARNING, logger=candidate_workflow.logger.name):
+        final = setup.workflow.run(max_cost=100.0)
+
+    assert len(final) == 1, "only the one readable candidate is ranked"
+    assert setup.workflow.status().has_gaps is False
+    said = [
+        r.getMessage() for r in caplog.records if "no readable result" in r.getMessage()
+    ]
+    assert len(said) == 1 and "5 candidate(s)" in said[0] and RUN_ID in said[0]
+    pending = setup.workflow.dropped.query("reason == 'ingestion_pending'")
+    assert len(pending) == 5, "they are listed with the reason as well"
+
+
+def test_a_run_without_pending_candidates_says_nothing_about_them(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The remark is about the state it describes, not about every run."""
+    setup = rig(monkeypatch, n=3)
+
+    with caplog.at_level(logging.WARNING, logger=candidate_workflow.logger.name):
+        setup.workflow.run(max_cost=100.0)
+
+    assert not [r for r in caplog.records if "no readable result" in r.getMessage()]
+
+
 def test_has_gaps_reflects_failed_and_skipped_rows(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -5268,6 +6847,68 @@ def test_the_deep_status_keeps_one_docking_stage(
     assert status.has_gaps is True
 
 
+def test_the_deep_status_keeps_the_stages_in_the_order_of_the_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The docking stage read from the results takes the place of the one the run recorded, with its notes."""
+    setup = rig(monkeypatch)
+    setup.workflow.run(max_cost=100.0)
+    shallow = setup.workflow.status()
+    recorded = next(stage for stage in shallow.stages if stage.stage == "dock")
+    setup.platform.executions.rows = [
+        make_dto(
+            run_id=RUN_ID,
+            step=EXECUTION_STEP_DOCK,
+            index="r0-s0",
+            session=RUN_ID,
+            project=PROJECT,
+            status=COMPLETED,
+            quote=1.0,
+        )
+    ]
+    scores = pd.DataFrame(
+        {
+            "ligand_id": [f"{LIGAND_PREFIX}{i:03d}" for i in range(4)],
+            "constrained": True,
+        }
+    )
+    monkeypatch.setattr(candidate_workflow, "read_scores", lambda *a, **k: scores)
+
+    status = setup.workflow.status(deep=True)
+
+    assert [stage.stage for stage in status.stages] == [
+        stage.stage for stage in shallow.stages
+    ]
+    assert [stage.stage for stage in status.stages][-1] == "annotate"
+    dock = next(stage for stage in status.stages if stage.stage == "dock")
+    assert dock.notes == recorded.notes and dock.notes
+    assert (dock.n_in, dock.n_out, dock.n_failed) == (6, 4, 2), "the counts are read"
+
+
+def test_the_deep_status_adds_a_docking_stage_the_instance_does_not_have(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An instance that registered but never recorded a docking stage gets the read one."""
+    setup = rig(monkeypatch)
+    setup.workflow.run(max_cost=100.0)
+    setup.workflow._stages = tuple(
+        stage for stage in setup.workflow._stages if stage.stage != "dock"
+    )
+    setup.platform.executions.rows = [dock_dto(COMPLETED, quote=1.0)]
+    scores = pd.DataFrame(
+        {
+            "ligand_id": [f"{LIGAND_PREFIX}{i:03d}" for i in range(6)],
+            "constrained": True,
+        }
+    )
+    monkeypatch.setattr(candidate_workflow, "read_scores", lambda *a, **k: scores)
+
+    status = setup.workflow.status(deep=True)
+
+    assert [stage.stage for stage in status.stages][-1] == "dock"
+    assert next(s for s in status.stages if s.stage == "dock").notes == ()
+
+
 def test_the_deep_status_keeps_what_the_run_found_when_it_cannot_read(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -5288,6 +6929,44 @@ def test_the_deep_status_keeps_what_the_run_found_when_it_cannot_read(
 
     assert status.has_gaps is False and status.free_docked == 0
     assert any("not final" in note for note in status.notes)
+
+
+def test_a_candidate_that_ends_without_a_score_is_listed_with_its_detail(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The docking stage's own listing reaches the dropped candidates: it is the only place with the detail."""
+    docking = ScriptedDocking(
+        [{"status": "failed", "reason": "dock_preflight_rejected"}]
+    )
+    setup = rig(monkeypatch, n=3, fake_docking=docking)
+
+    setup.workflow.run(max_cost=100.0)
+
+    dropped = setup.workflow.dropped
+    dock_rows = dropped[dropped["stage"] == "dock"]
+    assert len(dock_rows) == 1
+    assert dock_rows["reason"].tolist() == ["dock_preflight_rejected"]
+    assert dock_rows["detail"].str.contains("dock_preflight_rejected").all()
+    table = setup.workflow.candidates
+    assert dock_rows["smiles"].isin(table["smiles"]).all(), (
+        "the structure is spelled as its source wrote it"
+    )
+    kept = table[table["dock_status"] == "failed"]
+    assert len(kept) == 1, "the candidate stays in the table too"
+    assert_nothing_is_lost(setup.workflow)
+
+
+def test_a_second_call_lists_the_candidates_that_failed_once_each(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The listing of a call is the state of that call, not of every call before it."""
+    setup = rig(monkeypatch, n=3, fake_docking=ScriptedDocking([{"status": "failed"}]))
+    setup.workflow.run(max_cost=100.0)
+
+    setup.workflow.run(max_cost=100.0)
+
+    dropped = setup.workflow.dropped
+    assert len(dropped[dropped["stage"] == "dock"]) == 1
 
 
 # -- running: annotation ----------------------------------------------------------
@@ -5456,6 +7135,144 @@ def test_created_ligand_stays_owned_after_annotation_and_resume(
         assert tags[LIGAND_TAG_RUN_NAME] == "my-run"
         assert tags["session"] == RUN_ID
     assert second.platform.entities.updates == written
+
+
+def labelled(setup: SimpleNamespace) -> dict[str, dict[str, Any]]:
+    """Return the ligands that carry the run's name tag, with their name and rank."""
+    return {
+        ligand_id: {
+            "name": fields["name"],
+            "rank": fields["tags"].get(LIGAND_TAG_RANK),
+        }
+        for ligand_id, fields in setup.platform.entities.state.items()
+        if fields["tags"].get(LIGAND_TAG_RUN_NAME) is not None
+    }
+
+
+def test_a_smaller_final_batch_takes_the_name_and_the_rank_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A later call of the same run with a smaller final batch unnames the ligands that left it."""
+    first = rig(monkeypatch, n=6, final_size=4, run_name="my-run")
+    first.workflow.run(max_cost=100.0)
+    assert len(labelled(first)) == 4
+
+    second = rig(
+        monkeypatch, n=6, final_size=2, run_name="my-run", platform=first.platform
+    )
+    final = second.workflow.run(max_cost=100.0)
+
+    now = labelled(second)
+    assert set(now) == set(final["ligand_id"]), "only the final batch stays labelled"
+    assert sorted(entry["name"] for entry in now.values()) == [
+        "my-run-0001",
+        "my-run-0002",
+    ]
+    names = [fields["name"] for fields in second.platform.entities.state.values()]
+    assert len(names) == len(set(names)), "no two ligands carry the same name"
+    left = second.workflow.candidates.query("ligand_id not in @now and rank <= 4")
+    for _, row in left.iterrows():
+        written = second.platform.entities.state[row["ligand_id"]]
+        assert written["name"] == row["candidate_id"], "the neutral name is restored"
+        assert LIGAND_TAG_RANK not in written["tags"]
+        assert written["tags"][LIGAND_TAG_PARENT] == normalize_structure(HIT), (
+            "the parent tag stays, so the run still owns the ligand"
+        )
+    annotate = next(s for s in second.workflow._stages if s.stage == "annotate")
+    assert "retracted:2" in annotate.notes
+    assert (annotate.n_in, annotate.n_out) == (2, 2), "the counts are the final batch"
+
+
+def test_a_candidate_that_scores_best_on_a_later_call_does_not_leave_a_twin(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A candidate the cap skipped, docked and ranked first by a later call, takes the name of the one it displaced."""
+    skipped = ScriptedDocking([{"status": "skipped", "reason": "cost_cap"}])
+    first = rig(monkeypatch, n=3, final_size=1, fake_docking=skipped, run_name="my-run")
+    first.workflow.run(max_cost=100.0)
+    assert [entry["name"] for entry in labelled(first).values()] == ["my-run-0001"]
+
+    best = ScriptedDocking([{"score": 99.0}])
+    second = rig(
+        monkeypatch,
+        n=3,
+        final_size=1,
+        fake_docking=best,
+        run_name="my-run",
+        platform=first.platform,
+    )
+    final = second.workflow.run(max_cost=100.0)
+
+    now = labelled(second)
+    assert set(now) == set(final["ligand_id"])
+    assert [entry["name"] for entry in now.values()] == ["my-run-0001"]
+    names = [fields["name"] for fields in second.platform.entities.state.values()]
+    assert len(names) == len(set(names)), "no two ligands carry the same name"
+
+
+def test_a_final_batch_that_only_changes_order_takes_nothing_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The ligands of the final batch are renamed by their new rank and none is unnamed."""
+    first = rig(monkeypatch, n=3, final_size=2, run_name="my-run")
+    first.workflow.run(max_cost=100.0)
+    turned = ScriptedDocking([{"score": 97.0}, {"score": 99.0}, {"score": 98.0}])
+    second = rig(
+        monkeypatch,
+        n=3,
+        final_size=2,
+        fake_docking=turned,
+        run_name="my-run",
+        platform=first.platform,
+    )
+
+    final = second.workflow.run(max_cost=100.0)
+
+    now = labelled(second)
+    assert set(now) == set(final["ligand_id"])
+    assert sorted(entry["name"] for entry in now.values()) == [
+        "my-run-0001",
+        "my-run-0002",
+    ]
+    assert all("name" in entry["set"] for entry in second.platform.entities.updates)
+    annotate = next(s for s in second.workflow._stages if s.stage == "annotate")
+    assert not any(note.startswith("retracted") for note in annotate.notes)
+
+
+def test_calling_again_with_the_same_final_batch_writes_the_same_thing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A repeat of the same call sends the same annotation and takes nothing back."""
+    first = rig(monkeypatch, n=4, final_size=2, run_name="my-run")
+    first.workflow.run(max_cost=100.0)
+    written = list(first.platform.entities.updates)
+    second = rig(
+        monkeypatch, n=4, final_size=2, run_name="my-run", platform=first.platform
+    )
+
+    second.workflow.run(max_cost=100.0)
+
+    assert second.platform.entities.updates == written * 2
+    annotate = next(s for s in second.workflow._stages if s.stage == "annotate")
+    assert not any(note.startswith("retracted") for note in annotate.notes)
+
+
+def test_a_ligand_a_run_never_annotated_is_not_written_to_when_the_batch_shrinks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only the ligands that carry a name this run wrote are taken back; the others are left alone."""
+    first = rig(monkeypatch, n=6, final_size=2, run_name="my-run")
+    first.workflow.run(max_cost=100.0)
+    second = rig(
+        monkeypatch, n=6, final_size=1, run_name="my-run", platform=first.platform
+    )
+
+    second.workflow.run(max_cost=100.0)
+
+    touched = {entry["id"] for entry in second.platform.entities.updates}
+    assert touched == {f"{LIGAND_PREFIX}005", f"{LIGAND_PREFIX}004"}, (
+        "the four candidates that were never in a final batch are not written to"
+    )
 
 
 def test_annotation_failure_is_counted_not_raised(

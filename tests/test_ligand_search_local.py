@@ -17,6 +17,7 @@ from deeporigin.exceptions import DeepOriginException
 from deeporigin.platform.constants import TOOL_KEYS_AND_VERSIONS
 from deeporigin.utils.constants import LIGAND_SEARCH_RESULTS_CSV_COLUMNS
 from tests.conftest import check_tool_exists
+from tests.mock_server.faults import MockFaults
 from tests.mock_server.routers.tools import (
     MOCK_LIGAND_SEARCH_FAIL_LIGAND_ID,
     MOCK_LIGAND_SEARCH_FAIL_REASON,
@@ -202,6 +203,34 @@ def test_ligand_search_catalog_columns_are_blank_for_every_row(
     assert df["vendor_url"].isna().all()
 
 
+def test_ligand_search_price_and_supplier_risk_are_populated_for_onepot_only(
+    client: DeepOriginClient,
+) -> None:
+    """The documented split between the two libraries is checked, not assumed.
+
+    ``LIGAND_SEARCH_RESULTS_CSV_COLUMNS`` says these two columns are filled in
+    for catalog hits only; a reconstructed hit has no supplier to price.
+    """
+    _assert_tool_available(client)
+    search = LigandSearch(
+        query=_query(),
+        libraries=["enamine_real_synthons", "onepot"],
+        limit=100,
+        client=client,
+    )
+
+    df = search.run(poll_interval=_POLL)
+
+    onepot = df[df["library"] == "onepot"]
+    real = df[df["library"] == "enamine_real_synthons"]
+    assert not onepot.empty
+    assert not real.empty
+    assert onepot["price_usd"].notna().all()
+    assert onepot["supplier_risk"].notna().all()
+    assert real["price_usd"].isna().all()
+    assert real["supplier_risk"].isna().all()
+
+
 def test_ligand_search_respects_libraries(client: DeepOriginClient) -> None:
     """Only the requested libraries appear, and onepot alone reports ONEPOT."""
     _assert_tool_available(client)
@@ -220,6 +249,98 @@ def test_ligand_search_respects_libraries(client: DeepOriginClient) -> None:
     assert set(df["library"]) == {"enamine_real_synthons", "onepot"}
     assert len(df) == 2 * MOCK_LIGAND_SEARCH_HITS_PER_LIBRARY
     assert both.search_mode == "MCS"
+
+
+def _mock_hits(
+    client: DeepOriginClient, fingerprint: str, limit: int = 100
+) -> pd.DataFrame:
+    """Return the hits of one similarity mode over both libraries."""
+    search = LigandSearch(
+        query=_query(),
+        libraries=["enamine_real_synthons", "onepot"],
+        fingerprint=fingerprint,
+        limit=limit,
+        client=client,
+    )
+    return search.run(poll_interval=_POLL)
+
+
+def _structures(hits: pd.DataFrame, library: str) -> list[str]:
+    """Return the structures one library contributed, in the order they came back."""
+    return hits[hits["library"] == library]["smiles"].tolist()
+
+
+def test_the_two_similarity_modes_of_the_mock_overlap_in_part(
+    client: DeepOriginClient,
+) -> None:
+    """Each mode finds structures the other does not, and ranks the shared ones differently.
+
+    A pool built from several modes has something to merge and something to
+    keep only if the modes differ, so the mock must not answer both the same.
+    """
+    _assert_tool_available(client)
+    real = "enamine_real_synthons"
+
+    mcs = _structures(_mock_hits(client, "MCS"), real)
+    ecfp4 = _structures(_mock_hits(client, "ECFP4"), real)
+
+    assert len(mcs) == len(ecfp4) == MOCK_LIGAND_SEARCH_HITS_PER_LIBRARY
+    assert len(set(mcs)) == len(mcs)
+    shared = set(mcs) & set(ecfp4)
+    assert len(shared) == 20
+    assert set(mcs) - shared and set(ecfp4) - shared
+    assert [smiles for smiles in mcs if smiles in shared] != [
+        smiles for smiles in ecfp4 if smiles in shared
+    ], "the shared structures must come back in another order"
+
+
+def test_the_catalog_library_of_the_mock_answers_the_same_whatever_the_mode(
+    client: DeepOriginClient,
+) -> None:
+    """A catalog library runs its own search and is given no mode, so the mode must not change its hits."""
+    _assert_tool_available(client)
+
+    mcs = _mock_hits(client, "MCS")
+    ecfp4 = _mock_hits(client, "ECFP4")
+
+    assert _structures(mcs, "onepot") == _structures(ecfp4, "onepot")
+    assert _structures(mcs, "onepot")
+    assert _structures(mcs, "enamine_real_synthons") != _structures(
+        ecfp4, "enamine_real_synthons"
+    )
+
+
+def test_a_structure_the_mock_returns_carries_the_same_key_in_every_mode(
+    client: DeepOriginClient,
+) -> None:
+    """A caller that merges hits on the key must see the same overlap as one that merges on the structure."""
+    _assert_tool_available(client)
+    mcs = _mock_hits(client, "MCS")
+    ecfp4 = _mock_hits(client, "ECFP4")
+
+    keys = dict(zip(mcs["smiles"], mcs["inchikey"], strict=True))
+    keys_again = dict(zip(ecfp4["smiles"], ecfp4["inchikey"], strict=True))
+
+    assert len(set(keys.values())) == len(keys)
+    for smiles, key in keys_again.items():
+        assert keys.get(smiles, key) == key
+    shared = set(keys) & set(keys_again)
+    assert {keys[smiles] for smiles in shared} == {
+        keys_again[smiles] for smiles in shared
+    }
+
+
+def test_an_empty_search_mode_leaves_a_catalog_library_alone(
+    client: DeepOriginClient, mock_faults: MockFaults
+) -> None:
+    """The fault empties the library the mode belongs to: a library that searches by its own method still answers."""
+    _assert_tool_available(client)
+    mock_faults.search_empty_modes = {"ECFP4"}
+
+    hits = _mock_hits(client, "ECFP4")
+
+    assert set(hits["library"]) == {"onepot"}
+    assert len(hits) == MOCK_LIGAND_SEARCH_HITS_PER_LIBRARY
 
 
 def test_ligand_search_limit_applies_after_merging_libraries(
@@ -377,6 +498,41 @@ def test_ligand_search_run_that_outlasts_its_timeout_keeps_running(
 
     assert search.id is not None
     assert search.status == "Running"
+
+
+def test_ligand_search_run_after_a_timeout_does_not_submit_a_second_search(
+    client: DeepOriginClient,
+) -> None:
+    """A second run() on a search that is still going is refused, not submitted.
+
+    Submitting again would orphan the first execution: the instance would point
+    at the new one while the old one kept running.
+    """
+    _assert_tool_available(client)
+    cfg = TOOL_KEYS_AND_VERSIONS["ligand_search"]
+
+    def stored() -> set[str]:
+        listed = client.executions.list(tool_key=cfg["tool_key"], fetch_all_pages=True)
+        return {dto["executionId"] for dto in listed["data"]}
+
+    search = LigandSearch(
+        query=_query(MOCK_LIGAND_SEARCH_STALL_LIGAND_ID), client=client
+    )
+    with pytest.raises(DeepOriginException, match="still running"):
+        _run_with_deadline(search, seconds=20, timeout=0.3, poll_interval=_POLL)
+    first = search.id
+    after_first = stored()
+
+    with pytest.raises(ValueError, match="already"):
+        search.run(timeout=0.3, poll_interval=_POLL)
+
+    assert search.id == first
+    assert stored() == after_first
+    # start() refuses the same way, and a duplicate is the documented way out.
+    with pytest.raises(ValueError, match="Cannot start"):
+        search.start()
+    copy = search.duplicate()
+    assert copy.id is None
 
 
 @pytest.mark.parametrize("onepot_only", [False, True], ids=["queued", "direct"])
@@ -844,6 +1000,28 @@ def test_ligand_search_duplicate_clears_result_metadata_and_can_start(
     copy.wait(timeout=30.0, poll_interval=0.1)
     assert len(copy.get_results()) == 5
     assert copy.row_count == 5
+
+
+def test_ligand_search_duplicate_keeps_no_execution_data_of_the_source(
+    client: DeepOriginClient,
+) -> None:
+    """Lifecycle reads on a copy report no data rather than raising."""
+    _assert_tool_available(client)
+    search = LigandSearch(query=_query(), limit=3, client=client)
+    search.run(poll_interval=_POLL)
+    assert search.dto is not None
+
+    copy = search.duplicate()
+
+    assert copy.dto is None
+    assert copy.progress is None
+    assert copy.runtime is None
+    assert copy.created_at is None
+    assert copy.completed_at is None
+    assert copy.session is None
+    # The source keeps everything.
+    assert search.created_at is not None
+    assert search.dto is not None
 
 
 def test_ligand_search_wait_accepts_whole_second_timeout_and_poll_interval(

@@ -241,6 +241,46 @@ def test_get_jsonb_sort_uses_offset_pagination():
     assert "cursor" not in second_body
 
 
+def test_get_jsonb_sort_stops_on_a_page_that_is_not_full() -> None:
+    """Without ``meta.hasMore`` the paging stops at the first page that is not full."""
+    fake_client = _RecordingResultsClient(
+        [
+            {"data": [{"id": str(i)} for i in range(3)], "meta": {}},
+            {"data": [{"id": "last"}], "meta": {}},
+        ]
+    )
+    results = Results(fake_client)  # type: ignore[arg-type]
+
+    response = results.get(
+        result_type="pose", sort={"pose_score": "desc"}, limit=None, page_size=3
+    )
+
+    assert [row["id"] for row in response["data"]] == ["0", "1", "2", "last"]
+    assert len(fake_client.post_json_bodies) == 2
+    assert [body["offset"] for body in fake_client.post_json_bodies] == [0, 3]
+
+
+def test_get_hands_back_a_body_that_is_not_a_page_of_records() -> None:
+    """A body without a list of records is returned as it came, for either pagination."""
+    for sort in ({"pose_score": "desc"}, {"measured_at": "desc"}):
+        fake_client = _RecordingResultsClient([{"error": "boom", "statusCode": 500}])
+        results = Results(fake_client)  # type: ignore[arg-type]
+
+        response = results.get(result_type="pose", sort=sort, limit=None)
+
+        assert response == {"error": "boom", "statusCode": 500}
+        assert "data" not in response
+
+
+def test_get_hands_back_a_body_that_is_not_a_mapping() -> None:
+    """A body that is not a mapping at all cannot be read as records either."""
+    fake_client = _RecordingResultsClient([])
+    fake_client.post_json = lambda _url, *, body: ["not", "a", "page"]  # type: ignore[assignment]
+    results = Results(fake_client)  # type: ignore[arg-type]
+
+    assert results.get(result_type="pose", limit=None) == {"data": None}
+
+
 def test_get_canonical_sort_uses_cursor_pagination():
     """Canonical sort keys continue to paginate with cursor tokens."""
     fake_client = _RecordingResultsClient(

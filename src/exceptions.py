@@ -177,37 +177,43 @@ class WorkflowError(DeepOriginException):
 class StageError(WorkflowError):
     """A stage could not finish.
 
-    The state of the work stays on the platform, so the run can be resumed by
-    calling it again with the same run id. Raised for an interrupt, a rejection
-    that is not specific to one ligand, an ingestion timeout, an empty pool and
-    similar stops.
+    Raised where one step of a run stops without a result to carry on with: an
+    empty pool, a rejection that is not specific to one row, an interrupt, a
+    timeout and similar stops. ``stage`` names the step and ``fix`` says what
+    the caller can do next.
+
+    What to do about it depends on the step, and the message says so. A step
+    that is a computation, such as assembling a pool, is simply called again
+    once its arguments or its sources are corrected; nothing was left behind.
     """
 
 
 class RegistrationError(WorkflowError):
     """Registering candidates as platform ligands stopped before any docking.
 
-    Raised before the first write when the project has no room for the new
-    ligands or when a look-up of the project's ligands cannot be trusted, after
-    a chunk whose create merged into an existing ligand, and after the last
-    write when too many candidates could not be matched to a ligand. Nothing is
-    lost either way: ligands that were created stay, and calling the
-    registration again finds them and sends nothing for them.
+    It is raised before the first write when the project has no room for the
+    new ligands, or when a look-up of the project's ligands cannot be trusted;
+    while the writing goes on, after a chunk whose create merged into an
+    existing ligand, after a single-row chunk whose ligand the look-up could
+    not find, and when a look-up answer stops being a listing part way
+    through; and after the last write when too many candidates could not be
+    matched to a ligand. Nothing is lost in any of these cases: ligands that
+    were created stay, and calling the registration again finds them and sends
+    nothing for them.
 
     Attributes:
         registered: Candidates that have a platform ligand (created or found)
-            when the stop came after the last write. It is 0 for the stop before
-            the first write, even though the look-ups for existing ligands have
-            already run by then.
+            when the stop came after the first write. It is 0 for a stop before
+            it, even though the look-ups for existing ligands have already run
+            by then.
         unresolved: Candidates that could not be matched to a ligand.
         remaining: Candidates that still have to be created: those in chunks
             that were never sent. It is set for the stop because the project has
-            no room for the new ligands, for a stop after a chunk that merged
-            into a ligand, and for a stop after a first write that the look-up
-            could not see. It is 0 for the other stops.
-        outcome: The partial result of a stop after the last write, or ``None``
-            for the stop before the first write. It is typed loosely because the
-            result type belongs to the code that raises the error.
+            no room for the new ligands and for every stop during the writing.
+            It is 0 for the other stops.
+        outcome: The partial result of a stop after the first write, or ``None``
+            for a stop before it. It is typed loosely because the result type
+            belongs to the code that raises the error.
     """
 
     def __init__(
@@ -239,18 +245,28 @@ class RegistrationError(WorkflowError):
         self.outcome = outcome
 
 
+RUN_MISMATCH_FIX = (
+    "Use a new run id to start a new run, or restore the earlier inputs to "
+    "continue this one."
+)
+"""What :class:`RunMismatchError` advises when the raiser gives no ``fix``."""
+
+
 class RunMismatchError(WorkflowError):
-    """The inputs of a step changed since the run id was first used.
+    """A run id was used again for work it does not match.
 
     Every platform step of a run is recognised by its name, and the name carries
     a short hash of the step's inputs. Finding an execution of the same step and
-    position under another hash means the run was started with other inputs, so
-    it must not adopt that execution. A run id used for another project raises
-    it too, with no step.
+    position under another hash, one the run could still adopt or has already
+    paid for, means the run was started with other inputs, so it must not adopt
+    that execution. Where a run id is bound to something else it no longer
+    matches, such as another project, the raiser leaves ``step`` and ``index``
+    empty; a step that has no position sets ``step`` alone.
 
     Attributes:
         step: The step whose inputs changed (``""`` when no step is involved).
-        index: The position of the step (``""`` when no step is involved).
+        index: The position of the step (``""`` when no step is involved, and
+            also when the step has no position).
     """
 
     def __init__(
@@ -259,27 +275,27 @@ class RunMismatchError(WorkflowError):
         *,
         step: str = "",
         index: str = "",
+        stage: str | None = None,
+        status: object | None = None,
         fix: str | None = None,
     ):
-        """Store the message, the step and its position.
+        """Store the message, the step, its position and the state it stopped in.
 
         Args:
             message: What went wrong.
             step: The step whose inputs changed.
             index: The position of the step.
-            fix: What the caller can do next. Defaults to advice to use a new
-                run id.
+            stage: Name of the stage that stopped, as on every workflow error.
+            status: Snapshot of the workflow state when it stopped.
+            fix: What the caller can do next. ``None`` means
+                :data:`RUN_MISMATCH_FIX`; an empty string means no advice at
+                all.
         """
         super().__init__(
             message,
-            fix=(
-                fix
-                if fix is not None
-                else (
-                    "Use a new run id to start a new run, or restore the "
-                    "earlier inputs to continue this one."
-                )
-            ),
+            stage=stage,
+            status=status,
+            fix=(RUN_MISMATCH_FIX if fix is None else fix),
         )
         self.step = step
         self.index = index
@@ -293,9 +309,17 @@ class ApprovalError(WorkflowError):
     caller gave. Nothing was spent by the stop. Quotes are free, so raising the
     cap and calling again quotes the work again at no cost.
 
+    It is also raised when a step that was expected to cost nothing is found
+    parked as a quote, which no cap would have let through: the message names
+    the step, and ``quoted``, ``committed`` and ``cap`` are then the defaults
+    below, because no cap was being applied.
+
     Attributes:
-        quoted: The total of the quotes that were refused, or ``None`` when it
-            is not known (an estimate stopped before any quote).
+        quoted: What was held against the cap: the total of the quotes that were
+            refused, or the estimate of a stop that came before anything was
+            quoted. The message says which of the two it is, and a stop on an
+            estimate says so in those words. ``None`` when neither is known, as
+            for a step that was never meant to be quoted at all.
         committed: What the run had already committed when it stopped.
         cap: The spending cap that applied, or ``None`` when there was none.
         outcome: The partial result when the stop came after some work had been
