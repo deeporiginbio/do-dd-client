@@ -5256,6 +5256,16 @@ def test_inputs_without_a_platform_id_after_syncing_are_refused_by_name(
         )
 
 
+def test_a_plan_with_no_shards_has_no_layout_to_refuse_whatever_the_run_holds() -> None:
+    """The layout check of an empty plan returns at once, even when the run already has executions."""
+    holds = pd.DataFrame({"name": ["cw:run:dock:r0-s0:abc"]})
+
+    assert (
+        sharded_docking._Driver._require_known_layout(SimpleNamespace(), [], holds)
+        is None
+    )
+
+
 def test_a_listing_that_hides_many_executions_names_the_first_few_and_counts_the_rest() -> (
     None
 ):
