@@ -819,14 +819,32 @@ def test_padding_around_the_core_is_tolerated():
 
 @pytest.mark.parametrize("core_format", ["smarts", "smiles"])
 @pytest.mark.parametrize("smiles", [[], ["Cc1ccc(F)cc1"]])
-def test_mixed_isotope_and_map_number_labels_are_rejected(core_format, smiles):
+@pytest.mark.parametrize(
+    "core",
+    [
+        "[1*]c1ccc([*:2])cc1",
+        # an atom written with both is labelled by its map number, so this is
+        # the same mix: RDKit matches no structure against either spelling
+        "[1*]c1ccc([1*:2])cc1",
+        "[1*]c1ccc([5*:2])cc1",
+    ],
+)
+def test_mixed_isotope_and_map_number_labels_are_rejected(core_format, smiles, core):
     with pytest.raises(ValueError, match="mix"):
-        decompose_rgroups(
-            _frame(smiles), core="[1*]c1ccc([*:2])cc1", core_format=core_format
-        )
+        decompose_rgroups(_frame(smiles), core=core, core_format=core_format)
 
 
-@pytest.mark.parametrize("core", ["[1*]c1ccc([2*])cc1", "[*:1]c1ccc([*:2])cc1"])
+@pytest.mark.parametrize(
+    "core",
+    [
+        "[1*]c1ccc([2*])cc1",
+        "[*:1]c1ccc([*:2])cc1",
+        # atoms written with both an isotope and a map number are labelled by
+        # the map number, in one style or the other
+        "[*:1]c1ccc([5*:2])cc1",
+        "[5*:1]c1ccc([6*:2])cc1",
+    ],
+)
 def test_uniform_label_styles_work(core):
     out = decompose_rgroups(_frame(["Cc1ccc(F)cc1"]), core=core)
     assert out.loc[0, "rgroup_status"] == "ok"
