@@ -1284,6 +1284,11 @@ _DETAIL_NOT_RETRIED = (
     "no pose came back for this ligand, and it was not docked again because the "
     "spending cap was reached: raise max_cost and call again to dock it again"
 )
+_LAYOUT_FIX = (
+    "Call again with the inputs, the candidates and the shard_size of the first "
+    "call: its executions are then adopted and nothing is paid twice. Or use a "
+    "new run id."
+)
 _DETAIL_HELD_BY_UNREAD = (
     "no pose came back for this ligand, and it was not docked again because a "
     "shard of its round could not be read yet: call again with the same run id"
@@ -2306,14 +2311,11 @@ class _Driver:
         if self._stop.is_set():
             return
         self._identify(shard)
-        row = self._find(shard, rows)
+        row = self._find_here(shard, rows)
+        moved = None if row is not None else self._find_moved(shard, rows)
         if row is not None and row[_STATUS] != _QUOTED:
             self._take(shard, row)
-        elif self._has_parts(shard, rows):
-            self._adopt_parts(shard, row, rows)
-        elif row is not None:
-            self._take(shard, row)
-        elif (moved := self._find_moved(shard, rows)) is not None:
+        elif moved is not None:
             logger.info(
                 "dock: %s is for the same ligands as %s, which an earlier shard "
                 "layout made; adopting it",
@@ -2321,6 +2323,10 @@ class _Driver:
                 moved[_NAME],
             )
             self._take(shard, moved)
+        elif self._has_parts(shard, rows):
+            self._adopt_parts(shard, row, rows)
+        elif row is not None:
+            self._take(shard, row)
         else:
             self._create(shard)
 
@@ -2393,14 +2399,14 @@ class _Driver:
                 in the run under other inputs.
         """
         self._identify(shard)
-        row = self._find(shard, rows)
+        row = self._find_here(shard, rows)
         if row is not None and row[_STATUS] != _QUOTED:
+            return False
+        if row is None and self._find_moved(shard, rows) is not None:
             return False
         if self._has_parts(shard, rows):
             return any(self._needs_create(part, rows) for part in self._parts(shard))
-        if row is not None:
-            return False
-        return self._find_moved(shard, rows) is None
+        return row is None
 
     def _require_known_layout(self, shards: list[_Shard], rows: pd.DataFrame) -> None:
         """Refuse a shard layout that would dock again what another layout paid for.
@@ -2451,11 +2457,7 @@ class _Driver:
             "Nothing was created or confirmed.",
             step=EXECUTION_STEP_DOCK,
             index=str(unknown[0][_INDEX]),
-            fix=(
-                "Call again with the shard_size and the candidates of the first "
-                "call: its executions are then adopted and nothing is paid twice. "
-                "Or use a new run id."
-            ),
+            fix=_LAYOUT_FIX,
         )
 
     def _identify(self, shard: _Shard) -> None:
@@ -2473,6 +2475,37 @@ class _Driver:
         shard.name = execution_name(
             self._ctx.run_id, EXECUTION_STEP_DOCK, shard.index, params
         )
+
+    def _find_here(self, shard: _Shard, rows: pd.DataFrame) -> pd.Series | None:
+        """Find the execution of a shard, and name the setting to restore when one is in the way.
+
+        A position holds the inputs and the ligands of the call that planned
+        it, so a call that passes other inputs, other candidates or another
+        ``shard_size`` finds another shard at it. The generic advice (a new run
+        id) pays for every shard again, while restoring what the first call
+        passed pays nothing, so the advice here names ``shard_size`` too, which
+        the generic one never mentions.
+
+        Args:
+            shard: The shard, with its name and hash set.
+            rows: The run's executions.
+
+        Returns:
+            The row, or ``None`` when there is none.
+
+        Raises:
+            RunMismatchError: If the position exists in the run under other inputs.
+        """
+        try:
+            return self._find(shard, rows)
+        except RunMismatchError as error:
+            raise RunMismatchError(
+                error.user_message,
+                step=EXECUTION_STEP_DOCK,
+                index=shard.index,
+                stage=_DOCK_STAGE,
+                fix=_LAYOUT_FIX,
+            ) from error
 
     @staticmethod
     def _find(shard: _Shard, rows: pd.DataFrame) -> pd.Series | None:
@@ -2529,7 +2562,7 @@ class _Driver:
             return False
         for part in self._parts(shard):
             self._identify(part)
-            if self._find(part, rows) is not None or self._has_parts(part, rows):
+            if self._find_here(part, rows) is not None or self._has_parts(part, rows):
                 return True
         return False
 

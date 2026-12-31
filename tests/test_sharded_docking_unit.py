@@ -3157,6 +3157,87 @@ def test_a_smaller_shard_size_after_a_split_adopts_the_parts_and_pays_nothing_tw
     assert set(platform.statuses().values()) == {"Completed"}
 
 
+def paid_parts_of_eight() -> FakePlatform:
+    """Dock 32 ligands in shards of 16 on a platform that refuses a create above 8 ligands.
+
+    Every shard is split in two parts of 8, so four executions are paid for.
+    """
+    platform = FakePlatform(max_create_ligands=8)
+    outcome = run_dock(
+        platform,
+        candidates_of(32),
+        settings=DockingSettings(shard_size=16),
+        max_cost=100.0,
+    )
+    assert counts(platform) == (6, 4)
+    assert outcome.committed_cost == pytest.approx(32.0)
+    return platform
+
+
+def test_a_shard_size_equal_to_the_part_size_adopts_the_parts() -> None:
+    """Shards of 8 are exactly the parts a split made, so they are adopted although no shard sits at their position."""
+    platform = paid_parts_of_eight()
+
+    again = run_dock(
+        platform,
+        candidates_of(32),
+        settings=DockingSettings(shard_size=8),
+        max_cost=100.0,
+    )
+
+    assert counts(platform) == (6, 4), "no create and no confirm"
+    assert again.committed_cost == pytest.approx(32.0)
+    assert statuses_of(again) == ["scored"] * 32
+
+
+def test_a_resume_at_another_shard_size_says_which_setting_to_restore() -> None:
+    """Shards of another size hold other ligands at a position that exists: the advice names shard_size."""
+    platform = FakePlatform()
+    run_dock(
+        platform,
+        candidates_of(8),
+        settings=DockingSettings(shard_size=4),
+        max_cost=100.0,
+    )
+    before = counts(platform)
+
+    with pytest.raises(RunMismatchError) as caught:
+        run_dock(
+            platform,
+            candidates_of(8),
+            settings=DockingSettings(shard_size=8),
+            max_cost=100.0,
+        )
+
+    assert counts(platform) == before, "nothing was created or confirmed"
+    assert "shard_size" in caught.value.footer
+    assert "new run id" in caught.value.footer
+    assert caught.value.step == "dock"
+
+
+def test_a_resume_at_a_smaller_shard_size_says_which_setting_to_restore() -> None:
+    """The same advice when the second call plans smaller shards than the first."""
+    platform = FakePlatform()
+    run_dock(
+        platform,
+        candidates_of(8),
+        settings=DockingSettings(shard_size=8),
+        max_cost=100.0,
+    )
+    before = counts(platform)
+
+    with pytest.raises(RunMismatchError) as caught:
+        run_dock(
+            platform,
+            candidates_of(8),
+            settings=DockingSettings(shard_size=4),
+            max_cost=100.0,
+        )
+
+    assert counts(platform) == before
+    assert "shard_size" in caught.value.footer
+
+
 def test_a_shard_size_that_matches_no_part_of_a_split_is_refused_before_any_create() -> (
     None
 ):
