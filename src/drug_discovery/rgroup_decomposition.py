@@ -368,7 +368,9 @@ def _check_attachment_labels(core: Chem.Mol) -> None:
     ):
         raise ValueError(
             "Attachment points mix isotope labels such as [1*] with map "
-            "numbers such as [*:2]; use one style for all of them."
+            "numbers such as [*:2]; use one style for all of them. An "
+            "attachment point written with both, such as [1*:2], counts as a "
+            "map number."
         )
     # RDKit labels an attachment point by its map number when it has one and
     # falls back to the isotope, so an atom written with both (`[5*:1]`) is
