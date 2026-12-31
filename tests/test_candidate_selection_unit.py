@@ -3109,6 +3109,29 @@ def test_a_bound_on_the_edge_of_a_whole_number_column_compares_exactly(
     )["smiles"].tolist() == ["C", "CC"]
 
 
+def test_a_wider_bound_is_still_read_at_the_width_of_the_column() -> None:
+    """A float64 bound on a float32 column is rounded like a plain float one."""
+    df = _pool(["C", "CC", "CCC"], logp=np.array([4.2, 0.1, 500.1], dtype="float32"))
+    assert filter_by_properties(
+        df, [PropertyFilter("logp", minimum=np.float64(4.2))], on_missing="keep"
+    )["smiles"].tolist() == ["C", "CCC"]
+    assert filter_by_properties(
+        df, [PropertyFilter("logp", maximum=np.float64(500.1))], on_missing="keep"
+    )["smiles"].tolist() == ["C", "CC", "CCC"]
+
+
+def test_a_float_bound_on_a_large_whole_number_column_is_rounded_first() -> None:
+    """A bound written as a float still separates two neighbouring whole numbers."""
+    limit = 2**53
+    df = _pool(["C", "CC"], count=np.array([limit, limit + 1], dtype="int64"))
+    assert filter_by_properties(
+        df, [PropertyFilter("count", maximum=float(limit))], on_missing="keep"
+    )["smiles"].tolist() == ["C"]
+    assert filter_by_properties(
+        df, [PropertyFilter("count", exclusive_minimum=float(limit))], on_missing="keep"
+    )["smiles"].tolist() == ["CC"]
+
+
 # -- dates are not property values --------------------------------------------
 
 
