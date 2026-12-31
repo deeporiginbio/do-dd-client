@@ -30,6 +30,8 @@ from deeporigin.drug_discovery.run_identity import execution_name
 from deeporigin.utils.constants import (
     CANDIDATE_BUDGET_MAX,
     CANDIDATE_DOCK_TABLE_DTYPES,
+    CANDIDATE_MAX_ATOMS,
+    CANDIDATE_MAX_SMILES_CHARS,
     CANDIDATE_PROPERTY_REASON_PREFIX,
     CANDIDATE_REASONS,
     CANDIDATE_TABLE_DTYPES,
@@ -53,6 +55,13 @@ PAGE = (
     / "dd"
     / "tools"
     / "candidate-workflow.md"
+)
+SELECTION_PAGE = (
+    Path(__file__).resolve().parent.parent
+    / "docs"
+    / "dd"
+    / "ref"
+    / "candidate_selection.md"
 )
 NOTEBOOK = (
     Path(__file__).resolve().parent.parent
@@ -580,6 +589,17 @@ def test_the_page_says_the_plan_counts_the_first_round_of_shards_only():
     ) in text
     assert "`DockingSettings.max_gap_rounds`) add to them" in text
     assert "What bounds the spending is the cap you give `run()`" in text
+
+
+def test_the_selection_page_states_the_limits_the_code_enforces() -> None:
+    """The page gives the two size limits with their numbers; the numbers are the constants', so one cannot move without the other."""
+    text = " ".join(SELECTION_PAGE.read_text(encoding="utf-8").split())
+
+    assert f"`CANDIDATE_MAX_ATOMS` atoms ({CANDIDATE_MAX_ATOMS})" in text
+    assert (
+        f"`CANDIDATE_MAX_SMILES_CHARS` ({CANDIDATE_MAX_SMILES_CHARS:,} characters"
+        in text
+    )
 
 
 def test_the_page_says_the_capped_note_also_covers_the_tools_own_limit():
