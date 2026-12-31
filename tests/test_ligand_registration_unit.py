@@ -36,6 +36,7 @@ from deeporigin.utils.constants import (
     CANDIDATE_REGISTRATION_UNRESOLVED,
     LIGAND_LOOKUP_BATCH_SIZE,
     LIGAND_REGISTRATION_FIRST_CHUNK_ROWS,
+    LIGAND_REGISTRATION_PROBE_ROWS,
     LIGAND_REGISTRATION_UNRESOLVED_TOLERATED,
     LIGAND_TAG_PARENT,
     LIGAND_TAG_RANK,
@@ -1180,6 +1181,88 @@ def test_distinct_ligands_are_not_reported_as_shared(
 # -- error policy ---------------------------------------------------------------------------
 
 
+def two_spellings_of_one_new_molecule() -> tuple[FakeEntities, pd.DataFrame]:
+    """Return a fake and two candidates the platform treats as one new molecule."""
+    fake = FakeEntities()
+    fake.identity_of = {ETHANOL: "ethanol", ETHANOL_OTHER_SPELLING: "ethanol"}
+    fake.fault = lambda rows: Fault(http_error(409)) if len(rows) > 1 else None
+    candidates = pd.DataFrame(
+        {
+            "candidate_id": ["abcdefgh-000000", "abcdefgh-000001"],
+            "structure_key": [ETHANOL, ETHANOL_OTHER_SPELLING],
+            "source": ["search:ecfp4"] * 2,
+        }
+    )
+    return fake, candidates
+
+
+def land_last(fake: FakeEntities, structure: str) -> None:
+    """Hold the one-row request for ``structure`` until another one has landed."""
+    original = fake.batch_create_ligands
+    landed = threading.Event()
+
+    def create(*, rows: list[dict[str, Any]], retry: bool = True) -> dict[str, Any]:
+        if len(rows) == 1 and rows[0]["smiles"] == structure:
+            landed.wait(5)
+            return original(rows=rows, retry=retry)
+        answer = original(rows=rows, retry=retry)
+        landed.set()
+        return answer
+
+    fake.batch_create_ligands = create  # type: ignore[method-assign]
+
+
+@pytest.mark.parametrize("held", [ETHANOL, ETHANOL_OTHER_SPELLING])
+def test_a_rolled_back_batch_of_two_spellings_shares_a_ligand_whatever_lands_first(
+    held: str,
+) -> None:
+    """The row whose request landed second is the shared one, and neither order stops the call.
+
+    The two rows go out concurrently after the 409, so which of them inserts and
+    which merges is decided by the platform, not by the order of the rows. The
+    merge is into a ligand this very call made, so it is never a merge into a
+    ligand the call had not met.
+    """
+    fake, candidates = two_spellings_of_one_new_molecule()
+    land_last(fake, held)
+
+    outcome = register(fake, candidates, max_workers=2)
+
+    assert outcome.table["ligand_id"].nunique() == 1
+    assert sorted(outcome.table["registration"]) == [CREATED, EXISTING]
+    assert outcome.n_overwritten == 1
+    assert "shared:1" in outcome.stages[0].notes
+    assert_stage_invariant(outcome)
+
+
+def test_a_merge_onto_a_ligand_of_the_same_batch_does_not_hide_a_foreign_merge() -> (
+    None
+):
+    """A ligand the call had not met is still a foreign merge in the same fallback."""
+    fake, candidates = two_spellings_of_one_new_molecule()
+    candidates = pd.concat(
+        [
+            candidates,
+            pd.DataFrame(
+                {
+                    "candidate_id": ["abcdefgh-000002"],
+                    "structure_key": [PROPANOL],
+                    "source": ["search:ecfp4"],
+                }
+            ),
+        ],
+        ignore_index=True,
+    )
+    theirs = seeded_user_ligand(fake, PROPANOL)
+    fake.blind_searches = 2  # the adoption look-ups miss the user's ligand
+
+    with pytest.raises(RegistrationError, match="merged into by a create") as caught:
+        register(fake, candidates, max_workers=3)
+
+    assert theirs["version"] == 2
+    assert "1 existing ligand(s)" in str(caught.value)
+
+
 def test_batch_conflict_falls_back_to_single_rows() -> None:
     """A rolled-back batch is sent row by row, and every row ends up bound."""
     fake = FakeEntities()
@@ -2196,16 +2279,97 @@ def test_the_first_chunk_is_whole_when_merges_are_allowed() -> None:
 
 
 @pytest.mark.usefixtures("single_row_first_chunk")
-def test_a_first_row_the_database_skips_cannot_be_looked_up_and_does_not_stop() -> None:
-    """A row without a ligand proves nothing about the look-up: the next chunk follows."""
+def test_a_first_row_the_database_skips_keeps_the_next_chunk_small_too() -> None:
+    """A row without a ligand proves nothing about the look-up, so one row follows.
+
+    The next row is the one that proves it, and only then does the rest go out
+    in one chunk.
+    """
     fake = FakeEntities()
     candidates = make_candidates(4)
     fake.skip = {candidates.loc[0, "structure_key"]}
 
     outcome = register(fake, candidates, chunk_size=500)
 
-    assert [len(call) for call in fake.creates] == [1, 3]
+    assert [len(call) for call in fake.creates] == [1, 1, 2]
     assert outcome.stages[0].n_failed == 1
+    assert set(outcome.table["registration"][1:]) == {CREATED}
+
+
+@pytest.mark.usefixtures("single_row_first_chunk")
+def test_a_blind_look_up_behind_a_skipped_first_row_costs_one_ligand_at_most() -> None:
+    """A look-up that sees nothing cannot hide behind a row the database skipped.
+
+    The first row leaves no ligand, so the chunk after it is one row again
+    instead of the whole rest, and the merge it makes stops the call with the
+    other ligands of the project untouched.
+    """
+    fake = FakeEntities()
+    candidates = make_candidates(6)
+    theirs = [
+        seeded_user_ligand(fake, candidates.loc[i, "structure_key"])
+        for i in range(1, 6)
+    ]
+    fake.skip = {candidates.loc[0, "structure_key"]}
+    blind_to_everything(fake)
+
+    with pytest.raises(RegistrationError, match="merged into by a create"):
+        register(fake, candidates, chunk_size=500)
+
+    assert [len(call) for call in fake.creates] == [1, 1]
+    assert sum(not keeps_its_name_and_tags(record) for record in theirs) == 1
+
+
+@pytest.mark.usefixtures("single_row_first_chunk")
+def test_a_blind_look_up_behind_an_unechoed_first_row_stops_before_a_whole_chunk() -> (
+    None
+):
+    """An unechoed create leaves the row unbound, which proves nothing either."""
+    fake = FakeEntities()
+    candidates = make_candidates(6)
+    theirs = [
+        seeded_user_ligand(fake, candidates.loc[i, "structure_key"])
+        for i in range(2, 6)
+    ]
+    fake.unechoed = {candidates.loc[0, "candidate_id"]}
+    blind_to_everything(fake)
+
+    with pytest.raises(RegistrationError) as caught:
+        register(fake, candidates, chunk_size=500)
+
+    assert [len(call) for call in fake.creates] == [1, 1]
+    assert all(keeps_its_name_and_tags(record) for record in theirs)
+    assert caught.value.remaining == 4
+
+
+@pytest.mark.usefixtures("single_row_first_chunk")
+def test_rows_that_leave_no_ligand_stop_the_call_after_the_third_one() -> None:
+    """A run of rows with no ligand is read as a look-up that sees nothing."""
+    fake = FakeEntities()
+    candidates = make_candidates(8)
+    fake.skip = {candidates.loc[i, "structure_key"] for i in range(3)}
+
+    with pytest.raises(RegistrationError, match="left no ligand") as caught:
+        register(fake, candidates, chunk_size=500)
+
+    assert [len(call) for call in fake.creates] == [1, 1, 1]
+    assert LIGAND_REGISTRATION_PROBE_ROWS == 3
+    assert caught.value.remaining == 5
+    assert "no request was sent for 5 of them" in str(caught.value)
+    assert isinstance(caught.value.outcome, RegistrationOutcome)
+
+
+@pytest.mark.usefixtures("single_row_first_chunk")
+def test_two_rows_without_a_ligand_do_not_stop_the_call() -> None:
+    """One row below the limit the call goes on, so a skipped structure is tolerated."""
+    fake = FakeEntities()
+    candidates = make_candidates(8)
+    fake.skip = {candidates.loc[i, "structure_key"] for i in range(2)}
+
+    outcome = register(fake, candidates, chunk_size=500)
+
+    assert [len(call) for call in fake.creates] == [1, 1, 1, 5]
+    assert outcome.stages[0].n_failed == 2
 
 
 def spelling_clash_fake() -> tuple[FakeEntities, pd.DataFrame, dict[str, Any]]:

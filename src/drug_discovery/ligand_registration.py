@@ -73,6 +73,7 @@ from deeporigin.utils.constants import (
     LIGAND_REGISTRATION_FIRST_CHUNK_ROWS,
     LIGAND_REGISTRATION_MAX_CHUNK_SIZE,
     LIGAND_REGISTRATION_MAX_SPLIT_DEPTH,
+    LIGAND_REGISTRATION_PROBE_ROWS,
     LIGAND_REGISTRATION_UNRESOLVED_TOLERATED,
     LIGAND_TAG_RUN_NAME,
 )
@@ -135,6 +136,9 @@ _OTHER = "other"
 _HTTP_CONFLICT = 409
 _HTTP_TIMEOUT_STATUSES = frozenset((408, 504))
 _UNRESOLVED_LISTED = 10
+_PROVEN = "proven"
+_BLIND = "blind"
+_UNCONFIRMED = "unconfirmed"
 _LOOKUP_FIX = (
     "Nothing was overwritten by this check. Look at the platform's ligand "
     "search for this project before calling again: ligands that were created "
@@ -188,6 +192,18 @@ def _as_int(value: Any) -> int | None:
     if isinstance(value, float | np.floating) and float(value).is_integer():
         return int(value)
     return None
+
+
+def _is_first_version(version: Any) -> bool:
+    """Tell whether a version says the ligand was created by the request that got it.
+
+    Args:
+        version: The ``version`` of a ligand record, which may be missing.
+
+    Returns:
+        ``True`` when the version is known and is the first one.
+    """
+    return version is not None and not pd.isna(version) and version == 1
 
 
 def _tag_facts(record: dict[str, Any]) -> tuple[Any, bool]:
@@ -438,6 +454,7 @@ class _Registrar:
         self.merge_stopped_after = 0
         self.blind_after: tuple[int, str] | None = None
         self.n_unsent = 0
+        self.n_unconfirmed = 0
         self.lookup_proven = False
         self._ligand_ids: set[str] = set()
         self.n_chunks = 0
@@ -478,13 +495,35 @@ class _Registrar:
         version = _as_int(record.get(_VERSION))
         if not record.get(_ID) or version is None:
             return False
-        if version == 1:
+        if _is_first_version(version):
             registration = CANDIDATE_REGISTRATION_CREATED
         else:
             registration = CANDIDATE_REGISTRATION_EXISTING
             self._note_merge(record[_ID])
         self._bind(row[_NAME], record[_ID], registration)
         return True
+
+    def _bind_echoes(
+        self, pairs: list[tuple[dict[str, Any], dict[str, Any]]]
+    ) -> list[dict[str, Any]]:
+        """Bind rows to the records of one answer, the newly created ligands first.
+
+        A record at its first version is a ligand this call has just made. All
+        of those are bound before any record of a ligand a create merged into,
+        so that a merge into one of them is recognised as this call's own
+        whatever order the requests of the answer landed in.
+
+        Args:
+            pairs: Each row with the record that answered it.
+
+        Returns:
+            The rows whose record could not be used, which need a look-up.
+        """
+        ordered = sorted(
+            pairs,
+            key=lambda pair: not _is_first_version(_as_int(pair[1].get(_VERSION))),
+        )
+        return [row for row, record in ordered if not self._bind_echo(row, record)]
 
     def _bind_found(
         self, candidate_id: str, found: dict[str, Any], *, sent: bool
@@ -501,9 +540,7 @@ class _Registrar:
         """
         version = found[_VERSION]
         same_run = found[_SESSION] == self.run_id
-        owned = same_run and (
-            (not pd.isna(version) and version == 1) or bool(found[_ANNOTATED])
-        )
+        owned = same_run and (_is_first_version(version) or bool(found[_ANNOTATED]))
         if owned:
             registration = CANDIDATE_REGISTRATION_CREATED
         else:
@@ -520,7 +557,11 @@ class _Registrar:
             self.client, [row[_SMILES] for row in rows], project_id=self.project_id
         )
         candidate_of = {row[_SMILES]: row[_NAME] for row in rows}
-        for found_row in found.to_dict("records"):
+        ordered = sorted(
+            found.to_dict("records"),
+            key=lambda found_row: not _is_first_version(found_row[_VERSION]),
+        )
+        for found_row in ordered:
             key = found_row[CANDIDATE_STRUCTURE_KEY_COLUMN]
             self._bind_found(candidate_of[key], found_row, sent=sent)
 
@@ -580,24 +621,58 @@ class _Registrar:
             )
         self.lookup_proven = True
 
-    def _check_first_write(self, row: dict[str, Any]) -> str | None:
-        """Look up the ligand a first create made, to see that the look-up sees writes.
+    def _first_write_verdict(self, row: dict[str, Any]) -> tuple[str, str]:
+        """Judge what a single row that was just sent says about the look-up.
 
         Args:
-            row: The row of the first chunk.
+            row: The row that was sent on its own.
 
         Returns:
-            The ligand id the look-up did not find, or ``None`` when it was
-            found or the row has no ligand of its own to look for.
+            ``(_PROVEN, "")`` when the look-up has shown that it sees the
+            project's ligands, ``(_BLIND, ligand id)`` when the ligand the row
+            created cannot be looked up, and ``(_UNCONFIRMED, "")`` when the row
+            has no ligand of its own, which proves nothing either way.
 
         Raises:
             RegistrationError: If the answer of the look-up is not a listing.
         """
         bound = self.bound.get(row[_NAME])
-        if bound is None or bound[1] != CANDIDATE_REGISTRATION_CREATED:
-            return None
+        if bound is None:
+            return _UNCONFIRMED, ""
+        if bound[1] != CANDIDATE_REGISTRATION_CREATED:
+            return _PROVEN, ""
         found = find_ligands(self.client, [row[_SMILES]], project_id=self.project_id)
-        return bound[0] if found.empty else None
+        return (_BLIND, bound[0]) if found.empty else (_PROVEN, "")
+
+    def _keep_probing(self, row: dict[str, Any], number: int) -> bool:
+        """Say whether the next chunk is one row again, after judging this one.
+
+        A row that produced no ligand says nothing about the look-up: the
+        database may have skipped its structure, or the look-up may be blind.
+        The next row is then sent on its own too, so that a blind look-up still
+        puts at most one ligand at a time at risk; a run of such rows is itself
+        treated as a blind look-up.
+
+        Args:
+            row: The row that was sent on its own.
+            number: The number of the chunk it was sent in.
+
+        Returns:
+            ``True`` when the next chunk must be a single row as well. When the
+            look-up cannot be trusted, ``blind_after`` is set and the caller
+            stops.
+        """
+        verdict, ligand_id = self._first_write_verdict(row)
+        if verdict == _PROVEN:
+            return False
+        if verdict == _BLIND:
+            self.blind_after = (number, ligand_id)
+            return False
+        self.n_unconfirmed += 1
+        if self.n_unconfirmed >= LIGAND_REGISTRATION_PROBE_ROWS:
+            self.blind_after = (number, "")
+            return False
+        return True
 
     # sending
 
@@ -669,11 +744,15 @@ class _Registrar:
         for record in records:
             by_name.setdefault(record.get(_NAME), record)
             by_canonical.setdefault(record.get(_CANONICAL_SMILES), record)
+        pairs: list[tuple[dict[str, Any], dict[str, Any]]] = []
         missing = []
         for row in rows:
             record = by_name.get(row[_NAME]) or by_canonical.get(row[_SMILES])
-            if record is None or not self._bind_echo(row, record):
+            if record is None:
                 missing.append(row)
+            else:
+                pairs.append((row, record))
+        missing += self._bind_echoes(pairs)
         self._bind_lookup(missing, sent=True)
 
     def _recover(self, rows: list[dict[str, Any]], depth: int) -> None:
@@ -744,54 +823,58 @@ class _Registrar:
         """
         landed: list[dict[str, Any]] = []
         existing: list[dict[str, Any]] = []
+        pairs: list[tuple[dict[str, Any], dict[str, Any]]] = []
         fatal: BaseException | None = None
         for row, (response, error) in zip(rows, outcomes, strict=True):
             kind = None if error is None else _error_kind(error)
             if error is None:
-                if not self._bind_single(row, response):
+                record = _single_record(response)
+                if record is None:
                     landed.append(row)
+                else:
+                    pairs.append((row, record))
             elif kind == _CONFLICT:
                 existing.append(row)
             elif kind == _TIMEOUT:
                 landed.append(row)
             else:
                 fatal = fatal or error
+        landed += self._bind_echoes(pairs)
         return landed, existing, fatal
 
-    def _bind_single(self, row: dict[str, Any], response: Any) -> bool:
-        """Bind a row to the record that the one-row request echoed, if it did."""
-        records = response.get(_DATA) if isinstance(response, dict) else None
-        record = next((r for r in records or [] if isinstance(r, dict)), None)
-        return record is not None and self._bind_echo(row, record)
-
-    @staticmethod
-    def _plan_chunks(
-        rows: list[dict[str, Any]], chunk_size: int, *, small_first: bool
-    ) -> list[list[dict[str, Any]]]:
-        """Split the rows into the chunks that are sent, in order.
+    def _log_chunk(
+        self, number: int, chunk: list[dict[str, Any]], started: float, before: int
+    ) -> None:
+        """Report what one chunk did, and warn about the ligands it merged into.
 
         Args:
-            rows: The rows to create.
-            chunk_size: Rows per request.
-            small_first: Whether the first chunk is only ``LIGAND_REGISTRATION_FIRST_CHUNK_ROWS``
-                row(s). A look-up that wrongly answers an empty list to every
-                query cannot be told from an empty project, so the first create
-                is the first chance to see a merge; it should put only that
-                many ligands at risk.
-
-        Returns:
-            The chunks.
+            number: The number of the chunk.
+            chunk: The rows it carried.
+            started: When the chunk was sent, as a performance counter.
+            before: ``n_overwritten`` before the chunk was sent.
         """
-        if (
-            not rows
-            or not small_first
-            or chunk_size <= LIGAND_REGISTRATION_FIRST_CHUNK_ROWS
-        ):
-            return list(_batches(rows, chunk_size))
-        return [
-            rows[:LIGAND_REGISTRATION_FIRST_CHUNK_ROWS],
-            *_batches(rows[LIGAND_REGISTRATION_FIRST_CHUNK_ROWS:], chunk_size),
+        matched = [row for row in chunk if row[_NAME] in self.bound]
+        created = [
+            row
+            for row in matched
+            if self.bound[row[_NAME]][1] == CANDIDATE_REGISTRATION_CREATED
         ]
+        logger.info(
+            "registration chunk %d: %d rows sent, %d matched, %d created, %.1f s",
+            number,
+            len(chunk),
+            len(matched),
+            len(created),
+            time.perf_counter() - started,
+        )
+        if self.n_overwritten > before:
+            logger.warning(
+                "%d existing ligands were merged into by registration "
+                "chunk %d: their names and tags were overwritten, and they "
+                "are reported as existing",
+                self.n_overwritten - before,
+                number,
+            )
 
     def register(
         self,
@@ -807,51 +890,38 @@ class _Registrar:
             chunk_size: Rows per request.
             stop_on_merge: Whether to send no further chunk once a chunk has
                 merged into a ligand this call had not met. The chunk number is
-                then kept in ``merge_stopped_after``. The first chunk is then a
-                single row, so that a look-up that cannot see the project's
+                then kept in ``merge_stopped_after``. Chunks are then single
+                rows (:data:`~deeporigin.utils.constants.LIGAND_REGISTRATION_FIRST_CHUNK_ROWS`)
+                until one of them has shown that the look-up sees what was
+                written, so that a look-up that cannot see the project's
                 ligands costs at most one merge.
         """
-        small_first = stop_on_merge and not self.lookup_proven
-        chunks = self._plan_chunks(rows, chunk_size, small_first=small_first)
-        for number, chunk in enumerate(chunks, start=1):
+        probing = stop_on_merge and not self.lookup_proven
+        sent = 0
+        number = 0
+        while sent < len(rows):
+            size = (
+                min(chunk_size, LIGAND_REGISTRATION_FIRST_CHUNK_ROWS)
+                if probing
+                else chunk_size
+            )
+            chunk = rows[sent : sent + size]
+            number += 1
             started = time.perf_counter()
             overwritten = self.n_overwritten
             foreign = self.n_foreign_merges
             self.send(chunk)
             self.n_chunks += 1
-            matched = [row for row in chunk if row[_NAME] in self.bound]
-            created = [
-                row
-                for row in matched
-                if self.bound[row[_NAME]][1] == CANDIDATE_REGISTRATION_CREATED
-            ]
-            logger.info(
-                "registration chunk %d of %d: %d rows sent, %d matched, "
-                "%d created, %.1f s",
-                number,
-                len(chunks),
-                len(chunk),
-                len(matched),
-                len(created),
-                time.perf_counter() - started,
-            )
-            if self.n_overwritten > overwritten:
-                logger.warning(
-                    "%d existing ligands were merged into by registration "
-                    "chunk %d: their names and tags were overwritten, and they "
-                    "are reported as existing",
-                    self.n_overwritten - overwritten,
-                    number,
-                )
+            sent += len(chunk)
+            self._log_chunk(number, chunk, started, overwritten)
             if stop_on_merge and self.n_foreign_merges > foreign:
                 self.merge_stopped_after = number
-                self.n_unsent = _rows_after(chunks, number)
+                self.n_unsent = len(rows) - sent
                 return
-            if small_first and number == 1 and len(chunks) > 1:
-                missing = self._check_first_write(chunk[0])
-                if missing is not None:
-                    self.blind_after = (number, missing)
-                    self.n_unsent = _rows_after(chunks, number)
+            if probing and sent < len(rows):
+                probing = self._keep_probing(chunk[0], number)
+                if self.blind_after is not None:
+                    self.n_unsent = len(rows) - sent
                     return
 
 
@@ -874,6 +944,19 @@ def _check_candidates(candidates: pd.DataFrame) -> None:
                 f"{column} must be unique: remove duplicate candidates before "
                 "registering them."
             )
+
+
+def _single_record(response: Any) -> dict[str, Any] | None:
+    """Return the record a one-row create answered with, if it answered with one.
+
+    Args:
+        response: What the create request answered.
+
+    Returns:
+        The first record of the answer, or ``None``.
+    """
+    records = response.get(_DATA) if isinstance(response, dict) else None
+    return next((r for r in records or [] if isinstance(r, dict)), None)
 
 
 def _is_whole(value: Any) -> bool:
@@ -1011,19 +1094,6 @@ def _outcome(candidates: pd.DataFrame, registrar: _Registrar) -> RegistrationOut
     )
 
 
-def _rows_after(chunks: list[list[dict[str, Any]]], number: int) -> int:
-    """Count the rows of the chunks that come after the first ``number`` of them.
-
-    Args:
-        chunks: The chunks of one registration, in the order they are sent.
-        number: How many chunks were sent.
-
-    Returns:
-        The number of rows that were never sent.
-    """
-    return sum(len(chunk) for chunk in chunks[number:])
-
-
 def _left_of(stage: StageCount, unsent: int) -> str:
     """Say how many candidates have no ligand at a stop and how many were never sent.
 
@@ -1153,12 +1223,21 @@ def _blind_error(
     """
     stage = outcome.stages[0]
     number, ligand_id = registrar.blind_after or (0, "")
-    return RegistrationError(
+    what = (
         f"The look-up of project {registrar.project_id} did not find ligand "
-        f"{ligand_id}, which this call created in chunk {number}. A look-up that "
-        "cannot see what was just written cannot see the ligands the project "
-        "already had, so registration stopped to avoid overwriting their names "
-        f"and tags; {_left_of(stage, registrar.n_unsent)}.",
+        f"{ligand_id}, which this call created in chunk {number}."
+        if ligand_id
+        else (
+            f"The first {number} create request(s) of project "
+            f"{registrar.project_id}, of one row each, left no ligand that the "
+            "look-up could find."
+        )
+    )
+    return RegistrationError(
+        f"{what} A look-up that cannot see what was just written cannot see "
+        "the ligands the project already had, so registration stopped to avoid "
+        "overwriting their names and tags; "
+        f"{_left_of(stage, registrar.n_unsent)}.",
         registered=stage.n_out,
         unresolved=stage.n_failed,
         remaining=registrar.n_unsent,
@@ -1209,12 +1288,17 @@ def register_ligands(
     create merged into a ligand that this call had not met, whose name and tags
     were therefore overwritten, is the last chunk sent unless ``allow_merges``
     is true: the call then raises, carrying the partial outcome. When the project
-    looked empty and merges are not allowed, the first chunk is a single row
+    looked empty and merges are not allowed, chunks are single rows
     (:data:`~deeporigin.utils.constants.LIGAND_REGISTRATION_FIRST_CHUNK_ROWS`),
     because a look-up that wrongly answers an empty list to every query cannot be
-    told from an empty project. The ligand that row created is then looked up,
-    and the call stops if the look-up does not find it, so such a look-up costs
-    at most that one row.
+    told from an empty project. The ligand each such row created is looked up at
+    once: finding it ends the careful start and the rest goes out in full
+    chunks, not finding it stops the call, and a row that left no ligand at all
+    (its structure was skipped, or its create was not echoed and could not be
+    looked up afterwards) only means that the next row goes out on its own too.
+    A run of
+    :data:`~deeporigin.utils.constants.LIGAND_REGISTRATION_PROBE_ROWS` such rows
+    stops the call as well, so a look-up that sees nothing costs one ligand.
 
     Args:
         client: The run's client. Its session must be ``run_id``.
@@ -1248,8 +1332,9 @@ def register_ligands(
             look-up cannot find a ligand the project has (before the first write
             when the project has a ligand to ask for); if a chunk merged into an
             existing ligand and ``allow_merges`` is false (the exception carries
-            the partial outcome); if the look-up does not find the ligand the
-            first, single-row chunk created (the exception carries the partial
+            the partial outcome); if the look-up does not find the ligand a
+            single-row chunk created, or enough single-row chunks in a row left
+            no ligand to look for (the exception carries the partial
             outcome); or if the unresolved share is above
             ``max_unresolved_fraction`` (after all writes; the exception carries
             the partial outcome).

@@ -907,6 +907,15 @@ project, so the first create is the first chance to see a merge. It carries
 this many rows, so such a look-up puts at most this many ligands at risk.
 """
 
+LIGAND_REGISTRATION_PROBE_ROWS = 3
+"""Single-row create requests that may leave no ligand before a registration stops.
+
+A row whose create produced no ligand the look-up can find says nothing: the
+database may have skipped its structure, or the look-up may be blind to the
+project's ligands. The registration sends the next row on its own as well, and
+stops once this many rows in a row have left it none the wiser.
+"""
+
 LIGAND_REGISTRATION_UNRESOLVED_TOLERATED = 2
 """Candidates that may stay unresolved without the share limit stopping the call.
 
