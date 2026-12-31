@@ -2156,10 +2156,10 @@ def bodies_sent(monkeypatch: pytest.MonkeyPatch, cls: type) -> list[dict[str, An
     return sent
 
 
-def test_an_enumeration_is_created_without_a_spending_cap(
+def test_an_enumeration_is_created_with_a_spending_cap_of_zero_on_the_wire(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """No cap is sent with an enumeration, so a priced enumerator parks as a quote the run refuses instead of running under a cap of its own."""
+    """The enumeration's cap of zero is sent, not left out: without one the platform applies the organization's own approval rules, so a priced enumerator could run and be billed outside the run's cost limit."""
     sent = bodies_sent(monkeypatch, Enumerator)
     client = base_client()
     client.project_id = PROJECT
@@ -2169,7 +2169,7 @@ def test_an_enumeration_is_created_without_a_spending_cap(
         step.create()
 
     assert len(sent) == 1
-    assert "approveAmount" not in sent[0]
+    assert sent[0]["approveAmount"] == 0
 
 
 def test_a_search_is_created_with_a_spending_cap_of_zero_on_the_wire(
@@ -2480,9 +2480,11 @@ class FakeEnumerator:
         self.dto = {"executionId": execution_id, "status": "Failed"}
         self.cap_hit = True
         self.name: str | None = None
+        self.caps: list[int | None] = []
 
-    def run(self) -> pd.DataFrame:
+    def run(self, *, approve_amount: int | None = None) -> pd.DataFrame:
         """Return products, or raise as scripted."""
+        self.caps.append(approve_amount)
         if self.error is not None:
             raise self.error
         return pd.DataFrame({"smiles": ["CCO"]})
@@ -2508,6 +2510,7 @@ def test_enumeration_create_returns_the_products_it_read_while_running(
     assert read.frame["smiles"].tolist() == ["CCO"]
     assert read.cap_hit is True
     assert parse_execution_name(enumerator.name) is not None
+    assert enumerator.caps == [0]
 
 
 def test_enumeration_that_failed_after_it_was_created_returns_its_dto_to_be_judged(
@@ -4970,7 +4973,7 @@ def test_cancel_cancels_an_enumeration_that_is_parked_as_a_quote() -> None:
     assert not any("finishes by itself" in note for note in status.notes)
 
 
-@pytest.mark.parametrize("status", [RUNNING, QUEUED, CREATED])
+@pytest.mark.parametrize("status", [RUNNING, QUEUED, CREATED, "Suspended", "Finishing"])
 def test_cancel_leaves_an_enumeration_that_has_not_been_quoted(status: str) -> None:
     """An enumeration that the service has taken is not cancelled, and the note says so."""
     started = enum_dto(status)
@@ -4981,6 +4984,39 @@ def test_cancel_leaves_an_enumeration_that_has_not_been_quoted(status: str) -> N
 
     assert "cancel" not in workflow._client.executions.kinds()
     assert any("finishes by itself" in note for note in status_after.notes)
+
+
+@pytest.mark.parametrize("status", ["Suspended", "Finishing", "PendingCallback"])
+def test_cancel_cancels_a_docking_execution_the_platform_still_accepts_a_cancel_for(
+    status: str,
+) -> None:
+    """An execution that is suspended, finishing or waiting for a callback is live too: cancel() must not leave it running unmentioned."""
+    live = dock_dto(status, index="r0-s0")
+    workflow = make_workflow()
+    workflow._client = FakePlatform([live])
+
+    status_after = workflow.cancel()
+
+    cancelled = [
+        target for kind, target in workflow._client.executions.calls if kind == "cancel"
+    ]
+    assert cancelled == [live["executionId"]]
+    assert not status_after.notes
+
+
+@pytest.mark.parametrize(
+    "status", [COMPLETED, "Succeeded", FAILED, CANCELLED, "FailedQuotation"]
+)
+def test_cancel_leaves_a_docking_execution_that_has_ended(status: str) -> None:
+    """An execution that ended is not asked to cancel again, and nothing is said about it."""
+    ended = dock_dto(status, index="r0-s0")
+    workflow = make_workflow()
+    workflow._client = FakePlatform([ended])
+
+    status_after = workflow.cancel()
+
+    assert "cancel" not in workflow._client.executions.kinds()
+    assert not status_after.notes
 
 
 def test_cancel_rereads_on_conflict() -> None:

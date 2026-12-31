@@ -512,12 +512,19 @@ class Enumerator(Execution, SyncExecutableMixin):
         return payload
 
     @beartype
-    def run(self) -> pd.DataFrame:
+    def run(self, *, approve_amount: int | None = None) -> pd.DataFrame:
         """Execute the enumeration synchronously (blocking) and return a DataFrame.
 
         Submits one synchronous execution (``sync=True``), applies the response
         via :meth:`~deeporigin.drug_discovery.execution.Execution.update_from_dto`,
         and returns results via :meth:`get_results`.
+
+        Args:
+            approve_amount: Spend cap sent as ``approveAmount``. With ``0`` the
+                platform confirms the run only when it is free: one that would
+                cost anything is parked as a quote instead, and this call
+                raises. Left out of the request when ``None``, in which case the
+                platform applies the organization's own approval rules.
 
         Returns:
             A :class:`pandas.DataFrame`. For ``SCAFFOLD`` / ``ANALOGUE`` /
@@ -529,7 +536,9 @@ class Enumerator(Execution, SyncExecutableMixin):
             DeepOriginException: If the execution did not complete successfully or
                 no results could be parsed.
         """
-        dto = self._create_execution(data=self._make_payload(sync=True))
+        dto = self._create_execution(
+            data=self._make_payload(sync=True, approve_amount=approve_amount)
+        )
         self.update_from_dto(dto)
 
         if not is_success_status(self.status):

@@ -187,6 +187,58 @@ def test_name_does_not_displace_approve_amount() -> None:
     assert payload["approveAmount"] == 0
 
 
+def _bodies_sent(
+    monkeypatch: pytest.MonkeyPatch, enumerator: Enumerator
+) -> list[dict[str, Any]]:
+    """Record the create body of ``enumerator`` and stop the create there."""
+    sent: list[dict[str, Any]] = []
+
+    def record(*, data: dict[str, Any]) -> dict[str, Any]:
+        sent.append(data)
+        raise RuntimeError("the body is all this test wants")
+
+    monkeypatch.setattr(enumerator, "_create_execution", record)
+    return sent
+
+
+@pytest.mark.parametrize("cap", [0, 5])
+def test_run_sends_the_spend_cap_it_was_given(
+    monkeypatch: pytest.MonkeyPatch, cap: int
+) -> None:
+    """A cap given to ``run`` goes on the create body as ``approveAmount``, a cap of zero included."""
+    enumerator = _enumerator()
+    sent = _bodies_sent(monkeypatch, enumerator)
+
+    with pytest.raises(RuntimeError, match="all this test wants"):
+        enumerator.run(approve_amount=cap)
+
+    assert len(sent) == 1
+    assert sent[0]["approveAmount"] == cap
+    assert sent[0]["sync"] is True
+
+
+def test_run_sends_no_spend_cap_unless_it_is_given(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A default call is unchanged: the body carries no ``approveAmount``."""
+    enumerator = _enumerator()
+    sent = _bodies_sent(monkeypatch, enumerator)
+
+    with pytest.raises(RuntimeError, match="all this test wants"):
+        enumerator.run()
+
+    assert len(sent) == 1
+    assert "approveAmount" not in sent[0]
+
+
+def test_the_spend_cap_of_a_run_is_given_by_keyword() -> None:
+    """The cap is keyword-only, so a stray positional argument cannot be taken for one."""
+    parameter = inspect.signature(Enumerator.run).parameters["approve_amount"]
+
+    assert parameter.kind is inspect.Parameter.KEYWORD_ONLY
+    assert parameter.default is None
+
+
 # -- validation ----------------------------------------------------------------
 
 
