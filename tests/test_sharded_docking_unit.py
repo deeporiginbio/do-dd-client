@@ -5291,6 +5291,22 @@ def test_a_shard_is_paid_for_only_when_its_execution_was_confirmed_and_not_refus
 
 
 @pytest.mark.parametrize(
+    "record",
+    [sharded_docking._Verdicts, sharded_docking._Tally],
+    ids=["verdicts", "tally"],
+)
+def test_what_a_call_reports_is_fixed_once_it_is_built(record: type) -> None:
+    """The verdicts and the counts a call ends with cannot be set again after they are built."""
+    fields = {f.name: None for f in dataclasses.fields(record)}
+    built = record(**fields)
+
+    for name in fields:
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            setattr(built, name, 500.0)
+    assert {name: getattr(built, name) for name in fields} == fields
+
+
+@pytest.mark.parametrize(
     ("known", "started_at", "started"),
     [
         (True, pd.Timestamp("2026-01-01T00:00:00Z"), True),
