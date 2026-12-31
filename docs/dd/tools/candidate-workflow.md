@@ -384,7 +384,7 @@ are not ranked.
 | --- | --- |
 | `candidate_id` | Id of the candidate within the run |
 | `structure_key` | The normalised structure; the key of a candidate, and what is registered and docked |
-| `source` | Where the surviving row came from: `search:ecfp4` (a search on extended-connectivity fingerprints, ECFP4), `search:mcs` (a search on the maximum common substructure, MCS) or `enum:<site>` |
+| `source` | Where the surviving row came from: `search:ecfp4` (a search on extended-connectivity fingerprints, ECFP4), `search:mcs` (a search on the maximum common substructure, MCS), `search:<library>` (the search of a catalogue library, which scores by its own method) or `enum:<site>` |
 | `selected_by` | Which part of the budget took it: `score`, `diversity`, `coverage` or `fill`, or `all` when the pool was no larger than the budget |
 | `similarity` | Tanimoto similarity of the structure to the hit, on Morgan fingerprints |
 | `ligand_id` | The platform ligand the candidate is registered as. Two spellings of one new molecule share a ligand, and a ligand is ranked once |
@@ -432,14 +432,17 @@ keyword-only and the defaults are shown.
 
 | Field | Default | What it does |
 | --- | --- | --- |
-| `modes` | `('ECFP4', 'MCS')` | Similarity methods, one search per mode: `ECFP4` (extended-connectivity fingerprint) and `MCS` (maximum common substructure) |
+| `modes` | `('ECFP4', 'MCS')` | Similarity methods: `ECFP4` (extended-connectivity fingerprint) and `MCS` (maximum common substructure). One search per mode over the libraries that score by fingerprint. A catalogue library, such as `onepot`, scores by its own method and is searched once whatever the modes are, so extra modes add nothing for it |
 | `libraries` | `('enamine_real_synthons',)` | Libraries to search; see [Third-party library](#third-party-library) |
-| `limit` | `1000` | Most hits one search returns, 1 to 100,000 |
-| `threshold` | `0.4` | Lowest similarity a hit may have, 0 to 1 |
+| `limit` | `1000` | Most hits one search returns, 1 to 100,000, and 1,000 for the search of a catalogue library, which is the most that library accepts. Asking for more when `onepot` is the only library fails when the workflow is built |
+| `threshold` | `0.4` | Lowest similarity a hit may have, 0 to 1. One number holds for every mode; a mapping of mode to number gives each mode its own cutoff and must name every mode of `modes`. It is not sent to a catalogue library, which has no fingerprint score |
 | `tool_version` | `None` | Search tool version; `None` is the SDK's pin |
-| `timeout_seconds` | `3600.0` | How long to wait for one search |
+| `timeout_seconds` | `3600.0` | How long to wait for one free step. It bounds every step the plan waits for, the enumerations included, because they have no wait of their own |
 
 ### `EnumerationSettings`
+
+There is no wait of its own here: how long one enumeration is waited for is
+`SearchSettings.timeout_seconds`, which bounds every free step.
 
 | Field | Default | What it does |
 | --- | --- | --- |
@@ -677,6 +680,12 @@ workflow = CandidateWorkflow(
     search=SearchSettings(libraries=("enamine_real_synthons", "onepot")),
 )
 ```
+
+It is searched once, whatever `modes` says, because it scores by its own method
+and takes neither a fingerprint nor a cutoff; that search is one more execution
+beside the one per mode, its rows carry the source `search:onepot`, and its
+`limit` is held to 1,000. A `SearchSettings` that asks for more than that with
+`onepot` as the only library is refused when the workflow is built.
 
 `plan()` lists it in `plan.warnings` when it is included. See
 [`LigandSearch`](../ref/ligand_search.md) for what each library does.

@@ -19,6 +19,9 @@ from deeporigin.utils.constants import (
     DOCKING_REJECTED_TOLERATED,
     LIGAND_REGISTRATION_FIRST_CHUNK_ROWS,
     LIGAND_REGISTRATION_UNRESOLVED_TOLERATED,
+    LIGAND_SEARCH_CAPPED_LIBRARIES,
+    LIGAND_SEARCH_CAPPED_LIMIT_MAX,
+    LIGAND_SEARCH_LIMIT_MAX,
 )
 
 PAGE = (
@@ -85,6 +88,58 @@ def test_the_page_names_the_tolerances_and_the_first_chunk_the_code_applies():
     assert "two never do and 0 allows none" in text
     assert LIGAND_REGISTRATION_FIRST_CHUNK_ROWS == 1
     assert "the first chunk is a single row" in text
+
+
+def _table_row(table: str, field: str) -> str:
+    """Return the row of one settings table of the page.
+
+    Args:
+        table: The class the table documents.
+        field: The field the row is about.
+
+    Returns:
+        The whole row, as the page writes it.
+    """
+    text = PAGE.read_text(encoding="utf-8")
+    section = text.split(f"### `{table}`\n", 1)[1]
+    section = re.split(r"^#{2,3} ", section, maxsplit=1, flags=re.MULTILINE)[0]
+    rows = [
+        line
+        for line in section.splitlines()
+        if ROW.match(line) and field in CODE_SPAN.findall(ROW.match(line).group(1))
+    ]
+
+    assert len(rows) == 1, f"{table}.{field} is documented {len(rows)} times"
+    return rows[0]
+
+
+def test_the_search_limit_row_gives_both_bounds_the_code_enforces():
+    """The limit row names the general maximum and the lower one of a catalogue library."""
+    row = _table_row("SearchSettings", "limit")
+
+    assert LIGAND_SEARCH_LIMIT_MAX == 100_000
+    assert "100,000" in row
+    assert LIGAND_SEARCH_CAPPED_LIMIT_MAX == 1_000
+    assert "1,000" in row
+    assert LIGAND_SEARCH_CAPPED_LIBRARIES == frozenset({"onepot"})
+    assert "catalogue library" in row
+
+
+def test_the_search_timeout_row_says_it_bounds_an_enumeration_too():
+    """The only wait of a free step is the search timeout, and the row says so."""
+    names = {field.name for field in dataclasses.fields(EnumerationSettings)}
+
+    assert "timeout_seconds" not in names, "an enumeration has no wait of its own"
+    assert "enumerations included" in _table_row("SearchSettings", "timeout_seconds")
+
+
+def test_the_mode_and_threshold_rows_say_what_a_catalogue_library_ignores():
+    """A catalogue library takes neither a fingerprint nor a cutoff, and the page says so."""
+    settings = SearchSettings(libraries=("enamine_real_synthons", "onepot"))
+
+    assert settings.threshold_for("ECFP4") == settings.threshold
+    assert "searched once" in _table_row("SearchSettings", "modes")
+    assert "catalogue library" in _table_row("SearchSettings", "threshold")
 
 
 def _names_stored(tree: ast.AST) -> set[str]:
