@@ -2764,9 +2764,11 @@ class CandidateWorkflow:
         """Cancel every execution of the run that can still be cancelled.
 
         A parked quote, a created, queued or running execution is cancelled. An
-        enumeration cannot be cancelled and finishes by itself: it is listed in
-        the notes. An execution that is already confirmed and running is
-        cancelled too, but what it has already used may still be charged.
+        enumeration the service has taken cannot be cancelled and finishes by
+        itself: it is listed in the notes. One parked as a quote has not been
+        taken and nothing would finish it, so it is cancelled like any other
+        quote. An execution that is already confirmed and running is cancelled
+        too, but what it has already used may still be charged.
 
         It does not stop another call that is still working on the same run id:
         that call may create the cancelled executions again. Interrupt that call
@@ -2790,6 +2792,11 @@ class CandidateWorkflow:
     def _cancel_row(self, row: pd.Series) -> str | None:
         """Cancel one execution of the run, or say why it was not.
 
+        An enumeration the service has taken is left to finish. One that is
+        parked as a quote is cancelled: nothing is running, so the note would
+        not be true of it, and a step the run finds parked is cancelled on the
+        way through anyway.
+
         Args:
             row: A row of the run's executions.
 
@@ -2797,7 +2804,7 @@ class CandidateWorkflow:
             A remark when the execution was not cancelled, else ``None``.
         """
         name = row[_COL_NAME]
-        if row[_COL_STEP] == EXECUTION_STEP_ENUM:
+        if row[_COL_STEP] == EXECUTION_STEP_ENUM and row[_COL_STATUS] != _QUOTED:
             return f"{name} cannot be cancelled: an enumeration finishes by itself"
         execution_id = str(row[_COL_EXECUTION_ID])
         error = self._try_cancel(execution_id)

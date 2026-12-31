@@ -3863,6 +3863,46 @@ def test_cancel_cancels_cancellable_and_reports_direct_executions() -> None:
     assert status.quoted_cost == 0.0
 
 
+def enum_dto(status: str, index: str = "s1") -> dict[str, Any]:
+    """Return the execution a platform lists for an enumeration of one site."""
+    return make_dto(
+        run_id=RUN_ID,
+        step=EXECUTION_STEP_ENUM,
+        index=index,
+        status=status,
+        session=RUN_ID,
+        project=PROJECT,
+    )
+
+
+def test_cancel_cancels_an_enumeration_that_is_parked_as_a_quote() -> None:
+    """A parked enumeration is not running, nothing finishes it by itself, and the workflow cancels such a quote elsewhere: cancel() must cancel it too."""
+    parked = enum_dto(QUOTED)
+    workflow = make_workflow()
+    workflow._client = FakePlatform([parked])
+
+    status = workflow.cancel()
+
+    cancelled = [
+        target for kind, target in workflow._client.executions.calls if kind == "cancel"
+    ]
+    assert cancelled == [parked["executionId"]]
+    assert not any("finishes by itself" in note for note in status.notes)
+
+
+@pytest.mark.parametrize("status", [RUNNING, QUEUED, CREATED])
+def test_cancel_leaves_an_enumeration_that_has_not_been_quoted(status: str) -> None:
+    """An enumeration that the service has taken is not cancelled, and the note says so."""
+    started = enum_dto(status)
+    workflow = make_workflow()
+    workflow._client = FakePlatform([started])
+
+    status_after = workflow.cancel()
+
+    assert "cancel" not in workflow._client.executions.kinds()
+    assert any("finishes by itself" in note for note in status_after.notes)
+
+
 def test_cancel_rereads_on_conflict() -> None:
     """A conflict means the state changed: it is read again, and a cancel that is still possible is retried."""
     quote = dock_dto(QUOTED, quote=2.0)
