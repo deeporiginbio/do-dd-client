@@ -793,7 +793,7 @@ _DOCKING_OTHER_POSE_PENALTY = 1.5
 
 _HTTP_TOO_LARGE = 413
 _HTTP_GATEWAY_TIMEOUT = 504
-_HTTP_CONFLICT = 409
+_HTTP_FORBIDDEN = 403
 
 
 def _raise_docking_create_too_large(body: dict[str, Any]) -> None:
@@ -4528,7 +4528,7 @@ def create_tools_router(
 
         Raises:
             HTTPException: With the status of ``docking_confirm_status_once``
-                (once), or 409 when the execution is not ``Quoted``.
+                (once), or 403 when the execution is not ``Quoted``.
         """
         status = MOCK_FAULTS.docking_confirm_status_once
         if status is not None:
@@ -4539,7 +4539,7 @@ def create_tools_router(
             return _normalize_execution(execution.copy())
         if execution.get("status") != "Quoted":
             raise HTTPException(
-                status_code=_HTTP_CONFLICT,
+                status_code=_HTTP_FORBIDDEN,
                 detail="the execution is not quoted",
             )
         return None

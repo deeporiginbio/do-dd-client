@@ -573,14 +573,14 @@ def test_dock_ingestion_timeout_modes_on_mock(
 def test_mock_refuses_to_confirm_an_execution_that_is_not_quoted(
     client, registered_protein, unregistered_pocket, run
 ) -> None:
-    """The mock confirms a docking quote once: a second confirm is refused, as the platform is assumed to do."""
+    """The mock confirms a docking quote once: a second confirm is refused with HTTP 403."""
     dock_with(client, registered_protein, unregistered_pocket, run, candidates_of(4))
     execution_id = docking_executions(client, run)[0]["executionId"]
 
     with pytest.raises(DeepOriginException) as info:
         client.executions.confirm(execution_id, retry=False)
 
-    assert info.value.http_status == 409
+    assert info.value.http_status == 403
     assert info.value.response_data == {"detail": "the execution is not quoted"}, (
         "the refusal says it in plain words, with no platform error-code name"
     )

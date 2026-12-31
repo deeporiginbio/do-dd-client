@@ -411,13 +411,13 @@ class FakeExecutions:
             dto["status"] = "FailedQuotation"
             return copy.deepcopy(dto)
         if dto["status"] != "Quoted":
-            raise DeepOriginException(message="not quoted", http_status=409)
+            raise DeepOriginException(message="not quoted", http_status=403)
         dto["status"] = "Running"
         dto["startedAt"] = "2026-01-01T09:30:00.000Z"
         if action == "lost_response":
             raise httpx.ReadTimeout("the answer was lost")
         if action == "lost_race":
-            raise DeepOriginException(message="already confirmed", http_status=409)
+            raise DeepOriginException(message="already confirmed", http_status=403)
         return copy.deepcopy(dto)
 
     def cancel(self, execution_id: str) -> dict[str, Any]:
