@@ -1227,6 +1227,30 @@ def test_rejection_check_names_prefers_check_name_and_falls_back_to_title() -> N
     ]
 
 
+def test_rejection_check_names_do_not_take_a_name_or_a_title_that_is_not_text() -> None:
+    """Only text can name a check: a number or a list is not read as one, and a blank title names nothing."""
+    reason = {
+        "code": "SubmissionFailed",
+        "detail": [
+            {"check_name": 5, "title": "Ligand Smiles Embed"},
+            {"check_name": ["ligand_smiles_embed"]},
+            {"check_name": "ligand_smiles_embed", "title": 5},
+            {"title": 5},
+            {"title": "   "},
+            {"check_name": {"name": "x"}, "title": ["Ligand Smiles Embed"]},
+        ],
+    }
+
+    assert rejection_check_names(reason) == [
+        "ligand_smiles_embed",
+        "unknown",
+        "ligand_smiles_embed",
+        "unknown",
+        "unknown",
+        "unknown",
+    ]
+
+
 def test_rejection_check_names_is_empty_without_a_detail_list() -> None:
     """Nothing to read: an empty list, never an error."""
     for reason in (
