@@ -175,6 +175,19 @@ _BASIS_UNAVAILABLE = "unavailable"
 
 _QUOTED = "Quoted"
 _FAILED = "Failed"
+_CANCELLED = "Cancelled"
+_FAILED_QUOTATION = "FailedQuotation"
+_INSUFFICIENT_FUNDS = "InsufficientFunds"
+_ENDED_ATTEMPT = frozenset({_FAILED, _FAILED_QUOTATION, _INSUFFICIENT_FUNDS})
+"""Statuses of a step that used up an attempt.
+
+A resume adopts none of them, so an execution that ended in one of them is work
+that will not come back and has to be made again. ``Cancelled`` is not one of
+them: a caller who cancels a run and plans it again starts with every attempt
+open.
+"""
+_NOT_LIVE = _ENDED_ATTEMPT | {_CANCELLED}
+"""Statuses of an execution that no longer stands for work of the run."""
 _CANCELLABLE_STATES = frozenset({"Created", _QUOTED, "Queued", "Running"})
 _HTTP_CONFLICT = 409
 
@@ -541,8 +554,11 @@ class RunLimits:
         ingestion_timeout_seconds: How long to wait for the platform to finish
             storing the results of a step that was read back.
         max_free_step_attempts: How many executions of a search or an
-            enumeration may fail before it stops: 2 means one re-create. The
-            count is read from the platform, so it holds across a restart.
+            enumeration may end without a result before it stops: 2 means one
+            re-create. Every status a resume never adopts counts (the execution
+            failed, its quotation failed or it ran out of funds); one that was
+            cancelled does not. The count is read from the platform, so it holds
+            across a restart.
         token_margin_seconds: A step is not started when the access token expires
             within this many seconds of the time it needs.
         min_token_seconds_at_start: The time the access token must still be valid
@@ -1016,21 +1032,26 @@ class _StepRunner:
 
     @staticmethod
     def _failed(rows: pd.DataFrame, step: _FreeStep) -> pd.DataFrame:
-        """Select the executions of a step that ended ``Failed``.
+        """Select the executions of a step that ended without a result.
+
+        Every status a resume never adopts counts, not only ``Failed``: an
+        execution whose quotation failed or that ran out of funds is as gone as
+        one that failed, so leaving it out would give a step a fresh attempt
+        budget on every call.
 
         Args:
             rows: The run's executions.
             step: The step.
 
         Returns:
-            The rows with the step's name and the status ``Failed``: the attempts
-            that are used up, as the platform shows them.
+            The rows with the step's name whose status says the attempt is used
+            up, as the platform shows them.
         """
         return rows[
             (rows[_COL_STEP] == step.kind)
             & (rows[_COL_INDEX] == step.index)
             & (rows[_COL_HASH] == step.digest)
-            & (rows[_COL_STATUS] == _FAILED)
+            & (rows[_COL_STATUS].isin(_ENDED_ATTEMPT))
         ]
 
     def _create(self, slot: _Slot) -> _Slot:
@@ -1155,13 +1176,13 @@ class _StepRunner:
             ) from error
 
     def _earlier(self, slot: _Slot) -> list[str]:
-        """Name the failed executions of a step that the platform already shows.
+        """Name the ended executions of a step that the platform already shows.
 
         Args:
             slot: The slot of a step that has no attempt left.
 
         Returns:
-            One line per failed execution under the step's name.
+            One line per used-up attempt under the step's name.
         """
         failed = self._failed(self._rows(), slot.step)
         return [
@@ -1646,11 +1667,7 @@ def _execution_notes(rows: pd.DataFrame) -> list[str]:
     if rows.empty:
         return []
     notes = []
-    live = rows[
-        ~rows[_COL_STATUS].isin(
-            {_FAILED, "Cancelled", "FailedQuotation", "InsufficientFunds"}
-        )
-    ]
+    live = rows[~rows[_COL_STATUS].isin(_NOT_LIVE)]
     repeated = int((live[_COL_NAME].value_counts() > 1).sum())
     if repeated:
         notes.append(

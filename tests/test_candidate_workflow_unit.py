@@ -72,6 +72,8 @@ from tests.test_run_identity_unit import (
     CANCELLED,
     COMPLETED,
     FAILED,
+    FAILED_QUOTATION,
+    INSUFFICIENT_FUNDS,
     QUOTED,
     RUNNING,
     make_dto,
@@ -1047,6 +1049,37 @@ def test_runner_creates_the_second_attempt_after_one_failure_on_the_platform() -
 
     assert outcome.result is not None
     assert outcome.adopted is False
+    assert platform.executions.kinds().count("create") == 1
+
+
+@pytest.mark.parametrize("status", [FAILED, FAILED_QUOTATION, INSUFFICIENT_FUNDS])
+def test_runner_counts_every_ended_attempt_the_platform_shows(status: str) -> None:
+    """An execution that ended in a status a resume never adopts used up an attempt, whichever of them it is."""
+    platform = FakePlatform()
+    step = step_of(EXECUTION_STEP_SEARCH, "ecfp4")
+    platform.executions.rows.append(dto_of(step, status=status))
+    platform.executions.rows.append(dto_of(step, status=status))
+
+    [outcome] = runner_of(platform).run([step])
+
+    assert outcome.result is None
+    assert platform.executions.kinds().count("create") == 0
+    assert len(outcome.failures) == 2
+
+
+@pytest.mark.parametrize("status", [FAILED_QUOTATION, INSUFFICIENT_FUNDS])
+def test_runner_leaves_one_attempt_after_one_ended_execution(status: str) -> None:
+    """One ended execution is one attempt of the two: the other is created, and that is the last one."""
+    platform = FakePlatform()
+    step = step_of(EXECUTION_STEP_SEARCH, "ecfp4")
+    platform.executions.rows.append(dto_of(step, status=status))
+    step = _FreeStep(
+        **{**vars(step), "create": create_that_adds(platform, step, status)}
+    )
+
+    [outcome] = runner_of(platform).run([step])
+
+    assert outcome.result is None
     assert platform.executions.kinds().count("create") == 1
 
 
