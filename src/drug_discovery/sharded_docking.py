@@ -155,26 +155,53 @@ def _require_integer(
     return number
 
 
-def _require_number(name: str, value: Any, *, positive: bool = False) -> None:
-    """Check that ``value`` is a finite real number (not a ``bool``).
+def _as_finite_float(name: str, value: Any) -> float:
+    """Return ``value`` as a plain ``float``, or raise.
+
+    A NumPy float or any other real number is converted, so that what is stored
+    can be put in a request body. A whole number too large for a float is not a
+    finite number here and is refused like any other out-of-range value.
+
+    Args:
+        name: The setting's name, used in the message.
+        value: The value to convert.
+
+    Returns:
+        The value as a ``float``.
+
+    Raises:
+        ValueError: If the value is a ``bool``, not a real number, or not finite.
+    """
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
+        raise ValueError(f"{name} must be a finite number, got {value!r}")
+    try:
+        number = float(value)
+    except (OverflowError, ValueError) as error:
+        raise ValueError(f"{name} must be a finite number, got {value!r}") from error
+    if not math.isfinite(number):
+        raise ValueError(f"{name} must be a finite number, got {value!r}")
+    return number
+
+
+def _require_number(name: str, value: Any, *, positive: bool = False) -> float:
+    """Check that ``value`` is a finite real number (not a ``bool``) and return it.
 
     Args:
         name: The setting's name, used in the message.
         value: The value to check.
         positive: Whether the value must also be greater than zero.
 
+    Returns:
+        The value as a plain ``float``.
+
     Raises:
         ValueError: If the value is not a finite number, or not positive when
             ``positive`` is set.
     """
-    if (
-        isinstance(value, bool)
-        or not isinstance(value, numbers.Real)
-        or not math.isfinite(value)
-    ):
-        raise ValueError(f"{name} must be a finite number, got {value!r}")
-    if positive and value <= 0:
-        raise ValueError(f"{name} must be greater than zero, got {value}")
+    number = _as_finite_float(name, value)
+    if positive and number <= 0:
+        raise ValueError(f"{name} must be greater than zero, got {number}")
+    return number
 
 
 def _require_text(name: str, value: Any) -> None:
@@ -235,7 +262,8 @@ class DockingSettings:
     def __post_init__(self) -> None:
         """Check every field and name the first one that is not valid.
 
-        A NumPy integer in an integer field is stored as a plain ``int``.
+        A NumPy integer in an integer field is stored as a plain ``int``, and a
+        number in a float field as a plain ``float``.
 
         Raises:
             ValueError: If an integer field holds a ``bool`` or another type, a
@@ -249,9 +277,17 @@ class DockingSettings:
             checked = _require_integer(name, value, minimum=minimum, maximum=maximum)
             object.__setattr__(self, name, checked)
         if self.constraint_energy is not None:
-            _require_number("constraint_energy", self.constraint_energy)
-        _require_number(
-            "shard_timeout_seconds", self.shard_timeout_seconds, positive=True
+            object.__setattr__(
+                self,
+                "constraint_energy",
+                _require_number("constraint_energy", self.constraint_energy),
+            )
+        object.__setattr__(
+            self,
+            "shard_timeout_seconds",
+            _require_number(
+                "shard_timeout_seconds", self.shard_timeout_seconds, positive=True
+            ),
         )
         for name in _TEXT_SETTINGS:
             value = getattr(self, name)
@@ -346,14 +382,17 @@ def _require_amount(name: str, value: Any) -> float:
         ValueError: If the value is a ``bool``, not a real number, not finite, or
             negative.
     """
-    if (
-        isinstance(value, bool)
-        or not isinstance(value, numbers.Real)
-        or not math.isfinite(value)
-        or value < 0
-    ):
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
         raise ValueError(f"{name} must be a finite number of at least 0, got {value!r}")
-    return float(value)
+    try:
+        number = float(value)
+    except (OverflowError, ValueError) as error:
+        raise ValueError(
+            f"{name} must be a finite number of at least 0, got {value!r}"
+        ) from error
+    if not math.isfinite(number) or number < 0:
+        raise ValueError(f"{name} must be a finite number of at least 0, got {value!r}")
+    return number
 
 
 class CostLedger:

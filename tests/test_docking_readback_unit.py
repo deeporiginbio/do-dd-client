@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import json
 import math
 import sys
 import threading
@@ -254,6 +255,9 @@ def test_docking_settings_defaults_are_frozen_and_keyword_only() -> None:
         ({"batch_size": True}, "batch_size"),
         ({"batch_size": 0}, "batch_size"),
         ({"constraint_energy": True}, "constraint_energy"),
+        ({"constraint_energy": 10**400}, "constraint_energy"),
+        ({"constraint_energy": -(10**400)}, "constraint_energy"),
+        ({"shard_timeout_seconds": 10**400}, "shard_timeout_seconds"),
         ({"constraint_energy": math.nan}, "constraint_energy"),
         ({"constraint_energy": "5"}, "constraint_energy"),
         ({"tool_version": 3}, "tool_version"),
@@ -307,6 +311,22 @@ def test_docking_settings_store_numpy_integers_as_plain_ints() -> None:
     assert settings.shard_size == 100
     with pytest.raises(ValueError, match="shard_size"):
         DockingSettings(shard_size=np.bool_(True))
+
+
+def test_docking_settings_store_numpy_floats_as_plain_floats() -> None:
+    """A NumPy float is kept as a ``float``, so a request body built from it can be serialised."""
+    settings = DockingSettings(
+        constraint_energy=np.float32(5.0), shard_timeout_seconds=np.float64(30.0)
+    )
+
+    assert type(settings.constraint_energy) is float
+    assert type(settings.shard_timeout_seconds) is float
+    assert json.dumps(
+        {
+            "constraint_energy": settings.constraint_energy,
+            "shard_timeout_seconds": settings.shard_timeout_seconds,
+        }
+    )
 
 
 # -- plan_shards ---------------------------------------------------------------
@@ -1554,6 +1574,16 @@ def test_ledger_warns_about_an_execution_that_was_quoted_but_reads_no_quote(
     messages = [record.getMessage() for record in caplog.records]
     assert len(messages) == 1
     assert messages[0].startswith("3 confirmed docking execution")
+
+
+@pytest.mark.parametrize("cap", [10**400, -(10**400)])
+def test_ledger_refuses_a_cap_too_large_for_a_float(cap: Any) -> None:
+    """A whole number no float can hold is refused as a cap, with the field named."""
+    with pytest.raises(ValueError, match="cap"):
+        CostLedger(cap)
+
+    with pytest.raises(ValueError, match="amount"):
+        CostLedger(100.0).reserve(10**400)
 
 
 def test_ledger_names_a_missing_column() -> None:
