@@ -161,6 +161,11 @@ _ENUMERATOR_LIBRARY = "enumerator"
 _FORMAT_SMARTS = "smarts"
 _FORMAT_SMILES = "smiles"
 _CORE_FORMATS = (_FORMAT_SMARTS, _FORMAT_SMILES)
+_NO_CORE_MATCH = (
+    "the core does not match the hit, as written or in the standardised form the "
+    "candidates are kept in (a sulfoxide S=O reads [S+][O-], a charged group is "
+    "neutralised); write the hit and the core the same way"
+)
 _SCOPE_ENUMERATION = "enumeration"
 _SCOPE_ALL = "all"
 _RUN_ID_PATTERN = re.compile(r"[A-Za-z0-9]{8}[A-Za-z0-9-]{0,56}")
@@ -729,7 +734,14 @@ def attachment_sites(
 
     The core is first checked by decomposing the hit against it, so the same
     rules apply as for :func:`~deeporigin.drug_discovery.rgroup_decomposition.decompose_rgroups`
-    (attachment labels, a core that must be found). The core is then matched
+    (attachment labels, a core that must be found). That check is made on the
+    standardised structure the candidates are kept in, in which a sulfoxide
+    written ``S=O`` reads ``[S+][O-]`` and a charged group is neutralised, so a
+    core that matches only the written hit is refused, and so is one that
+    matches only the standardised structure. A SMILES core is also tried in its
+    own standardised spelling there, so a sulfoxide is written ``S=O`` in the hit
+    and in the core; a SMARTS core is not, and uses ``~`` for the bond of such a
+    group. The core is then matched
     against the hit with its attachment points removed: they mark open
     positions, so they must not have to match an atom, and a wildcard would
     otherwise match atoms of a neighbouring group. Atoms of the hit that are not
@@ -836,13 +848,18 @@ def _checked_core_query(
         raise _hit_error(hit_smiles, "cannot be normalized to check the core")
     # Whatever follows a space is an extension block, which the decomposition refuses.
     frame = pd.DataFrame({_SMILES: [key.split(" ", 1)[0]]})
-    result = decompose_rgroups(
-        frame,
-        core=core,
-        core_format=core_format,
-        allow_multiple_matches=allow_multiple_matches,
-    )
-    status = result[STATUS_COLUMN].iloc[0]
+    standard = _standard_core(core, core_format, query)
+    spellings = [core] if standard is None else [core, standard[0]]
+    for spelling in spellings:
+        result = decompose_rgroups(
+            frame,
+            core=spelling,
+            core_format=core_format,
+            allow_multiple_matches=allow_multiple_matches,
+        )
+        status = result[STATUS_COLUMN].iloc[0]
+        if status != "no_core_match":
+            break
     if status != "ok":
         raise ValueError(_core_problem(status, result[REASON_COLUMN].iloc[0]))
     return query
@@ -851,7 +868,7 @@ def _checked_core_query(
 def _core_problem(status: str, reason: object) -> str:
     """Explain why the decomposition of the hit against the core failed."""
     if status == "no_core_match":
-        return "the core does not match the hit"
+        return _NO_CORE_MATCH
     if status == "ambiguous":
         return (
             "the core matches the hit in more than one place, so its position is "
@@ -872,7 +889,7 @@ def _choose_match(
     """
     matches = mol.GetSubstructMatches(query, uniquify=True)
     if not matches:
-        raise ValueError("the core does not match the hit")
+        raise ValueError(_NO_CORE_MATCH)
     if len(matches) > 1 and not allow_multiple_matches:
         raise ValueError(
             f"the core matches the hit in {len(matches)} different places, so its "
@@ -940,7 +957,7 @@ class _Request:
     seed: int
     shares: Mapping[str, float] | None
     filters: tuple[PropertyFilter, ...]
-    core_query: Chem.Mol | None
+    core_queries: tuple[Chem.Mol, ...]
     core_scope: str
     exclude: tuple[str, ...]
 
@@ -1044,9 +1061,10 @@ def assemble_candidates(
        ``sources`` is written to the ``source`` column, replacing any value
        there; columns that are not part of the table are not carried.
     2. Rows are keyed on their normalised structure (``structure_key``). Rows
-       whose structure is missing, cannot be parsed or is too large are removed
-       (``unparsable_structure``); rows of the same structure are collapsed into
-       one (``duplicate``: counted, not listed), keeping the best native score and,
+       whose structure is missing, cannot be parsed, is too large or has no
+       carbon atom are removed (``unparsable_structure``); rows of the same
+       structure are collapsed into one (``duplicate``: counted, not listed),
+       keeping the best native score and,
        on a tie, the first row. ``duplicate_count`` and ``sources`` record what
        collapsed. Native scores are compared as the sources wrote them, so a
        structure two libraries or two search modes returned keeps the row with
@@ -1084,7 +1102,11 @@ def assemble_candidates(
     9. With ``fixed_core``, the rows in scope must contain it
        (``fixed_core_lost``). The core is matched without its attachment points,
        so a position the core writes as an attachment point may carry anything,
-       a hydrogen included.
+       a hydrogen included. The rows hold their standardised structure, in which
+       a sulfoxide written ``S=O`` reads ``[S+][O-]`` and a charged group is
+       neutralised, so a SMILES core is matched as written and in its own
+       standardised spelling, and a row that contains it in either is kept. A
+       SMARTS core is matched as written: use ``~`` for the bond of such a group.
     10. ``select_batch`` cuts the rows to ``budget`` on ``similarity``
         (``below_budget`` for the rest) and records in ``selected_by`` which
         share took each row: ``score`` takes the most similar rows,
@@ -1140,7 +1162,9 @@ def assemble_candidates(
         fixed_core: A core every row in scope must contain, or ``None`` for no
             such filter. It is one connected substructure: a core written as
             several disconnected fragments is refused, so one call locks one
-            part. It is checked exactly as a decomposition checks a core.
+            part. It is checked exactly as a decomposition checks a core, and a
+            SMILES core is matched as written and in its standardised spelling
+            (see step 9).
         fixed_core_format: ``"smarts"`` or ``"smiles"``. It is checked even
             when there is no core, so a misspelling is reported.
         fixed_core_scope: ``"enumeration"``, the default, applies the core to
@@ -1167,7 +1191,11 @@ def assemble_candidates(
     seed = _checked_seed(seed)
     checked_shares(budget, shares)
     hit_key = _checked_hit(hit_smiles)
-    core_query = checked_core(fixed_core, fixed_core_format, fixed_core_scope)
+    core_queries = _core_spellings(
+        fixed_core,
+        fixed_core_format,
+        checked_core(fixed_core, fixed_core_format, fixed_core_scope),
+    )
     run_prefix = _checked_run_id(run_id)
     request = _Request(
         sources=_checked_sources(sources),
@@ -1177,7 +1205,7 @@ def assemble_candidates(
         seed=seed,
         shares=None if shares is None else dict(shares),
         filters=checked_filters(property_filters),
-        core_query=core_query,
+        core_queries=core_queries,
         core_scope=fixed_core_scope,
         exclude=checked_exclude(exclude),
     )
@@ -1216,6 +1244,62 @@ def checked_core(
         )
     _checked_core_format(core_format)
     return None if core is None else _core_query(core, core_format)
+
+
+def _standard_core(
+    core: str, core_format: str, query: Chem.Mol
+) -> tuple[str, Chem.Mol] | None:
+    """Return a SMILES core in the standardised spelling the candidates are kept in.
+
+    The candidates hold a standardised structure, in which a sulfoxide written
+    ``S=O`` reads ``[S+][O-]`` and a charged group is neutralised, so a core
+    written the usual way would never match one. A core written as SMARTS is a
+    query, which cannot be standardised, and has no such spelling.
+
+    Args:
+        core: The core as text.
+        core_format: How the core is written, ``"smarts"`` or ``"smiles"``.
+        query: The core as written, as a query without attachment points.
+
+    Returns:
+        The standardised text and its query without attachment points, or
+        ``None`` for a SMARTS core, a core that cannot be standardised and one
+        whose standardised spelling is the same pattern as the one written.
+    """
+    if core_format != _FORMAT_SMILES:
+        return None
+    standard = normalize_structure(core.strip(), require_carbon=False)
+    if standard is None:
+        return None
+    text = standard.split(" ", 1)[0]
+    try:
+        standard_query = _core_query(text, core_format)
+    except ValueError:
+        return None
+    if Chem.MolToSmarts(standard_query) == Chem.MolToSmarts(query):
+        return None
+    return text, standard_query
+
+
+def _core_spellings(
+    core: str | None, core_format: str, query: Chem.Mol | None
+) -> tuple[Chem.Mol, ...]:
+    """Return the queries, one of which a row has to match to contain the fixed core.
+
+    Args:
+        core: The fixed core as text, or ``None`` for no fixed core.
+        core_format: How the core is written, ``"smarts"`` or ``"smiles"``.
+        query: The core as written, as a query without attachment points, or
+            ``None`` when there is no core.
+
+    Returns:
+        No query when there is no core; otherwise the one as written, followed by
+        the standardised one when the core has a different one.
+    """
+    if query is None or core is None:
+        return ()
+    standard = _standard_core(core, core_format, query)
+    return (query,) if standard is None else (query, standard[1])
 
 
 def _checked_run_id(run_id: object) -> str:
@@ -1775,8 +1859,8 @@ def _filter_fixed_core(
     frame: pd.DataFrame, *, request: _Request, ledger: _Ledger
 ) -> pd.DataFrame:
     """Remove rows in scope that do not contain the fixed core."""
-    query = request.core_query
-    if query is None:
+    queries = request.core_queries
+    if not queries:
         return frame
     if request.core_scope == _SCOPE_ALL:
         in_scope = np.ones(len(frame), dtype=bool)
@@ -1785,7 +1869,8 @@ def _filter_fixed_core(
     mols = frame[_MOL].to_numpy()
     lost = np.zeros(len(frame), dtype=bool)
     for position in np.flatnonzero(in_scope):
-        lost[position] = not mols[position].HasSubstructMatch(query)
+        mol = mols[position]
+        lost[position] = not any(mol.HasSubstructMatch(query) for query in queries)
     return ledger.drop(frame, lost, CANDIDATE_REASON_FIXED_CORE_LOST)
 
 
