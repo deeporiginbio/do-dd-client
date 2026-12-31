@@ -8,9 +8,15 @@ import json
 from pathlib import Path
 import re
 
+import pandas as pd
 import pytest
 
-from deeporigin.drug_discovery.candidate_pool import attachment_sites
+from deeporigin.drug_discovery.candidate_pool import (
+    assemble_candidates,
+    attachment_sites,
+    enumeration_to_candidates,
+    search_hits_to_candidates,
+)
 from deeporigin.drug_discovery.candidate_workflow import (
     CandidateWorkflow,
     DockingSettings,
@@ -179,6 +185,74 @@ def test_the_page_does_not_send_the_reader_to_an_argument_the_workflow_lacks():
     sentence = text.split("more than one place", 1)[1].split("\n-", 1)[0]
     assert "the workflow\n  does not" in sentence
     assert "make the core more specific" in sentence
+
+
+HIT_WITHOUT_CORE = "CC(=O)Nc1ccc(CN2CCN(C)CC2)cc1"
+PRODUCT_WITHOUT_CORE = "CCC(=O)Nc1ccc(CN2CCN(C)CC2)cc1"
+
+
+def _assembled(scope: str):
+    """Assemble two library hits and two enumerated products, one of each without the core.
+
+    Args:
+        scope: What the fixed core is applied to.
+
+    Returns:
+        The assembly result.
+    """
+    hits = pd.DataFrame(
+        {
+            "smiles": [
+                HIT_WITHOUT_CORE,
+                "Clc1ccc(NC(=O)c2ccc(CN3CCN(C)CC3)cc2)cc1",
+            ],
+            "score": [0.8, 0.7],
+            "library": ["enamine_real_synthons"] * 2,
+        }
+    )
+    products = pd.DataFrame(
+        {
+            "row_id": [1, 2],
+            "smiles": [
+                PRODUCT_WITHOUT_CORE,
+                "Fc1ccc(NC(=O)c2ccc(CN3CCN(C)CC3)cc2)cc1",
+            ],
+        }
+    )
+    return assemble_candidates(
+        {
+            "search:ecfp4": search_hits_to_candidates(
+                hits, mode="ECFP4", parent_smiles=HIT
+            ),
+            "enum:s1": enumeration_to_candidates(
+                products, site="s1", parent_smiles=HIT
+            ),
+        },
+        hit_smiles=HIT,
+        budget=10,
+        run_id="docsscope-fixed-core",
+        fixed_core=CORE,
+        fixed_core_scope=scope,
+    )
+
+
+def test_the_page_says_which_candidates_are_held_to_the_fixed_core():
+    """By default only the enumerated rows must contain the core, and the page says so."""
+    by_default = _assembled("enumeration")
+    for_all = _assembled("all")
+    text = PAGE.read_text(encoding="utf-8")
+
+    assert by_default.stages[0].reasons == {"fixed_core_lost": 1}
+    assert HIT_WITHOUT_CORE in set(by_default.candidates["smiles"])
+    assert PRODUCT_WITHOUT_CORE not in set(by_default.candidates["smiles"])
+    assert for_all.stages[0].reasons == {"fixed_core_lost": 2}
+    assert HIT_WITHOUT_CORE not in set(for_all.candidates["smiles"])
+    row = next(
+        line for line in text.splitlines() if line.startswith("| `fixed_core_lost`")
+    )
+    assert "only the enumerated products" in row
+    assert "`'all'` holds the library hits" in row
+    assert "holds the enumerated products alone" in text
 
 
 def _names_stored(tree: ast.AST) -> set[str]:

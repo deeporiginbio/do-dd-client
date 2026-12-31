@@ -187,7 +187,7 @@ The reasons you will meet:
 | `unsupported_notation` | The structure carries a SMILES extension block, such as enhanced stereo. It is dropped, because removing the block would change what the stereo means |
 | `excluded_known` | The hit itself, or a structure you asked never to propose |
 | `property:<window>`, `missing_property` | A property window was not met, for example `property:logp <= 5`, or a value needed for a window is missing |
-| `fixed_core_lost` | The candidate does not contain the core it must keep |
+| `fixed_core_lost` | The candidate does not contain the core it must keep. By default (`fixed_core_scope='enumeration'`) only the enumerated products are held to it; `'all'` holds the library hits to it as well |
 | `below_budget` | It passed every check but did not make the cut to `budget` |
 | `dock_preflight_rejected` | The docking tool would reject the structure (or did). The failing check is in the `detail` column of `workflow.dropped` |
 | `registration_unresolved` | A candidate could not be matched to a project ligand. `run()` lists it in `workflow.dropped`. A table with such a row that is given to the docking step on its own (see [Using the pieces on their own](#using-the-pieces-on-their-own)) keeps the row, which ends `skipped` with this reason and counts as a gap |
@@ -506,8 +506,16 @@ There is no wait of its own here: how long one enumeration is waited for is
 Other arguments of `CandidateWorkflow`: `final_size` (the size of the final
 batch, 100 or `budget` when that is smaller), `seed`, `shares`,
 `property_filters` (`None` uses `DEFAULT_PROPERTY_FILTERS`, an empty tuple
-applies none), `fixed_core`, `fixed_core_scope`, `exclude`, `run_name` and
-`client`. See the [API reference](../ref/candidate_workflow.md).
+applies none), `exclude`, `run_name` and `client`.
+
+`fixed_core` is the substructure a candidate must keep, one connected pattern;
+`None` means the `core`. It is applied to the candidates and never sent to the
+docking tool. `fixed_core_scope` says who is held to it: `'enumeration'`, the
+default, holds the enumerated products alone, so a library hit that does not
+contain the core is still registered, docked and ranked (and, when the docking
+tool cannot apply the constraint to it, listed apart as free-docked). Pass
+`'all'` to hold the library hits to the core too. See the
+[API reference](../ref/candidate_workflow.md).
 
 ## Using the pieces on their own
 
