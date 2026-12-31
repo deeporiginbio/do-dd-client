@@ -2965,7 +2965,10 @@ class CandidateWorkflow:
         size is not part of the names, so a call whose layout plans the same
         shards (the parts of an earlier split included) adopts them and pays
         nothing twice. A size that plans different shards finds another shard at
-        the same position and raises the error before anything is created; the
+        the same position and raises the error before anything is created,
+        unless every earlier attempt at that position is dead (rejected when it
+        was created, a quote that failed, or one cancelled before it ran): then
+        nothing is protected and the shard is created at the new size. The
         message names ``shard_size``, because restoring it costs nothing while a
         new run id pays for every shard again. A
         setting that defines the pool (``budget``, the shares, ``exclude``, the
