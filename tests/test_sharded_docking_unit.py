@@ -846,6 +846,85 @@ def test_a_refused_round_cancels_the_quotes_it_parked_and_nothing_else() -> None
     assert [platform.statuses()[one] for one in parked] == ["Cancelled"] * 2
 
 
+def test_a_refused_round_leaves_a_finished_shard_whose_results_are_not_in_yet_pending() -> (
+    None
+):
+    """A paid shard that finished but is not readable yet is pending: nothing may read its silence as a failure."""
+    platform = FakePlatform(publish_at="ingestion")
+    run_dock(platform, candidates_of(4), max_cost=10.0)
+    (paid,) = platform.statuses()
+    platform.dtos[paid]["status"] = "Running"
+    platform.rows.clear()
+    platform.slow_ingestion = {"r0-s0"}
+
+    error = raises_approval(
+        platform, candidates_of(12), max_cost=10.0, ingestion_timeout=0.05
+    )
+
+    assert statuses_of(error.outcome) == ["pending"] * 4 + ["skipped"] * 8
+    assert platform.statuses()[paid] == "Completed", "it ran and was not stopped"
+    assert_stage_adds_up(error.outcome)
+
+
+def test_a_refused_round_reads_a_shard_that_was_cancelled_after_it_started() -> None:
+    """A shard stopped after it ran was paid for: the refusal reads its poses instead of hiding them."""
+    platform = FakePlatform()
+    platform.verdict = verdict_for(**{"r0-s0": Verdict("Cancelled")})
+    run_dock(platform, candidates_of(4), max_cost=10.0)
+    cancelled = platform.exec_id("r0-s0")
+    assert platform.dtos[cancelled]["startedAt"] is not None
+
+    error = raises_approval(platform, candidates_of(12), max_cost=10.0)
+
+    assert statuses_of(error.outcome) == ["scored"] * 4 + ["skipped"] * 8
+    assert set(error.outcome.table["dock_reason"].iloc[4:]) == {"cost_cap"}
+    assert platform.confirms_of(cancelled) == 1, "it was not paid for twice"
+    assert_stage_adds_up(error.outcome)
+
+
+def test_a_refused_round_docks_again_a_quote_an_earlier_call_cancelled() -> None:
+    """A quote dropped before it ran was never paid for, so the resume quotes it again and the cap skips it."""
+    platform = FakePlatform()
+    raises_approval(platform, candidates_of(4), max_cost=0.5)
+    (cancelled,) = platform.statuses()
+    assert platform.statuses()[cancelled] == "Cancelled"
+    assert platform.dtos[cancelled]["startedAt"] is None
+
+    error = raises_approval(platform, candidates_of(12), max_cost=0.5)
+
+    assert statuses_of(error.outcome) == ["skipped"] * 12
+    assert set(error.outcome.table["dock_reason"]) == {"cost_cap"}
+    assert platform.of("confirm") == [], "nothing was ever paid for"
+    assert_stage_adds_up(error.outcome)
+
+
+def shard_with(status: str, *, started: bool = False) -> sharded_docking._Shard:
+    """Return a shard that holds an execution in one status."""
+    return sharded_docking._Shard(
+        round=0,
+        base="r0-s0",
+        ligand_ids=["L000"],
+        execution_id="exec-001",
+        status=status,
+        started=started,
+    )
+
+
+def test_a_cancelled_shard_counts_as_paid_for_only_once_it_started() -> None:
+    """What was spent is read off the status and the start, so neither half may be dropped."""
+    assert sharded_docking._is_paid(shard_with("Cancelled", started=True)) is True
+    assert sharded_docking._is_paid(shard_with("Cancelled")) is False
+    assert sharded_docking._is_paid(shard_with("Running")) is True
+    assert sharded_docking._is_paid(shard_with("Completed")) is True
+    assert sharded_docking._is_paid(shard_with("Failed", started=True)) is True
+    assert sharded_docking._is_paid(shard_with("Quoted")) is False
+    assert sharded_docking._is_paid(shard_with("FailedQuotation")) is False
+    assert sharded_docking._is_paid(shard_with("InsufficientFunds")) is False
+    assert (
+        sharded_docking._is_paid(sharded_docking._Shard(0, "r0-s0", ["L000"])) is False
+    )
+
+
 def test_a_no_pose_ligand_of_a_paid_shard_in_a_refused_round_says_the_cap_stopped_it() -> (
     None
 ):
@@ -4036,6 +4115,37 @@ def test_a_started_cancelled_shard_is_read_on_resume_and_not_created_again() -> 
     assert len(creates_with_index(platform, "r0-s0")) == 1
     assert platform.confirms_of(cancelled) == 1
     assert statuses_of(outcome) == ["scored"] * 4
+
+
+def test_a_resumed_started_cancelled_shard_without_a_pose_is_docked_again_at_half_its_size() -> (
+    None
+):
+    """Adopting a shard carries the start it is known to have had, which makes a pose-less shard a whole-run failure.
+
+    The first call leaves one started, cancelled shard of eight with no pose at
+    all and is allowed no gap round. The resume adopts it, so it must read that
+    the shard ran, and dock its ligands again in two shards of four, not in one
+    shard of eight that would fail the same way.
+    """
+    platform = FakePlatform()
+    platform.verdict = lambda dto, ids: Verdict("Cancelled", scored=[])
+    settings = DockingSettings(shard_size=8, max_gap_rounds=0)
+    run_dock(platform, candidates_of(8), settings=settings, max_cost=100.0)
+    assert [len(call.ligands) for call in platform.of("create")] == [8]
+    made = len(platform.of("create"))
+    platform.verdict = lambda dto, ids: (
+        Verdict() if len(ids) == 4 else Verdict("Cancelled", scored=[])
+    )
+
+    again = run_dock(
+        platform,
+        candidates_of(8),
+        settings=DockingSettings(shard_size=8),
+        max_cost=100.0,
+    )
+
+    assert [len(call.ligands) for call in platform.of("create")[made:]] == [4, 4]
+    assert statuses_of(again) == ["scored"] * 8
 
 
 def test_a_ligand_not_docked_again_because_the_cap_was_reached_says_so() -> None:
