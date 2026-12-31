@@ -2478,6 +2478,44 @@ def test_a_failed_shard_smaller_than_the_setting_is_still_halved() -> None:
     assert statuses_of(outcome) == ["scored"] * 12
 
 
+@pytest.mark.parametrize(
+    ("failed", "retried"),
+    [
+        (1, [1]),
+        (3, [3]),
+        (4, [4]),
+        (5, [3, 2]),
+        (7, [4, 3]),
+        (8, [4, 4]),
+        (9, [3, 3, 3]),
+        (10, [5, 5]),
+        (13, [5, 4, 4]),
+    ],
+)
+def test_a_failed_shard_is_docked_again_at_half_its_size_and_not_below_the_smallest(
+    failed: int, retried: list[int]
+) -> None:
+    """Half of what failed, rounded down, but never below the smallest shard size: a shard of that size or less is docked again as it was."""
+    platform = FakePlatform()
+    platform.verdict = verdict_for(
+        **{"r0-s0": Verdict("Failed", scored=[], reason=FAILURE)}
+    )
+
+    outcome = run_dock(
+        platform,
+        candidates_of(failed),
+        settings=DockingSettings(shard_size=500),
+        max_cost=100.0,
+    )
+
+    sizes = [len(call.ligands) for call in platform.of("create")]
+    assert sizes[0] == failed
+    assert sorted(sizes[1:], reverse=True) == retried, (
+        "the shards of a round are created in parallel, so only their sizes count"
+    )
+    assert statuses_of(outcome) == ["scored"] * failed
+
+
 def test_a_shard_that_fails_twice_at_the_smallest_size_stops_without_claiming_a_smaller_shard() -> (
     None
 ):
