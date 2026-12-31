@@ -603,7 +603,8 @@ class EnumerationSettings:
             10,000, or ``None`` to send nothing and leave the tool's own limit
             in place. A site returns that many whenever the tool finds that
             many distinct products, and the stage carries a ``capped`` note
-            when it found more and dropped the surplus. A site that comes back
+            when it found more and dropped the surplus (with ``None`` that is
+            the tool's own limit, and the warning says so). A site that comes back
             with fewer ran out of products within the tool's search, and the
             stage carries a ``below_target`` note instead. With ``None`` there
             is no count to compare an answer with, so no ``below_target`` note
@@ -4208,15 +4209,25 @@ def _enumeration_warning(outcome: _StepOutcome, asked_for: int | None) -> str | 
 
     Args:
         outcome: The outcome of the site's enumeration.
-        asked_for: The products the site was asked for, or ``None``.
+        asked_for: The products the site was asked for, or ``None`` when no count
+            was given and the tool's own limit applies.
 
     Returns:
         The warning text, or ``None`` when the site returned what was asked for.
+        For a result the tool cut short it says which limit was reached: the
+        count that was asked for, or the tool's own when none was.
     """
     result = outcome.result
     if result is None:
         return None
     site = outcome.step.label
+    if result.cap_hit and asked_for is None:
+        return (
+            f"the enumeration of site {site} stopped at the tool's own limit, "
+            "because no target_count was set: the products kept are a sample, and "
+            "more exist (EnumerationSettings(target_count=...) sets the number "
+            "to ask for)"
+        )
     if result.cap_hit:
         return (
             f"the enumeration of site {site} returned as many products as it was "
