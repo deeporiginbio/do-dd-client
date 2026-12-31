@@ -5248,6 +5248,49 @@ def test_a_shard_is_named_by_its_name_and_its_execution_when_it_has_them(
 
 
 @pytest.mark.parametrize(
+    ("execution_id", "status", "started", "paid"),
+    [
+        (None, None, False, False),
+        (None, "Running", False, False),
+        ("exec-1", None, False, False),
+        ("exec-1", "Quoted", False, False),
+        ("exec-1", "Running", False, True),
+        ("exec-1", "Completed", False, True),
+        ("exec-1", "FailedQuotation", False, False),
+        ("exec-1", "InsufficientFunds", False, False),
+        ("exec-1", "Cancelled", False, False),
+        ("exec-1", "Cancelled", True, True),
+    ],
+    ids=[
+        "nothing created",
+        "a status without an execution",
+        "an execution whose status is unknown",
+        "a quote that was never confirmed",
+        "running",
+        "completed",
+        "a quotation that failed",
+        "a confirm that found no funds",
+        "cancelled before it started",
+        "cancelled after it started",
+    ],
+)
+def test_a_shard_is_paid_for_only_when_its_execution_was_confirmed_and_not_refused(
+    execution_id: str | None, status: str | None, started: bool, paid: bool
+) -> None:
+    """Only an execution that is running, or that ended after it started, has been paid for."""
+    shard = sharded_docking._Shard(
+        round=0,
+        base="r0-s1",
+        ligand_ids=["L1"],
+        execution_id=execution_id,
+        status=status,
+        started=started,
+    )
+
+    assert sharded_docking._is_paid(shard) is paid
+
+
+@pytest.mark.parametrize(
     ("known", "started_at", "started"),
     [
         (True, pd.Timestamp("2026-01-01T00:00:00Z"), True),
