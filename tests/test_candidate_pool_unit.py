@@ -319,6 +319,75 @@ def test_core_matching_only_the_written_form_raises() -> None:
         attachment_sites(written, core)
 
 
+MODAFINIL = "NC(=O)CS(=O)C(c1ccccc1)c1ccccc1"
+MODAFINIL_CHARGE_SEPARATED = "NC(=O)C[S+]([O-])C(c1ccccc1)c1ccccc1"
+SULFOXIDE_CORE = "[*:1]S(=O)C(c1ccccc1)c1ccccc1"
+SULFOXIDE_CORE_CHARGE_SEPARATED = "[*:1][S+]([O-])C(c1ccccc1)c1ccccc1"
+
+
+def test_a_sulfoxide_written_the_usual_way_is_found_in_the_hit_and_the_core() -> None:
+    """The candidates keep S=O as [S+][O-], and a core written the usual way still matches the hit."""
+    assert normalize_structure(MODAFINIL) == "NC(=O)C[S+]([O-])C(c1ccccc1)c1ccccc1"
+
+    sites = attachment_sites(MODAFINIL, SULFOXIDE_CORE, core_format="smiles")
+
+    assert sites == {"s1": (0, 1, 2, 3)}
+    assert attachment_sites(
+        MODAFINIL_CHARGE_SEPARATED,
+        SULFOXIDE_CORE_CHARGE_SEPARATED,
+        core_format="smiles",
+    ) == {"s1": (0, 1, 2, 3)}
+
+
+@pytest.mark.parametrize(
+    ("hit", "core"),
+    [
+        (MODAFINIL, SULFOXIDE_CORE_CHARGE_SEPARATED),
+        (MODAFINIL_CHARGE_SEPARATED, SULFOXIDE_CORE),
+    ],
+)
+def test_a_hit_and_a_core_written_two_ways_are_refused_and_the_message_says_why(
+    hit: str, core: str
+) -> None:
+    """The atoms are found in the hit as written, so the core has to be written the way the hit is."""
+    with pytest.raises(ValueError, match="as written or in the standardised form"):
+        attachment_sites(hit, core, core_format="smiles")
+
+
+def test_a_charged_group_in_a_smiles_core_is_matched_in_its_neutral_form() -> None:
+    """The candidates are neutral, so a protonated amine of the core is tried neutral as well."""
+    hit = "CC[NH+](C)c1ccc(C(N)=O)cc1"
+    neutral_hit = "CCN(C)c1ccc(C(N)=O)cc1"
+    core = "[*:1]C(=O)c1ccc([NH+](C)CC)cc1"
+    assert normalize_structure(hit) == neutral_hit
+
+    assert attachment_sites(hit, core, core_format="smiles") == {"s1": (9,)}
+    with pytest.raises(ValueError, match="as written or in the standardised form"):
+        attachment_sites(neutral_hit, core, core_format="smiles")
+
+
+def test_a_core_is_tried_as_written_before_its_standardised_spelling() -> None:
+    """A sulfone has the S=O of a core written the usual way twice: that is found as written and reported as it is."""
+    hit = "NC(=O)CS(=O)(=O)C(c1ccccc1)c1ccccc1"
+    core = "[*:1]S(=O)C(c1ccccc1)c1ccccc1"
+    assert normalize_structure(hit) == hit
+
+    with pytest.raises(ValueError, match="more than one place"):
+        attachment_sites(hit, core, core_format="smiles")
+    assert attachment_sites(
+        hit, core, core_format="smiles", allow_multiple_matches=True
+    ) == {"s1": (0, 1, 2, 3), "s2": (6,)}
+
+
+def test_a_smarts_core_is_not_standardised() -> None:
+    """A query cannot be standardised: a sulfoxide in a SMARTS core is written with ~ for its bond."""
+    assert attachment_sites(
+        MODAFINIL, "[*:1][#16](~[#8])C(c1ccccc1)c1ccccc1", core_format="smarts"
+    ) == {"s1": (0, 1, 2, 3)}
+    with pytest.raises(ValueError, match="as written or in the standardised form"):
+        attachment_sites(MODAFINIL, SULFOXIDE_CORE)
+
+
 def test_match_is_checked_for_ambiguity_in_the_written_form() -> None:
     """Two different places in the written string are refused unless allowed."""
     mol = Chem.MolFromSmiles("c1ccccc1Cc1ccccc1")
@@ -1465,6 +1534,138 @@ def test_fixed_core_scope_all() -> None:
     assert _stage(plain).reasons == {CANDIDATE_REASON_FIXED_CORE_LOST: 2}
     assert sorted(labelled.candidates["smiles"]) == sorted(plain.candidates["smiles"])
     assert sorted(as_smiles.candidates["smiles"]) == sorted(plain.candidates["smiles"])
+
+
+SULFOXIDE_PRODUCTS = [
+    "CNC(=O)CS(=O)C(c1ccccc1)c1ccccc1",
+    "CC(N)C(=O)CS(=O)C(c1ccccc1)c1ccccc1",
+    "OC(=O)CS(=O)C(c1ccccc1)c1ccccc1",
+]
+SULFIDE_PRODUCT = "NC(=O)CSC(c1ccccc1)c1ccccc1"
+SULFONE_PRODUCT = "NC(=O)CS(=O)(=O)C(c1ccccc1)c1ccccc1"
+
+
+@pytest.mark.parametrize(
+    "core",
+    [
+        "O=S(C)C(c1ccccc1)c1ccccc1",
+        "[O-][S+](C)C(c1ccccc1)c1ccccc1",
+        "[*:1]S(=O)[*:2]",
+    ],
+)
+def test_a_fixed_core_with_a_sulfoxide_keeps_the_products_that_contain_it(
+    core: str,
+) -> None:
+    """The rows hold [S+][O-]: a core written S=O or written [S+][O-] finds the sulfoxides either way."""
+    sources = {ENUM_S1: _enum([*SULFOXIDE_PRODUCTS, SULFIDE_PRODUCT])}
+
+    result = _run(
+        sources, hit_smiles=MODAFINIL, fixed_core=core, fixed_core_format="smiles"
+    )
+
+    assert sorted(result.candidates["smiles"]) == sorted(SULFOXIDE_PRODUCTS)
+    assert _stage(result).reasons == {CANDIDATE_REASON_FIXED_CORE_LOST: 1}
+    assert result.dropped["smiles"].tolist() == [SULFIDE_PRODUCT]
+
+
+def test_a_fixed_core_written_as_the_rows_are_kept_still_matches_what_it_matched() -> (
+    None
+):
+    """A row is kept when it contains the core in either spelling; a sulfone has the S=O pattern as written."""
+    sources = {ENUM_S1: _enum([*SULFOXIDE_PRODUCTS, SULFONE_PRODUCT, SULFIDE_PRODUCT])}
+
+    written = _run(
+        sources,
+        hit_smiles=MODAFINIL,
+        fixed_core="O=S(C)C(c1ccccc1)c1ccccc1",
+        fixed_core_format="smiles",
+    )
+    separated = _run(
+        sources,
+        hit_smiles=MODAFINIL,
+        fixed_core="[O-][S+](C)C(c1ccccc1)c1ccccc1",
+        fixed_core_format="smiles",
+    )
+
+    assert sorted(written.candidates["smiles"]) == sorted(
+        [*SULFOXIDE_PRODUCTS, SULFONE_PRODUCT]
+    ), "the pattern as written is also in the sulfone"
+    assert sorted(separated.candidates["smiles"]) == sorted(SULFOXIDE_PRODUCTS)
+    assert _stage(written).reasons == {CANDIDATE_REASON_FIXED_CORE_LOST: 1}
+    assert _stage(separated).reasons == {CANDIDATE_REASON_FIXED_CORE_LOST: 2}
+
+
+def test_a_fixed_core_with_a_protonated_group_keeps_the_neutral_products() -> None:
+    """The rows are neutral: a charged group of a SMILES core is matched in its neutral form too."""
+    keeps = ["CN(C)c1ccc(C(N)=O)cc1", "CN(C)c1ccc(Cl)cc1"]
+    loses = "CNc1ccc(Cl)cc1"
+    sources = {ENUM_S1: _enum([*keeps, loses])}
+
+    result = _run(
+        sources,
+        hit_smiles="CN(C)c1ccccc1",
+        fixed_core="c1ccc(cc1)[NH+](C)C",
+        fixed_core_format="smiles",
+    )
+
+    assert sorted(result.candidates["smiles"]) == sorted(keeps)
+    assert result.dropped["smiles"].tolist() == [loses]
+
+
+def test_a_smarts_fixed_core_is_matched_as_written_and_uses_a_tilde_for_a_sulfoxide() -> (
+    None
+):
+    """A query cannot be standardised: S=O in a SMARTS core finds no sulfoxide, ~ finds them."""
+    sources = {
+        ENUM_S1: _enum(SULFOXIDE_PRODUCTS),
+        SEARCH_ECFP4: _search([SULFIDE_PRODUCT]),
+    }
+
+    as_written = _run(
+        sources,
+        hit_smiles=MODAFINIL,
+        fixed_core="O=S(C)C(c1ccccc1)c1ccccc1",
+    )
+    with_tilde = _run(
+        sources,
+        hit_smiles=MODAFINIL,
+        fixed_core="[#16](~[#8])C(c1ccccc1)c1ccccc1",
+    )
+
+    assert as_written.candidates["smiles"].tolist() == [SULFIDE_PRODUCT]
+    assert _stage(as_written).reasons == {CANDIDATE_REASON_FIXED_CORE_LOST: 3}
+    assert sorted(with_tilde.candidates["smiles"]) == sorted(
+        [*SULFOXIDE_PRODUCTS, SULFIDE_PRODUCT]
+    )
+
+
+def test_the_standardised_spelling_of_a_core_is_left_out_when_there_is_none_to_use(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A SMARTS core, a core that is already standard, and a core that cannot be standardised keep their one query."""
+    core = "O=S(C)C(c1ccccc1)c1ccccc1"
+    query = candidate_pool._core_query(core, "smiles")
+
+    assert candidate_pool._standard_core(core, "smarts", query) is None
+    assert (
+        candidate_pool._standard_core(
+            "c1ccccc1", "smiles", candidate_pool._core_query("c1ccccc1", "smiles")
+        )
+        is None
+    )
+    standard = candidate_pool._standard_core(core, "smiles", query)
+    assert standard is not None
+    assert standard[0] == "C[S+]([O-])C(c1ccccc1)c1ccccc1"
+    for answer in (None, "((", "[O-][S+](C)C(c1ccccc1)c1ccccc1 |a:1|"):
+        monkeypatch.setattr(
+            candidate_pool,
+            "normalize_structure",
+            lambda text, answer=answer, **_: answer,
+        )
+        again = candidate_pool._standard_core(core, "smiles", query)
+        assert (again is None) == (answer in (None, "(("))
+    assert candidate_pool._core_spellings(None, "smiles", None) == ()
+    assert candidate_pool._core_spellings(core, "smarts", query) == (query,)
 
 
 @pytest.mark.parametrize(
