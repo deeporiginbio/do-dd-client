@@ -34,6 +34,7 @@ from deeporigin.drug_discovery.run_identity import (
     EXECUTION_STEP_DOCK,
     committed_cost,
     counts_toward_cost,
+    is_create_rejection,
 )
 from deeporigin.exceptions import (
     DeepOriginException,
@@ -110,7 +111,11 @@ _SCORE_DTYPES: dict[str, str] = {
 
 _STEP = "step"
 _QUOTE = "quote"
-_LEDGER_COLUMNS = (_STEP, "status", _QUOTE, "started_known", "started_at")
+_STATUS = "status"
+_STATUS_REASON = "status_reason"
+_CONFIRMED = "confirmed"
+_CREATED = "Created"
+_LEDGER_COLUMNS = (_STEP, _STATUS, _QUOTE, "started_known", "started_at")
 _INTEGER_SETTINGS: tuple[tuple[str, int, int | None, bool], ...] = (
     ("effort", 1, 5, True),
     ("batch_size", 1, None, True),
@@ -589,8 +594,34 @@ class CostLedger:
         return ledger
 
 
+def _never_quoted(row: pd.Series) -> bool:
+    """Return whether an execution was never quoted, so it can hide no spending.
+
+    Two kinds are: one the platform rejected when it was created, which is
+    stored as ``Failed`` before any quote exists, and one that is still
+    ``Created`` without a billing transaction, which has not been quoted yet.
+    Both cost nothing, so a missing quote on them is no sign of hidden spending.
+
+    Args:
+        row: An execution row, with or without the ``status_reason`` and
+            ``confirmed`` columns.
+
+    Returns:
+        ``True`` when the execution has no quote to read because it never had one.
+    """
+    if _STATUS_REASON in row.index and is_create_rejection(row[_STATUS_REASON]):
+        return True
+    if row[_STATUS] != _CREATED:
+        return False
+    confirmed = row[_CONFIRMED] if _CONFIRMED in row.index else False
+    return not (bool(confirmed) and not bool(pd.isna(confirmed)))
+
+
 def _unquoted_confirmed(rows: pd.DataFrame) -> int:
     """Count the docking executions that count as confirmed but have no readable quote.
+
+    An execution that was never quoted (see :func:`_never_quoted`) is not one of
+    them: nothing was confirmed for it.
 
     Args:
         rows: Executions with the ledger columns.
@@ -602,7 +633,9 @@ def _unquoted_confirmed(rows: pd.DataFrame) -> int:
     return sum(
         1
         for _, row in docking.iterrows()
-        if counts_toward_cost(row) and bool(pd.isna(row[_QUOTE]))
+        if counts_toward_cost(row)
+        and not _never_quoted(row)
+        and bool(pd.isna(row[_QUOTE]))
     )
 
 

@@ -1036,8 +1036,9 @@ def executions(rows: list[dict[str, Any]]) -> pd.DataFrame:
     """Build the frame ``list_run_executions`` returns, from short row descriptions.
 
     Each row needs ``status`` and may give ``quote``, ``step``, ``started_at``,
-    ``started_known`` and ``confirmed`` (defaults: a docking row whose
-    ``startedAt`` is known and that carries no billing transaction).
+    ``started_known``, ``confirmed`` and ``status_reason`` (defaults: a docking
+    row whose ``startedAt`` is known, that carries no billing transaction and
+    that has no status reason).
     """
     full = []
     for i, row in enumerate(rows):
@@ -1055,7 +1056,7 @@ def executions(rows: list[dict[str, Any]]) -> pd.DataFrame:
                 "step": row.get("step", EXECUTION_STEP_DOCK),
                 "index": str(i),
                 "hash": "000000",
-                "status_reason": None,
+                "status_reason": row.get("status_reason"),
                 "tool_key": "deeporigin.constrained-docking",
             }
         )
@@ -1507,6 +1508,52 @@ def test_ledger_does_not_warn_when_every_confirmed_execution_has_a_quote(
         CostLedger.from_executions(rows, cap=None)
 
     assert caplog.records == []
+
+
+_REJECTED_AT_CREATE = {
+    "code": "SubmissionFailed",
+    "detail": [{"check_name": "element_check"}],
+}
+
+
+def test_ledger_does_not_warn_about_an_execution_that_was_never_quoted(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A shard rejected at create time, and one not yet quoted, hide no spending."""
+    rows = executions(
+        [
+            {"status": "Failed", "status_reason": _REJECTED_AT_CREATE},
+            {"status": "Created"},
+            {"status": "Completed", "quote": 6.0},
+        ]
+    )
+
+    with caplog.at_level("WARNING", logger="deeporigin.drug_discovery.sharded_docking"):
+        committed = CostLedger.from_executions(rows, cap=None).committed
+
+    assert committed == 6.0
+    assert caplog.records == []
+
+
+def test_ledger_warns_about_an_execution_that_was_quoted_but_reads_no_quote(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A shard that is running, or that the listing shows as confirmed, is still reported."""
+    rows = executions(
+        [
+            {"status": "Running"},
+            {"status": "Created", "confirmed": True},
+            {"status": "Failed", "status_reason": "the engine stopped"},
+            {"status": "Completed", "quote": 6.0},
+        ]
+    )
+
+    with caplog.at_level("WARNING", logger="deeporigin.drug_discovery.sharded_docking"):
+        CostLedger.from_executions(rows, cap=None)
+
+    messages = [record.getMessage() for record in caplog.records]
+    assert len(messages) == 1
+    assert messages[0].startswith("3 confirmed docking execution")
 
 
 def test_ledger_names_a_missing_column() -> None:
