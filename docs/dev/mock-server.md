@@ -347,18 +347,21 @@ The mock server implements the following endpoints:
 
 The enumerator mock reproduces the shape of the served tool, not its chemistry.
 It follows the tool where a test could otherwise pin a promise the tool does not
-make: `cap_hit` is true only when a run returned as many products as
-`target_count` asked for, an `ANALOGUE` run deliberately delivers fewer products
-than requested while more remain reachable, a `REACTION` run on a single site
-keeps its partners in a fixed order whatever the seed, and an unset seed is
+make: a run returns `target_count` products whenever the parent has that many,
+and all of them when it has fewer, `cap_hit` is true only when more products
+were reachable than were asked for and the surplus was dropped (an exact fit and
+a run that used up the products are both false), a `REACTION` run on a single
+site keeps its partners in a fixed order whatever the seed, and an unset seed is
 derived from the execution id rather than collapsed into seed 0. It still
 differs from the tool in these ways:
 
 - Products are fragments bolted onto the parent, not CReM matched molecular
   pairs or catalogue building blocks, and the pool is capped at
-  `MOCK_ENUMERATOR_AVAILABLE_PRODUCTS`
-- The short delivery of `ANALOGUE` is a fixed fraction
-  (`MOCK_ENUMERATOR_ANALOGUE_DELIVERY`), not the outcome of de-duplication
+  `MOCK_ENUMERATOR_AVAILABLE_PRODUCTS`, so a request for more than that is how a
+  test gets a short result
+- The served tool can fall short of the count even when its library holds more,
+  because it draws a bounded number of candidates before it removes duplicates;
+  the mock never falls short while its pool lasts
 - `AVAILABLE_REACTIONS` sites are synthesized from the parent SMILES, and a
   `REACTION` request is not checked against them
 

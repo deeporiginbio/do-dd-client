@@ -25,8 +25,8 @@ from dataclasses import dataclass, field
 from functools import partial
 import logging
 import re
+import reprlib
 import time
-from types import MappingProxyType
 from typing import Any
 import warnings
 
@@ -238,7 +238,8 @@ def _heavy_atom_count(mol: Chem.Mol) -> int:
     return mol.GetNumHeavyAtoms()
 
 
-# Descriptors completed with RDKit where a source did not supply them.
+# Descriptors completed with RDKit where a source did not supply them, and
+# recomputed for a row whose key is another compound than the one supplied.
 _DESCRIPTORS: dict[str, Callable[[Chem.Mol], float | int]] = {
     _MOLECULAR_WEIGHT: Descriptors.MolWt,
     _LOGP: Crippen.MolLogP,
@@ -248,6 +249,41 @@ _DESCRIPTORS: dict[str, Callable[[Chem.Mol], float | int]] = {
     _ROTATABLE: Lipinski.NumRotatableBonds,
     _HEAVY_ATOMS: _heavy_atom_count,
 }
+
+
+class _ReasonCounts(dict[str, int]):
+    """Reason counts that refuse a write but behave like a plain dictionary.
+
+    :class:`StageCount` checks its counts once, when it is created, so the
+    mapping it holds must not change afterwards. A mapping proxy refuses the
+    write as well, but it cannot be copied, pickled or walked by
+    :func:`dataclasses.asdict`, so a result holding one could not be sent
+    between processes, cached or turned into JSON. This mapping refuses every
+    write and keeps all of those.
+    """
+
+    __slots__ = ()
+
+    def _refuse(self, *args: object, **kwargs: object) -> None:
+        """Refuse a write.
+
+        Raises:
+            TypeError: Always, because the counts are read-only.
+        """
+        raise TypeError("the reasons of a stage count are read-only.")
+
+    __setitem__ = _refuse
+    __delitem__ = _refuse
+    __ior__ = _refuse
+    clear = _refuse
+    pop = _refuse
+    popitem = _refuse
+    setdefault = _refuse
+    update = _refuse
+
+    def __reduce__(self) -> tuple[type[_ReasonCounts], tuple[dict[str, int]]]:
+        """Return how to rebuild the mapping, so copying and pickling work."""
+        return (type(self), (dict(self),))
 
 
 @dataclass(frozen=True)
@@ -308,7 +344,7 @@ class StageCount:
             _checked_reason(reason): _as_count(number, f"reasons[{reason!r}]")
             for reason, number in self.reasons.items()
         }
-        object.__setattr__(self, "reasons", MappingProxyType(reasons))
+        object.__setattr__(self, "reasons", _ReasonCounts(reasons))
         object.__setattr__(self, "notes", tuple(self.notes))
 
         removed = self.n_dropped + self.n_failed + self.n_skipped
@@ -1013,7 +1049,8 @@ def assemble_candidates(
        collapsed. Native scores are compared as the sources wrote them, so a
        structure two libraries or two search modes returned keeps the row with
        the larger number even though the two scales are not the same, and the
-       property values of that row are the ones the windows below see.
+       property values of that row are the ones the windows below see, unless
+       step 7 recomputes them.
     3. A structure whose key still carries a SMILES extension block is removed
        (``unsupported_notation``): stripping the block would change what the
        structure means. Keying a row already drops the blocks that say nothing
@@ -1312,6 +1349,20 @@ def checked_filters(
     return filters
 
 
+# How much of an unreadable entry the error shows: a structure is rarely longer,
+# and a large string or object is cut instead of being echoed whole.
+_ENTRY_SHOWN = 100
+_ENTRY_REPR = reprlib.Repr()
+_ENTRY_REPR.maxstring = _ENTRY_SHOWN
+_ENTRY_REPR.maxother = _ENTRY_SHOWN
+
+
+def _shown(entry: object) -> str:
+    """Return how an entry is written in an error: its repr, cut to a short length."""
+    text = _ENTRY_REPR.repr(entry)
+    return text if len(text) <= _ENTRY_SHOWN else text[: _ENTRY_SHOWN - 3] + "..."
+
+
 def checked_exclude(exclude: Iterable[str] | None) -> tuple[str, ...]:
     """Return the structures to exclude as a tuple, each one readable.
 
@@ -1341,7 +1392,7 @@ def checked_exclude(exclude: Iterable[str] | None) -> tuple[str, ...]:
         if not isinstance(entry, str) or normalize_structure(entry) is None:
             raise ValueError(
                 f"exclude[{position}] is not a structure that can be read, got "
-                f"{entry!r}. Every entry must be a SMILES string; pass the "
+                f"{_shown(entry)}. Every entry must be a SMILES string; pass the "
                 "structure of an object such as a ligand, not the object."
             )
     return entries
