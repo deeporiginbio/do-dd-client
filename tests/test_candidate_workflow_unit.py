@@ -21,6 +21,7 @@ import time
 from types import SimpleNamespace
 from typing import Any
 import uuid
+import warnings
 
 import httpx
 import numpy as np
@@ -4882,6 +4883,33 @@ def test_deep_status_with_every_candidate_scored_has_no_gap(
     dock = next(stage for stage in status.stages if stage.stage == "dock")
     assert dock.n_failed == 0
     assert dock.reasons == {}
+
+
+def test_the_constrained_mask_reads_a_missing_value_as_constrained_without_a_warning() -> (
+    None
+):
+    """Only a docking known to be free counts as free; None, NaN and NA are not known, and no pandas version warns about the mix."""
+    scores = pd.DataFrame(
+        {
+            "constrained": pd.Series(
+                [True, False, None, np.nan, pd.NA, 1, 0],
+                index=[10, 11, 12, 13, 14, 15, 16],
+                dtype=object,
+            )
+        }
+    )
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        mask = candidate_workflow._constrained_mask(scores)
+        empty = candidate_workflow._constrained_mask(
+            pd.DataFrame({"constrained": pd.Series([], dtype=object)})
+        )
+
+    assert mask.tolist() == [True, False, True, True, True, True, False]
+    assert mask.dtype == bool
+    assert mask.index.tolist() == [10, 11, 12, 13, 14, 15, 16]
+    assert empty.empty and empty.dtype == bool
 
 
 def test_deep_status_reads_the_scores_of_the_docking_executions_only(
