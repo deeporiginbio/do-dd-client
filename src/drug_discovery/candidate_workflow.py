@@ -536,7 +536,9 @@ class EnumerationSettings:
             many distinct products, and the stage carries a ``capped`` note
             when it found more and dropped the surplus. A site that comes back
             with fewer ran out of products within the tool's search, and the
-            stage carries a ``below_target`` note instead.
+            stage carries a ``below_target`` note instead. With ``None`` there
+            is no count to compare an answer with, so no ``below_target`` note
+            can appear.
         seed: The sampling seed of the enumeration, or ``None`` to send nothing
             and let the tool choose one, which it derives from the execution.
             The workflow's own ``seed`` does not reach the tool: set this one to
@@ -1459,6 +1461,11 @@ class _StepFactory:
     def _catalog_libraries(self) -> tuple[str, ...]:
         """Return the chosen libraries that run their own similarity search.
 
+        Today these are the libraries whose answer is held to a smaller limit
+        (:data:`~deeporigin.utils.constants.LIGAND_SEARCH_CAPPED_LIBRARIES`): the
+        two properties go together for the one catalogue library there is. A
+        library that had one without the other would need a list of its own.
+
         Returns:
             The libraries, in the order they were given.
         """
@@ -1537,8 +1544,9 @@ class _StepFactory:
         """Make a search object for one mode, or for the catalogue libraries.
 
         Only the tool version that was set is passed, so the SDK's pin applies
-        otherwise. The catalogue search is sent neither a mode nor a cutoff,
-        because its libraries use neither.
+        otherwise. The catalogue search is given no mode and no cutoff of its
+        own, because its libraries use neither; the tool's defaults for them
+        stay in its inputs, and those libraries ignore them.
 
         Args:
             mode: The similarity method, or ``None`` for the catalogue search.
