@@ -2493,6 +2493,20 @@ def test_a_shard_that_fails_twice_at_the_smallest_size_stops_without_claiming_a_
     assert "had already failed this way" in info.value.user_message
 
 
+def test_a_lone_ligand_that_fails_twice_with_no_result_stops_and_names_both_executions() -> (
+    None
+):
+    """The stop names every execution that failed the ligands, also when only one ligand is concerned."""
+    platform = FakePlatform()
+    platform.verdict = lambda dto, ids: Verdict("Failed", scored=[], reason=FAILURE)
+
+    with pytest.raises(StageError) as info:
+        run_dock(platform, candidates_of(1), settings=DockingSettings(shard_size=4))
+
+    first, second = (call.execution_id for call in platform.of("create"))
+    assert f"Executions: {first}, {second}." in info.value.user_message
+
+
 def test_zero_pose_failure_never_halves_below_the_smallest_shard() -> None:
     """Half of 7 is 3, but the second try plans shards of 4: two shards, not three."""
     platform = FakePlatform()
