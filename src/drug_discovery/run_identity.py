@@ -556,12 +556,15 @@ def _short_listing(seen: int, count: int) -> StageError:
 def _list_pages(client: DeepOriginClient, **filters: Any) -> list[Mapping[str, Any]]:
     """Read every page of an executions listing.
 
-    The pages are asked for in an explicit order, so that a row cannot move
-    from one page to another between two requests and be served twice, or never.
-    What came back is counted by distinct execution id, so that a row served
-    twice can no longer stand in for one that was never served, and a listing
-    that ends before the platform's own count is refused instead of being read
-    as a shorter one.
+    The pages are asked for in an explicit order, so that a row whose data
+    changes between two requests does not move from one page to another. A row
+    created in the meantime still shifts the later pages by one, and two rows
+    created in the same millisecond have no fixed order between them: either
+    shows as a listing that falls short of the platform's count, which stops the
+    call. What came back is counted by distinct execution id, so that a row
+    served twice can no longer stand in for one that was never served, and a
+    listing that ends before the platform's own count is refused instead of
+    being read as a shorter one.
 
     Args:
         client: A client of the platform.
