@@ -6004,6 +6004,19 @@ def test_a_first_docking_layout_without_every_candidate_is_warned_about(
     assert len(setup.docking.calls[0]["candidates"]) == 5
 
 
+def test_a_first_docking_layout_with_every_candidate_registered_is_not_warned_about(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The warning is for candidates that are left out; with none left out there is nothing to say."""
+    setup = rig(monkeypatch, n=6)
+
+    with caplog.at_level(logging.WARNING, logger=candidate_workflow.logger.name):
+        setup.workflow.run(max_cost=100.0)
+
+    assert not [r for r in caplog.records if "docking layout" in r.getMessage()]
+    assert len(setup.docking.calls[0]["candidates"]) == 6
+
+
 def test_excluding_a_candidate_does_not_keep_the_rest_of_a_pool_cut_to_the_budget() -> (
     None
 ):
