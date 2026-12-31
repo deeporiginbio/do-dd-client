@@ -319,6 +319,49 @@ def test_the_result_table_names_real_columns_and_the_ones_the_text_uses():
     } <= documented
 
 
+UUID_LITERAL = re.compile(
+    r"\"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\""
+)
+
+
+def test_the_platform_examples_do_not_hand_out_one_run_id():
+    """Only the offline example carries a run id literal, and it says why."""
+    text = PAGE.read_text(encoding="utf-8")
+    notebook = "".join(
+        "".join(cell["source"])
+        for cell in json.loads(NOTEBOOK.read_text(encoding="utf-8"))["cells"]
+    )
+
+    assert "run_id=RUN_ID,\n" in text, "the platform example takes the reader's own id"
+    literals = [line for line in text.splitlines() if UUID_LITERAL.search(line)]
+    assert len(literals) == 1, literals
+    assert "offline" in literals[0]
+    own = [line for line in notebook.splitlines() if UUID_LITERAL.search(line)]
+    assert len(own) == 1 and "replace with an id of your own" in own[0], own
+    assert "run_id=RUN_ID,  # your own id, not the one above" in notebook
+
+
+def test_the_examples_say_how_a_smiles_core_is_read():
+    """Every example that passes the page's SMILES core names the format it is in."""
+    text = PAGE.read_text(encoding="utf-8")
+    notebook = "".join(
+        "".join(cell["source"])
+        for cell in json.loads(NOTEBOOK.read_text(encoding="utf-8"))["cells"]
+    )
+    default = inspect.signature(attachment_sites).parameters["core_format"].default
+
+    assert default == "smarts", "the page says the default is SMARTS"
+    for source, where in ((text, "page"), (notebook, "notebook")):
+        lines = source.splitlines()
+        for number, line in enumerate(lines):
+            if "core=" not in line and "attachment_sites(" not in line:
+                continue
+            if "fixed_core=" in line:
+                continue
+            near = "".join(lines[number : number + 3])
+            assert 'core_format="smiles"' in near, f"{where}: {line}"
+
+
 def _names_stored(tree: ast.Module) -> set[str]:
     """Collect the names one piece of code defines at the top level.
 

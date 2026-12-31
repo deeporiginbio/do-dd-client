@@ -48,6 +48,15 @@ print(str(uuid.uuid4()))  # run this once, then paste the printed value below
 ```
 
 ```{.python notest}
+RUN_ID = ...  # the id you printed above, pasted once and kept
+```
+
+Use your own id. Two people who run the same inputs under one id work on one
+run: the second adopts the first one's executions, and what the first confirmed
+counts against the second's cap. With different inputs the second call raises
+`RunMismatchError`.
+
+```{.python notest}
 from deeporigin.drug_discovery import CandidateWorkflow
 
 protein = ...  # a prepared Protein, as in the constrained docking page
@@ -61,8 +70,9 @@ workflow = CandidateWorkflow(
     reference_ligand=hit,
     reference_pose=hit_pose,
     core="c1ccc(NC(=O)c2ccccc2)cc1",
+    core_format="smiles",  # the default is SMARTS
     budget=500,
-    run_id="0b1f3c52-8d4e-4a6b-9c27-5e1a7d3f9b80",  # pasted once, kept in the cell
+    run_id=RUN_ID,
 )
 ```
 
@@ -540,7 +550,7 @@ from deeporigin.drug_discovery.candidate_pool import attachment_sites
 hit = "Cc1ccc(NC(=O)c2ccc(CN3CCN(C)CC3)cc2)cc1"
 core = "c1ccc(NC(=O)c2ccccc2)cc1"
 
-sites = attachment_sites(hit, core)
+sites = attachment_sites(hit, core, core_format="smiles")
 assert sites == {"s1": (0,), "s2": (12, 13, 14, 15, 16, 17, 18, 19)}
 sites
 ```
@@ -597,7 +607,7 @@ result = assemble_candidates(
     },
     hit_smiles=hit,
     budget=5,
-    run_id="0b1f3c52-8d4e-4a6b-9c27-5e1a7d3f9b80",
+    run_id="0b1f3c52-8d4e-4a6b-9c27-5e1a7d3f9b80",  # offline: it only names the candidates
 )
 
 (stage,) = result.stages
