@@ -1523,6 +1523,10 @@ def create_tools_router(
                 "deeporigin.constrained-docking",
             ):
                 _inject_docking_tool_execution_results(execution)
+                # As on the sync paths: the rows land in the data platform a
+                # moment after the run finishes, so a caller that reads them
+                # without waiting for the ingestion finds none.
+                _defer_results_until_ingested(execution)
             if tool_key == "deeporigin.draco":
                 _inject_patent_tool_execution_results(execution)
             if tool_key == "deeporigin.metabolism":

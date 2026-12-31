@@ -274,6 +274,22 @@ def test_mock_quoted_shard_publishes_nothing_until_it_is_confirmed(
     )
 
 
+def test_mock_poses_are_not_readable_until_they_are_ingested(
+    client, registered_protein, unregistered_pocket
+) -> None:
+    """A run that has just finished has no readable rows until the results are ingested."""
+    ligands = new_ligand_ids(2)
+    execution_id = quote(client, registered_protein, unregistered_pocket, ligands)
+    client.executions.confirm(execution_id, retry=False)
+    client.executions.wait([execution_id], **_WAIT)
+
+    before = read(client, registered_protein, ligands, [execution_id])
+    client.executions.wait_for_ingestion(execution_id, timeout=60)
+    after = read(client, registered_protein, ligands, [execution_id])
+
+    assert before.empty, "a read before the results are ingested finds nothing"
+    assert list(after["ligand_id"]) == ligands
+
 def test_mock_reference_pose_row_is_not_scored(
     client, registered_protein, unregistered_pocket
 ) -> None:
