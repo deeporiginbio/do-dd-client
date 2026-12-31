@@ -2832,3 +2832,65 @@ def test_no_string_literal_is_repeated_three_times_in_the_module() -> None:
     )
 
     assert {text: n for text, n in counts.items() if n >= 3} == {}
+
+
+# -- the edges of the rules above, one at a time -------------------------------
+
+
+@pytest.mark.usefixtures("single_row_first_chunk")
+def test_the_error_of_a_blind_look_up_names_the_ligand_it_could_not_find() -> None:
+    """The ligand the call created and could not look up is named by its id.
+
+    The id is what lets the user find that ligand again; the way it was
+    registered is not an id.
+    """
+    fake = FakeEntities()
+    candidates = make_candidates(4)
+    seeded_user_ligand(fake, candidates.loc[3, "structure_key"])
+    blind_to_everything(fake)
+
+    with pytest.raises(RegistrationError) as caught:
+        register(fake, candidates, chunk_size=500)
+
+    created = caught.value.outcome.table["ligand_id"].iloc[0]
+    assert isinstance(created, str)
+    assert created.strip()
+    assert created != CREATED
+    assert f"did not find ligand {created}, which this call created" in str(
+        caught.value
+    )
+
+
+@pytest.mark.usefixtures("single_row_first_chunk")
+def test_the_first_chunk_is_whole_when_the_look_up_found_a_ligand_no_candidate_is() -> (
+    None
+):
+    """Finding any ligand the project holds proves the look-up works.
+
+    The check made before the first write asks for one ligand of the project,
+    whichever it is, and none of the candidates has to be that ligand.
+    """
+    fake = FakeEntities()
+    fake.add("c1ccccc1")
+    candidates = make_candidates(4)
+
+    outcome = register(fake, candidates, chunk_size=500)
+
+    assert [len(call) for call in fake.creates] == [4]
+    assert set(outcome.table["registration"]) == {CREATED}
+
+
+def test_one_candidate_the_database_skips_stops_a_call_that_allows_none() -> None:
+    """The tolerance of a few unresolved candidates is for a limit above zero.
+
+    A run of one candidate has no share to speak of, so the limit of zero is
+    what applies to it.
+    """
+    fake = FakeEntities()
+    fake.skip = {ETHANOL}
+
+    with pytest.raises(RegistrationError, match="have no platform ligand"):
+        register(fake, one_candidate(ETHANOL), max_unresolved_fraction=0.0)
+
+    assert too_many_unresolved(1, 1, 0.0) is True
+    assert too_many_unresolved(1, 1, 0.5) is False
