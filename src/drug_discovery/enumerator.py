@@ -234,9 +234,11 @@ class Enumerator(Execution, SyncExecutableMixin):
                 limit. Not used by ``AVAILABLE_REACTIONS``.
             seed: Seed (0-4,294,967,295) for the sampling that picks the retained
                 products, so the same inputs, seed, tool version and fragment
-                library return the same set. It changes nothing when there is no
-                surplus to choose from, or in a ``REACTION`` run where only one
-                site contributed products. Not sent when ``None``, in which case
+                library return the same set. It changes nothing in a ``REACTION``
+                run where only one site contributed products. For ``SCAFFOLD``
+                and ``ANALOGUE`` a run that came back short is not promised to
+                be the same for every seed, because the seed also governs which
+                candidates the tool draws. Not sent when ``None``, in which case
                 the tool chooses a seed per execution. Not used by
                 ``AVAILABLE_REACTIONS``.
             tool_version: Platform tool version to run. Settable so callers can pin
