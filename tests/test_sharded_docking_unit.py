@@ -43,7 +43,7 @@ from deeporigin.drug_discovery.sharded_docking import (
     _settle_duplicates,
     dock_in_shards,
 )
-from deeporigin.drug_discovery.structures.pocket import Pocket
+from deeporigin.drug_discovery.structures.pocket import Pocket, PocketBox
 from deeporigin.exceptions import (
     ApprovalError,
     DeepOriginException,
@@ -51,6 +51,7 @@ from deeporigin.exceptions import (
     StageError,
 )
 from deeporigin.platform.constants import TERMINAL_STATES
+from deeporigin.utils.constants import DOCKING_COST_TOLERANCE
 from tests.ligand_registration_helpers import alcohols
 from tests.mock_server.faults import MockFaults
 from tests.test_docking_readback_unit import _ABSENT, FakeResults, pose_row
@@ -650,6 +651,8 @@ class FakeDocking:
             raise DeepOriginException(message="too large", http_status=413)
         if action == "timeout_504":
             raise DeepOriginException(message="gateway timeout", http_status=504)
+        if action == "timeout_408":
+            raise DeepOriginException(message="request timeout", http_status=408)
         if action == "timeout_lost":
             raise httpx.ReadTimeout("no answer")
         if action == "server_error":
@@ -1043,6 +1046,65 @@ def shard_with(status: str, *, started: bool = False) -> sharded_docking._Shard:
     )
 
 
+@pytest.mark.parametrize(
+    ("index", "could_be_a_part"),
+    [
+        ("r0-s1-0", True),
+        ("r0-s1-01", True),
+        ("r0-s1", False),
+        ("r0-s10-0", False),
+        ("r0-s0-0", False),
+        ("r1-s1-0", False),
+        (None, False),
+        (float("nan"), False),
+        (7, False),
+    ],
+)
+def test_a_position_could_be_a_part_of_a_shard_only_when_it_begins_like_the_shard(
+    index: object, could_be_a_part: bool
+) -> None:
+    """The quick test accepts the shard's position plus a dash and more, and takes anything else, whatever its type, for another run's."""
+    shard = sharded_docking._Shard(round=0, base="r0-s1", ligand_ids=["L000"])
+
+    assert shard.could_be_a_part(index) is could_be_a_part
+
+
+def test_a_position_could_be_a_part_of_a_split_shard_only_below_its_own_path() -> None:
+    """A part of the first half begins with the path of that half, so the second half's parts are not it."""
+    first_half = sharded_docking._Shard(
+        round=0, base="r0-s1", ligand_ids=["L000"], path="0"
+    )
+
+    assert first_half.could_be_a_part("r0-s1-01") is True
+    assert first_half.could_be_a_part("r0-s1-1") is False
+
+
+@pytest.mark.parametrize(
+    ("row", "never_quoted"),
+    [
+        ({"status": "Created"}, True),
+        ({"status": "Created", "confirmed": False}, True),
+        ({"status": "Created", "confirmed": float("nan")}, True),
+        ({"status": "Created", "confirmed": True}, False),
+        ({"status": "Quoted"}, False),
+        ({"status": "Running", "confirmed": True}, False),
+    ],
+    ids=[
+        "created-without-the-confirmed-column",
+        "created-and-not-confirmed",
+        "created-with-an-empty-confirmed",
+        "created-and-confirmed",
+        "quoted-without-the-confirmed-column",
+        "running",
+    ],
+)
+def test_an_execution_that_is_still_created_was_never_quoted_unless_it_was_confirmed(
+    row: dict, never_quoted: bool
+) -> None:
+    """A row without the confirmed column is read as not confirmed, so a created one never had a quote."""
+    assert sharded_docking._never_quoted(pd.Series(row)) is never_quoted
+
+
 def test_a_cancelled_shard_counts_as_paid_for_only_once_it_started() -> None:
     """What was spent is read off the status and the start, so neither half may be dropped."""
     assert sharded_docking._is_paid(shard_with("Cancelled", started=True)) is True
@@ -1207,6 +1269,60 @@ def test_a_shard_skipped_for_the_cap_keeps_its_quote_when_quotes_are_to_be_kept(
         "Quoted",
     ]
     assert_stage_adds_up(outcome)
+
+
+def test_a_quote_the_cap_left_out_is_not_cancelled_again_when_the_round_then_stops() -> (
+    None
+):
+    """The stop that follows an error asks only for the quotes that are still parked.
+
+    The cap has already cancelled the second shard's quote by then, so it is not
+    asked about again and the error does not name it as left parked. The third
+    shard was never reached, and its quote is the only one the stop cancels.
+    """
+    platform = FakePlatform()
+    # three shards with quotes of 3, two to a wave: 4 is spent elsewhere, so the
+    # second shard of the first wave does not fit
+    spend = platform.on_list(
+        spend_elsewhere(platform, 4.0), when=platform.quoted(3), nth=2
+    )
+    platform.wait_script[:] = ["timeout"] * 200
+
+    with pytest.raises(StageError) as info:
+        run_dock(
+            platform,
+            candidates_of(9),
+            max_cost=9.0,
+            settings=DockingSettings(shard_size=4, shard_timeout_seconds=0.05),
+        )
+
+    assert spend.fired
+    assert [call.execution_id for call in platform.of("cancel")] == [
+        platform.exec_id("r0-s1"),
+        platform.exec_id("r0-s2"),
+    ], "the cap cancelled the second quote and the stop the third, once each"
+    assert "could not be cancelled" not in info.value.user_message
+
+
+def test_a_quote_over_the_cap_by_exactly_the_tolerance_is_still_confirmed() -> None:
+    """The gate keeps the room that the ledger gives: a total over the cap by no more than the tolerance goes through."""
+    platform = FakePlatform(price=1.0 + DOCKING_COST_TOLERANCE)
+
+    outcome = run_dock(platform, candidates_of(1), max_cost=1.0)
+
+    assert len(platform.of("confirm")) == 1
+    assert statuses_of(outcome) == ["scored"]
+
+
+def test_the_confirms_of_one_wave_go_out_without_a_listing_between_them() -> None:
+    """A confirm that the platform answered is not checked by listing the executions again: the ledger is derived once for the wave."""
+    platform = FakePlatform()
+
+    run_dock(platform, candidates_of(6), max_cost=10.0)
+
+    kinds = [call.kind for call in platform.calls]
+    first, second = [at for at, kind in enumerate(kinds) if kind == "confirm"][:2]
+    assert "list" not in kinds[first:second]
 
 
 def test_confirm_is_called_with_retry_false() -> None:
@@ -2488,6 +2604,20 @@ def test_a_shard_that_fails_twice_at_the_smallest_size_stops_without_claiming_a_
     assert "had already failed this way" in info.value.user_message
 
 
+def test_a_lone_ligand_that_fails_twice_with_no_result_stops_and_names_both_executions() -> (
+    None
+):
+    """The stop names every execution that failed the ligands, also when only one ligand is concerned."""
+    platform = FakePlatform()
+    platform.verdict = lambda dto, ids: Verdict("Failed", scored=[], reason=FAILURE)
+
+    with pytest.raises(StageError) as info:
+        run_dock(platform, candidates_of(1), settings=DockingSettings(shard_size=4))
+
+    first, second = (call.execution_id for call in platform.of("create"))
+    assert f"Executions: {first}, {second}." in info.value.user_message
+
+
 def test_zero_pose_failure_never_halves_below_the_smallest_shard() -> None:
     """Half of 7 is 3, but the second try plans shards of 4: two shards, not three."""
     platform = FakePlatform()
@@ -3613,6 +3743,13 @@ def test_a_table_with_no_ligand_ids_is_returned_untouched_without_spending() -> 
     assert statuses_of(outcome) == ["skipped"] * 3
     assert set(outcome.table["dock_reason"]) == {"registration_unresolved"}
     assert outcome.stages[0].n_in == 0
+    assert outcome.stages[0].notes[:5] == (
+        "rounds:0",
+        "shards:0",
+        "free_docked:0",
+        "shard_split:0",
+        "duplicates:0",
+    ), "a call with nothing to dock did nothing, whatever its counters start at"
     assert outcome.has_gaps
     assert_stage_adds_up(outcome)
 
@@ -4041,6 +4178,32 @@ def test_keyboard_interrupt_while_waiting_stops_the_workers_quietly(
     assert len(platform.of("confirm")) == 2
 
 
+def test_a_call_that_stops_on_an_error_returns_only_after_its_other_workers_have_left() -> (
+    None
+):
+    """The error of one worker reaches the caller only once the worker of the other shard has left its blocked wait."""
+    platform = FakePlatform()
+    platform.wait_script[:] = ["timeout"]
+    platform.wait_hooks[:] = [None, lambda: platform.released.wait(_WAIT)]
+    releaser = threading.Timer(0.3, platform.release)
+
+    def token_check() -> None:
+        if platform.of("wait"):
+            raise RuntimeError("the token check failed")
+
+    releaser.start()
+    try:
+        with pytest.raises(RuntimeError, match="the token check failed"):
+            run_dock(platform, candidates_of(8), token_check=token_check)
+        still_blocked = platform.active["wait"]
+    finally:
+        platform.release()
+        releaser.join(_WAIT)
+
+    assert still_blocked == 0, "the call raised while a worker was still in its wait"
+    await_workers()
+
+
 def test_keyboard_interrupt_from_the_token_check_is_converted_too() -> None:
     """An interrupt that arrives in the calling thread between requests is reported the same way."""
     platform = FakePlatform()
@@ -4307,6 +4470,34 @@ def test_a_create_timeout_at_one_hundred_and_one_ligands_is_split() -> None:
     )
     assert halves[1].ligands == tuple(f"L{i:03d}" for i in range(51, 101))
     assert statuses_of(outcome) == ["scored"] * 101
+
+
+def test_a_request_timeout_status_on_a_large_shard_is_split_like_a_gateway_timeout() -> (
+    None
+):
+    """HTTP 408 is a timeout as 504 is: a create of more than 100 ligands that did not land is split."""
+    platform = FakePlatform()
+    platform.create_script[:] = ["timeout_408"]
+
+    outcome = run_dock(
+        platform, candidates_of(120), settings=DockingSettings(shard_size=120)
+    )
+
+    assert sorted(len(c.ligands) for c in platform.of("create")) == [60, 60, 120]
+    assert statuses_of(outcome) == ["scored"] * 120
+
+
+def test_a_server_error_on_a_large_shard_is_an_error_not_a_split() -> None:
+    """Only a timeout or a 413 reads as too large: an HTTP 500 on 120 ligands stops the call."""
+    platform = FakePlatform()
+    platform.create_script[:] = ["server_error"]
+
+    with pytest.raises(StageError) as info:
+        run_dock(platform, candidates_of(120), settings=DockingSettings(shard_size=120))
+
+    assert "Creating" in info.value.user_message
+    assert len(platform.of("create")) == 1, "nothing was created in its place"
+    assert platform.of("confirm") == []
 
 
 @pytest.mark.parametrize("action", ["timeout_504", "timeout_lost", "server_error"])
@@ -4733,6 +4924,37 @@ def test_the_batch_size_is_the_one_passed_setting_outside_a_shard_s_identity() -
     )
     assert "batch_size" not in params
     assert passed - {"batch_size"} <= set(params)
+
+
+def test_the_shards_dock_in_the_lab_frame_box_of_a_pocket_that_also_has_an_oriented_box() -> (
+    None
+):
+    """The tool is not handed a rotation, so an oriented box would put the search box in the wrong place."""
+    oriented = Pocket(
+        center=[1.0, 2.0, 3.0],
+        box_size_x=20.0,
+        box_size_y=21.0,
+        box_size_z=22.0,
+        box=PocketBox(
+            box_size_x=12.0,
+            box_size_y=13.0,
+            box_size_z=14.0,
+            rotation_deg=[10.0, 20.0, 30.0],
+        ),
+    )
+
+    params = sharded_docking._fixed_params(
+        entity(PROTEIN_ID),
+        oriented,
+        entity(REFERENCE_ID),
+        pose_entity("files/x", None),
+        DockingSettings(shard_size=4),
+    )
+
+    assert params["pocket"] == {
+        "center": [1.0, 2.0, 3.0],
+        "box": [20.0, 21.0, 22.0],
+    }
 
 
 @pytest.mark.parametrize("name", list(CHANGED_INPUTS))
@@ -6102,6 +6324,19 @@ def test_the_outcome_of_docking_cannot_be_changed_by_the_caller() -> None:
         outcome.committed_cost = 0.0  # type: ignore[misc]
 
 
+def test_what_stays_the_same_for_the_whole_of_a_call_cannot_be_reassigned_during_it() -> (
+    None
+):
+    """The cap, the run id and the settings of a call are fixed: no field of its context can be set again."""
+    fields = {f.name: None for f in dataclasses.fields(sharded_docking._Context)}
+    context = sharded_docking._Context(**fields)
+
+    for name in fields:
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            setattr(context, name, 500.0)
+    assert {name: getattr(context, name) for name in fields} == fields
+
+
 @pytest.mark.parametrize(
     ("name", "execution_id", "label"),
     [
@@ -6120,6 +6355,65 @@ def test_a_shard_is_named_by_its_name_and_its_execution_when_it_has_them(
     )
 
     assert shard.label == label
+
+
+@pytest.mark.parametrize(
+    ("execution_id", "status", "started", "paid"),
+    [
+        (None, None, False, False),
+        (None, "Running", False, False),
+        ("exec-1", None, False, False),
+        ("exec-1", "Quoted", False, False),
+        ("exec-1", "Running", False, True),
+        ("exec-1", "Completed", False, True),
+        ("exec-1", "FailedQuotation", False, False),
+        ("exec-1", "InsufficientFunds", False, False),
+        ("exec-1", "Cancelled", False, False),
+        ("exec-1", "Cancelled", True, True),
+    ],
+    ids=[
+        "nothing created",
+        "a status without an execution",
+        "an execution whose status is unknown",
+        "a quote that was never confirmed",
+        "running",
+        "completed",
+        "a quotation that failed",
+        "a confirm that found no funds",
+        "cancelled before it started",
+        "cancelled after it started",
+    ],
+)
+def test_a_shard_is_paid_for_only_when_its_execution_was_confirmed_and_not_refused(
+    execution_id: str | None, status: str | None, started: bool, paid: bool
+) -> None:
+    """Only an execution that is running, or that ended after it started, has been paid for."""
+    shard = sharded_docking._Shard(
+        round=0,
+        base="r0-s1",
+        ligand_ids=["L1"],
+        execution_id=execution_id,
+        status=status,
+        started=started,
+    )
+
+    assert sharded_docking._is_paid(shard) is paid
+
+
+@pytest.mark.parametrize(
+    "record",
+    [sharded_docking._Verdicts, sharded_docking._Tally],
+    ids=["verdicts", "tally"],
+)
+def test_what_a_call_reports_is_fixed_once_it_is_built(record: type) -> None:
+    """The verdicts and the counts a call ends with cannot be set again after they are built."""
+    fields = {f.name: None for f in dataclasses.fields(record)}
+    built = record(**fields)
+
+    for name in fields:
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            setattr(built, name, 500.0)
+    assert {name: getattr(built, name) for name in fields} == fields
 
 
 @pytest.mark.parametrize(
@@ -6224,6 +6518,16 @@ def test_inputs_without_a_platform_id_after_syncing_are_refused_by_name(
             entities["reference_ligand"],
             _RecordingEntity("X"),
         )
+
+
+def test_a_plan_with_no_shards_has_no_layout_to_refuse_whatever_the_run_holds() -> None:
+    """The layout check of an empty plan returns at once, even when the run already has executions."""
+    holds = pd.DataFrame({"name": ["cw:run:dock:r0-s0:abc"]})
+
+    assert (
+        sharded_docking._Driver._require_known_layout(SimpleNamespace(), [], holds)
+        is None
+    )
 
 
 def test_a_listing_that_hides_many_executions_names_the_first_few_and_counts_the_rest() -> (

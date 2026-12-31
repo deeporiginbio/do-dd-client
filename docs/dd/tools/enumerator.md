@@ -147,10 +147,11 @@ When more products are available than a run returns, the ones kept are an
 arbitrary sample rather than a chemistry-aware selection, and `seed` makes that
 sample repeatable: the same parent, the same inputs, the same `seed`, the same
 tool version and the same fragment library return the same products. A different
-`seed` then picks a different sample. The seed changes nothing when there is no
-surplus to choose from - when the run returned every product it found - or for a
-`REACTION` run in which only one site contributed products (a single site, for
-example), which keeps the same partners whatever you pass.
+`seed` then picks a different sample. A `REACTION` run in which only one site
+contributed products (a single site, for example) keeps the same partners
+whatever you pass. For `SCAFFOLD` and `ANALOGUE`, a run that came back short is
+not promised to be the same for every seed, because the seed also governs which
+candidates the tool draws.
 If you leave `seed` unset the tool chooses one per execution, so two separate
 runs can return different samples. A newer tool version or a refreshed fragment
 library can also move the products of one seed, so pin `tool_version` to a full
