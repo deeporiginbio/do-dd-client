@@ -189,7 +189,7 @@ The reasons you will meet:
 | `property:<window>`, `missing_property` | A property window was not met, for example `property:logp <= 5`, or a value needed for a window is missing |
 | `fixed_core_lost` | The candidate does not contain the core it must keep. By default (`fixed_core_scope='enumeration'`) only the enumerated products are held to it; `'all'` holds the library hits to it as well |
 | `below_budget` | It passed every check but did not make the cut to `budget` |
-| `dock_preflight_rejected` | The docking tool would reject the structure (or did). The failing check is in the `detail` column of `workflow.dropped` |
+| `dock_preflight_rejected` | The local screen found that the docking tool would reject the structure (stage `prescreen`), or the tool rejected it when the execution was created (stage `dock`). Both are listed in `workflow.dropped` with the failing check in the `detail` column; the second also stays in `workflow.candidates` with `dock_status` `failed`, and the dock stage counts each check in a note (`rejected_check:<name>=<n>`) |
 | `registration_unresolved` | A candidate could not be matched to a project ligand. `run()` lists it in `workflow.dropped`. A table with such a row that is given to the docking step on its own (see [Using the pieces on their own](#using-the-pieces-on-their-own)) keeps the row, which ends `skipped` with this reason and counts as a gap |
 | `execution_failed` | A search or an enumeration failed, after the attempts allowed |
 | `no_pose`, `cost_cap`, `ingestion_pending` | A candidate was docked and got no pose, it was not docked because of the cap, or its results were not stored in time |
@@ -386,8 +386,12 @@ was spent.
 ## Reading the result
 
 `run()` returns the final batch: a copy of the `final_size` best candidates,
-best first, with every column of the candidate table. `workflow.candidates` is
-the whole table at the latest stage, also after an error, and
+best first, with every column of the candidate table. The main ones are below;
+the rest carry what a source wrote about a row (`library`, `search_mode`,
+`site`, `parent_smiles`, the property values) and the bookkeeping of the
+docking step (`pose_id`, `dock_execution_id`, `dock_round`).
+`workflow.candidates` is the whole table at the latest stage, also after an
+error, and
 `workflow.ranked()` is every candidate that was ranked, best first, followed by
 the scored candidates that were listed apart (docked without the constraint) and
 are not ranked.
@@ -395,14 +399,19 @@ are not ranked.
 | Column | Meaning |
 | --- | --- |
 | `candidate_id` | Id of the candidate within the run |
+| `duplicate_count`, `sources` | How many rows of the pool held this structure, and which sources they came from |
 | `structure_key` | The normalised structure; the key of a candidate, and what is registered and docked |
 | `source` | Where the surviving row came from: `search:ecfp4` (a search on extended-connectivity fingerprints, ECFP4), `search:mcs` (a search on the maximum common substructure, MCS), `search:<library>` (the search of a catalogue library, which scores by its own method) or `enum:<site>` |
-| `selected_by` | Which part of the budget took it: `score`, `diversity`, `coverage` or `fill`, or `all` when the pool was no larger than the budget |
+| `selected_by` | Which part of the budget took it: `score` (the most similar rows, on `similarity`), `diversity`, `coverage` or `fill`, or `all` when the pool was no larger than the budget |
 | `similarity` | Tanimoto similarity of the structure to the hit, on Morgan fingerprints |
 | `ligand_id` | The platform ligand the candidate is registered as. Two spellings of one new molecule share a ligand, and a ligand is ranked once |
 | `registration` | `created` (a ligand this run made and owns), `existing` (one the project already had) or `unresolved` |
 | `dock_status` | `scored`, `failed`, `skipped` (not docked, for example because of the cap, or because the row has no ligand) or `pending` (not docked yet, or its results are not stored yet) |
+| `dock_reason` | Why a candidate is not `scored`, as one of the reason codes above: `no_pose`, `cost_cap`, `dock_preflight_rejected`, `ingestion_pending` or `registration_unresolved` |
+| `dock_order` | The order the candidates were given to the docking step, most promising first |
 | `pose_score` | The best pose score of the ligand. **Higher is better** |
+| `binding_energy` | The binding energy of that pose. **Lower is better**, and it only breaks a tie on `pose_score` |
+| `dock_tool_version` | The version of the docking tool that scored the ligand. Scores of different versions are not comparable |
 | `dock_constrained` | Whether the tool applied the constraint; see below |
 | `rank` | 1 is the best `pose_score` among the candidates that count for ranking |
 | `final` | Whether the candidate is in the final batch |

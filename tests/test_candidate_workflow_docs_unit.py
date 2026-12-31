@@ -11,6 +11,7 @@ import re
 import pandas as pd
 import pytest
 
+from deeporigin.drug_discovery import candidate_workflow
 from deeporigin.drug_discovery.candidate_pool import (
     assemble_candidates,
     attachment_sites,
@@ -25,6 +26,10 @@ from deeporigin.drug_discovery.candidate_workflow import (
     SearchSettings,
 )
 from deeporigin.utils.constants import (
+    CANDIDATE_DOCK_TABLE_DTYPES,
+    CANDIDATE_PROPERTY_REASON_PREFIX,
+    CANDIDATE_REASONS,
+    CANDIDATE_TABLE_DTYPES,
     DOCKING_REJECTED_TOLERATED,
     LIGAND_REGISTRATION_FIRST_CHUNK_ROWS,
     LIGAND_REGISTRATION_UNRESOLVED_TOLERATED,
@@ -255,41 +260,133 @@ def test_the_page_says_which_candidates_are_held_to_the_fixed_core():
     assert "holds the enumerated products alone" in text
 
 
-def _names_stored(tree: ast.AST) -> set[str]:
-    """Collect the names that a piece of code defines: assignments, imports, functions and classes."""
+def _table_keys(after: str) -> set[str]:
+    """Return the code spans in the first cell of every row of one table of the page.
+
+    Args:
+        after: Text just above the table, which says which table is meant.
+
+    Returns:
+        Every name the first column of that table names.
+    """
+    text = PAGE.read_text(encoding="utf-8")
+    rest = text.split(after, 1)[1]
+    keys: set[str] = set()
+    started = False
+    for line in rest.splitlines():
+        if line.startswith("| --- "):
+            started = True
+            continue
+        if not started:
+            continue
+        if not line.startswith("|"):
+            break
+        keys.update(CODE_SPAN.findall(line.split("|")[1]))
+    return keys
+
+
+def test_the_reason_table_names_every_reason_code_and_no_other():
+    """The reason table of the page is the vocabulary the code writes."""
+    documented = _table_keys("The reasons you will meet:")
+
+    placeholder = f"{CANDIDATE_PROPERTY_REASON_PREFIX}<window>"
+    assert placeholder in documented
+    assert documented - {placeholder} == set(CANDIDATE_REASONS)
+
+
+def test_the_result_table_names_real_columns_and_the_ones_the_text_uses():
+    """Every column the result table lists exists, and every column the page uses is listed."""
+    documented = _table_keys("## Reading the result")
+    columns = (
+        set(CANDIDATE_TABLE_DTYPES)
+        | set(CANDIDATE_DOCK_TABLE_DTYPES)
+        | {
+            candidate_workflow._COL_LIGAND_ID,
+            candidate_workflow._COL_REGISTRATION,
+            candidate_workflow._COL_RANK,
+            candidate_workflow._COL_FINAL,
+        }
+    )
+
+    assert documented <= columns, sorted(documented - columns)
+    assert {
+        "dock_reason",
+        "dock_tool_version",
+        "binding_energy",
+        "dock_order",
+        "duplicate_count",
+        "sources",
+    } <= documented
+
+
+def _names_stored(tree: ast.Module) -> set[str]:
+    """Collect the names one piece of code defines at the top level.
+
+    A name bound inside a function, a class body or a comprehension is not
+    collected: it is not there for the next cell.
+
+    Args:
+        tree: The parsed code.
+
+    Returns:
+        The names the code leaves behind.
+    """
     stored: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
-            stored.add(node.id)
-        elif isinstance(node, ast.FunctionDef | ast.ClassDef):
-            stored.add(node.name)
-        elif isinstance(node, ast.Import | ast.ImportFrom):
+    for node in tree.body:
+        if isinstance(node, ast.Import | ast.ImportFrom):
             stored.update((a.asname or a.name).split(".")[0] for a in node.names)
+        elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+            stored.add(node.name)
+        else:
+            stored.update(_bound_at(node))
     return stored
+
+
+def _bound_at(node: ast.stmt) -> set[str]:
+    """Collect the names one statement binds, ignoring the expressions it reads.
+
+    Args:
+        node: A statement that is not an import or a definition.
+
+    Returns:
+        The names it binds, the targets of a loop or a with statement included.
+    """
+    targets: list[ast.AST] = []
+    if isinstance(node, ast.Assign):
+        targets = list(node.targets)
+    elif isinstance(node, ast.AnnAssign | ast.AugAssign):
+        targets = [node.target]
+    elif isinstance(node, ast.For | ast.AsyncFor):
+        targets = [node.target]
+    elif isinstance(node, ast.With | ast.AsyncWith):
+        targets = [item.optional_vars for item in node.items if item.optional_vars]
+    return {
+        child.id
+        for target in targets
+        for child in ast.walk(target)
+        if isinstance(child, ast.Name) and isinstance(child.ctx, ast.Store)
+    }
 
 
 def test_the_fenced_examples_of_the_notebook_only_use_names_that_are_defined():
     """A reader who copies the platform example finds every name it uses defined in it or in a cell above."""
     cells = json.loads(NOTEBOOK.read_text(encoding="utf-8"))["cells"]
     defined = set(dir(builtins))
+    blocks = 0
     for cell in cells:
+        source = "".join(cell["source"])
         if cell["cell_type"] == "code":
-            defined |= _names_stored(ast.parse("".join(cell["source"])))
-    blocks = [
-        block
-        for cell in cells
-        if cell["cell_type"] == "markdown"
-        for block in FENCED_PYTHON.findall("".join(cell["source"]))
-    ]
+            defined |= _names_stored(ast.parse(source))
+            continue
+        for block in FENCED_PYTHON.findall(source):
+            blocks += 1
+            tree = ast.parse(block)
+            used = {
+                node.id
+                for node in ast.walk(tree)
+                if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)
+            }
+            known = defined | _names_stored(tree)
+            assert used <= known, sorted(used - known)
 
     assert blocks, "the notebook has an example of the platform half"
-    for block in blocks:
-        tree = ast.parse(block)
-        used = {
-            node.id
-            for node in ast.walk(tree)
-            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)
-        }
-        assert used <= defined | _names_stored(tree), sorted(
-            used - defined - _names_stored(tree)
-        )
