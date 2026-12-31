@@ -693,6 +693,21 @@ class PagingPlatform:
         return {"data": rows, "count": self.count}
 
 
+class PagesWithoutACount:
+    """A listing that serves scripted pages and does not say how many executions exist."""
+
+    def __init__(self, pages: list[list[Any]]) -> None:
+        """Keep the pages to serve and a record of the pages asked for."""
+        self.pages = pages
+        self.asked: list[int] = []
+
+    def list(self, **kwargs: Any) -> dict[str, Any]:
+        """Serve the page that was asked for, empty past the last one."""
+        page = int(kwargs.get("page", 0))
+        self.asked.append(page)
+        return {"data": self.pages[page] if page < len(self.pages) else []}
+
+
 @pytest.mark.parametrize("answer", UNUSABLE_ANSWERS)
 def test_an_unusable_listing_answer_stops_the_run_listing(answer: Any) -> None:
     """An answer that is not a list of executions is not read as "no executions"."""
@@ -794,6 +809,89 @@ def test_a_platform_that_serves_every_row_is_read_whole_through_the_real_helper(
     listed = list_run_executions(client, run_id=RUN_ID, project_id=PROJECT)
 
     assert sorted(ids_of(listed)) == [f"e-{i}" for i in range(5)]
+
+
+def test_a_listing_without_a_count_goes_on_past_a_page_that_is_full(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With no count to reach, only a short page says the listing has ended.
+
+    A page that holds exactly as many rows as were asked for may be followed by
+    more, so it is not taken for the last one.
+    """
+    monkeypatch.setattr(run_identity, "_PAGE_SIZE", 3)
+    rows = [make_dto(execution_id=f"e-{i}", created=T0) for i in range(7)]
+    endpoint = PagesWithoutACount([rows[0:3], rows[3:6], rows[6:7]])
+    client = SimpleNamespace(executions=endpoint)
+
+    listed = list_run_executions(client, run_id=RUN_ID, project_id=PROJECT)
+
+    assert sorted(ids_of(listed)) == sorted(f"e-{i}" for i in range(7))
+    assert endpoint.asked == [0, 1, 2]
+
+
+def test_a_listing_without_a_count_ends_on_the_page_that_brings_nothing_new(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When the rows end exactly on a full page, the next page comes back empty.
+
+    That empty page is what ends the listing, and it is the last page asked for.
+    """
+    monkeypatch.setattr(run_identity, "_PAGE_SIZE", 3)
+    rows = [make_dto(execution_id=f"e-{i}", created=T0) for i in range(6)]
+    endpoint = PagesWithoutACount([rows[0:3], rows[3:6]])
+    client = SimpleNamespace(executions=endpoint)
+
+    listed = list_run_executions(client, run_id=RUN_ID, project_id=PROJECT)
+
+    assert len(listed) == 6
+    assert endpoint.asked == [0, 1, 2]
+
+
+def test_every_row_without_an_id_counts_once_towards_the_platforms_count() -> None:
+    """Four rows are served for six counted, two of them without an id: that is short.
+
+    A row with no id cannot be told from a repeat of another, so each is counted
+    on its own, and only once: counting it twice would make the listing look as
+    long as the count and hide the two executions that were not served.
+    """
+    rows: list[Any] = [
+        make_dto(execution_id="e-1", created=T0),
+        make_dto(execution_id="e-2", created=T0),
+        {"name": "first without an id"},
+        {"name": "second without an id"},
+    ]
+    platform = PagingPlatform([rows], count=6)
+    client = SimpleNamespace(executions=Executions(platform))  # type: ignore[arg-type]
+
+    with pytest.raises(StageError, match=r"holds 4 of the 6 executions"):
+        list_run_executions(client, run_id=RUN_ID, project_id=PROJECT)
+
+
+@pytest.mark.parametrize("session", [None, "", 7, ["a-list"], ABSENT])
+def test_a_row_without_a_usable_session_is_no_run_of_its_own(session: Any) -> None:
+    """No session, an empty one or one that is not text: the row belongs to no run.
+
+    Its name is a run's name and everything else about it fits, so only the
+    session keeps it out of the list of runs, and out of that run's cost.
+    """
+    stray = make_dto(
+        execution_id="stray",
+        session=session,
+        status=COMPLETED,
+        started=STARTED,
+        quote=500.0,
+        created=T0,
+    )
+    ours = make_dto(
+        execution_id="ours", status=COMPLETED, started=STARTED, quote=100.0, created=T1
+    )
+
+    runs = list_runs(FakeClient([stray, ours]), project_id=PROJECT)
+
+    assert runs["run_id"].tolist() == [RUN_ID]
+    assert runs["n_executions"].tolist() == [1]
+    assert runs["committed_cost"].tolist() == [100.0]
 
 
 # -- choosing the execution to adopt --------------------------------------------
