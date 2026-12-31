@@ -1159,6 +1159,39 @@ def test_a_shard_skipped_for_the_cap_keeps_its_quote_when_quotes_are_to_be_kept(
     assert_stage_adds_up(outcome)
 
 
+def test_a_quote_the_cap_left_out_is_not_cancelled_again_when_the_round_then_stops() -> (
+    None
+):
+    """The stop that follows an error asks only for the quotes that are still parked.
+
+    The cap has already cancelled the second shard's quote by then, so it is not
+    asked about again and the error does not name it as left parked. The third
+    shard was never reached, and its quote is the only one the stop cancels.
+    """
+    platform = FakePlatform()
+    # three shards with quotes of 3, two to a wave: 4 is spent elsewhere, so the
+    # second shard of the first wave does not fit
+    spend = platform.on_list(
+        spend_elsewhere(platform, 4.0), when=platform.quoted(3), nth=2
+    )
+    platform.wait_script[:] = ["timeout"] * 200
+
+    with pytest.raises(StageError) as info:
+        run_dock(
+            platform,
+            candidates_of(9),
+            max_cost=9.0,
+            settings=DockingSettings(shard_size=4, shard_timeout_seconds=0.05),
+        )
+
+    assert spend.fired
+    assert [call.execution_id for call in platform.of("cancel")] == [
+        platform.exec_id("r0-s1"),
+        platform.exec_id("r0-s2"),
+    ], "the cap cancelled the second quote and the stop the third, once each"
+    assert "could not be cancelled" not in info.value.user_message
+
+
 def test_confirm_is_called_with_retry_false() -> None:
     """The confirm is a single attempt with the long timeout: the SDK's own retries are off."""
     platform = FakePlatform()
