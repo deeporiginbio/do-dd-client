@@ -1284,6 +1284,10 @@ _DETAIL_NOT_RETRIED = (
     "no pose came back for this ligand, and it was not docked again because the "
     "spending cap was reached: raise max_cost and call again to dock it again"
 )
+_DETAIL_HELD_BY_UNREAD = (
+    "no pose came back for this ligand, and it was not docked again because a "
+    "shard of its round could not be read yet: call again with the same run id"
+)
 _DETAIL_BY_REASON = {
     CANDIDATE_REASON_NO_POSE: "no pose came back for this ligand after every round",
     CANDIDATE_REASON_COST_CAP: "not docked: it would have taken the run over the spending cap",
@@ -1954,6 +1958,7 @@ class _Driver:
         self.capped: set[str] = set()
         self.refused: set[str] = set()
         self.unretried: set[str] = set()
+        self.unread_blocked: set[str] = set()
         self.n_rounds = 0
         self.n_shards = 0
         self.n_splits = 0
@@ -2133,7 +2138,8 @@ class _Driver:
             The ligands that still have no score once the rounds are over and
             that were not skipped or left pending. If the cap was reached before
             the last round, the ligands that a further round would have docked
-            again are also kept in ``unretried``.
+            again are also kept in ``unretried``; if a shard of the round could
+            not be read, they are kept in ``unread_blocked``.
         """
         pending = list(ligand_ids)
         for round_no in range(self._ctx.settings.max_gap_rounds + 1):
@@ -2141,18 +2147,57 @@ class _Driver:
                 break
             self.n_rounds = round_no + 1
             self._run_round(round_no, pending)
-            pending = [
-                ligand
-                for ligand in pending
-                if ligand not in self.scores
-                and ligand not in self.unread
-                and ligand not in self.capped
-            ]
-            if self._cap_reached:
-                if round_no < self._ctx.settings.max_gap_rounds:
-                    self.unretried = set(pending)
+            docked, pending = pending, self._gaps(pending)
+            if self._stop_after(round_no, docked, pending):
                 break
         return pending
+
+    def _gaps(self, docked: list[str]) -> list[str]:
+        """Return the ligands a further round would dock again.
+
+        Args:
+            docked: The ligands of the round that was just read.
+
+        Returns:
+            Those of them that have no score, were not left unread and were not
+            held back by the cap, in the order given.
+        """
+        return [
+            ligand
+            for ligand in docked
+            if ligand not in self.scores
+            and ligand not in self.unread
+            and ligand not in self.capped
+        ]
+
+    def _stop_after(self, round_no: int, docked: list[str], gaps: list[str]) -> bool:
+        """Say whether the rounds end here, and note the ligands a further round would have docked.
+
+        A round whose shards could not all be read ends the rounds: which
+        ligands a further round would dock is not yet known, and a later call
+        that can read those shards would plan a different round under the same
+        name. Waiting for the read costs nothing, while planning now can both
+        dock a ligand whose result merely was not ingested and leave the run
+        unable to continue under its own run id.
+
+        Args:
+            round_no: The round that was just read.
+            docked: The ligands of that round.
+            gaps: The ligands of that round a further round would dock again.
+
+        Returns:
+            Whether to stop.
+        """
+        last = round_no >= self._ctx.settings.max_gap_rounds
+        if self._cap_reached:
+            if not last:
+                self.unretried = set(gaps)
+            return True
+        if any(ligand in self.unread for ligand in docked):
+            if not last:
+                self.unread_blocked = set(gaps)
+            return True
+        return False
 
     def _run_round(self, round_no: int, ligand_ids: list[str]) -> None:
         """Quote, confirm, wait for and read one round.
@@ -3328,6 +3373,7 @@ class _Verdicts:
     skipped: frozenset[str]
     pending: frozenset[str]
     unretried: frozenset[str]
+    unread_blocked: frozenset[str]
     exec_round: dict[str, int]
 
 
@@ -3446,33 +3492,36 @@ def _column_or_none(frame: pd.DataFrame, *names: str) -> list[Any]:
     return [None] * len(frame)
 
 
-def _detail_of(reason: str, ligand_id: Any, unretried: frozenset[str]) -> str:
+def _detail_of(reason: str, ligand_id: Any, verdicts: _Verdicts) -> str:
     """Say in words why a candidate ended without a score.
 
     Args:
         reason: The ``dock_reason`` of the candidate.
         ligand_id: The candidate's ligand id.
-        unretried: The ligands that no further round docked again because the
-            cap was reached.
+        verdicts: What became of every ligand, which says whether a further
+            round was held back and why.
 
     Returns:
         The text for the ``detail`` column.
     """
-    if reason == CANDIDATE_REASON_NO_POSE and ligand_id in unretried:
+    if reason != CANDIDATE_REASON_NO_POSE:
+        return _DETAIL_BY_REASON[reason]
+    if ligand_id in verdicts.unretried:
         return _DETAIL_NOT_RETRIED
+    if ligand_id in verdicts.unread_blocked:
+        return _DETAIL_HELD_BY_UNREAD
     return _DETAIL_BY_REASON[reason]
 
 
 def _dropped_frame(
-    candidates: pd.DataFrame, table: pd.DataFrame, unretried: frozenset[str]
+    candidates: pd.DataFrame, table: pd.DataFrame, verdicts: _Verdicts
 ) -> pd.DataFrame:
     """List the candidates that were docked and ended without a score.
 
     Args:
         candidates: The candidates that were passed in.
         table: The candidates with their docking columns.
-        unretried: The ligands that no further round docked again because the
-            cap was reached.
+        verdicts: What became of every ligand, which the detail text reads.
 
     Returns:
         One row per candidate that has a ligand id and a reason (``failed``,
@@ -3492,7 +3541,7 @@ def _dropped_frame(
             "stage": _DOCK_STAGE,
             "reason": reasons,
             _DETAIL: [
-                f"{identity}: {_detail_of(reason, ligand, unretried)}"
+                f"{identity}: {_detail_of(reason, ligand, verdicts)}"
                 for identity, reason, ligand in zip(who, reasons, ligands, strict=True)
             ],
         },
@@ -3633,7 +3682,7 @@ def _build_outcome(
         table[name] = columns[name]
     return DockOutcome(
         table=table,
-        dropped=_dropped_frame(candidates, table, verdicts.unretried),
+        dropped=_dropped_frame(candidates, table, verdicts),
         stages=(_stage_count(candidates, table, tally),),
         committed_cost=committed,
         executions=_executions_frame(rows),
@@ -3682,13 +3731,15 @@ def _verdicts(driver: _Driver, rows: pd.DataFrame) -> _Verdicts:
     Returns:
         The scores, the ligands skipped for the cap, the ligands whose result is
         not readable yet, the ligands that were left without a pose because the
-        cap ended the rounds, and the round of every execution.
+        cap or a shard that could not be read ended the rounds, and the round of
+        every execution.
     """
     return _Verdicts(
         scores=driver.scores,
         skipped=frozenset(driver.capped | driver.refused),
         pending=frozenset(driver.unread),
         unretried=frozenset(driver.unretried),
+        unread_blocked=frozenset(driver.unread_blocked),
         exec_round=_execution_rounds(rows),
     )
 
@@ -3827,7 +3878,9 @@ def dock_in_shards(
             was sent is left alone, because it may be running.
         on_ingestion_timeout: ``"stop"`` raises when ingestion does not finish.
             ``"read_partial"`` reads what is visible and marks the other
-            candidates ``pending``.
+            candidates ``pending``. A round that leaves a shard unread docks no
+            gap round, because which ligands it would hold is not yet known:
+            calling again once the shard can be read docks them.
         poll_interval: Seconds between two polls of an execution.
         ingestion_timeout: Seconds to wait for the results of a shard.
         docking_factory: Builds the docking object of a shard. A seam for

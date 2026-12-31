@@ -124,6 +124,8 @@ class FakePlatform:
         confirm_script: Actions for the next confirms, one per confirm.
         wait_script: Actions for the next waits (``"timeout"``).
         ingestion_script: Actions for the next ingestion waits (``"timeout"``).
+        slow_ingestion: Shard positions (such as ``"r0-s1"``) whose ingestion
+            wait always times out, whatever ``ingestion_script`` holds.
         publish_at: When the pose rows become readable: ``"finish"`` or ``"ingestion"``.
         max_create_ligands: A create with more ligands answers HTTP 413.
         block: A name of a call (``"create"`` or ``"wait"``) that blocks until released.
@@ -145,6 +147,7 @@ class FakePlatform:
     confirm_script: list[str] = field(default_factory=list)
     wait_script: list[str] = field(default_factory=list)
     ingestion_script: list[str] = field(default_factory=list)
+    slow_ingestion: set[str] = field(default_factory=set)
     publish_at: str = "finish"
     max_create_ligands: int | None = None
     block: str | None = None
@@ -439,7 +442,13 @@ class FakeExecutions:
         """Make the execution's rows readable, or time out as scripted."""
         with self.p.lock:
             self.p.calls.append(Call("ingestion", execution_id, timeout=timeout))
-            action = self.p.ingestion_script.pop(0) if self.p.ingestion_script else "ok"
+            name = str(self.p.dtos[execution_id]["name"])
+            if any(f":{index}:" in name for index in self.p.slow_ingestion):
+                action = "timeout"
+            else:
+                action = (
+                    self.p.ingestion_script.pop(0) if self.p.ingestion_script else "ok"
+                )
         if action == "timeout":
             time.sleep(0.005)
             raise TimeoutError
@@ -2254,6 +2263,93 @@ def test_read_partial_keeps_what_is_readable_and_a_second_call_reads_the_rest() 
     assert statuses_of(second) == ["scored"] * 4
     assert len(platform.of("create")) == creates
     assert len(platform.of("confirm")) == confirms
+
+
+def created(platform: FakePlatform) -> list[str]:
+    """Return the position of every shard created, in order, the ones of a round sorted."""
+    positions = [call.name.split(":")[3] for call in platform.of("create")]
+    by_round: dict[str, list[str]] = {}
+    for position in positions:
+        by_round.setdefault(position.split("-")[0], []).append(position)
+    return [position for _, group in by_round.items() for position in sorted(group)]
+
+
+def test_read_partial_holds_the_gap_round_until_every_shard_is_read() -> None:
+    """A round with an unread shard plans no gap round, so a later call plans the same one and adopts everything."""
+    platform = FakePlatform()
+    platform.verdict = never_scored("L002", "L005")
+    platform.slow_ingestion = {"r0-s1"}
+    settings = DockingSettings(shard_size=4, max_gap_rounds=2)
+    partial = dict(
+        on_ingestion_timeout="read_partial", ingestion_timeout=0.05, settings=settings
+    )
+
+    first = run_dock(platform, candidates_of(8), **partial)
+
+    assert created(platform) == ["r0-s0", "r0-s1"]
+    assert first.committed_cost == 8.0
+    blocked = [
+        detail
+        for detail in first.dropped["detail"]
+        if detail.startswith("abcdefgh-000002")
+    ]
+    assert blocked == [
+        "abcdefgh-000002: no pose came back for this ligand, and it was not docked "
+        "again because a shard of its round could not be read yet: call again with "
+        "the same run id"
+    ]
+
+    platform.slow_ingestion.clear()
+    second = run_dock(platform, candidates_of(8), **partial)
+
+    assert created(platform) == ["r0-s0", "r0-s1", "r1-s0", "r2-s0"], (
+        "the gap rounds are planned once every shard of round 0 is read"
+    )
+    assert (
+        statuses_of(second)
+        == ["scored"] * 2 + ["failed"] + ["scored"] * 2 + ["failed"] + ["scored"] * 2
+    )
+    assert second.committed_cost == 12.0
+
+
+def test_read_partial_called_again_while_a_shard_is_unread_creates_nothing() -> None:
+    """A repeat call that still cannot read the shard docks nothing again and pays nothing more."""
+    platform = FakePlatform()
+    platform.verdict = never_scored("L002", "L005")
+    platform.slow_ingestion = {"r0-s1"}
+    partial = dict(
+        on_ingestion_timeout="read_partial",
+        ingestion_timeout=0.05,
+        settings=DockingSettings(shard_size=4, max_gap_rounds=2),
+    )
+    run_dock(platform, candidates_of(8), **partial)
+    creates, confirms = len(platform.of("create")), len(platform.of("confirm"))
+
+    again = run_dock(platform, candidates_of(8), **partial)
+
+    assert len(platform.of("create")) == creates == 2
+    assert len(platform.of("confirm")) == confirms == 2
+    assert again.committed_cost == 8.0
+    assert "pending" in statuses_of(again)
+
+
+def test_a_round_whose_shards_are_all_read_still_docks_its_gaps() -> None:
+    """The hold is only for an unread shard: a round that is read through plans its gap round as before."""
+    platform = FakePlatform()
+    platform.verdict = never_scored("L002", "L005", then=Verdict())
+    platform.slow_ingestion = set()
+
+    outcome = run_dock(
+        platform,
+        candidates_of(8),
+        on_ingestion_timeout="read_partial",
+        ingestion_timeout=0.05,
+        settings=DockingSettings(shard_size=4, max_gap_rounds=1),
+    )
+
+    assert created(platform) == ["r0-s0", "r0-s1", "r1-s0"]
+    assert statuses_of(outcome).count("failed") == 2
+    assert outcome.committed_cost == 10.0
 
 
 def test_shard_wait_timeout_stops_and_resume_adopts() -> None:
