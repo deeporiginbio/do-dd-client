@@ -2049,6 +2049,86 @@ def test_a_listing_that_loses_an_execution_it_showed_before_stops_the_call() -> 
     assert platform.of("confirm") == []
 
 
+def rival_shown_only_by_the_second_listing(
+    platform: FakePlatform, *, quote: float
+) -> dict[str, Any]:
+    """Make an execution of another call appear at the second listing and vanish from the third.
+
+    Returns a box that holds it under ``"dto"`` once it has appeared, so that a
+    test can name it and check that it was not what the call itself created.
+    """
+    box: dict[str, Any] = {}
+
+    def appear() -> None:
+        box["dto"] = platform.store(
+            f"cw:{RUN_ID[:8]}:dock:r1-s0:aaaaaa",
+            ["R001"],
+            status="Running",
+            quote=quote,
+        )
+
+    platform.on_list(appear, when=lambda: True, nth=2)
+
+    def hide(rows: list[dict[str, Any]], number: int) -> dict[str, Any]:
+        if number >= 3 and "dto" in box:
+            rows = [r for r in rows if r["executionId"] != box["dto"]["executionId"]]
+        return {"data": rows, "count": len(rows)}
+
+    platform.list_answer = hide
+    return box
+
+
+def committed_on(platform: FakePlatform) -> float:
+    """Return what the run has committed on the platform, every caller's quotes together."""
+    return sum(
+        dto["quotationResult"]["successfulQuotations"][0]["priceTotal"]
+        for dto in platform.dtos.values()
+        if dto["status"] not in {"Quoted", "Cancelled"}
+    )
+
+
+def test_a_listing_that_loses_an_execution_only_a_later_listing_showed_stops_the_call() -> (
+    None
+):
+    """What one listing showed binds every listing after it, not only what the opening listing showed."""
+    platform = FakePlatform()
+    box = rival_shown_only_by_the_second_listing(platform, quote=8.0)
+
+    with pytest.raises(StageError, match="saw before"):
+        run_dock(platform, candidates_of(9), max_cost=12.0)
+
+    assert box["dto"]["executionId"] not in [
+        call.execution_id for call in platform.of("create")
+    ], "it belongs to another call, so only a listing can have shown it"
+    assert platform.of("confirm") == []
+
+
+def test_the_cap_holds_when_another_call_is_first_seen_by_a_later_listing() -> None:
+    """Whatever the call makes of a listing that hides what it showed, the run stays under the cap."""
+    platform = FakePlatform()
+    rival_shown_only_by_the_second_listing(platform, quote=8.0)
+
+    with contextlib.suppress(DeepOriginException):
+        run_dock(platform, candidates_of(9), max_cost=12.0)
+
+    assert committed_on(platform) <= 12.0, "the run committed more than the cap"
+
+
+def test_an_execution_a_later_listing_shows_is_counted_against_the_cap() -> None:
+    """A quote another call confirms while this one is quoting leaves no room under the cap."""
+    platform = FakePlatform()
+    rival = platform.on_list(
+        spend_elsewhere(platform, 8.0), when=platform.quoted(3), nth=1
+    )
+
+    error = raises_approval(platform, candidates_of(9), max_cost=12.0)
+
+    assert rival.fired
+    assert error.committed == pytest.approx(8.0)
+    assert platform.of("confirm") == []
+    assert committed_on(platform) == pytest.approx(8.0)
+
+
 def test_the_ledger_keeps_what_this_call_confirmed_when_the_listing_shows_old_statuses() -> (
     None
 ):
