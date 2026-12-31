@@ -12,6 +12,7 @@ from deeporigin.platform.results import (
     _build_result_filter,
     _build_result_type_filter,
     _filter_dict_has_result_type,
+    _has_another_offset_page,
     _normalize_result_type,
     _resolve_request_page_size,
     _sort_uses_jsonb_fields,
@@ -239,6 +240,59 @@ def test_get_jsonb_sort_uses_offset_pagination():
     assert "cursor" not in first_body
     assert second_body["offset"] == 100
     assert "cursor" not in second_body
+
+
+@pytest.mark.parametrize(
+    ("response", "page_count", "expected"),
+    [
+        pytest.param(
+            {"meta": {"hasMore": False}},
+            3,
+            False,
+            id="a full page the body says is the last",
+        ),
+        pytest.param(
+            {"meta": {"hasMore": True}},
+            2,
+            True,
+            id="a short page the body says is not the last",
+        ),
+        pytest.param({"meta": {}}, 3, True, id="a full page, nothing said"),
+        pytest.param({"meta": {}}, 2, False, id="a short page, nothing said"),
+        pytest.param({}, 3, True, id="a full page, no meta"),
+        pytest.param({"meta": None}, 3, True, id="a full page, meta that is null"),
+        pytest.param({"meta": None}, 2, False, id="a short page, meta that is null"),
+        pytest.param(
+            {"meta": ["hasMore"]}, 2, False, id="a short page, meta that is a list"
+        ),
+        pytest.param(
+            {"meta": {"hasMore": "yes"}},
+            2,
+            False,
+            id="a flag that is not a boolean is not believed",
+        ),
+        pytest.param(
+            {"meta": {"hasMore": "no"}},
+            3,
+            True,
+            id="a full page and a flag that is not a boolean",
+        ),
+        pytest.param(
+            {"meta": {"hasMore": True}},
+            0,
+            False,
+            id="an empty page ends the run whatever the flag says",
+        ),
+    ],
+)
+def test_an_offset_page_run_ends_where_the_body_or_the_page_size_says(
+    response: dict, page_count: int, expected: bool
+) -> None:
+    """A flag that is a boolean is believed, otherwise a full page means there may be another; an empty page ends it."""
+    assert (
+        _has_another_offset_page(response, page_count=page_count, page_size=3)
+        is expected
+    )
 
 
 def test_get_jsonb_sort_stops_on_a_page_that_is_not_full() -> None:
