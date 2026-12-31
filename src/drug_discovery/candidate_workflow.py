@@ -2947,9 +2947,12 @@ class CandidateWorkflow:
         nothing is created twice, only the docking that has no result is created
         and quoted again, and a run that is fully docked spends nothing. Other
         inputs raise :class:`~deeporigin.exceptions.RunMismatchError`; the shard
-        size is the exception, because the shards that cover the same ligands are
-        adopted and the error is raised only when paid shards exist that the new
-        layout does not account for and the call would create something. A
+        size is not part of the names, so a call whose layout plans the same
+        shards (the parts of an earlier split included) adopts them and pays
+        nothing twice. A size that plans different shards finds another shard at
+        the same position and raises the error before anything is created; the
+        message names ``shard_size``, because restoring it costs nothing while a
+        new run id pays for every shard again. A
         setting that defines the pool (``budget``, the shares, ``exclude``, the
         property filters or the fixed core) is checked once the run has docked:
         it is found before any ligand is registered when more candidates than the
