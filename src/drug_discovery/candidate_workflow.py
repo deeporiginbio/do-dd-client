@@ -2939,7 +2939,11 @@ class CandidateWorkflow:
         project never holds two ligands of one name. They keep the hit tag, which
         is how a later call still reads them as the run's own and can name them
         again. A ligand of a candidate that is no longer in the pool at all
-        cannot be reached this way and keeps the name it was given.
+        cannot be reached this way and keeps the name it was given, and so does
+        a ligand named by an earlier call under another ``run_name``: the
+        take-back goes by the name of the current call, so changing the name
+        between calls of one run id leaves the old names and rank tags in place
+        on the ligands that have left the batch.
 
         Calling again with the same run id and the same inputs, on this or on a
         new instance, resumes: the free steps and the docking executions are
