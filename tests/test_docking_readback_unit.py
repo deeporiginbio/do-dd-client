@@ -1067,7 +1067,7 @@ def executions(rows: list[dict[str, Any]]) -> pd.DataFrame:
 
 
 def test_ledger_reserve_release_and_remaining() -> None:
-    """Reserving sets an amount aside, refuses what does not fit, and release gives it back."""
+    """Reserving sets an amount aside, refuses what does not fit, and release gives one back."""
     ledger = CostLedger(100.0)
 
     assert ledger.cap == 100.0
@@ -1089,8 +1089,33 @@ def test_ledger_reserve_release_and_remaining() -> None:
     ledger.release(40.0)
     assert (ledger.reserved, ledger.remaining) == (60.0, 40.0)
     ledger.release(1000.0)
-    assert ledger.reserved == 0.0, "release never goes below zero"
+    assert ledger.reserved == 60.0, "what was never set aside cannot be given back"
+    ledger.release(60.0)
+    assert (ledger.reserved, ledger.remaining) == (0.0, 100.0)
     assert ledger.committed == 0.0
+
+
+def test_ledger_remaining_is_zero_at_the_cap_despite_rounding() -> None:
+    """Quotes that reach the cap with a rounding error leave no room, and no negative room."""
+    ledger = CostLedger(0.3)
+    ledger.reserve(0.1)
+    ledger.confirm(0.1)
+    ledger.reserve(0.2)
+    ledger.confirm(0.2)
+
+    assert ledger.committed > 0.3, "the sum of the quotes is just over the cap"
+    assert ledger.remaining == 0.0
+    assert ledger.reserve(0.0) is True, "the tolerance is read the same way here"
+    assert ledger.reserve(0.01) is False
+
+
+def test_ledger_remaining_still_shows_a_real_overspend() -> None:
+    """A run resumed with a cap below what it already spent shows the shortfall."""
+    ledger = CostLedger(10.0)
+
+    ledger.rederive(executions([{"status": "Completed", "quote": 12.0}]))
+
+    assert ledger.remaining == -2.0
 
 
 def test_ledger_without_a_cap_always_reserves() -> None:
@@ -1345,6 +1370,87 @@ def test_ledger_confirms_add_up_and_never_free_reservations_below_zero() -> None
 
     assert (ledger.committed, ledger.reserved) == (12.0, 0.0)
     assert ledger.rederive(no_executions()) == 12.0
+
+
+_LEDGER_LOGGER = "deeporigin.drug_discovery.sharded_docking"
+
+
+def test_ledger_release_of_an_amount_never_set_aside_keeps_the_other_reservations(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """An unmatched release frees nothing, so it cannot spend another shard's room."""
+    ledger = CostLedger(100.0)
+    assert ledger.reserve(60.0) is True
+    assert ledger.reserve(30.0) is True
+
+    with caplog.at_level("ERROR", logger=_LEDGER_LOGGER):
+        ledger.release(60.0)
+        ledger.release(60.0)
+
+    assert ledger.reserved == 30.0, "the second release frees nothing"
+    assert ledger.reserve(80.0) is False, "the live reservation still holds its room"
+    assert ledger.reserve(70.0) is True
+    assert len(caplog.records) == 1
+
+
+def test_ledger_release_of_each_reservation_frees_exactly_its_own_room() -> None:
+    """Two reservations of the same amount are given back one by one, not both at once."""
+    ledger = CostLedger(100.0)
+    ledger.reserve(40.0)
+    ledger.reserve(40.0)
+
+    ledger.release(40.0)
+
+    assert ledger.reserved == 40.0
+    ledger.release(40.0)
+    assert ledger.reserved == 0.0
+
+
+def test_ledger_confirm_of_an_amount_never_set_aside_keeps_the_other_reservations(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A confirm that no reservation matches is still spending, and frees nobody else's room."""
+    ledger = CostLedger(100.0)
+    ledger.reserve(60.0)
+    ledger.reserve(30.0)
+
+    with caplog.at_level("ERROR", logger=_LEDGER_LOGGER):
+        ledger.confirm(45.0)
+
+    assert (ledger.committed, ledger.reserved) == (45.0, 90.0)
+    assert ledger.reserve(0.5) is False
+    assert len(caplog.records) == 1
+
+
+def test_ledger_rederive_reports_the_reservations_it_clears(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Re-deriving in the middle of a wave throws live reservations away, and says so."""
+    ledger = CostLedger(100.0)
+    ledger.reserve(60.0)
+
+    with caplog.at_level("WARNING", logger=_LEDGER_LOGGER):
+        committed = ledger.rederive(
+            executions([{"status": "Completed", "quote": 20.0}])
+        )
+
+    assert (committed, ledger.reserved) == (20.0, 0.0)
+    assert len(caplog.records) == 1
+    assert "reservation" in caplog.records[0].getMessage()
+
+
+def test_ledger_rederive_is_quiet_when_nothing_is_outstanding(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A re-derivation between waves has nothing to throw away and says nothing."""
+    ledger = CostLedger(100.0)
+    ledger.reserve(60.0)
+    ledger.confirm(60.0)
+
+    with caplog.at_level("WARNING", logger=_LEDGER_LOGGER):
+        ledger.rederive(executions([{"status": "Completed", "quote": 60.0}]))
+
+    assert caplog.records == []
 
 
 @pytest.mark.parametrize("amount", [-1.0, math.nan, math.inf, True, "5", None])

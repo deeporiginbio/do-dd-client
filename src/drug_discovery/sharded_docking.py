@@ -360,7 +360,11 @@ class CostLedger:
     confirmed and cannot spend its cap twice. ``reserved`` is the quotes of
     shards that are about to be confirmed: :meth:`reserve` sets one aside
     before the confirm call, and :meth:`release` gives it back when the call
-    did not take effect. A quote that the ledger's owner has confirmed itself is
+    did not take effect. Each reservation is kept on its own: a release or a
+    confirm of an amount that is not outstanding (the room of a shard given back
+    twice, say) frees nothing and so cannot spend the room of a shard that is
+    still live, and is reported in the log.
+    A quote that the ledger's owner has confirmed itself is
     recorded with :meth:`confirm`, and :meth:`rederive` never sets the committed
     total below the sum of those: a listing that does not show them cannot free
     their room under the cap. All methods are safe to call from several threads.
@@ -379,8 +383,32 @@ class CostLedger:
         self._cap = None if cap is None else _require_amount("cap", cap)
         self._lock = threading.Lock()
         self._committed = 0.0
-        self._reserved = 0.0
+        self._outstanding: list[float] = []
         self._confirmed = 0.0
+
+    def _reserved_total(self) -> float:
+        """Return the sum of the live reservations. The lock must be held.
+
+        Returns:
+            The total set aside, 0.0 when nothing is.
+        """
+        return math.fsum(self._outstanding)
+
+    def _take(self, amount: float) -> bool:
+        """Remove one live reservation of ``amount``. The lock must be held.
+
+        Args:
+            amount: The amount a caller is giving back or confirming.
+
+        Returns:
+            ``True`` when a reservation of that amount was outstanding and has
+            been removed, ``False`` when none was.
+        """
+        for position, outstanding in enumerate(self._outstanding):
+            if abs(outstanding - amount) <= DOCKING_COST_TOLERANCE:
+                del self._outstanding[position]
+                return True
+        return False
 
     @property
     def cap(self) -> float | None:
@@ -397,20 +425,23 @@ class CostLedger:
     def reserved(self) -> float:
         """The total set aside for shards about to be confirmed."""
         with self._lock:
-            return self._reserved
+            return self._reserved_total()
 
     @property
     def remaining(self) -> float | None:
         """What is left under the cap, or ``None`` when there is no cap.
 
-        It is ``cap - committed - reserved`` and is negative when the confirmed
-        quotes of the run already exceed the cap (for example when a resumed run
-        is given a lower cap).
+        It is ``cap - committed - reserved``, snapped to 0.0 when it is within
+        :data:`~deeporigin.utils.constants.DOCKING_COST_TOLERANCE` of it, which
+        is the room :meth:`reserve` still admits. It is negative when the
+        confirmed quotes of the run already exceed the cap (for example when a
+        resumed run is given a lower cap).
         """
         if self._cap is None:
             return None
         with self._lock:
-            return self._cap - self._committed - self._reserved
+            left = self._cap - self._committed - self._reserved_total()
+        return 0.0 if abs(left) <= DOCKING_COST_TOLERANCE else left
 
     def reserve(self, amount: float) -> bool:
         """Set an amount aside, unless it would take the total over the cap.
@@ -431,14 +462,19 @@ class CostLedger:
         """
         amount = _require_amount("amount", amount)
         with self._lock:
-            total = self._committed + self._reserved + amount
+            total = self._committed + self._reserved_total() + amount
             if self._cap is not None and total > self._cap + DOCKING_COST_TOLERANCE:
                 return False
-            self._reserved += amount
+            self._outstanding.append(amount)
             return True
 
     def release(self, amount: float) -> None:
-        """Give back an amount that was set aside; the reserved total never goes below zero.
+        """Give back one amount that was set aside, and only that one.
+
+        A release that no live reservation matches (an amount already given
+        back, or one that was never set aside) frees nothing: the room of the
+        shards still waiting to be confirmed is theirs. It is reported in the
+        log, because it is a mistake in the calling code.
 
         Args:
             amount: The amount passed to the matching :meth:`reserve`.
@@ -448,8 +484,13 @@ class CostLedger:
         """
         amount = _require_amount("amount", amount)
         with self._lock:
-            remainder = self._reserved - amount
-            self._reserved = remainder if remainder > DOCKING_COST_TOLERANCE else 0.0
+            taken = self._take(amount)
+        if not taken:
+            logger.error(
+                "%s was given back although no reservation of it is outstanding; "
+                "nothing was freed, so the room of the shards still waiting is kept",
+                amount,
+            )
 
     def confirm(self, amount: float) -> None:
         """Record a quote that the ledger's owner confirmed, after it was set aside.
@@ -469,10 +510,16 @@ class CostLedger:
         """
         amount = _require_amount("amount", amount)
         with self._lock:
-            remainder = self._reserved - amount
-            self._reserved = remainder if remainder > DOCKING_COST_TOLERANCE else 0.0
+            taken = self._take(amount)
             self._committed += amount
             self._confirmed += amount
+        if not taken:
+            logger.error(
+                "%s was confirmed although no reservation of it is outstanding; "
+                "it is added to the committed total and the room of the shards "
+                "still waiting is kept",
+                amount,
+            )
 
     def rederive(self, rows: pd.DataFrame) -> float:
         """Replace the committed total with what the platform's executions show.
@@ -484,8 +531,9 @@ class CostLedger:
         :func:`~deeporigin.drug_discovery.run_identity.list_run_executions`).
         A quote that a stop on the cap cancelled before it started therefore
         does not count, and a run resumed with a higher cap quotes that shard
-        again without paying for it twice. Every reservation is cleared: call
-        this between waves, or after releasing the reservations of a wave. The
+        again without paying for it twice. Every reservation is cleared, and one
+        that was still outstanding is reported in the log: call this between
+        waves, or after releasing the reservations of a wave. The
         total is never below the sum of the amounts recorded with
         :meth:`confirm`, so a listing that is blind to them does not lower it.
 
@@ -505,7 +553,15 @@ class CostLedger:
         with self._lock:
             committed = max(derived, self._confirmed)
             self._committed = committed
-            self._reserved = 0.0
+            cleared = len(self._outstanding)
+            self._outstanding.clear()
+        if cleared:
+            logger.warning(
+                "%d reservation(s) were still outstanding when the committed cost "
+                "was re-derived and have been cleared; a shard confirmed after "
+                "this holds no room under the cap until it is reserved again",
+                cleared,
+            )
         return committed
 
     @classmethod
