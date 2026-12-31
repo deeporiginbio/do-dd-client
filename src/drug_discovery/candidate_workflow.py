@@ -820,9 +820,15 @@ class WorkflowPlan:
         candidates: The candidates that a run would register and dock, best
             first. ``budget`` is an upper bound on their number: the local
             docking-input screen can remove a few after the cut.
-        n_shards: How many docking executions those candidates would make.
+        n_shards: How many docking executions those candidates would make, at
+            most. Both this and ``estimated_cost`` count candidates, which is
+            what is known before anything is registered; the run docks ligands,
+            and the platform may hold two candidates as one, so it can dock
+            fewer and in one shard fewer than this says. Neither is ever too
+            low.
         estimated_cost: An estimate of what docking them would cost, or ``None``
-            when no price source was given or the probe read no price.
+            when no price source was given or the probe read no price. It is an
+            upper bound in the same way as ``n_shards``.
         estimate_basis: Where the estimate comes from: ``caller unit price``,
             ``probe quote`` or ``unavailable`` (or a note that the probe read 0).
         warnings: Things to know before running: capped enumerations,
@@ -2038,18 +2044,25 @@ def _as_written(dropped: pd.DataFrame, screened: pd.DataFrame) -> pd.DataFrame:
     return mapped
 
 
-def _empty_candidates() -> pd.DataFrame:
+def _empty_candidates(*, later_columns: bool = True) -> pd.DataFrame:
     """Return the candidate table with no row.
 
+    Args:
+        later_columns: Whether to add the columns the steps after the assembly
+            make. A table that stands for one of those steps has them; one that
+            stands for the table before them has only the assembly's columns,
+            which is what those steps' tables carry.
+
     Returns:
-        A frame with every column of the candidate table, those of the steps
-        after the assembly included, and its dtype.
+        A frame with the columns and the dtypes asked for.
     """
+    columns = (
+        {**CANDIDATE_TABLE_DTYPES, **_LATER_COLUMNS}
+        if later_columns
+        else dict(CANDIDATE_TABLE_DTYPES)
+    )
     return pd.DataFrame(
-        {
-            column: pd.Series(dtype=dtype)
-            for column, dtype in {**CANDIDATE_TABLE_DTYPES, **_LATER_COLUMNS}.items()
-        }
+        {column: pd.Series(dtype=dtype) for column, dtype in columns.items()}
     )
 
 
@@ -2328,11 +2341,16 @@ class CandidateWorkflow:
     def candidates(self) -> pd.DataFrame:
         """A copy of the candidate table at the latest completed stage.
 
-        An empty table (with the table's columns) before any stage has produced
-        candidates. After docking, a candidate that ended without a score stays
-        here with its ``dock_status`` and ``dock_reason``.
+        An empty table before any stage has produced candidates, with the
+        columns the assembly makes. Each later stage adds its own: the
+        registration adds ``ligand_id`` and ``registration``, docking its
+        columns, ranking ``rank`` and ``final``. After docking, a candidate that
+        ended without a score stays here with its ``dock_status`` and
+        ``dock_reason``. :meth:`ranked` always has every column.
         """
-        return _empty_candidates() if self._table is None else self._table.copy()
+        if self._table is None:
+            return _empty_candidates(later_columns=False)
+        return self._table.copy()
 
     @property
     def dropped(self) -> pd.DataFrame:
@@ -2875,7 +2893,10 @@ class CandidateWorkflow:
         Raising the cap and calling again quotes the work again.
 
         Registering creates up to ``budget`` ligands in the project, and the
-        workflow has no step that removes them. So, before the first one is written, the
+        workflow has no step that removes them. The estimate counts the
+        candidates, because nothing is registered when it is made; the run docks
+        the distinct ligands they resolve to, which can be fewer, so the
+        estimate is an upper bound. So, before the first one is written, the
         estimated cost is compared with the cap when a price is known (the
         ``unit_price`` argument, else the price that an earlier :meth:`plan` on
         this instance read from its unit price or its probe quote): an estimate
@@ -3079,7 +3100,9 @@ class CandidateWorkflow:
         candidates of the pool as one molecule answers for one of their
         structures and not for the other, however unchanged the pool is. The two
         cannot be told apart before anything is written, so the message names
-        both and the share is the caller's to set. The rule on unresolved
+        both and the share is the caller's to set. A share of 1 turns the check
+        off, and the look-up is then not made at all; the registration makes its
+        own anyway. The rule on unresolved
         candidates is the registration's own, so a candidate that could never be
         matched (a structure the database cannot parse) does not stop a resumed
         run, and a change that leaves only that many candidates without a ligand
@@ -3095,6 +3118,8 @@ class CandidateWorkflow:
                 candidates than the registration tolerates have no ligand.
         """
         if rows.empty or not (rows[_COL_STEP] == EXECUTION_STEP_DOCK).any():
+            return
+        if self._limits.max_unresolved_fraction >= 1:
             return
         structures = candidates[CANDIDATE_STRUCTURE_KEY_COLUMN]
         found = find_ligands(

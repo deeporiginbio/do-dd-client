@@ -82,6 +82,7 @@ from deeporigin.utils.constants import (
     CANDIDATE_BUDGET_MAX,
     CANDIDATE_DEFAULT_BUDGET_SHARES,
     CANDIDATE_DOCK_TABLE_DTYPES,
+    CANDIDATE_TABLE_DTYPES,
     DOCKING_SUPPORTED_ELEMENTS,
     LIGAND_SEARCH_CAPPED_LIMIT_MAX,
     LIGAND_TAG_PARENT,
@@ -491,6 +492,26 @@ def test_nothing_is_staged_before_a_stage_has_run() -> None:
     copy = workflow.candidates
     copy["extra"] = 1
     assert "extra" not in workflow.candidates.columns
+
+
+def test_the_columns_of_the_candidate_table_only_grow(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A column the table has before a stage is still there after it: no column of a fresh table disappears."""
+    setup = rig(monkeypatch, n=3)
+    fresh = list(setup.workflow.candidates.columns)
+    assert fresh == list(CANDIDATE_TABLE_DTYPES)
+
+    setup.workflow.plan()
+    planned = list(setup.workflow.candidates.columns)
+    setup.workflow.run(max_cost=100.0)
+    ran = list(setup.workflow.candidates.columns)
+
+    assert planned == fresh
+    assert ran[: len(planned)] == planned
+    assert {"ligand_id", "registration", "rank", "final"} <= set(ran)
+    assert set(_empty_candidates().columns) == set(ran)
+    assert list(setup.workflow.ranked().columns) == list(_empty_candidates().columns)
 
 
 def test_run_client_carries_session_and_project_not_the_base_clients() -> None:
@@ -5480,6 +5501,27 @@ def test_an_estimate_clearly_above_the_cap_is_still_refused_by_the_tolerance_mar
     assert setup.registration.calls == []
 
 
+def test_the_amount_an_approval_stop_carries_is_the_one_held_against_the_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stop on an estimate carries the estimate and says so; one on quotes carries the quotes."""
+    setup = rig(monkeypatch, n=6)
+
+    with pytest.raises(ApprovalError) as estimate:
+        setup.workflow.run(max_cost=5.0, unit_price=1.0)
+
+    assert estimate.value.quoted == pytest.approx(6.0)
+    assert "estimate" in str(estimate.value)
+    assert (estimate.value.committed, estimate.value.cap) == (0.0, 5.0)
+
+    quoted = rig(monkeypatch, n=6, fake_docking=ScriptedDocking(approval_error=True))
+    with pytest.raises(ApprovalError) as refused:
+        quoted.workflow.run(max_cost=5.0)
+
+    assert refused.value.quoted == pytest.approx(99.0)
+    assert "estimate" not in str(refused.value)
+
+
 def test_the_advice_after_an_estimate_stop_says_what_a_run_id_allows(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -5602,6 +5644,9 @@ def test_a_resume_refused_by_the_look_up_can_go_on_with_a_higher_tolerance(
 
     assert len(allowed.registration.calls) == 1
     assert len(allowed.docking.calls) == 1
+    assert allowed.lookups.calls == [], (
+        "a check that can never refuse makes no look-up of its own"
+    )
 
 
 def test_a_first_docking_layout_without_every_candidate_is_warned_about(
