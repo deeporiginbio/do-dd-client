@@ -130,21 +130,34 @@ _Int = int | np.integer
 _Real = float | int | np.number
 
 
-def _refuse_bool(name: str, value: Any) -> None:
-    """Raise if ``value`` is a ``bool``, which a number annotation lets through.
+def _refuse_odd_number(name: str, value: Any) -> None:
+    """Raise if ``value`` is a type a number annotation lets through but that is no plain number.
+
+    A ``bool`` is an ``int``. A NumPy time span is a NumPy integer, and a
+    complex number a NumPy number, so an annotation of ``int`` or of a NumPy
+    number takes both.
 
     Args:
         name: What the value is, for the message.
         value: The value to check.
 
     Raises:
-        TypeError: If ``value`` is a ``bool``: it would act as 0 or 1 without
-            anyone having asked for that.
+        TypeError: If ``value`` is a ``bool``, which would act as 0 or 1 without
+            anyone having asked for that, a NumPy time span, which counts as a
+            whole number of its own unit, so what it would mean depends on that
+            unit, or a complex number, which has no order.
     """
     if isinstance(value, bool):
         raise TypeError(
             f"{name} must be a number, got bool: {value!r}. A bool is not "
             "accepted: it would act as 0 or 1 without anyone having asked for that."
+        )
+    if isinstance(value, np.timedelta64 | complex | np.complexfloating):
+        raise TypeError(
+            f"{name} must be a real number, got {type(value).__name__}: {value!r}. "
+            "A NumPy time span and a complex number are not accepted: the first "
+            "counts as a whole number of its own unit, so what it would mean "
+            "depends on that unit, and the second has no order."
         )
 
 
@@ -192,9 +205,10 @@ class PropertyFilter:
         exclusive_maximum: Value every compound must be strictly below, or
             ``None`` for no upper bound.
 
-    A bound is an ``int``, a ``float`` or a numpy number. Other number types
-    (``decimal.Decimal``, ``fractions.Fraction``), a ``bool`` or numpy bool and
-    an array of any size, including a zero-dimensional one, are refused.
+    A bound is an ``int``, a ``float`` or a real numpy number. Other number
+    types (``decimal.Decimal``, ``fractions.Fraction``), a ``bool`` or numpy
+    bool, a numpy time span, a complex number and an array of any size,
+    including a zero-dimensional one, are refused.
     """
 
     column: str
@@ -208,9 +222,10 @@ class PropertyFilter:
 
         Raises:
             TypeError: If ``column`` is not a string, or a bound is neither
-                ``None`` nor an ``int``, ``float`` or numpy number (a string, a
-                ``bool``, a ``Decimal``, a ``Fraction``, an array and a
-                missing-value marker such as ``pd.NA`` are all refused).
+                ``None`` nor an ``int``, ``float`` or real numpy number (a
+                string, a ``bool``, a numpy time span, a complex number, a
+                ``Decimal``, a ``Fraction``, an array and a missing-value marker
+                such as ``pd.NA`` are all refused).
             ValueError: If every bound is ``None``, one side is given both
                 inclusive and exclusive, a bound is NaN or a whole number too
                 large to compare as a float, or the window accepts nothing.
@@ -278,10 +293,14 @@ class PropertyFilter:
 
         Raises:
             TypeError: If ``bound`` is not a number. A ``bool`` is not accepted:
-                it would act as 0 or 1 without anyone having asked for that.
+                it would act as 0 or 1 without anyone having asked for that. A
+                NumPy time span and a complex number are not accepted either
+                (see ``_refuse_odd_number``).
             ValueError: If ``bound`` is a whole number too large for a float.
         """
-        if isinstance(bound, bool) or not isinstance(bound, _Real):
+        if isinstance(
+            bound, bool | np.timedelta64 | complex | np.complexfloating
+        ) or not isinstance(bound, _Real):
             raise TypeError(
                 f"PropertyFilter.{name} on {self.column!r} must be a number or "
                 f"None, got {type(bound).__name__}: {bound!r}."
@@ -1051,8 +1070,9 @@ def _warn_excluded(
     if excluded:
         _warn(
             f"{caller}: {excluded} of {total} rows have no usable structure in "
-            f"column {column!r} ({what}) and were excluded. Check that every "
-            "source names its structure column the same way."
+            f"column {column!r} ({what}) and were excluded. Check the "
+            "structures in those rows and, when several sources were merged, that "
+            "every source names its structure column the same way."
         )
 
 
@@ -1201,11 +1221,11 @@ def filter_by_properties(
     Raises:
         KeyError: If a filter names a column the frame does not have.
         TypeError: If a filtered column is not numeric, or ``max_failures`` is a
-            bool.
+            bool, a numpy time span or a complex number.
         ValueError: If ``max_failures`` is negative, ``reason_column`` is already
             a column, or ``on_missing`` is ``"error"`` and a value is missing.
     """
-    _refuse_bool("max_failures", max_failures)
+    _refuse_odd_number("max_failures", max_failures)
     max_failures = int(max_failures)
     if max_failures < 0:
         raise ValueError(f"max_failures must not be negative, got {max_failures}.")
@@ -1435,9 +1455,10 @@ def allocate_budget(total: _Int, shares: Mapping[str, _Real]) -> dict[str, int]:
         ValueError: If ``total`` is negative, ``shares`` is empty, any share is
             negative, not a finite number (a whole number too large for a float
             included), their sum overflows, or all shares are zero.
-        TypeError: If ``total`` or a share is a ``bool``.
+        TypeError: If ``total`` or a share is a ``bool``, a numpy time span or
+            a complex number.
     """
-    _refuse_bool("total", total)
+    _refuse_odd_number("total", total)
     total = int(total)
     if total < 0:
         raise ValueError(f"total must not be negative, got {total}.")
@@ -1477,7 +1498,7 @@ def _require_valid_shares(shares: Mapping[str, _Real]) -> dict[str, float]:
         raise ValueError("shares must name at least one strategy.")
     values: dict[str, float] = {}
     for name, value in shares.items():
-        _refuse_bool(f"share {name!r}", value)
+        _refuse_odd_number(f"share {name!r}", value)
         try:
             values[name] = float(value)
         except OverflowError as error:
@@ -1571,16 +1592,17 @@ def pick_diverse(
         ValueError: If ``count`` is negative, ``seed`` is outside 0 to 2**31 - 1,
             ``radius`` is negative or ``n_bits`` is below 1.
         TypeError: If ``score_column`` has values but none of them is numeric, or
-            ``count``, ``seed``, ``radius`` or ``n_bits`` is a ``bool``.
+            ``count``, ``seed``, ``radius`` or ``n_bits`` is a ``bool``, a
+            numpy time span or a complex number.
 
     Warns:
         UserWarning: If some ``score_column`` values are not numeric, or no row
             has one, since the score then anchors nothing.
     """
-    _refuse_bool("count", count)
-    _refuse_bool("seed", seed)
-    _refuse_bool("radius", radius)
-    _refuse_bool("n_bits", n_bits)
+    _refuse_odd_number("count", count)
+    _refuse_odd_number("seed", seed)
+    _refuse_odd_number("radius", radius)
+    _refuse_odd_number("n_bits", n_bits)
     count = int(count)
     seed = int(seed)
     _require_columns(df, [smiles_column] + ([score_column] if score_column else []))
@@ -1799,14 +1821,15 @@ def select_batch(
         TypeError: If ``score_column`` has values but none of them is numeric,
             or ``group_column`` holds values that cannot be grouped, such as
             lists (raised when the coverage strategy runs), or ``budget``,
-            ``seed`` or a share is a ``bool``.
+            ``seed`` or a share is a ``bool``, a numpy time span or a complex
+            number.
 
     Warns:
         UserWarning: If some ``score_column`` values are not numeric, or no row
             has one, since the score then ranks nothing.
     """
-    _refuse_bool("budget", budget)
-    _refuse_bool("seed", seed)
+    _refuse_odd_number("budget", budget)
+    _refuse_odd_number("seed", seed)
     budget = int(budget)
     seed = int(seed)
     if budget < 0:
