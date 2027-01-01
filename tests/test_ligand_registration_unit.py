@@ -2185,6 +2185,75 @@ def test_error_in_the_single_row_fallback_propagates_after_every_row_was_tried()
     assert len(fake.creates) == 1 + 4
 
 
+def test_a_limit_met_by_a_later_row_of_the_fallback_is_raised_and_the_other_errors_are_logged(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A row that fails for good does not hide the limit that another row met behind it."""
+    fake = FakeEntities()
+    candidates = make_candidates(5)
+    broken = {candidates.loc[number, "structure_key"] for number in (1, 2)}
+    limit = candidates.loc[4, "structure_key"]
+    restriction = PlatformRestrictionError("limit reached")
+
+    def fault(rows: list[dict[str, Any]]) -> Fault | None:
+        if len(rows) > 1:
+            return Fault(http_error(409))
+        if rows[0]["smiles"] in broken:
+            return Fault(http_error(500))
+        return Fault(restriction) if rows[0]["smiles"] == limit else None
+
+    fake.fault = fault
+
+    with caplog.at_level(logging.WARNING, logger=LOGGER_NAME):
+        with pytest.raises(PlatformRestrictionError) as info:
+            register(fake, candidates, max_workers=2)
+
+    assert info.value is restriction
+    assert len(fake.creates) == 1 + 1 + 4, (
+        "the first row, the batch, then each row alone"
+    )
+    more = [
+        r.getMessage() for r in caplog.records if "more row(s) failed" in r.getMessage()
+    ]
+    assert len(more) == 1, "the two rows that failed alike are one line"
+    assert more[0].startswith("2 more row(s) failed")
+    assert candidates.loc[1, "candidate_id"] in more[0]
+    assert sum("refused" in r.getMessage() for r in caplog.records) == 1
+
+
+def test_an_error_of_the_fallback_is_raised_as_it_was_when_no_row_met_a_limit(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Without a limit the first failing row reports, and the rows that failed otherwise are named in the log."""
+    fake = FakeEntities()
+    candidates = make_candidates(4)
+    first = candidates.loc[1, "structure_key"]
+    second = candidates.loc[2, "structure_key"]
+    error = http_error(500)
+    other = http_error(502)
+
+    def fault(rows: list[dict[str, Any]]) -> Fault | None:
+        if len(rows) > 1:
+            return Fault(http_error(409))
+        if rows[0]["smiles"] == first:
+            return Fault(error)
+        return Fault(other) if rows[0]["smiles"] == second else None
+
+    fake.fault = fault
+
+    with caplog.at_level(logging.WARNING, logger=LOGGER_NAME):
+        with pytest.raises(DeepOriginException) as info:
+            register(fake, candidates, max_workers=2)
+
+    assert info.value is error
+    more = [
+        r.getMessage() for r in caplog.records if "more row(s) failed" in r.getMessage()
+    ]
+    assert len(more) == 1 and more[0].startswith("1 more row(s) failed")
+    assert candidates.loc[2, "candidate_id"] in more[0]
+    assert not any("refused" in r.getMessage() for r in caplog.records)
+
+
 class MeetingEntities(FakeEntities):
     """A fake whose one-row creates wait for each other, so they must overlap."""
 
