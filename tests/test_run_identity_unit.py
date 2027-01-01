@@ -926,6 +926,42 @@ def test_select_adopts_oldest_live_match() -> None:
     assert pick(rows.iloc[::-1])["execution_id"] == "middle"
 
 
+def test_select_prefers_a_twin_that_was_confirmed_to_an_older_parked_quote() -> None:
+    """A twin that is already paid for is adopted, so a parked quote is not confirmed beside it."""
+    rows = frame(
+        make_dto(execution_id="parked-older", status=QUOTED, created=T0),
+        make_dto(execution_id="paid-younger", status=RUNNING, created=T2),
+        make_dto(execution_id="parked-middle", status=QUOTED, created=T1),
+    )
+
+    for shuffled in (rows, rows.iloc[::-1], rows.sample(frac=1.0, random_state=5)):
+        assert pick(shuffled)["execution_id"] == "paid-younger"
+
+
+def test_select_takes_the_oldest_of_several_twins_that_were_confirmed() -> None:
+    """Among twins that are all paid for the oldest is adopted, as before."""
+    rows = frame(
+        make_dto(execution_id="paid-later", status=COMPLETED, created=T2),
+        make_dto(execution_id="parked", status=QUOTED, created=T0),
+        make_dto(execution_id="paid-first", status=RUNNING, created=T1),
+    )
+
+    assert pick(rows)["execution_id"] == "paid-first"
+
+
+def test_select_takes_the_oldest_of_several_parked_quotes_when_none_was_confirmed() -> (
+    None
+):
+    """With no twin confirmed the oldest quote is the one, so every caller picks the same."""
+    rows = frame(
+        make_dto(execution_id="parked-later", status=QUOTED, created=T2),
+        make_dto(execution_id="parked-first", status=QUOTED, created=T0),
+        make_dto(execution_id="cancelled-older", status=CANCELLED, created=T0),
+    )
+
+    assert pick(rows)["execution_id"] == "parked-first"
+
+
 @pytest.mark.parametrize(
     "status", ["Quoted", "Created", "Queued", "Running", "Completed", "Succeeded"]
 )
