@@ -730,7 +730,8 @@ def _never_quoted(row: pd.Series) -> bool:
 
     Two kinds are: one the platform rejected when it was created, which is
     stored as ``Failed`` before any quote exists, and one that is still
-    ``Created`` without a billing transaction, which has not been quoted yet.
+    ``Created`` with no billing transaction shown, which is taken not to have
+    been quoted yet (a confirm that is in flight looks the same for a moment).
     Both cost nothing, so a missing quote on them is no sign of hidden spending.
 
     Args:
@@ -907,9 +908,10 @@ class _PoseReader:
     the filter does not grow with the number of shards. When the platform
     refuses a filter it was sent, the reader asks for one execution at a time
     instead, for this and every later read, and the answer is the same: it then
-    reads each execution whole, once for the whole call, and keeps the rows of
-    the ligands it was asked for, rather than asking every execution again for
-    every batch of ligands.
+    reads each execution whole, once for each way of reading (the best pose of
+    each ligand, or every pose), so at most twice for the whole call, and keeps
+    the rows of the ligands it was asked for, rather than asking every
+    execution again for every batch of ligands.
     """
 
     def __init__(
