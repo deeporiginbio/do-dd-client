@@ -13,10 +13,11 @@ import base64
 from collections.abc import Callable, Iterator, Sequence
 from concurrent import futures
 import copy
-from dataclasses import FrozenInstanceError, fields, replace
+from dataclasses import FrozenInstanceError, asdict, fields, replace
 import inspect
 import json
 import logging
+import operator
 import pickle
 import signal
 import threading
@@ -1036,6 +1037,22 @@ def test_settings_with_a_cutoff_per_mode_copy_pickle_and_hash_like_the_others() 
     assert hash(SearchSettings()) == hash(pickle.loads(pickle.dumps(SearchSettings())))
     with pytest.raises(TypeError):
         per_mode.threshold["MCS"] = 0.9  # type: ignore[index]
+    for write in (
+        lambda numbers: numbers.update(MCS=0.1),
+        lambda numbers: numbers.pop("MCS"),
+        lambda numbers: numbers.popitem(),
+        lambda numbers: numbers.setdefault("TANIMOTO", 0.5),
+        lambda numbers: numbers.clear(),
+        lambda numbers: numbers.__delitem__("MCS"),
+        lambda numbers: operator.ior(numbers, {"TANIMOTO": 0.5}),
+    ):
+        with pytest.raises(TypeError):
+            write(per_mode.threshold)
+    assert dict(per_mode.threshold) == {"ECFP4": 0.4, "MCS": 0.7}
+    assert json.loads(json.dumps(asdict(per_mode)))["threshold"] == {
+        "ECFP4": 0.4,
+        "MCS": 0.7,
+    }
     assert list(per_mode.threshold) == ["ECFP4", "MCS"]
     assert repr(per_mode.threshold) == "{'ECFP4': 0.4, 'MCS': 0.7}"
     with pytest.raises(KeyError):
@@ -3460,32 +3477,57 @@ def library_rows(libraries: list[str], smiles: list[str]) -> _Read:
     return _Read(frame, None)
 
 
-def test_a_library_that_came_back_with_no_row_is_named_in_the_stage_and_warned_about(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The libraries that answered are compared with the ones that were asked for, and one whose rows are missing is reported with the one cause a search that completed can have."""
-    rows = pool("O", 3)
+def silent_library_plan(
+    monkeypatch: pytest.MonkeyPatch, answered: str, silent: str
+) -> Any:
+    """Plan a run whose search answered for one library and returned nothing for the other."""
     workflow = make_workflow(
-        search=SearchSettings(
-            modes=("MCS",), libraries=("enamine_real_synthons", "onepot")
-        )
+        search=SearchSettings(modes=("MCS",), libraries=(answered, silent))
     )
     outcome = _StepOutcome(
-        search_step("MCS"), library_rows(["enamine_real_synthons"] * 3, rows), False
+        search_step("MCS"), library_rows([answered] * 3, pool("O", 3)), False
     )
     scripted_steps(monkeypatch, [outcome], [])
+    return workflow.plan()
 
-    plan = workflow.plan()
+
+def test_a_scored_library_that_came_back_with_no_row_is_named_and_warned_about_with_its_causes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The libraries that answered are compared with the ones that were asked for; a library that scores by fingerprint may have reached no hit at the cutoff, or may not have been searched."""
+    plan = silent_library_plan(monkeypatch, "onepot", "enamine_real_synthons")
+
+    assert "no_rows:enamine_real_synthons" in stage_named(plan, "search").notes
+    assert "no_rows:onepot" not in stage_named(plan, "search").notes
+    [text] = [warning for warning in plan.warnings if "no rows" in warning]
+    assert "enamine_real_synthons" in text
+    for cause in ("similar enough", "threshold", "could not search", "new run id"):
+        assert cause in text
+    for not_a_cause in ("limit", "failed", "fails"):
+        assert not_a_cause not in text
+
+
+def test_the_catalogue_library_that_came_back_with_no_row_is_not_blamed_on_the_threshold(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The catalogue library takes no cutoff and is searched on its own, so the warning says it found nothing and that the cutoff is not sent to it."""
+    plan = silent_library_plan(monkeypatch, "enamine_real_synthons", "onepot")
 
     assert "no_rows:onepot" in stage_named(plan, "search").notes
     assert "no_rows:enamine_real_synthons" not in stage_named(plan, "search").notes
-    assert any(
-        "onepot" in warning and "no rows" in warning for warning in plan.warnings
-    )
     [text] = [warning for warning in plan.warnings if "no rows" in warning]
-    for cause in ("similar enough", "threshold", "new run id"):
-        assert cause in text
-    for not_a_cause in ("limit", "failed", "fails"):
+    assert "onepot" in text
+    assert "found nothing" in text
+    assert "not sent to it" in text
+    for not_a_cause in (
+        "similar enough",
+        "a lower threshold finds more",
+        "new run id",
+        "could not search",
+        "limit",
+        "failed",
+        "fails",
+    ):
         assert not_a_cause not in text
 
 

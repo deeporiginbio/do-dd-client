@@ -975,6 +975,123 @@ def test_select_takes_the_oldest_of_several_parked_quotes_when_none_was_confirme
 
 
 @pytest.mark.parametrize(
+    ("row", "never_quoted", "awaiting", "rank"),
+    [
+        ({"status": "Created", "quote": None}, True, True, 2),
+        ({"status": "Created", "quote": None, "confirmed": False}, True, True, 2),
+        (
+            {"status": "Created", "quote": None, "confirmed": float("nan")},
+            True,
+            True,
+            2,
+        ),
+        ({"status": "Created", "quote": None, "confirmed": True}, False, False, 0),
+        ({"status": "Created", "quote": 4.0, "confirmed": True}, False, False, 0),
+        ({"status": "Created", "quote": 4.0, "confirmed": False}, True, False, 0),
+        ({"status": "Quoted", "quote": 4.0}, False, False, 1),
+        ({"status": "Running", "quote": None, "confirmed": True}, False, False, 0),
+        (
+            {"status": "Failed", "quote": None, "status_reason": REJECTION},
+            True,
+            False,
+            None,
+        ),
+    ],
+    ids=[
+        "created-without-a-quote",
+        "created-without-a-quote-and-not-confirmed",
+        "created-without-a-quote-with-an-empty-confirmed",
+        "created-without-a-quote-but-confirmed",
+        "created-with-a-quote-and-confirmed",
+        "created-with-a-quote-and-not-confirmed",
+        "quoted",
+        "running",
+        "rejected-at-create",
+    ],
+)
+def test_the_states_of_a_row_that_are_not_paid_for_are_told_apart(
+    row: dict, never_quoted: bool, awaiting: bool, rank: int | None
+) -> None:
+    """A row that was never quoted, one the platform has not quoted yet and the rank of a live row follow from its status, quote and confirmation."""
+    series = pd.Series(row)
+
+    assert run_identity._never_quoted(series) is never_quoted
+    assert run_identity._awaiting_quote(series) is awaiting
+    if rank is not None:
+        assert run_identity._proceeding_rank(series) == rank
+
+
+@pytest.mark.parametrize(
+    ("row", "never_quoted"),
+    [
+        ({"status": "Failed", "quote": None, "status_reason": REJECTION}, True),
+        ({"status": "Failed", "status_reason": REJECTION}, True),
+        ({"status": "Failed", "quote": 4.0, "status_reason": REJECTION}, False),
+        ({"status": "Running", "quote": None, "status_reason": REJECTION}, False),
+        (
+            {"status": "Failed", "quote": None, "status_reason": UNFINISHED_CONFIRM},
+            False,
+        ),
+        ({"status": "Failed", "quote": None}, False),
+    ],
+    ids=[
+        "failed-without-a-quote",
+        "failed-without-the-quote-column",
+        "failed-with-a-quote",
+        "running",
+        "failed-for-another-reason",
+        "failed-without-a-reason",
+    ],
+)
+def test_the_reason_of_a_rejection_alone_does_not_make_a_row_free(
+    row: dict, never_quoted: bool
+) -> None:
+    """A row that carries the reason of a rejection is never quoted only when it is failed and has no quote."""
+    assert run_identity._never_quoted(pd.Series(row)) is never_quoted
+
+
+_TWIN_STATES: dict[str, dict[str, Any]] = {
+    "confirmed": {"status": RUNNING, "quote": 5.0, "billing": {"id": "tx-1"}},
+    "confirming": {"status": "Created", "quote": 5.0, "billing": {"id": "tx-2"}},
+    "billed": {"status": "Created", "quote": None, "billing": {"id": "tx-3"}},
+    "quote": {"status": QUOTED, "quote": 5.0},
+    "unquoted": {"status": "Created", "quote": None},
+}
+"""Twins of one name in the states a listing can show: paid for, being confirmed (with its quote or without a readable one), only a quote, not quoted yet."""
+_TWIN_RANK = {"confirmed": 0, "confirming": 0, "billed": 0, "quote": 1, "unquoted": 2}
+
+
+@pytest.mark.parametrize("younger", _TWIN_STATES)
+@pytest.mark.parametrize("older", _TWIN_STATES)
+def test_select_adopts_the_twin_nearest_to_being_paid_for_and_the_oldest_of_equals(
+    older: str, younger: str
+) -> None:
+    """``Created`` does not say whether anything was confirmed, so a row that has a quote or a billing transaction is told from one that has neither."""
+    rows = frame(
+        make_dto(execution_id="older", created=T0, **_TWIN_STATES[older]),
+        make_dto(execution_id="younger", created=T1, **_TWIN_STATES[younger]),
+    )
+    want = "older" if _TWIN_RANK[older] <= _TWIN_RANK[younger] else "younger"
+
+    assert pick(rows)["execution_id"] == want
+    assert pick(rows, adopt_failed=True)["execution_id"] == want
+
+
+def test_select_prefers_a_paid_twin_to_a_quote_to_one_not_quoted_yet_among_three() -> (
+    None
+):
+    """The oldest of the three is the one the platform has not quoted yet, and it comes last."""
+    rows = frame(
+        make_dto(execution_id="unquoted", created=T0, **_TWIN_STATES["unquoted"]),
+        make_dto(execution_id="quote", created=T1, **_TWIN_STATES["quote"]),
+        make_dto(execution_id="paid", created=T2, **_TWIN_STATES["confirmed"]),
+    )
+    assert pick(rows)["execution_id"] == "paid"
+    assert pick(rows.iloc[[0, 1]])["execution_id"] == "quote"
+    assert pick(rows.iloc[[0]])["execution_id"] == "unquoted"
+
+
+@pytest.mark.parametrize(
     "status", ["Quoted", "Created", "Queued", "Running", "Completed", "Succeeded"]
 )
 def test_select_adopts_every_status_that_is_not_a_failure(status: str) -> None:
