@@ -5211,6 +5211,7 @@ def test_an_execution_that_is_never_quoted_stops_the_call_with_nothing_confirmed
     assert "Nothing was confirmed and nothing has been spent" in message
     assert "Call again with the same run id" in info.value.footer
     assert "client.executions.cancel" in info.value.footer
+    assert "A new run id pays for every shard again" in info.value.footer
     assert platform.of("create")[0].execution_id in message, "the id to cancel"
     assert info.value.stage == "dock"
     assert platform.of("confirm") == []

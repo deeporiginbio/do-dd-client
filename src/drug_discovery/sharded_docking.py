@@ -3263,7 +3263,7 @@ class _Driver:
                     "execution is adopted. If the platform never quotes it, "
                     "cancel it with client.executions.cancel and the id above, "
                     "then call again with the same run id: a new execution is "
-                    "made for the shard. A new run id starts the run over."
+                    "made for the shard. A new run id pays for every shard again."
                 ),
             ) from None
         except (PlatformRestrictionError, WorkflowError):
