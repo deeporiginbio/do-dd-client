@@ -3251,7 +3251,7 @@ def library_rows(libraries: list[str], smiles: list[str]) -> _Read:
 def test_a_library_that_came_back_with_no_row_is_named_in_the_stage_and_warned_about(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A search completes when one of its libraries falls over, so the libraries that answered are compared with the ones that were asked for."""
+    """The libraries that answered are compared with the ones that were asked for, and one whose rows are missing is reported with the one cause a search that completed can have."""
     rows = pool("O", 3)
     workflow = make_workflow(
         search=SearchSettings(
@@ -3271,8 +3271,10 @@ def test_a_library_that_came_back_with_no_row_is_named_in_the_stage_and_warned_a
         "onepot" in warning and "no rows" in warning for warning in plan.warnings
     )
     [text] = [warning for warning in plan.warnings if "no rows" in warning]
-    for cause in ("similar enough", "threshold", "limit", "failed", "new run id"):
+    for cause in ("similar enough", "threshold", "new run id"):
         assert cause in text
+    for not_a_cause in ("limit", "failed", "fails"):
+        assert not_a_cause not in text
 
 
 def test_every_library_answering_leaves_no_note_and_a_result_without_the_column_is_left_alone(

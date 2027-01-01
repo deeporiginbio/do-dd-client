@@ -2623,12 +2623,10 @@ class CandidateWorkflow:
                 logger.warning("%s", text)
         for library in silent:
             text = (
-                f"the search of {library} came back with no rows at all. Nothing "
-                "in it may be similar enough (a lower threshold finds more), "
-                "other libraries may have filled the limit (a larger limit finds "
-                "more), or it may have failed while the search ran: a library "
-                "that fails is still reported as complete, so its hits may be "
-                "missing from this pool. Searching it again needs a new run id"
+                f"the search of {library} came back with no rows at all: nothing "
+                "in it is similar enough at the threshold of this run (a lower "
+                "threshold finds more). Searching it again with another "
+                "threshold needs a new run id"
             )
             warnings.append(text)
             logger.warning("%s", text)
@@ -3395,9 +3393,10 @@ def _libraries_without_rows(
 ) -> tuple[str, ...]:
     """Name the libraries that were searched and returned no row at all.
 
-    A search completes even when one of several libraries falls over during the
-    run, and the result then holds the other libraries' hits only. Nothing else
-    compares what came back with what was asked for.
+    The tool fails a search when every library of it fails, and each search the
+    workflow makes covers one library, so a library that is named here did not
+    fail: nothing in it reached the threshold. Nothing else compares what came
+    back with what was asked for.
 
     Args:
         outcomes: The outcomes of the searches.
