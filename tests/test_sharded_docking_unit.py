@@ -1802,6 +1802,77 @@ def test_settle_duplicates_cancels_an_older_quote_of_ours_beside_a_confirmed_twi
     )
 
 
+def test_settle_duplicates_prefers_a_quote_to_an_execution_not_quoted_yet() -> None:
+    """An execution with no quote cannot be confirmed: it does not take the place of a quote that can, however old."""
+    platform = FakePlatform()
+    name = execution_name(RUN_ID, EXECUTION_STEP_DOCK, "r0-s0", {"p": 1})
+    unquoted = platform.store(name, ["A"], status="Created", created_at=EARLIER)
+    unquoted["quotationResult"] = None
+    own_quote = platform.store(name, ["A"], created_at=LATER)
+
+    keep, cancel = _settle_duplicates(listing_of(platform), {own_quote["executionId"]})
+
+    assert keep == {name: own_quote["executionId"]}
+    assert cancel == [], "the execution still being checked is not ours to cancel"
+
+
+def test_settle_duplicates_reads_a_created_execution_with_a_quote_as_paid_for() -> None:
+    """``Created`` with a quote is where a confirmation passes through: it is paid for, so it proceeds."""
+    platform = FakePlatform()
+    name = execution_name(RUN_ID, EXECUTION_STEP_DOCK, "r0-s0", {"p": 1})
+    claimed = platform.store(name, ["A"], status="Created", created_at=LATER)
+    own_quote = platform.store(name, ["A"], created_at=EARLIER)
+
+    keep, cancel = _settle_duplicates(listing_of(platform), {own_quote["executionId"]})
+
+    assert keep == {name: claimed["executionId"]}
+    assert cancel == [own_quote["executionId"]]
+
+
+def test_settle_duplicates_keeps_the_oldest_of_several_executions_not_quoted_yet() -> (
+    None
+):
+    """With nothing but executions still being checked the oldest proceeds, and none of them is cancelled."""
+    platform = FakePlatform()
+    name = execution_name(RUN_ID, EXECUTION_STEP_DOCK, "r0-s0", {"p": 1})
+    first = platform.store(name, ["A"], status="Created", created_at=EARLIER)
+    first["quotationResult"] = None
+    second = platform.store(name, ["A"], status="Created", created_at=LATER)
+    second["quotationResult"] = None
+
+    keep, cancel = _settle_duplicates(listing_of(platform), {second["executionId"]})
+
+    assert keep == {name: first["executionId"]}
+    assert cancel == []
+
+
+def test_a_twin_the_platform_has_not_quoted_yet_does_not_replace_our_quote() -> None:
+    """Another call's create lands but is not quoted yet: this call still confirms its own quote and docks."""
+    platform = FakePlatform()
+
+    def add_unquoted_twin() -> None:
+        ours = next(iter(platform.dtos))
+        twin = platform.clone(ours, status="Created")
+        twin["quotationResult"] = None
+
+    platform.on_list(add_unquoted_twin, when=platform.quoted(1), nth=1)
+
+    outcome = run_dock(
+        platform,
+        candidates_of(4),
+        settings=DockingSettings(shard_size=4, max_gap_rounds=0),
+    )
+
+    assert statuses_of(outcome) == ["scored"] * 4
+    assert [c.execution_id for c in platform.calls if c.kind == "confirm"] == [
+        platform.exec_id("r0-s0", nth=0)
+    ]
+    assert [c.kind for c in platform.calls if c.kind == "cancel"] == [], (
+        "neither our quote nor the twin is cancelled"
+    )
+    assert outcome.committed_cost == pytest.approx(4.0)
+
+
 def test_settle_duplicates_ignores_failed_and_cancelled_executions() -> None:
     """A failed or cancelled execution never holds a name: the live one proceeds, even if younger."""
     platform = FakePlatform()

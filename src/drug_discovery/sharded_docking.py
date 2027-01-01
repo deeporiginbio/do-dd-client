@@ -1715,6 +1715,26 @@ def _execution_ids_upto(rows: pd.DataFrame, last_round: int) -> list[str]:
     return ids
 
 
+def _proceeding_rank(row: pd.Series) -> int:
+    """Rank an execution by how near it is to being paid for.
+
+    ``Created`` does not say whether anything was paid: a confirmed execution
+    shows it while its confirmation is carried out, and so does one that the
+    platform has not quoted yet.
+
+    Args:
+        row: An execution row of the run's listing.
+
+    Returns:
+        ``0`` for an execution whose quote was confirmed, ``1`` for one that is
+        only a quote, ``2`` for one the platform has not quoted yet, which has
+        nothing to confirm.
+    """
+    if row[_STATUS] == _QUOTED:
+        return 1
+    return 2 if _awaiting_quote(row) else 0
+
+
 def _live_groups(rows: pd.DataFrame) -> dict[str, list[tuple[str, str]]]:
     """Group the live docking executions by name, the one that proceeds first.
 
@@ -1724,18 +1744,25 @@ def _live_groups(rows: pd.DataFrame) -> dict[str, list[tuple[str, str]]]:
     Returns:
         For each docking name, the ``(execution_id, status)`` of the executions
         that are not failed, cancelled or refused. The ones whose quote was
-        confirmed come first, then the ones that are still only a quote, each
-        kind ordered by creation time and id, so the first is the oldest
-        execution that is already paid for, or the oldest quote when none is.
+        confirmed come first, then the ones that are still only a quote, then
+        the ones the platform has not quoted yet, each kind ordered by creation
+        time and id, so the first is the oldest execution that is already paid
+        for, else the oldest quote, else the oldest one still being checked.
     """
     docking = _docking_rows(rows)
     live = docking[~docking[_STATUS].isin(_DEAD_STATUSES)]
-    groups: dict[str, list[tuple[str, str]]] = {}
+    ranked: dict[str, list[tuple[int, str, str]]] = {}
     for _, row in order_executions(live).iterrows():
-        groups.setdefault(row[_NAME], []).append((row[_EXECUTION_ID], row[_STATUS]))
-    for group in groups.values():
-        group.sort(key=lambda item: item[1] == _QUOTED)
-    return groups
+        ranked.setdefault(row[_NAME], []).append(
+            (_proceeding_rank(row), row[_EXECUTION_ID], row[_STATUS])
+        )
+    return {
+        name: [
+            (execution_id, status)
+            for _, execution_id, status in sorted(group, key=lambda item: item[0])
+        ]
+        for name, group in ranked.items()
+    }
 
 
 def _settle_duplicates(
@@ -1746,9 +1773,11 @@ def _settle_duplicates(
     Names are not unique on the platform, so two executions can carry one name.
     Only one live execution proceeds: the oldest (by creation time, then id)
     whose quote was confirmed, because it is already paid for, or the oldest
-    when none was. Any other one that this driver created and that is still only
-    a quote is cancelled, whether it is older or younger; one that is already
-    confirmed or running, or that another driver created, is not touched.
+    quote when none was. One the platform has not quoted yet comes last: it has
+    no quote to confirm, so it does not take the place of one that has. Any other
+    one that this driver created and that is still only a quote is cancelled,
+    whether it is older or younger; one that is already confirmed or running, or
+    that another driver created, is not touched.
 
     Args:
         rows: The run's executions, as
@@ -3079,7 +3108,8 @@ class _Driver:
         """Let only one execution of each name proceed, and refresh the shards.
 
         The one that proceeds is the oldest whose quote was confirmed, or the
-        oldest when none was. This driver's other quotes of a name that has one
+        oldest quote when none was, and an execution not quoted yet only when
+        there is nothing else. This driver's other quotes of a name that has one
         are cancelled now, before any confirm. Every twin that was
         seen is kept in the count, which a later round cannot lower: one that
         this driver cancelled is dead by the next listing, and a round that
