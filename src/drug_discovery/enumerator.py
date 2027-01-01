@@ -51,7 +51,7 @@ import pandas as pd
 from deeporigin.drug_discovery.execution import Execution
 from deeporigin.drug_discovery.execution_mixins import SyncExecutableMixin
 from deeporigin.drug_discovery.structures.ligand import Ligand
-from deeporigin.exceptions import DeepOriginException
+from deeporigin.exceptions import DeepOriginException, PlatformRestrictionError
 from deeporigin.platform.client import DeepOriginClient
 from deeporigin.platform.constants import TOOL_KEYS_AND_VERSIONS, is_success_status
 from deeporigin.utils.constants import (
@@ -63,6 +63,7 @@ from deeporigin.utils.constants import (
     ENUMERATOR_MMP_JOB_TYPES,
     ENUMERATOR_RADIUS_MAX,
     ENUMERATOR_RADIUS_MIN,
+    ENUMERATOR_SAMPLING_INPUTS_MIN_VERSION,
     ENUMERATOR_SEED_MAX,
     ENUMERATOR_SEED_MIN,
     ENUMERATOR_TARGET_COUNT_MAX,
@@ -511,6 +512,60 @@ class Enumerator(Execution, SyncExecutableMixin):
             payload["approveAmount"] = approve_amount
         return payload
 
+    def _submit(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Create the execution, explaining a rejection the tool version can cause.
+
+        The pinned tool version is a bare major, which the platform resolves to
+        the newest registered release of that major. ``target_count`` and
+        ``seed`` are therefore accepted by the SDK but refused by an environment
+        where only an older release is registered, with a message that names no
+        version. A request the platform refuses is refused with a status of 400
+        for other reasons as well, and its message does not always say which
+        input it is about, so the explanation is given as what to do if the
+        message is about those inputs, and the platform's own words come first.
+
+        Args:
+            payload: Body for ``executions.create``.
+
+        Returns:
+            The created execution payload.
+
+        Raises:
+            PlatformRestrictionError: If the platform refuses the request under
+                its licensing or billing rules.
+            DeepOriginException: Whatever the create raised, with the
+                prerequisite spelled out when the request carried ``target_count``
+                or ``seed`` and was refused as a bad request.
+        """
+        try:
+            return self._create_execution(data=payload)
+        except PlatformRestrictionError:
+            raise
+        except DeepOriginException as error:
+            sampling = self._sampling_inputs()
+            if error.http_status != 400 or not sampling:
+                raise
+            asked = " and ".join(f"{name}={value}" for name, value in sampling.items())
+            raise DeepOriginException(
+                title="Enumerator rejected the request",
+                message=(
+                    f"{error.user_message} This enumeration sets {asked}, and "
+                    f"those inputs need enumerator "
+                    f"{ENUMERATOR_SAMPLING_INPUTS_MIN_VERSION} or newer to be "
+                    f"registered. tool_version={self.tool_version!r} resolves to "
+                    "the newest registered release of that major version, so an "
+                    "environment still on an older one refuses them."
+                ),
+                fix=(
+                    "If the message above is about target_count or seed, leave "
+                    "them out, or ask for the newer tool version to be "
+                    "registered. If it is about something else, correct that "
+                    "input first."
+                ),
+                http_status=error.http_status,
+                response_data=error.response_data,
+            ) from error
+
     @beartype
     def run(self) -> pd.DataFrame:
         """Execute the enumeration synchronously (blocking) and return a DataFrame.
@@ -527,9 +582,11 @@ class Enumerator(Execution, SyncExecutableMixin):
 
         Raises:
             DeepOriginException: If the execution did not complete successfully or
-                no results could be parsed.
+                no results could be parsed, or the platform refused the request
+                (when it carried ``target_count`` or ``seed``, the message says
+                which tool release accepts them).
         """
-        dto = self._create_execution(data=self._make_payload(sync=True))
+        dto = self._submit(self._make_payload(sync=True))
         self.update_from_dto(dto)
 
         if not is_success_status(self.status):
