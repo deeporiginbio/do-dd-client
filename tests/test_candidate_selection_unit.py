@@ -2473,6 +2473,47 @@ def test_an_infinite_duplicate_count_is_rejected(rows: list[str]) -> None:
 
 
 @pytest.mark.parametrize(
+    "call",
+    [
+        lambda pool: allocate_budget(True, {"score": 1.0}),
+        lambda pool: allocate_budget(10, {"score": True, "diversity": False}),
+        lambda pool: pick_diverse(pool, True),
+        lambda pool: pick_diverse(pool, 1, seed=True),
+        lambda pool: select_batch(pool, True),
+        lambda pool: select_batch(pool, 2, seed=False),
+        lambda pool: select_batch(pool, 2, shares={"score": True}),
+    ],
+    ids=[
+        "total",
+        "share",
+        "count",
+        "diverse-seed",
+        "budget",
+        "batch-seed",
+        "batch-share",
+    ],
+)
+def test_a_bool_is_not_read_as_a_number_by_the_public_helpers(call) -> None:
+    """True would be a budget of 1 and a share of 1, and False a seed of 0: a policy nobody asked for, so it is refused."""
+    pool = _pool(["CCO", "CCN", "CCC"])
+
+    with pytest.raises(TypeError, match="A bool is not accepted"):
+        call(pool)
+
+
+def test_a_number_that_is_not_a_bool_is_still_accepted() -> None:
+    """The refusal is of bool only: a whole number and a numpy integer are the numbers they were."""
+    pool = _pool(["CCO", "CCN", "CCC"])
+
+    assert allocate_budget(10, {"score": 1.0, "diversity": 1}) == {
+        "score": 5,
+        "diversity": 5,
+    }
+    assert len(pick_diverse(pool, np.int64(2), seed=np.int64(0))) == 2
+    assert len(select_batch(pool, 2, seed=0)) == 2
+
+
+@pytest.mark.parametrize(
     ("settings", "got"),
     [
         ({"n_bits": 0}, "2 and 0"),
