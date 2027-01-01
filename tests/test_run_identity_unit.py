@@ -25,6 +25,7 @@ from deeporigin.drug_discovery.run_identity import (
     EXECUTION_STEP_ENUM,
     EXECUTION_STEP_SEARCH,
     EXECUTION_STEPS,
+    cancelled_after_an_unfinished_confirm,
     committed_cost,
     counts_toward_cost,
     execution_name,
@@ -63,6 +64,16 @@ T0 = "2026-01-01T10:00:00.000Z"
 T1 = "2026-01-01T10:00:01.000Z"
 T2 = "2026-01-01T10:00:02.000Z"
 STARTED = "2026-01-01T10:05:00.000Z"
+
+UNFINISHED_CONFIRM = {
+    "code": "CancelledStaleClaim",
+    "message": "Cancelled a Created execution whose confirm claim went stale.",
+    "detail": {
+        "confirmClaimedAt": "2026-01-01T10:00:00.000Z",
+        "billingTransactionRecorded": False,
+    },
+}
+"""The status reason of an execution the platform cancelled because its confirmation never finished."""
 
 REJECTION = {
     "code": "SubmissionFailed",
@@ -1091,6 +1102,75 @@ def test_a_cancelled_execution_that_was_confirmed_counts_even_without_a_start() 
     assert committed_cost(rows) == 7.0
 
 
+def test_a_cancelled_execution_left_by_an_unfinished_confirm_counts_as_charged() -> (
+    None
+):
+    """The platform cannot say whether the confirmation charged before it died, so the listing is not proof of a free cancel.
+
+    The execution shows no start and no billing transaction, and it still counts:
+    a call that took it for a quote cancelled before it ran would confirm the same
+    shard again and could pay for it twice. It is not adopted, because nothing
+    proves that it ran.
+    """
+    rows = frame(
+        make_dto(
+            execution_id="stale",
+            status=CANCELLED,
+            started=ABSENT,
+            reason=UNFINISHED_CONFIRM,
+            quote=7.0,
+        )
+    )
+    row = rows.iloc[0]
+
+    assert cancelled_after_an_unfinished_confirm(row) is True
+    assert bool(row["confirmed"]) is False
+    assert counts_toward_cost(row) is True
+    assert counts_toward_cost(row.to_dict()) is True
+    assert pick(rows, adopt_failed=True) is None
+    assert committed_cost(rows) == 7.0
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        None,
+        "CancelledStaleClaim",
+        {"code": "SomethingElse", "detail": {"billingTransactionRecorded": False}},
+        {"detail": {"billingTransactionRecorded": False}},
+        {"code": None},
+        ["CancelledStaleClaim"],
+    ],
+)
+def test_a_cancelled_quote_with_any_other_reason_still_costs_nothing(
+    reason: Any,
+) -> None:
+    """Only the platform's own reason for the unfinished confirmation makes a cancel count."""
+    rows = frame(
+        make_dto(
+            execution_id="quote",
+            status=CANCELLED,
+            started=ABSENT,
+            reason=reason,
+            quote=7.0,
+        )
+    )
+
+    assert cancelled_after_an_unfinished_confirm(rows.iloc[0]) is False
+    assert counts_toward_cost(rows.iloc[0]) is False
+    assert committed_cost(rows) == 0.0
+
+
+def test_the_unfinished_confirm_reason_is_not_read_from_a_status_other_than_cancelled() -> (
+    None
+):
+    """A reason code on an execution that was not cancelled is not this case."""
+    row = {"status": FAILED, "status_reason": UNFINISHED_CONFIRM}
+
+    assert cancelled_after_an_unfinished_confirm(row) is False
+    assert cancelled_after_an_unfinished_confirm({"status": CANCELLED}) is False
+
+
 def test_a_cancelled_quote_of_a_run_that_paid_for_one_batch_costs_what_it_paid() -> (
     None
 ):
@@ -1906,6 +1986,7 @@ def test_select_lets_a_corrected_input_through_other_dead_attempts(
         (FAILED, STARTED, ABSENT, "a pod died"),
         (CANCELLED, STARTED, ABSENT, None),
         (CANCELLED, ABSENT, {"transactionId": "t-1"}, None),
+        (CANCELLED, ABSENT, ABSENT, UNFINISHED_CONFIRM),
     ],
 )
 def test_select_still_refuses_a_step_whose_other_attempt_is_worth_something(
