@@ -844,6 +844,27 @@ def _never_quoted(row: pd.Series) -> bool:
     return not (bool(confirmed) and not bool(pd.isna(confirmed)))
 
 
+def _awaiting_quote(row: pd.Series) -> bool:
+    """Return whether the platform has not quoted an execution yet.
+
+    An execution is stored as ``Created`` before the tool's input checks run and
+    the quote is made, so a listing made right after a create whose answer was
+    lost can show one with no quote yet. An execution that was confirmed shows
+    ``Created`` too while its confirmation is carried out, but it has its quote.
+
+    Args:
+        row: An execution row of the run's listing, with the ``quote`` column
+            and, when it has them, the ``status_reason`` and ``confirmed`` columns.
+
+    Returns:
+        ``True`` for a ``Created`` execution with no quote and no billing
+        transaction: nothing was confirmed for it and it is not running.
+    """
+    return (
+        row[_STATUS] == _CREATED and bool(pd.isna(row[_QUOTE])) and _never_quoted(row)
+    )
+
+
 def _unquoted_confirmed(rows: pd.DataFrame) -> int:
     """Count the docking executions that count as confirmed but have no readable quote.
 
@@ -1366,6 +1387,7 @@ _WAIT_SLICE_SECONDS = 60.0
 _COLLECT_SLICE_SECONDS = 0.2
 _CONFIRM_TIMEOUT_SECONDS = 600.0
 _CONFIRM_ATTEMPTS = 2
+_QUOTE_WAIT_SECONDS = 900.0
 _LARGE_SHARD_LIGANDS = 100
 _HTTP_TOO_LARGE = 413
 _HTTP_TIMEOUT_STATUSES = frozenset((408, 504))
@@ -2519,7 +2541,7 @@ class _Driver:
         row = self._find_here(shard, rows)
         moved = None if row is not None else self._find_moved(shard, rows)
         if row is not None and row[_STATUS] != _QUOTED:
-            self._take(shard, row)
+            self._take(shard, row, rows)
         elif moved is not None:
             logger.info(
                 "dock: %s is for the same ligands as %s, which an earlier shard "
@@ -2527,11 +2549,11 @@ class _Driver:
                 shard.name,
                 moved[_NAME],
             )
-            self._take(shard, moved)
+            self._take(shard, moved, rows)
         elif self._has_parts(shard, rows):
             self._adopt_parts(shard, row, rows)
         elif row is not None:
-            self._take(shard, row)
+            self._take(shard, row, rows)
         else:
             self._create(shard)
 
@@ -2734,15 +2756,97 @@ class _Driver:
             adopt_failed=True,
         )
 
-    def _take(self, shard: _Shard, row: pd.Series) -> None:
+    def _take(self, shard: _Shard, row: pd.Series, rows: pd.DataFrame) -> None:
         """Point a shard at the execution that exists for it.
+
+        An execution the platform has not quoted yet is waited for and then read
+        as the answer to a create is (see :meth:`_await_quote`), not taken for a
+        running one.
 
         Args:
             shard: The shard.
             row: The execution's row of the run's listing.
+            rows: The run's executions as listed at the start of the round.
+
+        Raises:
+            PlatformRestrictionError: If the platform refuses a read.
+            StageError: If an execution that has no quote yet is not quoted, or
+                is not a quote when it leaves that state.
         """
         _adopt(shard, row)
         logger.debug("dock: adopted %s as %s", shard.label, shard.status)
+        if _awaiting_quote(row):
+            self._await_quote(shard)
+
+    def _await_quote(self, shard: _Shard) -> None:
+        """Wait for an execution the platform is still checking, then read it as a new quote.
+
+        A create whose answer was lost, or a call that stopped while the tool's
+        input checks were running, leaves an execution stored as ``Created``
+        with no quote. It is not running and nothing was confirmed for it, so it
+        is waited for until it is quoted or rejected, and then read the way the
+        answer to a create is.
+
+        Runs in a worker thread.
+
+        Args:
+            shard: The shard, already pointed at that execution.
+
+        Raises:
+            PlatformRestrictionError: If the platform refuses a read.
+            StageError: If the platform has not quoted it after the wait, a read
+                fails, or it is not a quote once it leaves the created state.
+                Nothing was confirmed by this call.
+        """
+        logger.warning(
+            "dock: %s exists but the platform has not quoted it yet; waiting for its quote",
+            shard.label,
+        )
+        try:
+            self._poll(
+                lambda seconds: self._leave_created(shard, seconds),
+                _QUOTE_WAIT_SECONDS,
+            )
+        except TimeoutError:
+            raise StageError(
+                f"{shard.label} has not been quoted after {_QUOTE_WAIT_SECONDS:g} "
+                "seconds: the platform is still checking it. Nothing was confirmed "
+                "by this call.",
+                stage=_DOCK_STAGE,
+                fix="Call again with the same run id once it is quoted: the execution is adopted.",
+            ) from None
+        except (PlatformRestrictionError, WorkflowError):
+            raise
+        except (DeepOriginException, httpx.TransportError) as error:
+            raise StageError(
+                f"The wait for {shard.label} to be quoted was cut short: {error}. "
+                "Nothing was confirmed by this call.",
+                stage=_DOCK_STAGE,
+                fix="Call again with the same run id.",
+            ) from error
+        self._read_created(shard)
+
+    def _leave_created(self, shard: _Shard, seconds: float) -> None:
+        """Return once an execution is no longer ``Created``.
+
+        Args:
+            shard: The shard, with its execution id set.
+            seconds: The most seconds to wait.
+
+        Raises:
+            TimeoutError: If the execution is still ``Created`` after ``seconds``.
+            _Stopped: If the stop flag is set.
+        """
+        deadline = time.monotonic() + seconds
+        while True:
+            if self._stop.is_set():
+                raise _Stopped
+            if _status_of(self._client.executions.get(shard.execution_id)) != _CREATED:
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError
+            time.sleep(min(self._ctx.poll_interval, remaining))
 
     def _has_parts(self, shard: _Shard, rows: pd.DataFrame) -> bool:
         """Return whether an earlier call already split this shard into parts.
@@ -2859,7 +2963,8 @@ class _Driver:
         """Deal with a create that raised: adopt it if it landed, split it, or stop.
 
         The client already finds an execution whose answer was lost by the
-        request's correlation id; listing again by name is the second net.
+        request's correlation id; listing again by name is the second net. One
+        that landed and is not quoted yet is waited for before it is adopted.
 
         Args:
             shard: The shard.
@@ -2876,7 +2981,7 @@ class _Driver:
                 "creating %s raised an error, but the execution exists: adopting it",
                 shard.label,
             )
-            _adopt(shard, row)
+            self._take(shard, row, rows)
         elif _too_large(error, len(shard.ligand_ids)):
             logger.warning(
                 "dock: %s with %d ligands is too large; splitting it in two",
