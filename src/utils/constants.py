@@ -491,10 +491,11 @@ ENUMERATOR_SAMPLING_INPUTS_MIN_VERSION = "1.1.27"
 """Oldest enumerator release that accepts ``target_count`` and ``seed``.
 
 Older releases do not declare these inputs and refuse a request that carries
-them. The SDK cannot gate on this by itself: its pinned tool version is a bare
+them. The SDK cannot gate on this by itself: its default tool version is a bare
 major, which the platform resolves to the newest registered release of that
 major, so what a given environment accepts depends on what is registered
-there."""
+there. A full version that the caller pins is sent as given, and the release it
+names has to be at least this one."""
 
 ENUMERATOR_RESULTS_CSV_COLUMNS: tuple[str, ...] = (
     "row_id",
