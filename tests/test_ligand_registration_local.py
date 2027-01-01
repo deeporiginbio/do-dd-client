@@ -532,3 +532,106 @@ def test_a_search_blind_to_everything_costs_one_merge_and_no_more_on_mock(
     assert (caught.value.registered, caught.value.unresolved) == (1, 1)
     assert rc.entities.get_ligand(seeded["id"])["version"] == 2
     assert len(project_ligands(rc)) == 1  # the second candidate was never sent
+
+
+def test_a_create_brings_back_a_ligand_deleted_from_the_project_on_mock(
+    mock_faults: MockFaults,
+) -> None:
+    """A deleted ligand is hidden from the look-up, yet a create matches it and revives it."""
+    mock_faults.soft_delete_ligands = True
+    run_id, project = new_run_id(), new_project_id()
+    rc = run_client(run_id, project)
+    seeded = seed_users_ligand(project, ETHANOL)
+    rc.entities.delete(entity="ligands", entity_id=seeded["id"])
+    assert project_ligands(rc) == []
+    assert find_ligands(rc, [ETHANOL], project_id=project).empty
+
+    with pytest.raises(RegistrationError, match="deleted from the project") as caught:
+        register(rc, one_candidate_of(ETHANOL), run_id)
+
+    assert (caught.value.registered, caught.value.unresolved) == (1, 0)
+    revived = rc.entities.get_ligand(seeded["id"])
+    assert revived["deleted"] is False
+    assert (revived["version"], revived["name"]) == (3, "abcdefgh-000000")
+    assert revived["tags"]["session"] == run_id
+    assert "note" not in revived["tags"]
+    assert [row["id"] for row in project_ligands(rc)] == [seeded["id"]]
+
+
+def test_allowing_merges_goes_on_after_a_deleted_ligand_came_back_on_mock(
+    mock_faults: MockFaults,
+) -> None:
+    """The revived ligand is existing, and the next call finds it as it is now."""
+    mock_faults.soft_delete_ligands = True
+    run_id, project = new_run_id(), new_project_id()
+    rc = run_client(run_id, project)
+    seeded = seed_users_ligand(project, ETHANOL)
+    rc.entities.delete(entity="ligands", entity_id=seeded["id"])
+
+    first = register(rc, one_candidate_of(ETHANOL), run_id, allow_merges=True)
+
+    assert first.table.loc[0, "ligand_id"] == seeded["id"]
+    assert first.table.loc[0, "registration"] == EXISTING
+    assert first.n_overwritten == 1
+    second = register(rc, one_candidate_of(ETHANOL), run_id)
+    assert second.table.loc[0, "ligand_id"] == seeded["id"]
+    assert second.table.loc[0, "registration"] == EXISTING
+    assert second.n_overwritten == 0
+    assert rc.entities.get_ligand(seeded["id"])["version"] == 3
+
+
+def test_a_bare_create_brings_back_a_deleted_ligand_without_overwriting_it_on_mock(
+    mock_faults: MockFaults,
+) -> None:
+    """A raw row with no name and no tags still revives the ligand, and leaves what it has."""
+    mock_faults.soft_delete_ligands = True
+    project = new_project_id()
+    seeded = seed_users_ligand(project, ETHANOL)
+    rc = run_client(new_run_id(), project)
+    rc.entities.delete(entity="ligands", entity_id=seeded["id"])
+
+    rc.post_json(
+        f"/data-platform/{rc.org_key}/ligands/batch/create",
+        body={"rows": [{"smiles": ETHANOL, "project_id": project}]},
+        retry=False,
+    )
+
+    revived = rc.entities.get_ligand(seeded["id"])
+    assert revived["deleted"] is False
+    assert revived["version"] == 3
+    assert (revived["name"], revived["tags"]["note"]) == (USERS_NAME, "keep me")
+
+
+def test_a_run_registered_again_after_its_ligands_were_deleted_gets_them_back_on_mock(
+    mock_faults: MockFaults,
+) -> None:
+    """Deleting the ligands of a run by hand does not clear them: the same run brings them back."""
+    mock_faults.soft_delete_ligands = True
+    run_id, project = new_run_id(), new_project_id()
+    rc = run_client(run_id, project)
+    first = register(rc, one_candidate_of(ETHANOL), run_id)
+    ligand_id = first.table.loc[0, "ligand_id"]
+    assert first.table.loc[0, "registration"] == CREATED
+    rc.entities.delete(entity="ligands", entity_id=ligand_id)
+
+    with pytest.raises(RegistrationError, match="deleted from the project"):
+        register(rc, one_candidate_of(ETHANOL), run_id)
+
+    revived = rc.entities.get_ligand(ligand_id)
+    assert revived["deleted"] is False
+    assert revived["version"] == 3
+    assert [row["id"] for row in project_ligands(rc)] == [ligand_id]
+
+
+def test_the_mock_removes_a_deleted_ligand_unless_told_to_keep_it() -> None:
+    """Without the switch a delete removes the record, so a create makes a new ligand."""
+    run_id, project = new_run_id(), new_project_id()
+    rc = run_client(run_id, project)
+    seeded = seed_users_ligand(project, ETHANOL)
+    rc.entities.delete(entity="ligands", entity_id=seeded["id"])
+
+    outcome = register(rc, one_candidate_of(ETHANOL), run_id)
+
+    assert outcome.table.loc[0, "registration"] == CREATED
+    assert outcome.table.loc[0, "ligand_id"] != seeded["id"]
+    assert outcome.n_overwritten == 0
