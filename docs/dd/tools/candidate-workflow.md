@@ -425,9 +425,10 @@ have made a ligand of its own. A candidate whose structure has more than
 and not sent: it stays `unresolved`, and its detail says why.
 
 **One live call per run id.** The platform does not keep execution names
-unique. The workflow settles duplicates it can see, keeping the oldest and
-cancelling its own younger quote, but two callers working on one run id at the
-same moment cannot be made fully safe. Keep one.
+unique. The workflow settles duplicates it can see, keeping the oldest one
+whose quote was confirmed, or the oldest when none was, and cancelling its own
+other quotes, but two callers working on one run id at the same moment cannot be
+made fully safe: a twin that both of them confirmed is paid for twice. Keep one.
 
 **A docking execution that failed.** A failed execution can still hold poses
 for some of its ligands, so the run never reads "failed" as "no results". It

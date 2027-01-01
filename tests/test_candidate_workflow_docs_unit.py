@@ -822,6 +822,19 @@ def test_the_page_says_a_merge_into_a_ligand_the_run_did_not_make_stops_the_call
     )
 
 
+def test_the_page_says_which_twin_proceeds_when_two_executions_share_a_name():
+    """The page says the oldest confirmed twin proceeds and that twins both callers confirmed are paid twice."""
+    text = _unwrapped_page()
+
+    assert (
+        "The workflow settles duplicates it can see, keeping the oldest one whose "
+        "quote was confirmed, or the oldest when none was, and cancelling its own "
+        "other quotes, but two callers working on one run id at the same moment "
+        "cannot be made fully safe: a twin that both of them confirmed is paid for "
+        "twice. Keep one."
+    ) in text
+
+
 def test_the_page_says_a_round_that_scored_nothing_is_not_docked_again():
     """Every execution completed and no ligand of the run has a score: the page says the rounds stop."""
     text = _unwrapped_page()
