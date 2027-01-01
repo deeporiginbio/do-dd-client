@@ -737,7 +737,9 @@ def test_an_unusable_listing_answer_stops_the_run_listing(answer: Any) -> None:
     with pytest.raises(StageError, match="did not come back as a list") as caught:
         list_run_executions(ScriptedClient(answer), run_id=RUN_ID, project_id=PROJECT)
 
-    assert "nothing was started or confirmed" in str(caught.value)
+    assert "nothing more is started or confirmed" in str(caught.value)
+    assert "nothing was started or confirmed" not in str(caught.value)
+    assert "keep running and are billed" in str(caught.value)
     assert "same run id" in (caught.value.footer or "")
 
 
@@ -817,7 +819,9 @@ def test_a_platform_whose_pages_run_out_before_its_count_stops_the_listing() -> 
     with pytest.raises(StageError, match=r"holds 2 of the 3 executions") as caught:
         list_run_executions(client, run_id=RUN_ID, project_id=PROJECT)
 
-    assert "nothing was started or confirmed" in str(caught.value)
+    assert "nothing more is started or confirmed" in str(caught.value)
+    assert "nothing was started or confirmed" not in str(caught.value)
+    assert "keep running and are billed" in str(caught.value)
     assert "same run id" in (caught.value.footer or "")
 
 
@@ -1826,7 +1830,9 @@ def test_an_unusable_answer_stops_the_listing_through_the_real_endpoint(
         with pytest.raises(StageError, match="did not come back as a list") as caught:
             read(client)
 
-        assert "nothing was started or confirmed" in str(caught.value)
+        assert "nothing more is started or confirmed" in str(caught.value)
+        assert "nothing was started or confirmed" not in str(caught.value)
+        assert "keep running and are billed" in str(caught.value)
 
 
 def test_a_row_served_twice_cannot_stand_in_for_one_never_served(
@@ -1850,7 +1856,9 @@ def test_a_row_served_twice_cannot_stand_in_for_one_never_served(
     with pytest.raises(StageError, match=r"holds 2 of the 3 executions") as caught:
         list_run_executions(client, run_id=RUN_ID, project_id=PROJECT)
 
-    assert "nothing was started or confirmed" in str(caught.value)
+    assert "nothing more is started or confirmed" in str(caught.value)
+    assert "nothing was started or confirmed" not in str(caught.value)
+    assert "keep running and are billed" in str(caught.value)
     assert [request["page"] for request in platform.requests] == [0, 1]
 
 
@@ -2324,5 +2332,16 @@ def test_a_listing_that_never_ends_stops_the_run(
     with pytest.raises(StageError, match="did not end within 2 pages") as caught:
         list_run_executions(client, run_id=RUN_ID, project_id=PROJECT)
 
-    assert "nothing was started or confirmed" in str(caught.value)
+    assert "nothing more is started or confirmed" in str(caught.value)
+    assert "nothing was started or confirmed" not in str(caught.value)
+    assert "keep running and are billed" in str(caught.value)
     assert len(platform.requests) == 2
+
+
+def test_the_module_text_states_the_adoption_rule_as_it_is_applied() -> None:
+    """The text that opens the module says what select_execution does, not the rule it replaced."""
+    text = " ".join(run_identity.__doc__.split())
+
+    assert "or the oldest when none was" not in text
+    assert "the oldest quote" in text
+    assert "the oldest one the platform has not quoted yet" in text
