@@ -170,6 +170,7 @@ This is the most complex part of the mock server. When client code runs a tool (
 - `deeporigin.mol-props-*` (logd, logp, ames, …) hash the normalized request body and look up the recorded outputs at `tests/fixtures/tool-runs/{tool_key}/{body_hash}.json` (`_build_molprops_execution`). The fixture's per-ligand `jobOutputs` rows are re-keyed by the request's ligand IDs.
 - `deeporigin.mol-props-combined` (`Molprops`) synthesizes per-ligand rows and a matching `quotationResult` (`_build_combined_molprops_execution`). When the request body includes `approveAmount: -1` (quote-only; `<= 0` also accepted), the mock clears `jobOutputs` and sets `status` to `Quoted`.
 - `deeporigin.bulk-docking` (`approveAmount<=0`) loads `tests/fixtures/tool-runs/deeporigin.bulk-docking/quote.json` and scales the quotation by ligand count.
+- `deeporigin.constrained-docking` (asynchronous) goes through the generic quote path, whose quotation the mock scales by ligand count and which finishes soon after a confirm, publishing pose rows for each of its ligands: see [Constrained docking runs](#constrained-docking-runs).
 - All other tool keys fall back to a generic `Quoted` execution DTO via `_create_execution_dto`, which keeps the request's `name`.
 
 ### 2. Request hashing for molprops fixtures
@@ -236,6 +237,18 @@ Here's the full flow for `test_docking_run_lv2` in `tests/test_docking.py`:
    → returns the poses injected in step 3b (falls back to jobOutputs.poses)
 ```
 
+### Constrained docking runs
+
+An asynchronous `deeporigin.constrained-docking` execution is created `Quoted` when its request carries `approveAmount: -1`, and runs after `:confirm`. The mock covers the parts a caller that docks in batches depends on:
+
+- **Quote.** The quotation is the price of one ligand times the number of ligands in the request (`qty` follows the count, as do the pricing records). The default price is the one of the quote fixture (`tests/fixtures/deeporigin.constrained-docking/quotation-result.json`), so a quote for one ligand is what the fixture holds. `MockFaults.docking_price_per_ligand` replaces the price of one ligand.
+- **Duration.** A confirmed run completes 0.2 seconds after the confirm (the `deeporigin.constrained-docking` entry of the durations in `MockServer.__init__`), on the first read of the execution after that, so a test can wait for a batch.
+- **Ingestion.** As on the synchronous paths, the rows of a completed run are hidden until the data platform reports them ingested: the execution's data-platform row reads `DataIngesting` once and `Completed` after that, and the result search answers nothing for the run until a read has returned `Completed`. A caller that reads scores after `executions.wait` but without `executions.wait_for_ingestion` therefore finds no rows, as on dev, instead of finding them straight away.
+- **Poses.** On completion the run publishes pose rows for the ligand ids of its own inputs (`userInputs.ligands`), not for one fixed ligand. Each ligand gets its best pose (`best_pose: true`) and one other pose. The `pose_score` of the best pose is a stable function of the ligand id between 5 and 15 (higher is better), the other pose scores 1.5 less, and `binding_energy` is the negative of the score (lower is better). Each row carries `ligand_id`, `protein_id`, `constrained: true`, `effort` and `ligand_smiles` when the input gave one, besides the fields of the fixture pose it copies. Every pose also names a `file_path` of its own, `docking/<protein>/<execution>/<ligand>-best.sdf` (or `-alt.sdf`), and the mock serves each of those paths with the bytes of the recorded pose, so a caller that downloads the chosen pose of each ligand cannot pass by reading one file for all of them. The run also publishes one reference-pose row, which has no `pose_score`, as a real run does, when its inputs name a reference pose file. The synchronous single-ligand path publishes its rows the same way.
+- **Faults.** `docking_fail_ligands` leaves the listed ligands without any pose row while the run still completes. `docking_fail_execution_after` publishes rows for that many ligands (in input order, without the ones in `docking_fail_ligands`) and then ends the run `Failed` with a `statusReason`. `docking_free_dock_ligands` publishes the listed ligands with `constrained: false`.
+
+The result-explorer search behind these rows honours `ligand_id`, `compute_job_id` and `protein_id` with `eq` or `in`, and `best_pose` with `eq`. A request that gives `limit` gets at most 1,000 rows, and `meta.nextCursor` pages through the rest. When a search by `compute_job_id` with `eq` finds no row, the mock still falls back to the rows of the recorded fixtures that earlier tests rely on, but only when the filter has no `ligand_id`: a search that names its ligands gets exactly the rows that match, and none when they do not exist.
+
 ## Entity Stores and Fixtures
 
 ### In-memory stores
@@ -267,7 +280,7 @@ A ligand search with a `project_id` filter matches only the ligands of exactly t
 
 ### Faults
 
-`tests/mock_server/faults.py` defines `MockFaults`, a small dataclass of switches that make the ligand registration endpoints behave in one chosen, unusual way, most of them by failing. The mock runs in the same process as the tests, so a test changes a field and the next request sees it. All fields default to a falsy value, and with the defaults nothing changes. The `mock_faults` fixture in `tests/conftest.py` hands the shared instance to a test and resets it afterwards.
+`tests/mock_server/faults.py` defines `MockFaults`, a small dataclass of switches that make the mock behave in one chosen, unusual way, most of them by failing: the ligand registration endpoints, and constrained docking runs. The mock runs in the same process as the tests, so a test changes a field and the next request sees it. All fields default to a falsy value, and with the defaults nothing changes. The `mock_faults` fixture in `tests/conftest.py` hands the shared instance to a test and resets it afterwards.
 
 | Field | What it simulates |
 |---|---|
@@ -278,6 +291,10 @@ A ligand search with a `project_id` filter matches only the ligands of exactly t
 | `registration_conflict_on_n_rows` | A batch with at least this many rows fails with HTTP 409 and stores nothing. |
 | `canonicalizer_mismatch` | For the listed structures the database stores and returns another valid spelling of the molecule as its canonical form, so a search by the expected canonical form misses it. The stored `smiles` is kept. |
 | `soft_delete_ligands` | Deleting a ligand keeps its record and marks it deleted, as a version of its own, instead of removing it. A batch create of the structure of a deleted ligand then matches it and brings it back as its next version, with the name and tags of the row, and a search that filters on `deleted: false` no longer returns it. |
+| `docking_fail_ligands` | Ligand ids a constrained docking run publishes no pose rows for, although the run completes. |
+| `docking_fail_execution_after` | A constrained docking run publishes poses for this many ligands and then ends `Failed`. |
+| `docking_free_dock_ligands` | Ligand ids whose published poses carry `constrained: false`. |
+| `docking_price_per_ligand` | The price of one ligand in the quote of a constrained docking run, in place of the fixture's. |
 
 ```{.python notest}
 def test_registration_survives_a_lost_answer(mock_faults):

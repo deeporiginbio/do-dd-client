@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 
 @dataclass
 class MockFaults:
-    """Faults the mock ligand registration endpoints can be told to simulate.
+    """Faults the mock server can be told to simulate.
 
     Attributes:
         registration_drop_canonical: Input structures (as sent, or in their
@@ -40,11 +40,25 @@ class MockFaults:
             matches only the stored spelling.
         soft_delete_ligands: When true, deleting a ligand keeps its record and
             marks it deleted, as a version of its own, as the platform does,
-            instead of removing it. A
-            batch create of the structure of a deleted ligand then matches it
-            and brings it back as its next version (with the name and tags of
-            the row), whatever this field is, and every search that filters on
-            ``deleted: false`` no longer returns it.
+            instead of removing it. A batch create of the structure of a
+            deleted ligand then matches it and brings it back as its next
+            version (with the name and tags of the row), whatever this field
+            is, and every search that filters on ``deleted: false`` no longer
+            returns it.
+        docking_fail_ligands: Ligand ids a constrained docking run publishes no
+            pose rows for, although the run itself still completes. This
+            simulates ligands the tool could not dock.
+        docking_fail_execution_after: When set, a constrained docking run
+            publishes pose rows for this many ligands (in input order, not
+            counting the ones in ``docking_fail_ligands``) and then ends
+            ``Failed``, with no rows for the remaining ligands. This simulates a
+            run that stops part of the way through.
+        docking_free_dock_ligands: Ligand ids whose published poses carry
+            ``constrained: false``. This simulates ligands the tool docked
+            without the constraint.
+        docking_price_per_ligand: When set, the price of one ligand in the quote
+            of a constrained docking run, in place of the default of the quote
+            fixture. The quote total is this price times the number of ligands.
     """
 
     registration_drop_canonical: set[str] = field(default_factory=set)
@@ -54,6 +68,10 @@ class MockFaults:
     registration_conflict_on_n_rows: int | None = None
     canonicalizer_mismatch: set[str] = field(default_factory=set)
     soft_delete_ligands: bool = False
+    docking_fail_ligands: set[str] = field(default_factory=set)
+    docking_fail_execution_after: int | None = None
+    docking_free_dock_ligands: set[str] = field(default_factory=set)
+    docking_price_per_ligand: float | None = None
 
     def reset(self) -> None:
         """Put every field back to its default."""
@@ -64,6 +82,10 @@ class MockFaults:
         self.registration_conflict_on_n_rows = None
         self.canonicalizer_mismatch = set()
         self.soft_delete_ligands = False
+        self.docking_fail_ligands = set()
+        self.docking_fail_execution_after = None
+        self.docking_free_dock_ligands = set()
+        self.docking_price_per_ligand = None
 
 
 MOCK_FAULTS = MockFaults()

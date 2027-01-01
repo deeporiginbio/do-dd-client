@@ -1183,6 +1183,7 @@ def create_data_platform_router(
         elif (
             not filtered
             and compute_job_eq is not None
+            and "ligand_id" not in filter_dict
             and (((executions or {}).get(compute_job_eq) or {}).get("tool") or {}).get(
                 "key"
             )
@@ -1190,7 +1191,8 @@ def create_data_platform_router(
         ):
             # Fixture IDs won't match dynamic execution IDs; keep legacy behaviour
             # when no injected row matches. A ligand search has no fixture rows,
-            # so a run that published none really has none.
+            # so a run that published none really has none. A read that names
+            # its ligands wants exactly those rows, so it never falls back.
             safe_filter = {
                 k: v for k, v in filter_dict.items() if k != "compute_job_id"
             }
@@ -1201,6 +1203,9 @@ def create_data_platform_router(
 
         offset = body.get("offset", 0)
         limit = body.get("limit")
+        if limit is not None:
+            # The platform clamps every page to 1..1000 rows.
+            limit = max(1, min(int(limit), _SEARCH_MAX_PAGE_SIZE))
         cursor_raw = body.get("cursor")
         total = len(filtered)
 

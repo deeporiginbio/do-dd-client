@@ -12,6 +12,8 @@ from deeporigin.platform.results import (
     _build_result_filter,
     _build_result_type_filter,
     _filter_dict_has_result_type,
+    _has_another_offset_page,
+    _next_cursor,
     _normalize_result_type,
     _resolve_request_page_size,
     _sort_uses_jsonb_fields,
@@ -239,6 +241,220 @@ def test_get_jsonb_sort_uses_offset_pagination():
     assert "cursor" not in first_body
     assert second_body["offset"] == 100
     assert "cursor" not in second_body
+
+
+@pytest.mark.parametrize(
+    ("response", "page_count", "expected"),
+    [
+        pytest.param(
+            {"meta": {"hasMore": False}},
+            3,
+            False,
+            id="a full page the body says is the last",
+        ),
+        pytest.param(
+            {"meta": {"hasMore": True}},
+            2,
+            True,
+            id="a short page the body says is not the last",
+        ),
+        pytest.param({"meta": {}}, 3, True, id="a full page, nothing said"),
+        pytest.param({"meta": {}}, 2, False, id="a short page, nothing said"),
+        pytest.param({}, 3, True, id="a full page, no meta"),
+        pytest.param({"meta": None}, 3, True, id="a full page, meta that is null"),
+        pytest.param({"meta": None}, 2, False, id="a short page, meta that is null"),
+        pytest.param(
+            {"meta": ["hasMore"]}, 2, False, id="a short page, meta that is a list"
+        ),
+        pytest.param(
+            {"meta": {"hasMore": "yes"}},
+            2,
+            False,
+            id="a flag that is not a boolean is not believed",
+        ),
+        pytest.param(
+            {"meta": {"hasMore": "no"}},
+            3,
+            True,
+            id="a full page and a flag that is not a boolean",
+        ),
+        pytest.param(
+            {"meta": {"hasMore": True}},
+            0,
+            False,
+            id="an empty page ends the run whatever the flag says",
+        ),
+    ],
+)
+def test_an_offset_page_run_ends_where_the_body_or_the_page_size_says(
+    response: dict, page_count: int, expected: bool
+) -> None:
+    """A flag that is a boolean is believed, otherwise a full page means there may be another; an empty page ends it."""
+    assert (
+        _has_another_offset_page(response, page_count=page_count, page_size=3)
+        is expected
+    )
+
+
+@pytest.mark.parametrize(
+    ("response", "expected"),
+    [
+        pytest.param(
+            {"meta": {"nextCursor": "page-2"}}, "page-2", id="a cursor is followed"
+        ),
+        pytest.param({"meta": {}}, None, id="a body that names none ends the run"),
+        pytest.param({}, None, id="no meta"),
+        pytest.param({"meta": None}, None, id="meta that is null"),
+        pytest.param({"meta": ["nextCursor"]}, None, id="meta that is a list"),
+        pytest.param({"meta": "nextCursor"}, None, id="meta that is a string"),
+        pytest.param({"meta": {"nextCursor": None}}, None, id="a cursor that is null"),
+        pytest.param({"meta": {"nextCursor": ""}}, None, id="a cursor that is empty"),
+    ],
+)
+def test_a_cursor_page_run_ends_where_the_body_names_no_next_page(
+    response: dict, expected: str | None
+) -> None:
+    """A cursor in the metadata is followed; a body without a usable one ends the run rather than failing on it."""
+    assert _next_cursor(response) == expected
+
+
+@pytest.mark.parametrize("meta", [None, ["nextCursor"], "nextCursor"])
+def test_get_with_a_canonical_sort_returns_a_page_whose_meta_is_not_a_mapping(
+    meta: object,
+) -> None:
+    """The cursor path keeps the records of a page with odd metadata and stops, as the offset path does."""
+    fake_client = _RecordingResultsClient([{"data": [{"id": "1"}], "meta": meta}])
+    results = Results(fake_client)  # type: ignore[arg-type]
+
+    response = results.get(limit=None, page_size=10, select=["id"])
+
+    assert response["data"] == [{"id": "1"}]
+    assert len(fake_client.post_json_bodies) == 1
+
+
+def test_get_jsonb_sort_stops_on_a_page_that_is_not_full() -> None:
+    """Without ``meta.hasMore`` the paging stops at the first page that is not full."""
+    fake_client = _RecordingResultsClient(
+        [
+            {"data": [{"id": str(i)} for i in range(3)], "meta": {}},
+            {"data": [{"id": "last"}], "meta": {}},
+        ]
+    )
+    results = Results(fake_client)  # type: ignore[arg-type]
+
+    response = results.get(
+        result_type="pose", sort={"pose_score": "desc"}, limit=None, page_size=3
+    )
+
+    assert [row["id"] for row in response["data"]] == ["0", "1", "2", "last"]
+    assert len(fake_client.post_json_bodies) == 2
+    assert [body["offset"] for body in fake_client.post_json_bodies] == [0, 3]
+
+
+def test_get_hands_back_a_body_that_is_not_a_page_of_records() -> None:
+    """A body without a list of records is returned as it came, for either pagination."""
+    for sort in ({"pose_score": "desc"}, {"measured_at": "desc"}):
+        fake_client = _RecordingResultsClient([{"error": "boom", "statusCode": 500}])
+        results = Results(fake_client)  # type: ignore[arg-type]
+
+        response = results.get(result_type="pose", sort=sort, limit=None)
+
+        assert response == {"error": "boom", "statusCode": 500}
+        assert "data" not in response
+
+
+@pytest.mark.parametrize(
+    "method",
+    ["get", "get_poses", "get_pockets", "get_prepared_systems", "get_abfe_results"],
+)
+def test_every_getter_says_a_body_that_is_not_a_page_comes_back_as_it_came(
+    method: str,
+) -> None:
+    """The getters hand back such a body, and each says that ``data`` may then be missing."""
+    fake_client = _RecordingResultsClient([{"error": "boom", "statusCode": 500}])
+    results = Results(fake_client)  # type: ignore[arg-type]
+    call = getattr(results, method)
+
+    response = (
+        call(limit=None) if method != "get" else call(result_type="pose", limit=None)
+    )
+
+    assert response == {"error": "boom", "statusCode": 500}
+    returns = " ".join(call.__doc__.split("Returns:")[1].split("Raises:")[0].split())
+    assert "may be missing or ``None``" in returns
+
+
+def test_get_hands_back_a_body_that_is_not_a_mapping() -> None:
+    """A body that is not a mapping at all cannot be read as records either."""
+    fake_client = _RecordingResultsClient([])
+    fake_client.post_json = lambda _url, *, body: ["not", "a", "page"]  # type: ignore[assignment]
+    results = Results(fake_client)  # type: ignore[arg-type]
+
+    assert results.get(result_type="pose", limit=None) == {"data": None}
+
+
+def test_get_cursor_paging_stops_at_a_body_that_is_not_a_page_that_names_a_next_cursor() -> (
+    None
+):
+    """A body that is not a page ends the run however it is labelled, and is handed back."""
+    envelope = {"error": "boom", "meta": {"nextCursor": "cursor-page-3"}}
+    fake_client = _RecordingResultsClient(
+        [
+            {"data": [{"id": "1"}], "meta": {"nextCursor": "cursor-page-2"}},
+            envelope,
+            {"data": [{"id": "never-asked-for"}], "meta": {}},
+        ]
+    )
+    results = Results(fake_client)  # type: ignore[arg-type]
+
+    response = results.get(sort={"measured_at": "desc"}, limit=None)
+
+    assert response == envelope
+    assert [body.get("cursor") for body in fake_client.post_json_bodies] == [
+        None,
+        "cursor-page-2",
+    ]
+
+
+def test_get_offset_paging_stops_at_a_body_that_is_not_a_page_that_says_there_is_more() -> (
+    None
+):
+    """The same holds for offset paging: a body that is not a page ends the run."""
+    envelope = {"error": "boom", "meta": {"hasMore": True}}
+    fake_client = _RecordingResultsClient(
+        [
+            {"data": [{"id": "1"}, {"id": "2"}], "meta": {"hasMore": True}},
+            envelope,
+            {"data": [{"id": "never-asked-for"}], "meta": {}},
+        ]
+    )
+    results = Results(fake_client)  # type: ignore[arg-type]
+
+    response = results.get(
+        result_type="pose", sort={"pose_score": "desc"}, limit=None, page_size=2
+    )
+
+    assert response == envelope
+    assert [body["offset"] for body in fake_client.post_json_bodies] == [0, 2]
+
+
+def test_get_offset_paging_stops_at_an_empty_page_that_says_there_is_more() -> None:
+    """An empty page is the end of the run, even when it says that more pages follow."""
+    fake_client = _RecordingResultsClient(
+        [
+            {"data": [{"id": "1"}], "meta": {"hasMore": True}},
+            {"data": [], "meta": {"hasMore": True}},
+            {"data": [{"id": "never-asked-for"}], "meta": {}},
+        ]
+    )
+    results = Results(fake_client)  # type: ignore[arg-type]
+
+    response = results.get(
+        result_type="pose", sort={"pose_score": "desc"}, limit=None, page_size=1
+    )
+
+    assert [row["id"] for row in response["data"]] == ["1"]
+    assert [body["offset"] for body in fake_client.post_json_bodies] == [0, 1]
 
 
 def test_get_canonical_sort_uses_cursor_pagination():

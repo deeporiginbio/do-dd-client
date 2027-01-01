@@ -426,6 +426,13 @@ Used by tool ``fetch_*`` lookups and the Metabolism already-scored preflight
 (matches the toolbox MetabolismMolecule skip-filter batch size).
 """
 
+EXECUTION_ID_QUERY_BATCH_SIZE = 200
+"""Max execution ids per result-explorer ``compute_job_id`` ``in`` filter.
+
+A run split into shards has one execution per shard, so a read that names them
+all would otherwise send a filter that grows with the run.
+"""
+
 METABOLISM_RESULT_EXPLORER_PAGE_SIZE = 1000
 """Per-request page size for Metabolism result-explorer fetches.
 
@@ -963,3 +970,9 @@ EXECUTION_NAME_PREFIX = "cw"
 
 Names read ``<prefix>:<run8>:<step>:<index>:<hash>``, so the executions of a run
 can be told from any other execution of the project."""
+
+DOCKING_COST_TOLERANCE = 1e-9
+"""Amounts of docking cost closer than this are equal.
+
+Rounding noise in a sum of prices (twelve prices of 0.2 add up to
+2.4000000000000004) must not decide whether a cost is above a cap."""
