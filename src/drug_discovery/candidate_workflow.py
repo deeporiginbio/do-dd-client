@@ -39,7 +39,7 @@ the approval rules of the organization, outside the cost limit.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent import futures
 from contextlib import contextmanager
 import copy
@@ -2662,15 +2662,16 @@ class CandidateWorkflow:
         which asks the platform to quote docking the hit alone, reads the price and
         cancels the quote without confirming it. A plan uploads and registers
         nothing, so for ``probe_price=True`` the hit, the protein and the reference
-        pose must already be on the platform; the plan refuses before any request
-        if one is not.
+        pose must already be on the platform and the pocket must give a docking
+        box; the plan refuses before any request if one is not.
 
         Args:
             unit_price: The price of docking one candidate, a finite number above
                 zero, to multiply by the number of candidates.
             probe_price: Quote docking the registered hit to read a price. The
                 hit must have an id and a structure file, the protein an id and
-                the reference pose a file on the platform.
+                the reference pose a file on the platform, and the pocket must
+                give a docking box.
 
         Returns:
             The plan.
@@ -2679,7 +2680,8 @@ class CandidateWorkflow:
             ValueError: If both price sources are given, ``unit_price`` is not a
                 finite number above zero, or ``probe_price`` is set and the hit
                 (its id and its structure file), the protein or the reference
-                pose is not on the platform.
+                pose is not on the platform, or the pocket gives no usable
+                docking box.
             TokenExpiryError: If the access token is too close to its expiry.
             StageError: If a search or enumeration failed for good, did not
                 finish in time or completed without its results becoming
@@ -3070,7 +3072,8 @@ class CandidateWorkflow:
         Raises:
             Exception: The exception a worker raised. When both workers failed
                 in the same wait, a platform restriction if there is one, and
-                otherwise the exception of the worker that was submitted first;
+                otherwise the exception of the worker that was submitted first,
+                except that one that only says the call was stopped goes last;
                 the other one is logged.
         """
         order = {future: number for number, future in enumerate(pending)}
@@ -3300,8 +3303,10 @@ class CandidateWorkflow:
 
         Raises:
             ValueError: If ``max_cost`` or ``unit_price`` is not a finite number
-                above zero, or if the hit or the reference pose has no structure
-                file the docking tool could use. Nothing was done.
+                above zero, if the hit or the reference pose has no structure
+                file the docking tool could use, if the protein has neither an id
+                nor a way to be registered, or if the pocket gives no usable
+                docking box. Nothing was done.
             TokenExpiryError: If the access token is too close to its expiry.
             ApprovalError: If the estimate, or the docking quotes, are above the
                 cap. Nothing was confirmed.
@@ -3477,7 +3482,7 @@ class CandidateWorkflow:
             fix=(
                 "Call again with the settings of the first call. If they are "
                 "unchanged, the look-up is the reason: raise "
-                "RunLimits(max_unresolved_fraction=...) above "
+                "RunLimits(max_unresolved_fraction=...) to at least "
                 f"{math.ceil(missing * 100 / len(candidates)) / 100:.2f} and set "
                 "RunLimits(allow_ligand_merges=True), and call again with the "
                 "same run id. That registers them again and pays for no docking "
