@@ -9574,6 +9574,24 @@ def test_the_advice_on_the_unresolved_share_names_a_value_the_check_accepts(
     assert too_many_unresolved(3, 9, 0.34) is False
 
 
+def test_the_share_the_advice_names_is_accepted_by_the_limit_and_clears_the_check() -> (
+    None
+):
+    """Whatever number of candidates is missing out of whatever total, following the advice is not refused again."""
+    for total in range(1, 121):
+        for missing in range(1, total + 1):
+            advised = float(candidate_workflow._advised_share(missing, total))
+
+            accepted = RunLimits(max_unresolved_fraction=advised)
+
+            assert accepted.max_unresolved_fraction == advised, (missing, total)
+            assert too_many_unresolved(missing, total, advised) is False, (
+                missing,
+                total,
+                advised,
+            )
+
+
 def test_the_advice_on_the_unresolved_share_can_be_followed_when_every_candidate_is_missing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

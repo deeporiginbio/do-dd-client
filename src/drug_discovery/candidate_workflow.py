@@ -404,6 +404,23 @@ def _not_below(value: float) -> str:
     return f"{float(exact.quantize(step, rounding=ROUND_CEILING)):g}"
 
 
+def _advised_share(missing: int, total: int) -> str:
+    """Write the smallest share, with two decimals, that lets ``missing`` of ``total`` candidates stay unresolved.
+
+    The share is rounded up, not to the nearest: a limit of 0.33 still stops
+    three of nine, whose share is 0.3333. When nearly all of them are missing
+    it is 1.00, which the limit accepts and which turns the check off.
+
+    Args:
+        missing: How many candidates have no ligand.
+        total: How many candidates there are.
+
+    Returns:
+        The share as text, such as ``"0.34"``.
+    """
+    return f"{math.ceil(missing * 100 / total) / 100:.2f}"
+
+
 def _finite_number(name: str, value: Any, *, positive: bool = False) -> float:
     """Return a finite number as a ``float`` after a range check.
 
@@ -3530,7 +3547,7 @@ class CandidateWorkflow:
                 "Call again with the settings of the first call. If they are "
                 "unchanged, the look-up is the reason: raise "
                 "RunLimits(max_unresolved_fraction=...) to at least "
-                f"{math.ceil(missing * 100 / len(candidates)) / 100:.2f} and set "
+                f"{_advised_share(missing, len(candidates))} and set "
                 "RunLimits(allow_ligand_merges=True), and call again with the "
                 "same run id. That registers them again and pays for no docking "
                 "that the run already holds. Registering them again merges each "
