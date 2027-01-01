@@ -3198,8 +3198,9 @@ class _Driver:
         Raises:
             PlatformRestrictionError: If the platform refuses a read.
             StageError: If the platform has not quoted it after the wait, a read
-                fails, or it is not a quote once it leaves the created state.
-                Nothing was confirmed by this call.
+                fails, or it is not a quote once it leaves the created state. The
+                message says what the run has committed, which an earlier round
+                of the call may have paid for.
         """
         logger.warning(
             "dock: %s exists but the platform has not quoted it yet; waiting for its quote",
@@ -3213,8 +3214,8 @@ class _Driver:
         except TimeoutError:
             raise StageError(
                 f"{shard.label} has not been quoted after {_QUOTE_WAIT_SECONDS:g} "
-                "seconds: the platform is still checking it. Nothing was confirmed "
-                "by this call.",
+                "seconds: the platform is still checking it."
+                f"{self._spent_so_far()}",
                 stage=_DOCK_STAGE,
                 fix=(
                     "Call again with the same run id once it is quoted: the "
@@ -3228,8 +3229,8 @@ class _Driver:
             raise
         except (DeepOriginException, httpx.TransportError) as error:
             raise StageError(
-                f"The wait for {shard.label} to be quoted was cut short: {error}. "
-                "Nothing was confirmed by this call.",
+                f"The wait for {shard.label} to be quoted was cut short: {error}."
+                f"{self._spent_so_far()}",
                 stage=_DOCK_STAGE,
                 fix="Call again with the same run id.",
             ) from error
@@ -3501,8 +3502,8 @@ class _Driver:
             return
         raise StageError(
             f"{shard.label} was created as a quote but the platform reports it as "
-            f"{shard.status}: {_reason_text(shard.status_reason)}. Nothing was "
-            "confirmed by this call.",
+            f"{shard.status}: {_reason_text(shard.status_reason)}."
+            f"{self._spent_so_far()}",
             stage=_DOCK_STAGE,
             fix="Call again with the same run id once the cause is cleared.",
         )
