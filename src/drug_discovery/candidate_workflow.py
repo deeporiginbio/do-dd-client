@@ -3225,8 +3225,9 @@ class CandidateWorkflow:
         ``max_cost`` bounds what the run may commit to docking, in total and for
         the run id, so a resumed run cannot spend it twice. Every docking
         execution is first created as a quote that costs nothing. If the quotes
-        and what the run has already committed are above ``max_cost``, nothing is
-        confirmed and :class:`~deeporigin.exceptions.ApprovalError` is raised.
+        and what the run has already committed are above ``max_cost``, nothing
+        more is confirmed and :class:`~deeporigin.exceptions.ApprovalError` is
+        raised; what earlier rounds and earlier calls committed stands.
         Raising the cap and calling again quotes the work again.
 
         Registering creates up to ``budget`` ligands in the project, and the
@@ -3261,14 +3262,21 @@ class CandidateWorkflow:
 
         Annotation changes only ligands this run created: each final candidate's
         ligand gets the name ``<run_name>-<rank>`` and tags for the run name, the
-        hit and the rank. A ligand the project already had (``registration`` is
-        ``existing``) keeps its name and tags and is never written to, whatever
-        its rank. The annotation of a run id is the final batch of its last call:
-        a call that ends with another batch (a lower ``final_size``, another
-        ``RunLimits.free_docked``, or a candidate that scores better once a gap
-        is docked) first gives the ligands that left the batch the name of their
-        candidate back and takes the run name and the rank tag off them, so the
-        project never holds two ligands of one name. They keep the hit tag, which
+        hit and the rank. A ligand is the run's own when a candidate bound to it
+        is ``created``. One that every candidate bound to it reports as
+        ``existing`` is never written to, whatever its rank: it is one the
+        project already had, or one that a create of this run merged into, which
+        the registration has already given the name and tags of its candidate.
+        A ligand that the run made and that a second candidate of the run merged
+        into is reported as ``existing`` by a later call unless an earlier call
+        annotated it, so a run whose final batch first reaches such a ligand on a
+        later call leaves it unannotated. The annotation of a run id is the final
+        batch of its last call: a call that ends with another batch (a lower
+        ``final_size``, another ``RunLimits.free_docked``, or a candidate that
+        scores better once a gap is docked) first gives the ligands that left the
+        batch the name of their candidate back and takes the run name and the
+        rank tag off them, so the project never holds two ligands of one name.
+        They keep the hit tag, which
         is how a later call still reads them as the run's own and can name them
         again. A ligand of a candidate that is no longer in the pool at all
         cannot be reached this way and keeps the name it was given, and so does
@@ -3288,7 +3296,8 @@ class CandidateWorkflow:
         nothing twice. A size that plans different shards finds another shard at
         the same position and raises the error before anything is created,
         unless every earlier attempt at that position is dead (rejected when it
-        was created, a quote that failed, or one cancelled before it ran): then
+        was created, a quote that failed, or one cancelled before it ran and not
+        because its confirmation never finished): then
         nothing is protected and the shard is created at the new size. The
         message names ``shard_size``, because restoring it costs nothing while a
         new run id pays for every shard again. A
@@ -3327,7 +3336,11 @@ class CandidateWorkflow:
                 docking box. Nothing was done.
             TokenExpiryError: If the access token is too close to its expiry.
             ApprovalError: If the estimate, or the docking quotes, are above the
-                cap. Nothing was confirmed.
+                cap. An estimate is checked before anything is registered, so
+                nothing was confirmed. The quotes of a round are checked before
+                the round is confirmed: nothing of that round was, and what
+                earlier rounds and earlier calls committed stands (the message
+                says how much).
             RegistrationError: If the project has no room for the new ligands
                 (``RunLimits.ligand_headroom``), if too many candidates could not
                 be matched to a ligand (``RunLimits.max_unresolved_fraction``),
@@ -3876,21 +3889,33 @@ class CandidateWorkflow:
         ligands an earlier call named and ranked, and that are not in the batch
         any more, get the neutral name of their candidate back and lose the run
         name and the rank tag, before the batch is written. They keep the parent
-        tag, which is how the run keeps them. A ligand the project already had is
-        never written to; it is counted. A request that fails is sent once more,
-        and what still fails is counted and logged, not raised.
+        tag, which is how the run keeps them. A ligand is the run's own when a
+        candidate bound to it is ``created``, and the batch writes exactly those,
+        so that a ligand left in the batch is never taken back and not written
+        again. A ligand that no candidate reports as ``created`` is never written
+        to; the candidates of the batch that sit on one are counted. A request
+        that fails is sent once more, and what still fails is counted and logged,
+        not raised.
 
         Raises:
             PlatformRestrictionError: If the platform refuses the update.
         """
         table = self._candidate_table(_STAGE_ANNOTATE)
         final = table[table[_COL_FINAL].fillna(False).astype(bool)]
-        owned = final[final[_COL_REGISTRATION] == CANDIDATE_REGISTRATION_CREATED]
+        made = set(
+            table.loc[
+                table[_COL_REGISTRATION] == CANDIDATE_REGISTRATION_CREATED,
+                _COL_LIGAND_ID,
+            ]
+        )
+        owned = final[final[_COL_LIGAND_ID].isin(made)]
         skipped = len(final) - len(owned)
         if skipped:
             logger.info(
-                "%d candidate(s) of the final batch are ligands the project already "
-                "had: they keep their name and tags",
+                "%d candidate(s) of the final batch are not annotated: their "
+                "ligands are not ones this run created (they existed before it, or "
+                "a create merged into them), so their names and tags are left as "
+                "they are",
                 skipped,
             )
         parent = self._parent_label()

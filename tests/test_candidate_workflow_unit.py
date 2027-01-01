@@ -8715,7 +8715,106 @@ def test_annotation_never_touches_existing_ligands(
     annotate = next(s for s in setup.workflow._stages if s.stage == "annotate")
     assert (annotate.n_in, annotate.n_out, annotate.n_skipped) == (6, 4, 2)
     assert annotate.reasons == {"annotate_skipped_existing": 2}
-    assert any("already had" in r.getMessage() for r in caplog.records)
+    said = next(
+        r.getMessage() for r in caplog.records if "not annotated" in r.getMessage()
+    )
+    assert "2 candidate(s) of the final batch are not annotated" in said
+    assert "they existed before it, or a create merged into them" in said
+    assert "are left as they are" in said
+    assert "they keep their name and tags" not in said
+
+
+def test_a_ligand_that_a_created_twin_sits_on_is_annotated_for_the_candidate_in_the_batch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A ligand is the run's own when any candidate bound to it is created, whichever of them is ranked."""
+    registration = ScriptedRegistration(existing=[5], shared={5: 4})
+    setup = rig(monkeypatch, fake_registration=registration)
+
+    final = setup.workflow.run(max_cost=100.0)
+
+    shared = f"{LIGAND_PREFIX}004"
+    row = final[final["ligand_id"] == shared].iloc[0]
+    assert row["registration"] == EXISTING_LABEL, "the ranked twin reports existing"
+    assert shared in {entry["id"] for entry in setup.platform.entities.updates}
+    annotate = next(s for s in setup.workflow._stages if s.stage == "annotate")
+    assert annotate.n_skipped == 0 and annotate.reasons == {}
+    assert len(setup.platform.entities.updates) == len(final)
+
+
+def test_a_ligand_that_every_twin_reports_as_existing_is_not_written_and_is_counted_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two candidates on one ligand that neither of them made: the ligand is left alone, and it is one skipped candidate."""
+    registration = ScriptedRegistration(existing=[4, 5], shared={5: 4})
+    setup = rig(monkeypatch, fake_registration=registration)
+
+    final = setup.workflow.run(max_cost=100.0)
+
+    shared = f"{LIGAND_PREFIX}004"
+    assert shared in set(final["ligand_id"])
+    assert shared not in {entry["id"] for entry in setup.platform.entities.updates}
+    annotate = next(s for s in setup.workflow._stages if s.stage == "annotate")
+    assert (annotate.n_in, annotate.n_out, annotate.n_skipped) == (5, 4, 1)
+    assert annotate.reasons == {"annotate_skipped_existing": 1}
+
+
+def test_a_shared_ligand_whose_ranked_twin_reports_existing_gets_its_new_rank_on_a_later_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The name and the rank tag of a ligand of the run follow its rank, also when the twin that is ranked is not the one that made it."""
+    first = rig(
+        monkeypatch,
+        n=4,
+        fake_registration=ScriptedRegistration(shared={1: 0}, existing=[1]),
+        fake_docking=ScriptedDocking(
+            [{"score": 10.0}, {"score": 10.0}, {"score": 9.0}, {"score": 8.0}]
+        ),
+        final_size=2,
+        run_name="my-run",
+    )
+    first.workflow.run(max_cost=100.0)
+    shared = f"{LIGAND_PREFIX}000"
+    assert labelled(first)[shared] == {"name": "my-run-0001", "rank": 1}
+    second = rig(
+        monkeypatch,
+        n=4,
+        platform=first.platform,
+        fake_registration=ScriptedRegistration(shared={1: 0}, existing=[0]),
+        fake_docking=ScriptedDocking(
+            [{"score": 9.5}, {"score": 9.5}, {"score": 10.0}, {"score": 8.0}]
+        ),
+        final_size=2,
+        run_name="my-run",
+    )
+
+    final = second.workflow.run(max_cost=100.0)
+
+    row = final[final["ligand_id"] == shared].iloc[0]
+    assert row["registration"] == EXISTING_LABEL and row["rank"] == 2
+    assert labelled(second)[shared] == {"name": "my-run-0002", "rank": 2}
+
+
+def test_the_run_docstring_says_what_is_known_about_the_cap_the_dead_attempts_and_the_ownership() -> (
+    None
+):
+    """The public text of the call says what it may rely on, and no more."""
+    text = " ".join((CandidateWorkflow.run.__doc__ or "").split())
+
+    assert (
+        "cancelled before it ran and not because its confirmation never finished"
+        in text
+    )
+    assert "nothing more is confirmed" in text
+    assert (
+        "nothing of that round was, and what earlier rounds and earlier calls committed stands"
+        in text
+    )
+    assert (
+        "A ligand is the run's own when a candidate bound to it is ``created``" in text
+    )
+    assert "unless an earlier call annotated it" in text
+    assert "Nothing was confirmed." not in text
 
 
 def test_annotation_sends_nothing_when_every_ligand_already_existed(

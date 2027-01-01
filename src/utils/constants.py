@@ -809,7 +809,7 @@ CANDIDATE_REASON_UPDATE_FAILED = "update_failed"
 """Reason: updating the platform record of the ligand failed."""
 
 CANDIDATE_REASON_ANNOTATE_SKIPPED_EXISTING = "annotate_skipped_existing"
-"""Reason: the ligand existed before the run, so it was not annotated."""
+"""Reason: the ligand is not one the run created (it existed before the run, or a create merged into it), so it was not annotated."""
 
 CANDIDATE_REASONS: tuple[str, ...] = (
     CANDIDATE_REASON_DUPLICATE,
