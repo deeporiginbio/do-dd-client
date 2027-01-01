@@ -126,8 +126,10 @@ class FakePlatform:
         verdict: Decides how each confirmed execution ends.
         create_script: Actions for the next creates, one per create, consumed in order.
         confirm_script: Actions for the next confirms, one per confirm.
-        wait_script: Actions for the next waits (``"timeout"``).
-        ingestion_script: Actions for the next ingestion waits (``"timeout"``).
+        wait_script: Actions for the next waits (``"timeout"``, ``"lost"`` for a
+            dropped connection, ``"server_error"``, ``"restriction"``).
+        ingestion_script: Actions for the next ingestion waits (``"timeout"``,
+            ``"lost"``, ``"server_error"``).
         slow_ingestion: Shard positions (such as ``"r0-s1"``) whose ingestion
             wait always times out, whatever ``ingestion_script`` holds.
         publish_at: When the pose rows become readable: ``"finish"`` or ``"ingestion"``.
@@ -460,6 +462,14 @@ class FakeExecutions:
         if action == "timeout":
             time.sleep(0.005)
             raise TimeoutError
+        if action == "lost":
+            raise httpx.ReadError("connection reset by peer")
+        if action == "server_error":
+            raise DeepOriginException(message="the platform failed", http_status=502)
+        if action == "restriction":
+            raise PlatformRestrictionError(
+                "the account is over its limit", action="raise the limit"
+            )
         with self.p.lock:
             dto = self.p.dtos[execution_id]
             if action == "quoted":
@@ -484,6 +494,10 @@ class FakeExecutions:
         if action == "timeout":
             time.sleep(0.005)
             raise TimeoutError
+        if action == "lost":
+            raise httpx.ReadError("connection reset by peer")
+        if action == "server_error":
+            raise DeepOriginException(message="the platform failed", http_status=502)
         with self.p.lock:
             dto = self.p.dtos[execution_id]
             verdict = dto.pop("pending_verdict", None)
@@ -3277,6 +3291,115 @@ def test_shard_wait_timeout_stops_and_resume_adopts() -> None:
     assert len(platform.of("create")) == creates
     assert len(platform.of("confirm")) == confirms
     assert statuses_of(outcome) == ["scored"] * 8
+
+
+def test_a_lost_connection_while_waiting_for_a_shard_says_it_is_billed_and_how_to_go_on() -> (
+    None
+):
+    """A dropped connection in the wait is a stage error that names the run and says the shard is billed."""
+    platform = FakePlatform()
+    platform.wait_script[:] = ["lost"]
+
+    with pytest.raises(StageError) as info:
+        run_dock(platform, candidates_of(4))
+
+    message, fix = info.value.user_message, info.value.footer
+    assert "The wait for" in message and "to finish failed" in message
+    assert "connection reset by peer" in message
+    assert "billed" in message and f"Run id: {RUN_ID}" in message
+    assert platform.exec_id("r0-s0") in fix and f"({RUN_ID})" in fix
+    creates, confirms = len(platform.of("create")), len(platform.of("confirm"))
+
+    outcome = run_dock(platform, candidates_of(4))
+
+    assert len(platform.of("create")) == creates, (
+        "the shard is adopted, not created again"
+    )
+    assert len(platform.of("confirm")) == confirms, "and it is not confirmed again"
+    assert statuses_of(outcome) == ["scored"] * 4
+
+
+def test_a_lost_connection_while_waiting_for_ingestion_says_it_is_billed_and_how_to_go_on() -> (
+    None
+):
+    """The same holds for the wait for the results to be ingested."""
+    platform = FakePlatform()
+    platform.ingestion_script[:] = ["lost"]
+
+    with pytest.raises(StageError) as info:
+        run_dock(platform, candidates_of(4))
+
+    message, fix = info.value.user_message, info.value.footer
+    assert "to be ingested failed" in message
+    assert "connection reset by peer" in message
+    assert "billed" in message and f"Run id: {RUN_ID}" in message
+    assert platform.exec_id("r0-s0") in fix and f"({RUN_ID})" in fix
+    creates, confirms = len(platform.of("create")), len(platform.of("confirm"))
+
+    outcome = run_dock(platform, candidates_of(4))
+
+    assert len(platform.of("create")) == creates
+    assert len(platform.of("confirm")) == confirms
+    assert statuses_of(outcome) == ["scored"] * 4
+
+
+@pytest.mark.parametrize("script", ["wait_script", "ingestion_script"])
+def test_a_platform_error_in_either_wait_is_worded_like_a_dropped_connection(
+    script: str,
+) -> None:
+    """An error the platform answers with is handled like a lost connection: the shard is billed."""
+    platform = FakePlatform()
+    getattr(platform, script)[:] = ["server_error"]
+
+    with pytest.raises(StageError) as info:
+        run_dock(platform, candidates_of(4))
+
+    message = info.value.user_message
+    assert "the platform failed" in message
+    assert "billed" in message and f"Run id: {RUN_ID}" in message
+
+
+def test_a_platform_restriction_in_the_wait_is_not_reworded() -> None:
+    """A refusal by the platform's rules keeps its own words and action."""
+    platform = FakePlatform()
+    platform.wait_script[:] = ["restriction"]
+
+    with pytest.raises(PlatformRestrictionError, match="over its limit"):
+        run_dock(platform, candidates_of(4))
+
+
+def test_a_stage_error_of_the_callers_token_check_in_the_wait_is_not_reworded() -> None:
+    """The token check runs between the wait slices, and what it raises is not taken for a lost wait."""
+    platform = FakePlatform()
+    platform.wait_script[:] = ["timeout"] * 5
+
+    def token_check() -> None:
+        if platform.of("wait"):
+            raise StageError("the token is about to expire", stage="dock")
+
+    with pytest.raises(StageError) as info:
+        run_dock(platform, candidates_of(4), token_check=token_check)
+
+    assert info.value.user_message.startswith("the token is about to expire")
+    assert "failed (" not in info.value.user_message
+
+
+def test_a_stage_error_of_the_callers_token_check_in_the_ingestion_wait_is_not_reworded() -> (
+    None
+):
+    """The same holds while the results are waited for."""
+    platform = FakePlatform()
+    platform.ingestion_script[:] = ["timeout"] * 5
+
+    def token_check() -> None:
+        if platform.of("ingestion"):
+            raise StageError("the token is about to expire", stage="dock")
+
+    with pytest.raises(StageError) as info:
+        run_dock(platform, candidates_of(4), token_check=token_check)
+
+    assert info.value.user_message.startswith("the token is about to expire")
+    assert "failed (" not in info.value.user_message
 
 
 def test_token_check_runs_between_wait_slices() -> None:

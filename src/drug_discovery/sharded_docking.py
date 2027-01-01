@@ -81,6 +81,7 @@ from deeporigin.exceptions import (
     PlatformRestrictionError,
     RunMismatchError,
     StageError,
+    WorkflowError,
 )
 from deeporigin.platform.constants import TERMINAL_STATES
 from deeporigin.platform.errors import raise_for_platform_restriction
@@ -3398,8 +3399,11 @@ class _Driver:
             shard: The shard.
 
         Raises:
+            PlatformRestrictionError: If the platform refuses the read.
             StageError: If the shard does not finish within the settings' time, or
-                is back to being only a quote.
+                is back to being only a quote, or the wait is cut short by an
+                error of the platform or the network. The shard was confirmed, so
+                it keeps running and is billed in every case.
         """
         if shard.status in _FINISHED_STATUSES:
             return
@@ -3420,6 +3424,12 @@ class _Driver:
                 stage=_DOCK_STAGE,
                 fix="Call again with the same run id: the execution is adopted.",
             ) from None
+        except (PlatformRestrictionError, WorkflowError):
+            raise
+        except (DeepOriginException, httpx.TransportError) as error:
+            raise self._wait_failed(
+                f"The wait for {shard.label} to finish", shard, error
+            ) from error
         shard.status = _status_of(dto)
         shard.status_reason = dto.get(_DTO_STATUS_REASON)
         shard.started = bool(dto.get("startedAt"))
@@ -3438,8 +3448,11 @@ class _Driver:
             shard: A finished shard.
 
         Raises:
+            PlatformRestrictionError: If the platform refuses the read.
             StageError: If ingestion does not finish and the call was asked to
-                stop in that case.
+                stop in that case, or the wait is cut short by an error of the
+                platform or the network. The shard was confirmed, so it is billed
+                in every case.
         """
         try:
             self._poll(
@@ -3465,6 +3478,41 @@ class _Driver:
                 "Ligands without a result stay pending and are not docked again.",
                 shard.label,
             )
+        except (PlatformRestrictionError, WorkflowError):
+            raise
+        except (DeepOriginException, httpx.TransportError) as error:
+            raise self._wait_failed(
+                f"The wait for the results of {shard.label} to be ingested",
+                shard,
+                error,
+            ) from error
+
+    def _wait_failed(self, what: str, shard: _Shard, error: Exception) -> StageError:
+        """Build the error for a wait that an error of the platform or the network cut short.
+
+        A shard is confirmed before anyone waits for it, so it keeps running and is
+        billed whatever happened to the wait, and the next call adopts it.
+
+        Args:
+            what: What was being waited for, as the subject of a sentence.
+            shard: The confirmed shard.
+            error: What the wait raised.
+
+        Returns:
+            The error to raise. It says that the execution is billed and how to
+            resume.
+        """
+        run_id = self._ctx.run_id
+        return StageError(
+            f"{what} failed ({error}). The execution was confirmed, so it keeps "
+            f"running on the platform and is billed. Run id: {run_id}.",
+            stage=_DOCK_STAGE,
+            fix=(
+                f"Call again with the same run id ({run_id}): execution "
+                f"{shard.execution_id} is adopted and waited for, and nothing is "
+                "paid for twice."
+            ),
+        )
 
     # reading the round
 
