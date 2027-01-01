@@ -89,6 +89,7 @@ from deeporigin.utils.constants import (
     CANDIDATE_TABLE_DTYPES,
     DOCKING_COST_TOLERANCE,
     DOCKING_SUPPORTED_ELEMENTS,
+    ENUMERATOR_SAMPLING_INPUTS_MIN_VERSION,
     LIGAND_NAME_MAX_CHARS,
     LIGAND_SEARCH_CAPPED_LIMIT_MAX,
     LIGAND_TAG_PARENT,
@@ -144,6 +145,18 @@ def hit_ligand(smiles: str = HIT) -> Ligand:
     return ligand
 
 
+def fake_pocket() -> SimpleNamespace:
+    """Return a pocket that has the geometry a docking box is made from."""
+    return SimpleNamespace(
+        volume=1000.0,
+        box=None,
+        box_size_x=20.0,
+        box_size_y=20.0,
+        box_size_z=20.0,
+        get_center=lambda: np.array([1.0, 2.0, 3.0]),
+    )
+
+
 def make_workflow(**overrides: Any) -> CandidateWorkflow:
     """Build a workflow with valid arguments, changing the ones given.
 
@@ -152,7 +165,7 @@ def make_workflow(**overrides: Any) -> CandidateWorkflow:
     """
     kwargs: dict[str, Any] = {
         "protein": SimpleNamespace(id="protein-1"),
-        "pocket": SimpleNamespace(),
+        "pocket": fake_pocket(),
         "reference_ligand": hit_ligand(),
         "reference_pose": SimpleNamespace(remote_path="poses/hit.sdf"),
         "core": CORE,
@@ -358,6 +371,52 @@ def interruptible() -> Iterator[None]:
 
 
 # -- construction ----------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("name", "message"),
+    [
+        ("core_format", "core_format must be one of"),
+        ("fixed_core_scope", "fixed_core_scope must be one of"),
+        ("project_id", "project_id must be a string or None"),
+    ],
+)
+def test_a_missing_table_value_is_refused_with_a_value_error_naming_the_argument(
+    name: str, message: str
+) -> None:
+    """Passing the pandas NA for a text argument raises the documented error, not a TypeError about its truth value."""
+    with pytest.raises(ValueError, match=message):
+        make_workflow(**{name: pd.NA})
+
+
+def test_close_releases_the_run_client_from_the_registry() -> None:
+    """A workflow's client stays in the registry until it is closed, and closing removes it."""
+    workflow = make_workflow()
+    client = workflow._client
+
+    assert any(c is client for c in DeepOriginClient._instances.values())
+
+    workflow.close()
+
+    assert not any(c is client for c in DeepOriginClient._instances.values())
+    workflow.close()  # a second close is harmless
+    assert workflow.candidates.empty, "what the workflow holds stays readable"
+
+
+def test_a_workflow_closes_its_client_at_the_end_of_a_with_block() -> None:
+    """The context manager returns the workflow and closes it on the way out, also after an error."""
+    with make_workflow() as workflow:
+        client = workflow._client
+        assert isinstance(workflow, CandidateWorkflow)
+
+    assert not any(c is client for c in DeepOriginClient._instances.values())
+
+    with pytest.raises(RuntimeError, match="boom"):
+        with make_workflow() as failing:
+            failing_client = failing._client
+            raise RuntimeError("boom")
+
+    assert not any(c is failing_client for c in DeepOriginClient._instances.values())
 
 
 def test_run_id_is_required() -> None:
@@ -2206,6 +2265,60 @@ def test_an_enumeration_is_created_with_a_spending_cap_of_zero_on_the_wire(
     assert sent[0]["approveAmount"] == 0
 
 
+def refusing_enumerations(
+    monkeypatch: pytest.MonkeyPatch, refusal: DeepOriginException
+) -> None:
+    """Make every create of an enumeration raise ``refusal``, as the platform's answer would."""
+
+    def refuse(self: Any, *, data: dict[str, Any]) -> dict[str, Any]:
+        raise refusal
+
+    monkeypatch.setattr(Enumerator, "_create_execution", refuse)
+
+
+def test_a_refused_enumeration_that_sets_the_count_names_the_release_that_accepts_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The refusal reaches the caller of the step with the platform's words first and the release that accepts the count and the seed named."""
+    refusal = DeepOriginException(
+        title="Bad request", message="Input validation failed", http_status=400
+    )
+    refusing_enumerations(monkeypatch, refusal)
+    client = base_client()
+    client.project_id = PROJECT
+    step = factory_of(
+        client, enumeration=EnumerationSettings(target_count=500, seed=7)
+    ).enumeration_step("s1", (0, 1, 2, 3))
+
+    with pytest.raises(DeepOriginException) as caught:
+        step.create()
+
+    message = str(caught.value)
+    assert message.index("Input validation failed") < message.index(
+        "target_count=500 and seed=7"
+    )
+    assert ENUMERATOR_SAMPLING_INPUTS_MIN_VERSION in message
+    assert caught.value.__cause__ is refusal
+
+
+def test_a_refused_enumeration_that_sets_neither_is_raised_as_it_is(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With the defaults nothing new is sent, so a refusal cannot be about it and is not explained as if it were."""
+    refusal = DeepOriginException(
+        title="Bad request", message="Input validation failed", http_status=400
+    )
+    refusing_enumerations(monkeypatch, refusal)
+    client = base_client()
+    client.project_id = PROJECT
+    step = factory_of(client).enumeration_step("s1", (0, 1, 2, 3))
+
+    with pytest.raises(DeepOriginException) as caught:
+        step.create()
+
+    assert caught.value is refusal
+
+
 def test_the_docstrings_say_a_search_and_an_enumeration_are_both_created_with_a_cap_of_zero() -> (
     None
 ):
@@ -3706,7 +3819,9 @@ def test_plan_counts_the_shards_the_docking_would_make(
     assert plan.n_shards == 3
 
 
-@pytest.mark.parametrize("price", [0, -1.0, float("nan"), float("inf"), True, "2"])
+@pytest.mark.parametrize(
+    "price", [0, -1.0, float("nan"), float("inf"), True, "2", 10**400]
+)
 def test_plan_refuses_a_unit_price_that_cannot_be_a_price(price: Any) -> None:
     """A price is a finite number above zero, checked before any step runs."""
     workflow = make_workflow()
@@ -3731,6 +3846,25 @@ def test_plan_rejects_both_price_sources(monkeypatch: pytest.MonkeyPatch) -> Non
         ({"reference_ligand": Ligand.from_smiles(HIT)}, "reference_ligand"),
         ({"reference_pose": SimpleNamespace()}, "reference_pose"),
         ({"reference_pose": SimpleNamespace(remote_path=None)}, "reference_pose"),
+        ({"protein": None}, "protein"),
+        ({"protein": "brd4.pdb"}, "protein"),
+        ({"protein": SimpleNamespace(id=None)}, "protein"),
+        ({"pocket": None}, "pocket"),
+        ({"pocket": "pocket-1"}, "pocket"),
+        ({"pocket": SimpleNamespace()}, "pocket"),
+        (
+            {
+                "pocket": SimpleNamespace(
+                    volume=None,
+                    box=None,
+                    box_size_x=None,
+                    box_size_y=None,
+                    box_size_z=None,
+                    get_center=lambda: np.array([0.0, 0.0, 0.0]),
+                )
+            },
+            "pocket",
+        ),
     ],
 )
 def test_run_refuses_an_input_the_docking_tool_has_no_file_for_before_anything(
@@ -3746,6 +3880,36 @@ def test_run_refuses_an_input_the_docking_tool_has_no_file_for_before_anything(
     assert setup.free_calls == []
     assert setup.registration.calls == [] and setup.docking.calls == []
     assert setup.platform.entities.requests == []
+
+
+def test_run_accepts_a_protein_that_is_not_registered_yet(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A protein without an id is registered by the docking step, so the run goes on."""
+    protein = SimpleNamespace(id=None, sync=lambda **kwargs: None)
+    setup = rig(monkeypatch, n=3, protein=protein)
+
+    setup.workflow.run(max_cost=100.0)
+
+    assert len(setup.docking.calls) == 1
+
+
+def test_the_pocket_is_checked_the_way_the_docking_step_reads_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The check resolves the box with the lab-frame sizes, as the docking step does."""
+    seen: list[tuple[Any, bool]] = []
+
+    def record(pocket: Any, *, use_inferred_obb: bool = True) -> tuple[list, list]:
+        seen.append((pocket, use_inferred_obb))
+        return [0.0, 0.0, 0.0], [20.0, 20.0, 20.0]
+
+    monkeypatch.setattr(candidate_workflow, "resolve_docking_box_geometry", record)
+    setup = rig(monkeypatch, n=3)
+
+    setup.workflow.run(max_cost=100.0)
+
+    assert seen[0] == (setup.workflow._pocket, False)
 
 
 def test_run_accepts_an_input_whose_file_is_still_local(
@@ -4640,6 +4804,62 @@ def test_status_notes_a_free_step_the_platform_left_parked_as_a_quote() -> None:
     assert status.state == "finished"
     assert any("parked as quote" in note for note in status.notes)
     assert any("cancel()" in note for note in status.notes)
+
+
+UNFINISHED_CONFIRM = {
+    "code": "CancelledStaleClaim",
+    "message": "Cancelled a Created execution whose confirm claim went stale.",
+    "detail": {"billingTransactionRecorded": False},
+}
+"""The status reason of an execution the platform cancelled because its confirmation never finished."""
+
+
+def test_status_counts_and_notes_a_docking_execution_cancelled_after_an_unfinished_confirm() -> (
+    None
+):
+    """The quote counts as committed, and the note names the execution so the charge can be looked for in billing."""
+    status = status_of(
+        [
+            dock_dto(
+                COMPLETED, quote=3.0, index="r0-s0", started="2026-01-01T10:05:00.000Z"
+            ),
+            dock_dto(
+                CANCELLED,
+                quote=7.0,
+                index="r0-s1",
+                started=None,
+                reason=UNFINISHED_CONFIRM,
+                execution_id="exec-stale-1",
+            ),
+        ]
+    )
+
+    assert status.committed_cost == pytest.approx(10.0)
+    (note,) = [n for n in status.notes if "confirmation that never finished" in n]
+    assert note.startswith("1 docking execution(s) were cancelled")
+    assert "exec-stale-1" in note
+    assert "cannot say whether the organization was charged" in note
+    assert "raise max_cost" in note
+
+
+def test_status_says_nothing_about_a_cancelled_quote_with_no_such_reason() -> None:
+    """A quote cancelled before it ran is free and is not remarked on, and a free step with the reason is not a docking execution."""
+    free_step = make_dto(
+        run_id=RUN_ID,
+        step=EXECUTION_STEP_SEARCH,
+        index="ecfp4",
+        status=CANCELLED,
+        reason=UNFINISHED_CONFIRM,
+        session=RUN_ID,
+        project=PROJECT,
+    )
+
+    status = status_of(
+        [dock_dto(CANCELLED, quote=7.0, index="r0-s1", started=None), free_step]
+    )
+
+    assert status.committed_cost == 0.0
+    assert not any("confirmation that never finished" in n for n in status.notes)
 
 
 def test_status_says_nothing_about_a_free_step_that_ran() -> None:
@@ -5877,7 +6097,8 @@ def test_run_requires_max_cost_keyword(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.parametrize(
-    "bad", [0, 0.0, -1, -0.5, float("nan"), float("inf"), True, False, "5", None]
+    "bad",
+    [0, 0.0, -1, -0.5, float("nan"), float("inf"), True, False, "5", None, 10**400],
 )
 def test_run_rejects_invalid_max_cost(
     monkeypatch: pytest.MonkeyPatch, bad: Any
@@ -5894,7 +6115,9 @@ def test_run_rejects_invalid_max_cost(
     assert setup.workflow.status().max_cost is None
 
 
-@pytest.mark.parametrize("bad", [0, -1.0, float("nan"), float("inf"), True, "1"])
+@pytest.mark.parametrize(
+    "bad", [0, -1.0, float("nan"), float("inf"), True, "1", 10**400]
+)
 def test_run_rejects_invalid_unit_price(
     monkeypatch: pytest.MonkeyPatch, bad: Any
 ) -> None:
@@ -6642,6 +6865,56 @@ def test_registration_stopped_before_the_first_write_keeps_the_free_steps(
         setup.workflow.candidates["ligand_id"].isna().all()
     )
     assert [stage.stage for stage in setup.workflow._stages][-1] == "prescreen"
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        httpx.ConnectError("the network is down"),
+        DeepOriginException(message="the platform failed", http_status=503),
+    ],
+)
+def test_an_error_of_the_platform_or_the_network_in_registration_says_how_to_go_on(
+    monkeypatch: pytest.MonkeyPatch, error: BaseException
+) -> None:
+    """The run stops with the run id and the way on, and nothing is docked."""
+    setup = rig(monkeypatch, fake_registration=ScriptedRegistration(error=error))
+
+    with pytest.raises(StageError) as raised:
+        setup.workflow.run(max_cost=100.0)
+
+    message, fix = raised.value.user_message, raised.value.footer
+    assert message.startswith("Registration stopped (")
+    assert str(error) in message
+    assert "stay in the project and are found again" in message
+    assert f"Run id: {RUN_ID}" in message
+    assert f"same run id ({RUN_ID})" in fix
+    assert raised.value.stage == "register"
+    assert setup.docking.calls == []
+    assert raised.value.__cause__ is error
+
+
+def test_errors_the_registration_words_itself_are_not_reworded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A refusal by the platform's rules and the run's own stage errors keep their words."""
+    restriction = PlatformRestrictionError(
+        "the account is over its limit", action="raise the limit"
+    )
+    setup = rig(monkeypatch, fake_registration=ScriptedRegistration(error=restriction))
+
+    with pytest.raises(PlatformRestrictionError) as raised:
+        setup.workflow.run(max_cost=100.0)
+
+    assert raised.value is restriction
+
+    own = StageError("the look-up answered with something unusual", stage="register")
+    setup = rig(monkeypatch, fake_registration=ScriptedRegistration(error=own))
+
+    with pytest.raises(StageError) as stopped:
+        setup.workflow.run(max_cost=100.0)
+
+    assert stopped.value is own
 
 
 def test_nothing_registered_stops_the_run(monkeypatch: pytest.MonkeyPatch) -> None:

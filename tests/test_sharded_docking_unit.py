@@ -214,8 +214,10 @@ class FakePlatform:
         verdict: Decides how each confirmed execution ends.
         create_script: Actions for the next creates, one per create, consumed in order.
         confirm_script: Actions for the next confirms, one per confirm.
-        wait_script: Actions for the next waits (``"timeout"``).
-        ingestion_script: Actions for the next ingestion waits (``"timeout"``).
+        wait_script: Actions for the next waits (``"timeout"``, ``"lost"`` for a
+            dropped connection, ``"server_error"``, ``"restriction"``).
+        ingestion_script: Actions for the next ingestion waits (``"timeout"``,
+            ``"lost"``, ``"server_error"``).
         slow_ingestion: Shard positions (such as ``"r0-s1"``) whose ingestion
             wait always times out, whatever ``ingestion_script`` holds.
         publish_at: When the pose rows become readable: ``"finish"`` or ``"ingestion"``.
@@ -580,6 +582,14 @@ class FakeExecutions:
         if action == "timeout":
             time.sleep(0.005)
             raise TimeoutError
+        if action == "lost":
+            raise httpx.ReadError("connection reset by peer")
+        if action == "server_error":
+            raise DeepOriginException(message="the platform failed", http_status=502)
+        if action == "restriction":
+            raise PlatformRestrictionError(
+                "the account is over its limit", action="raise the limit"
+            )
         with self.p.lock:
             dto = self.p.dtos[execution_id]
             if action == "quoted":
@@ -604,6 +614,10 @@ class FakeExecutions:
         if action == "timeout":
             time.sleep(0.005)
             raise TimeoutError
+        if action == "lost":
+            raise httpx.ReadError("connection reset by peer")
+        if action == "server_error":
+            raise DeepOriginException(message="the platform failed", http_status=502)
         with self.p.lock:
             dto = self.p.dtos[execution_id]
             verdict = dto.pop("pending_verdict", None)
@@ -4422,6 +4436,115 @@ def test_shard_wait_timeout_stops_and_resume_adopts() -> None:
     assert statuses_of(outcome) == ["scored"] * 8
 
 
+def test_a_lost_connection_while_waiting_for_a_shard_says_it_is_billed_and_how_to_go_on() -> (
+    None
+):
+    """A dropped connection in the wait is a stage error that names the run and says the shard is billed."""
+    platform = FakePlatform()
+    platform.wait_script[:] = ["lost"]
+
+    with pytest.raises(StageError) as info:
+        run_dock(platform, candidates_of(4))
+
+    message, fix = info.value.user_message, info.value.footer
+    assert "The wait for" in message and "to finish failed" in message
+    assert "connection reset by peer" in message
+    assert "billed" in message and f"Run id: {RUN_ID}" in message
+    assert platform.exec_id("r0-s0") in fix and f"({RUN_ID})" in fix
+    creates, confirms = len(platform.of("create")), len(platform.of("confirm"))
+
+    outcome = run_dock(platform, candidates_of(4))
+
+    assert len(platform.of("create")) == creates, (
+        "the shard is adopted, not created again"
+    )
+    assert len(platform.of("confirm")) == confirms, "and it is not confirmed again"
+    assert statuses_of(outcome) == ["scored"] * 4
+
+
+def test_a_lost_connection_while_waiting_for_ingestion_says_it_is_billed_and_how_to_go_on() -> (
+    None
+):
+    """The same holds for the wait for the results to be ingested."""
+    platform = FakePlatform()
+    platform.ingestion_script[:] = ["lost"]
+
+    with pytest.raises(StageError) as info:
+        run_dock(platform, candidates_of(4))
+
+    message, fix = info.value.user_message, info.value.footer
+    assert "to be ingested failed" in message
+    assert "connection reset by peer" in message
+    assert "billed" in message and f"Run id: {RUN_ID}" in message
+    assert platform.exec_id("r0-s0") in fix and f"({RUN_ID})" in fix
+    creates, confirms = len(platform.of("create")), len(platform.of("confirm"))
+
+    outcome = run_dock(platform, candidates_of(4))
+
+    assert len(platform.of("create")) == creates
+    assert len(platform.of("confirm")) == confirms
+    assert statuses_of(outcome) == ["scored"] * 4
+
+
+@pytest.mark.parametrize("script", ["wait_script", "ingestion_script"])
+def test_a_platform_error_in_either_wait_is_worded_like_a_dropped_connection(
+    script: str,
+) -> None:
+    """An error the platform answers with is handled like a lost connection: the shard is billed."""
+    platform = FakePlatform()
+    getattr(platform, script)[:] = ["server_error"]
+
+    with pytest.raises(StageError) as info:
+        run_dock(platform, candidates_of(4))
+
+    message = info.value.user_message
+    assert "the platform failed" in message
+    assert "billed" in message and f"Run id: {RUN_ID}" in message
+
+
+def test_a_platform_restriction_in_the_wait_is_not_reworded() -> None:
+    """A refusal by the platform's rules keeps its own words and action."""
+    platform = FakePlatform()
+    platform.wait_script[:] = ["restriction"]
+
+    with pytest.raises(PlatformRestrictionError, match="over its limit"):
+        run_dock(platform, candidates_of(4))
+
+
+def test_a_stage_error_of_the_callers_token_check_in_the_wait_is_not_reworded() -> None:
+    """The token check runs between the wait slices, and what it raises is not taken for a lost wait."""
+    platform = FakePlatform()
+    platform.wait_script[:] = ["timeout"] * 5
+
+    def token_check() -> None:
+        if platform.of("wait"):
+            raise StageError("the token is about to expire", stage="dock")
+
+    with pytest.raises(StageError) as info:
+        run_dock(platform, candidates_of(4), token_check=token_check)
+
+    assert info.value.user_message.startswith("the token is about to expire")
+    assert "failed (" not in info.value.user_message
+
+
+def test_a_stage_error_of_the_callers_token_check_in_the_ingestion_wait_is_not_reworded() -> (
+    None
+):
+    """The same holds while the results are waited for."""
+    platform = FakePlatform()
+    platform.ingestion_script[:] = ["timeout"] * 5
+
+    def token_check() -> None:
+        if platform.of("ingestion"):
+            raise StageError("the token is about to expire", stage="dock")
+
+    with pytest.raises(StageError) as info:
+        run_dock(platform, candidates_of(4), token_check=token_check)
+
+    assert info.value.user_message.startswith("the token is about to expire")
+    assert "failed (" not in info.value.user_message
+
+
 def test_token_check_runs_between_wait_slices() -> None:
     """When a wait slice times out, the caller's check runs before the next slice."""
     platform = FakePlatform()
@@ -5168,6 +5291,79 @@ def test_resume_after_cap_stop_requotes_cancelled_quotes_and_respects_the_ledger
     assert len(platform.of("confirm")) == 3
     assert outcome.committed_cost == pytest.approx(9.0)
     assert statuses_of(outcome) == ["scored"] * 9
+
+
+UNFINISHED_CONFIRM = {
+    "code": "CancelledStaleClaim",
+    "message": "Cancelled a Created execution whose confirm claim went stale.",
+    "detail": {"billingTransactionRecorded": False},
+}
+"""The status reason of an execution the platform cancelled because its confirmation never finished."""
+
+
+def test_a_shard_cancelled_after_an_unfinished_confirm_counts_against_the_cap_on_resume() -> (
+    None
+):
+    """The platform cannot say whether the confirmation charged before it died, so the resume treats the quote as spent.
+
+    A resume that read the execution as a quote cancelled before it ran would
+    confirm the same shard again under a cap that has room for one shard only,
+    and could pay for it twice.
+    """
+    platform = FakePlatform()
+    raises_approval(platform, candidates_of(4), max_cost=0.5)
+    (stale,) = platform.statuses()
+    assert platform.dtos[stale]["startedAt"] is None
+    platform.dtos[stale]["statusReason"] = UNFINISHED_CONFIRM
+    assert CostLedger.from_executions(listing_of(platform), 9.0).committed == (
+        pytest.approx(4.0)
+    )
+
+    error = raises_approval(platform, candidates_of(4), max_cost=5.0)
+
+    assert error.committed == pytest.approx(4.0)
+    assert error.quoted == pytest.approx(4.0)
+    assert platform.of("confirm") == [], "nothing was confirmed under the cap"
+
+    outcome = run_dock(platform, candidates_of(4), max_cost=8.0)
+
+    assert len(platform.of("confirm")) == 1
+    assert outcome.committed_cost == pytest.approx(8.0)
+    assert statuses_of(outcome) == ["scored"] * 4
+
+
+def test_a_cancelled_quote_with_no_reason_does_not_take_room_under_the_cap(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The same resume without the reason is the free cancel it always was: the shard is quoted and confirmed again, with nothing said about a charge."""
+    platform = FakePlatform()
+    raises_approval(platform, candidates_of(4), max_cost=0.5)
+
+    with caplog.at_level("WARNING", logger="deeporigin.drug_discovery.sharded_docking"):
+        outcome = run_dock(platform, candidates_of(4), max_cost=5.0)
+
+    assert len(platform.of("confirm")) == 1
+    assert outcome.committed_cost == pytest.approx(4.0)
+    assert not [r for r in caplog.records if "confirmation" in r.getMessage()]
+
+
+def test_the_ledger_names_the_executions_cancelled_after_an_unfinished_confirm(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The warning carries the execution ids, so the charge can be looked for in billing."""
+    platform = FakePlatform()
+    raises_approval(platform, candidates_of(4), max_cost=0.5)
+    (stale,) = platform.statuses()
+    platform.dtos[stale]["statusReason"] = UNFINISHED_CONFIRM
+
+    with caplog.at_level("WARNING", logger="deeporigin.drug_discovery.sharded_docking"):
+        CostLedger.from_executions(listing_of(platform), 9.0)
+
+    messages = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert len(messages) == 1
+    assert stale in messages[0]
+    assert "cannot say whether the organization was charged" in messages[0]
+    assert "raise max_cost" in messages[0]
 
 
 def test_resume_never_exceeds_cap_across_two_processes() -> None:
@@ -6537,7 +6733,9 @@ def test_stage_invariant_holds_on_every_path(case: str) -> None:
 # -- arguments and the client ------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("bad", [0, -1.0, float("nan"), float("inf"), True, "5", None])
+@pytest.mark.parametrize(
+    "bad", [0, -1.0, float("nan"), float("inf"), True, "5", None, 10**400, -(10**400)]
+)
 def test_max_cost_must_be_a_finite_number_above_zero(bad: Any) -> None:
     """The cap is checked before anything is sent."""
     platform = FakePlatform()

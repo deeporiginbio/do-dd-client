@@ -551,9 +551,25 @@ def _is_conflict(error: BaseException) -> bool:
 
 
 def _is_timeout(error: BaseException) -> bool:
-    """Tell whether a request may have landed although no answer came back."""
+    """Tell whether a request may have landed although no answer came back.
+
+    That holds for a timeout, for HTTP 408 and 504, and for a connection that
+    broke after the request was sent (an error while writing or reading, a
+    server that closed the connection without answering): the server may have
+    acted on the request before the connection went. A connection that was never
+    made cannot have landed anything, so it is not counted here and stops the
+    call like any other error.
+    """
     return (
-        isinstance(error, httpx.TimeoutException | TimeoutError)
+        isinstance(
+            error,
+            httpx.TimeoutException
+            | TimeoutError
+            | httpx.ReadError
+            | httpx.WriteError
+            | httpx.CloseError
+            | httpx.RemoteProtocolError,
+        )
         or _http_status(error) in _HTTP_TIMEOUT_STATUSES
     )
 
@@ -857,9 +873,10 @@ class _Registrar:
         """Send rows and bind what comes back, by the error policy of the module.
 
         A 409 sends the rows one at a time; a single row is looked up instead.
-        A timeout looks up what landed and sends only what did not, in halves,
-        to a bounded depth. A platform restriction is logged and re-raised as
-        it is. Any other error propagates.
+        A timeout, or a connection that broke after the request was sent, looks
+        up what landed and sends only what did not, in halves, to a bounded
+        depth. A platform restriction is logged and re-raised as it is. Any
+        other error propagates.
         """
         try:
             response = self._post(rows)
@@ -953,7 +970,8 @@ class _Registrar:
         """Send the rows of a rolled-back batch one by one, with a few workers.
 
         A row that gets a conflict means its structure now exists; a row whose
-        request timed out may have landed. Both are looked up afterwards, once
+        request timed out, or whose connection broke, may have landed. Both are
+        looked up afterwards, once
         for all of them, and bound. Any other error is raised after every row
         has been tried.
         """
@@ -1523,7 +1541,8 @@ def register_ligands(
 
     Errors of a chunk are handled as follows. A conflict (HTTP 409, the whole
     batch was rolled back) sends the rows one at a time with ``max_workers``
-    threads. A timeout (HTTP 408 or 504, or a client timeout) looks up what
+    threads. A timeout (HTTP 408 or 504, or a client timeout), or a connection
+    that broke after the request was sent, looks up what
     landed and sends only the rest, in two halves, down to a depth of 3; rows
     left after that are unresolved. A platform restriction is logged and raised
     as it is. Any other error propagates. Nothing is sent twice blindly, because
@@ -1605,6 +1624,8 @@ def register_ligands(
     """
     _check_candidates(candidates)
     _check_settings(chunk_size, ligand_headroom, max_unresolved_fraction, max_workers)
+    if not isinstance(allow_merges, bool):
+        raise ValueError(f"allow_merges must be a bool, got {allow_merges!r}.")
     _check_run(client, project_id, run_id)
     registrar = _Registrar(
         client,

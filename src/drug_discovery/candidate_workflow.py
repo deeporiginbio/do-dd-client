@@ -77,6 +77,7 @@ from deeporigin.drug_discovery.candidate_selection import (
     normalize_structure,
 )
 from deeporigin.drug_discovery.constrained_docking import ConstrainedDocking
+from deeporigin.drug_discovery.docking_common import resolve_docking_box_geometry
 from deeporigin.drug_discovery.docking_prescreen import screen_for_docking
 from deeporigin.drug_discovery.enumerator import Enumerator
 from deeporigin.drug_discovery.ligand_registration import (
@@ -90,6 +91,7 @@ from deeporigin.drug_discovery.run_identity import (
     EXECUTION_STEP_DOCK,
     EXECUTION_STEP_ENUM,
     EXECUTION_STEP_SEARCH,
+    cancelled_after_an_unfinished_confirm,
     execution_name,
     list_run_executions,
     list_runs,
@@ -364,6 +366,21 @@ def _plain_int(
     return number
 
 
+def _is_finite(value: Any) -> bool:
+    """Tell whether a number is finite; an integer too large for a float is not.
+
+    Args:
+        value: A number.
+
+    Returns:
+        ``True`` for a finite number.
+    """
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
 def _finite_number(name: str, value: Any, *, positive: bool = False) -> float:
     """Return a finite number as a ``float`` after a range check.
 
@@ -377,12 +394,13 @@ def _finite_number(name: str, value: Any, *, positive: bool = False) -> float:
         The value as a ``float``.
 
     Raises:
-        ValueError: If the value is not a finite number or is out of range.
+        ValueError: If the value is not a finite number or is out of range. An
+            integer too large for a float is not finite.
     """
     if (
         isinstance(value, bool)
         or not isinstance(value, int | float | np.number)
-        or not math.isfinite(value)
+        or not _is_finite(value)
     ):
         raise ValueError(f"{name} must be a finite number, got {value!r}")
     number = float(value)
@@ -906,7 +924,9 @@ class WorkflowStatus:
         ranking_basis: What candidates are ranked on.
         notes: Remarks: duplicate executions, executions that cannot be
             cancelled, a search or an enumeration the platform left parked as a
-            quote, an unknown token expiry.
+            quote, docking executions the platform cancelled after a
+            confirmation that never finished (they count as committed), an
+            unknown token expiry.
     """
 
     run_id: str
@@ -1945,8 +1965,11 @@ def _execution_notes(rows: pd.DataFrame) -> list[str]:
         Remarks about executions that share a name, about enumerations that are
         still running (they cannot be cancelled), about a search or an
         enumeration the platform left parked as a quote (the state of the run
-        does not show one, because this workflow never confirms it) and about a
-        run that has only made its free steps.
+        does not show one, because this workflow never confirms it), about
+        docking executions the platform cancelled after a confirmation that
+        never finished (they count as committed, because nothing shows that the
+        organization was not charged) and about a run that has only made its
+        free steps.
     """
     if rows.empty:
         return []
@@ -1976,6 +1999,19 @@ def _execution_notes(rows: pd.DataFrame) -> list[str]:
             f"{len(parked)} search or enumeration execution(s) are parked as "
             "quotes: this workflow confirms none of them, so they cost nothing "
             "where they are, and cancel() removes them"
+        )
+    unfinished = [
+        str(row[_COL_EXECUTION_ID])
+        for _, row in rows[rows[_COL_STEP] == EXECUTION_STEP_DOCK].iterrows()
+        if cancelled_after_an_unfinished_confirm(row)
+    ]
+    if unfinished:
+        notes.append(
+            f"{len(unfinished)} docking execution(s) were cancelled after a "
+            f"confirmation that never finished ({', '.join(unfinished)}): the "
+            "platform cannot say whether the organization was charged for them, "
+            "so each counts as committed until billing has been checked; raise "
+            "max_cost to go on if it was not charged"
         )
     if not (rows[_COL_STEP] == EXECUTION_STEP_DOCK).any():
         notes.append(
@@ -2249,8 +2285,8 @@ class CandidateWorkflow:
         Raises:
             ValueError: If an argument is of the wrong type or outside its range
                 (the message names it; the protein, the pocket and the reference
-                pose are not type-checked here, and a wrong one fails when the
-                run first uses it), the core does not match the hit or the hit
+                pose are not type-checked here, and ``run`` checks them before it
+                does anything), the core does not match the hit or the hit
                 has no group outside it, or no project is given.
             RunMismatchError: If this run id is already bound to another project
                 in this session.
@@ -2420,6 +2456,42 @@ class CandidateWorkflow:
         """
         return self._dropped.copy()
 
+    # -- the run's connection ----------------------------------------------------
+
+    def close(self) -> None:
+        """Release the connection this workflow keeps for its run.
+
+        Every workflow builds a client of its own for its run id, so that each
+        execution it creates carries the run id, and the client registry keeps
+        that client, with its connection pool, until it is closed. A process that
+        builds many workflows should close the ones it has finished with, or use
+        the workflow in a ``with`` block. The tables the workflow holds stay
+        readable. A call that needs the platform after ``close()`` fails, so
+        build a new workflow with the same run id to go on with the run.
+
+        Another workflow built with the same run id, in the same process, shares
+        this client: close a workflow only when no other one of its run is in
+        use.
+        """
+        self._client.close()
+
+    def __enter__(self) -> "CandidateWorkflow":
+        """Return the workflow, for use in a ``with`` block that closes it.
+
+        Returns:
+            This workflow.
+        """
+        return self
+
+    def __exit__(self, *args: Any) -> None:
+        """Close the workflow's connection when the ``with`` block ends.
+
+        Args:
+            *args: The exception that ended the block, if any, which is not
+                handled here.
+        """
+        self.close()
+
     # -- planning ----------------------------------------------------------------
 
     def plan(
@@ -2521,16 +2593,20 @@ class CandidateWorkflow:
         return price
 
     def _require_dockable_inputs(self) -> None:
-        """Check that the docking step will have the structure files it needs.
+        """Check that the docking step will have the inputs it needs.
 
         The tool docks against the structure file of the hit and of the
         reference pose, and a structure built from a string alone has none, not
-        even once it is registered. The check is made before anything is done,
-        so a run that could never dock does not create ligands first.
+        even once it is registered. The protein must be registered or able to
+        be, and the pocket must give a docking box. The check is made before
+        anything is done, so a run that could never dock does not create ligands
+        first.
 
         Raises:
             ValueError: If the hit or the reference pose has no structure file
-                on the platform and none to upload.
+                on the platform and none to upload, the protein has neither an
+                id nor a way to be registered, or the pocket gives no usable
+                docking box.
         """
         for name, entity in (
             ("reference_ligand", self._reference_ligand),
@@ -2547,6 +2623,22 @@ class CandidateWorkflow:
                 "once it is registered. Build it from a file, or read it back "
                 "from the platform, before the run. Nothing was done."
             )
+        if not (
+            getattr(self._protein, "id", None)
+            or callable(getattr(self._protein, "sync", None))
+        ):
+            raise ValueError(
+                "protein has neither an id nor a way to be registered: pass a "
+                "Protein, built from a file or read back from the platform. "
+                "Nothing was done."
+            )
+        try:
+            resolve_docking_box_geometry(self._pocket, use_inferred_obb=False)
+        except (AttributeError, TypeError, ValueError) as error:
+            raise ValueError(
+                f"pocket gives no usable docking box ({error}): pass a Pocket "
+                "with a center and a box size or a volume. Nothing was done."
+            ) from error
 
     def _require_probe_inputs_on_platform(self) -> None:
         """Check that the price probe has nothing to upload or register.
@@ -3351,10 +3443,13 @@ class CandidateWorkflow:
             the dropped candidates.
 
         Raises:
+            PlatformRestrictionError: If the platform refuses the request.
             RegistrationError: If the project has no room, or too many candidates
                 could not be matched. The candidates that were matched stay on
                 the instance.
-            StageError: If no candidate could be matched.
+            StageError: If no candidate could be matched, or the registration is
+                cut short by an error of the platform or the network. The ligands
+                that were registered stay in the project and are found again.
         """
         self._guard.check()
         limits = self._limits
@@ -3378,6 +3473,20 @@ class CandidateWorkflow:
                     "allow_merges=True", "RunLimits(allow_ligand_merges=True)"
                 )
             raise
+        except (PlatformRestrictionError, WorkflowError):
+            raise
+        except (DeepOriginException, httpx.TransportError) as error:
+            raise StageError(
+                f"Registration stopped ({error}). Ligands that were registered "
+                "stay in the project and are found again, and nothing was docked. "
+                f"Run id: {self._run_id}.",
+                stage=_STAGE_REGISTER,
+                fix=(
+                    "Correct what the error says, if it names a problem, then call "
+                    f"again with the same run id ({self._run_id}): the ligands that "
+                    "exist are found again and only the rest is sent."
+                ),
+            ) from error
         registered = self._keep_registration(outcome)
         if registered.empty:
             raise StageError(
@@ -4146,9 +4255,10 @@ def _checked_choice(name: str, value: Any, allowed: Sequence[str]) -> str:
         The value.
 
     Raises:
-        ValueError: If it is not one of them.
+        ValueError: If it is not one of them. A missing value of a table (the
+            pandas ``NA``) is not a string, so it is refused here too.
     """
-    if value not in allowed:
+    if not isinstance(value, str) or value not in allowed:
         raise ValueError(f"{name} must be one of {list(allowed)}{_GOT}{value!r}")
     return value
 
@@ -4182,8 +4292,12 @@ def _checked_project(project_id: str | None, client: DeepOriginClient | None) ->
         ``project_id``, or the client's project.
 
     Raises:
-        ValueError: If neither gives a project.
+        ValueError: If neither gives a project, or ``project_id`` is a missing
+            value of a table (the pandas ``NA``), which is not the same as
+            leaving it out.
     """
+    if project_id is pd.NA:
+        raise ValueError(f"project_id must be a string or None{_GOT}{project_id!r}")
     project = project_id or (
         getattr(client, "project_id", None) if client is not None else None
     )
