@@ -79,6 +79,21 @@ class MockFaults:
         docking_zero_pose_fail: The number of the next constrained docking
             creates whose executions end ``Failed`` with a status reason and no
             pose rows at all. This simulates a run that fails as a whole.
+        docking_preflight_reject_ligands: Ligand ids or SMILES. A constrained
+            docking create whose ligands include one of them is stored
+            ``Failed`` before it is quoted, with a status reason that carries
+            one problem per listed ligand, and is answered as an ordinary create
+            response. This simulates the tool's input checks rejecting a whole
+            request because of one ligand.
+        docking_preflight_reject_pocket: When true, every constrained docking
+            create is stored ``Failed`` before it is quoted, with a problem that
+            is not about a ligand (the pocket cannot be resolved). This
+            simulates a rejection that splitting the request cannot help.
+        docking_preflight_skip_ligands: Ligand ids. A create of several ligands
+            that includes one of them is accepted and the ligand gets no pose; a
+            create that holds one of them alone is stored ``Failed`` before it
+            is quoted, with a ``ligand_disconnected`` problem naming it. This
+            simulates a check the tool only enforces on a request of one ligand.
     """
 
     registration_drop_canonical: set[str] = field(default_factory=set)
@@ -98,6 +113,9 @@ class MockFaults:
     docking_confirm_status_once: int | None = None
     docking_confirm_noop_once: bool = False
     docking_zero_pose_fail: int = 0
+    docking_preflight_reject_ligands: set[str] = field(default_factory=set)
+    docking_preflight_reject_pocket: bool = False
+    docking_preflight_skip_ligands: set[str] = field(default_factory=set)
 
     def reset(self) -> None:
         """Put every field back to its default."""
@@ -118,6 +136,9 @@ class MockFaults:
         self.docking_confirm_status_once = None
         self.docking_confirm_noop_once = False
         self.docking_zero_pose_fail = 0
+        self.docking_preflight_reject_ligands = set()
+        self.docking_preflight_reject_pocket = False
+        self.docking_preflight_skip_ligands = set()
 
 
 MOCK_FAULTS = MockFaults()

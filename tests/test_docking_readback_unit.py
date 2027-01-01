@@ -1782,6 +1782,30 @@ def test_ledger_does_not_warn_about_an_execution_that_was_never_quoted(
     assert caplog.records == []
 
 
+def test_ledger_still_warns_about_a_failed_shard_that_was_not_a_rejection(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Only the create-time rejection is exempt: any other failed shard without a quote is reported."""
+    rows = executions(
+        [
+            {"status": "Failed", "status_reason": _REJECTED_AT_CREATE},
+            {"status": "Failed", "status_reason": "the engine stopped"},
+            {
+                "status": "Failed",
+                "status_reason": {"code": "OtherCode", "detail": ["a problem"]},
+            },
+            {"status": "Completed", "quote": 6.0},
+        ]
+    )
+
+    with caplog.at_level("WARNING", logger="deeporigin.drug_discovery.sharded_docking"):
+        CostLedger.from_executions(rows, cap=None)
+
+    messages = [record.getMessage() for record in caplog.records]
+    assert len(messages) == 1
+    assert messages[0].startswith("2 confirmed docking execution")
+
+
 def test_ledger_warns_about_an_execution_that_was_quoted_but_reads_no_quote(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -1801,6 +1825,44 @@ def test_ledger_warns_about_an_execution_that_was_quoted_but_reads_no_quote(
     messages = [record.getMessage() for record in caplog.records]
     assert len(messages) == 1
     assert messages[0].startswith("3 confirmed docking execution")
+
+
+def test_ledger_counts_a_rejection_reason_that_a_finished_execution_carries(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The exemption is for a row that is Failed without a quote: the reason alone does not grant it."""
+    rows = executions(
+        [
+            {"status": "Failed", "status_reason": _REJECTED_AT_CREATE},
+            {"status": "Completed", "status_reason": _REJECTED_AT_CREATE},
+            {"status": "Completed", "quote": 6.0},
+        ]
+    )
+
+    with caplog.at_level("WARNING", logger="deeporigin.drug_discovery.sharded_docking"):
+        committed = CostLedger.from_executions(rows, cap=None).committed
+
+    assert committed == 6.0
+    messages = [record.getMessage() for record in caplog.records]
+    assert len(messages) == 1
+    assert messages[0].startswith("1 confirmed docking execution")
+
+
+def test_ledger_reads_rows_that_have_no_status_reason_column(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The ledger does not need the status reason: without it every unquoted shard is reported."""
+    rows = executions(
+        [{"status": "Completed", "quote": 6.0}, {"status": "Failed"}]
+    ).drop(columns=["status_reason"])
+
+    with caplog.at_level("WARNING", logger="deeporigin.drug_discovery.sharded_docking"):
+        committed = CostLedger.from_executions(rows, cap=None).committed
+
+    assert committed == 6.0
+    messages = [record.getMessage() for record in caplog.records]
+    assert len(messages) == 1
+    assert messages[0].startswith("1 confirmed docking execution")
 
 
 @pytest.mark.parametrize("cap", [10**400, -(10**400)])

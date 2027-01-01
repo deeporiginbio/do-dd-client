@@ -840,6 +840,180 @@ CANDIDATE_STAGES: tuple[str, ...] = (
 )
 """Stages of a candidate run, in the order they happen, for stage counts."""
 
+DOCKING_SUPPORTED_ELEMENTS: frozenset[str] = frozenset(
+    {
+        "H",
+        "C",
+        "N",
+        "O",
+        "S",
+        "P",
+        "F",
+        "I",
+        "Cl",
+        "Br",
+        "Si",
+        "At",
+        "Se",
+        "Li",
+        "Yb",
+        "Mg",
+        "Ca",
+        "Zn",
+        "Mo",
+        "Mn",
+        "Cu",
+        "As",
+        "Fe",
+        "Na",
+        "K",
+        "Hg",
+        "Co",
+        "U",
+        "Cd",
+        "Ni",
+    }
+)
+"""Elements the constrained docking tool accepts in a ligand (30 symbols).
+
+This is a copy of the tool's own list, kept here so that a candidate can be
+screened before it is registered and docked. The platform's check is the
+authority: the tool's list can change without a release of this package, so a
+candidate this copy rejects may be accepted by the tool (the candidate is lost
+for nothing) and one it accepts may still be rejected (the docking step then
+isolates it). Boron, tin and platinum are not on the list."""
+
+DOCKING_METAL_ELEMENTS: frozenset[str] = frozenset(
+    {
+        "Li",
+        "Yb",
+        "Mg",
+        "Ca",
+        "Zn",
+        "Mo",
+        "Mn",
+        "Cu",
+        "As",
+        "Fe",
+        "Na",
+        "K",
+        "Hg",
+        "Co",
+        "U",
+        "Cd",
+        "Ni",
+    }
+)
+"""The metals of :data:`DOCKING_SUPPORTED_ELEMENTS` (17 symbols).
+
+A ligand whose every heavy atom is one of these is an ion, not a small molecule,
+and the docking tool rejects it. Like the list it belongs to, this is a copy of
+what the tool uses, and the platform's check is the authority."""
+
+DOCKING_ENTITY_RESOLUTION_CHECK = "input_entity_resolution"
+"""Name of the docking tool's check that an input (a ligand, but also the pocket
+or the reference pose) can be looked up on the platform.
+
+It counts as specific to one ligand only when its message names a ligand."""
+
+DOCKING_FILE_DOWNLOAD_CHECK = "input_file_download"
+"""Name of the docking tool's check that an input's structure file can be read.
+
+Like :data:`DOCKING_ENTITY_RESOLUTION_CHECK` it is made for the protein and the
+reference pose as well, so it counts as specific to one ligand only when its
+message names a ligand."""
+
+DOCKING_UNSAFE_PATH_CHECK = "unsafe_file_path"
+"""Name of the docking tool's check that an input's workspace path is usable.
+
+It is made for every input, so it counts as specific to one ligand only when its
+message names a ligand."""
+
+DOCKING_DISCONNECTED_CHECK = "ligand_disconnected"
+"""Name of the docking tool's check that a ligand is one connected fragment.
+
+The tool skips a disconnected ligand when the request holds more than one
+ligand, and rejects the request when it holds that ligand alone. So the check is
+only ever reported for a request of one ligand, where its message names that
+ligand."""
+
+DOCKING_SHARED_INPUT_CHECKS: frozenset[str] = frozenset(
+    {
+        "ligand_pdbqt_unsupported_elements",
+        "ligand_pdbqt_metal_only",
+        "constrained_ligand_structure_3d",
+    }
+)
+"""Names of per-ligand checks that the docking tool also makes for the reference pose.
+
+The problem does not say which input it is about, and unlike the three checks
+that name a ligand in their message, these say the same for a ligand as for the
+pose. A rejection by one of them is therefore isolated like any other
+per-ligand rejection, but a stop that reports it says the reference pose may be
+the cause."""
+
+DOCKING_PER_LIGAND_CHECKS: frozenset[str] = frozenset(
+    {
+        "ligand_smiles_parseable",
+        "ligand_pdbqt_unsupported_elements",
+        "ligand_pdbqt_metal_only",
+        "ligand_smiles_kekulize",
+        "ligand_smiles_embed",
+        "ligand_input_required",
+        "constrained_ligand_structure_3d",
+        DOCKING_DISCONNECTED_CHECK,
+        DOCKING_ENTITY_RESOLUTION_CHECK,
+        DOCKING_FILE_DOWNLOAD_CHECK,
+        DOCKING_UNSAFE_PATH_CHECK,
+    }
+)
+"""Names of the docking tool's input checks that can fail for one ligand.
+
+A docking request that fails any of these when it is created is rejected as a
+whole, before it is quoted, so nothing is spent. A rejection whose checks are
+all in this set can be isolated by splitting the request. A check that is not in
+it says that the request itself is wrong, and splitting it would not help; so
+does one of the three that are made for the other inputs too
+(:data:`DOCKING_ENTITY_RESOLUTION_CHECK`, :data:`DOCKING_FILE_DOWNLOAD_CHECK`
+and :data:`DOCKING_UNSAFE_PATH_CHECK`) when its message does not name a ligand.
+Three more are made for the reference pose too, but their message is the same
+for the pose as for a ligand (:data:`DOCKING_SHARED_INPUT_CHECKS`), so they stay
+here and a stop that reports them names the pose as a possible cause.
+
+This is a copy of the tool's rules: a check the tool adds is unknown here until
+this package is released again, and a request rejected for it stops the call
+instead of setting one ligand aside."""
+
+DOCKING_UNREADABLE_STRUCTURE_CHECK = "ligand_structure_unreadable"
+"""Name this package gives a structure its own ligand class cannot read.
+
+It is not one of the docking tool's checks. The tool reads a structure with a
+looser pipeline than :class:`~deeporigin.drug_discovery.structures.ligand.Ligand`
+does, so a structure can pass the local screen and the tool's own checks and
+still not be loadable here, in which case no request can carry it. A candidate
+of that kind is reported under this name instead of stopping the call."""
+
+DOCKING_TRANSIENT_CHECKS: frozenset[str] = frozenset(
+    {
+        DOCKING_ENTITY_RESOLUTION_CHECK,
+        DOCKING_FILE_DOWNLOAD_CHECK,
+    }
+)
+"""The per-ligand checks whose cause can be gone by the next call.
+
+Both read something from the platform rather than from the molecule, so the
+same request can be accepted later. A stored rejection whose problems are all
+of these is not replayed: the request is made again, which costs nothing if it
+is rejected again. Every other check reads the molecule and gives the same
+answer every time, so its rejection is replayed instead of being sent again."""
+
+DOCKING_REJECTED_TOLERATED = 2
+"""Ligands per round that the tool's input checks may reject without stopping it.
+
+The share of a round that may be rejected only means something for a round of
+some size: one rejected ligand is more than 5 percent of any round below twenty.
+Up to this many are accepted whatever the share, unless the share allowed is zero."""
+
 _TEXT_DTYPE = "object"
 _FLOAT_DTYPE = "float64"
 _NULLABLE_INT_DTYPE = "Int64"

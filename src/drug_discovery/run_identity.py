@@ -1047,6 +1047,11 @@ def _never_quoted(row: pd.Series) -> bool:
     been quoted yet (a confirm that is in flight looks the same for a moment).
     Both cost nothing, so a missing quote on them is no sign of hidden spending.
 
+    The rejection reason alone is not enough: how the platform stores a
+    rejected execution has not been seen in a run against it, so a row that
+    carries that reason but is not failed, or has a quote, is treated as quoted
+    rather than as free.
+
     Args:
         row: An execution row, with or without the ``status_reason`` and
             ``confirmed`` columns.
@@ -1054,7 +1059,12 @@ def _never_quoted(row: pd.Series) -> bool:
     Returns:
         ``True`` when the execution has no quote to read because it never had one.
     """
-    if _STATUS_REASON in row.index and is_create_rejection(row[_STATUS_REASON]):
+    if (
+        _STATUS_REASON in row.index
+        and is_create_rejection(row[_STATUS_REASON])
+        and row[_STATUS] == _FAILED
+        and bool(pd.isna(row[_QUOTE]) if _QUOTE in row.index else True)
+    ):
         return True
     if row[_STATUS] != _CREATED:
         return False
