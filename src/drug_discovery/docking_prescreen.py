@@ -91,9 +91,13 @@ _SANITIZE_WITHOUT_KEKULIZE = (
 _HYDROGEN = 1
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class ScreenResult:
     """What :func:`screen_for_docking` kept and removed.
+
+    Two results are equal only when they are one object: a result holds
+    tables, which cannot be compared with ``==``, so neither comparing nor
+    hashing a result looks inside them.
 
     Attributes:
         candidates: The candidates that passed, with the columns and the order of

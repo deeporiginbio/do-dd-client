@@ -1457,7 +1457,7 @@ def test_free_step_in_quoted_state_is_refused() -> None:
     step = step_of(EXECUTION_STEP_SEARCH, "ecfp4")
     platform = FakePlatform([dto_of(step, status=QUOTED, quote=3.0)])
 
-    with pytest.raises(ApprovalError, match="no longer free") as raised:
+    with pytest.raises(ApprovalError, match="parked as a quote") as raised:
         runner_of(platform).run([step])
 
     assert platform.executions.kinds().count("cancel") == 1
@@ -1465,6 +1465,10 @@ def test_free_step_in_quoted_state_is_refused() -> None:
     assert raised.value.stage == "search"
     assert "not confirmed" in str(raised.value)
     assert "was cancelled" in str(raised.value)
+    assert "its tool may no longer be free, or the platform wants this" in str(
+        raised.value
+    ), "the cause is not claimed"
+    assert "why the platform wants it approved" in raised.value.footer
 
 
 def test_runner_refuses_a_step_that_parks_while_it_is_waited_for() -> None:
@@ -1496,6 +1500,8 @@ def test_runner_still_refuses_when_the_cancel_of_the_quote_fails(
     assert "not confirmed" in str(raised.value)
     assert "was cancelled" not in str(raised.value)
     assert "could not be cancelled" in str(raised.value)
+    assert "may still be parked" in str(raised.value)
+    assert "is still parked" not in str(raised.value), "it is not known to be parked"
     assert platform.executions.rows[0]["status"] == QUOTED
 
 
@@ -4634,6 +4640,7 @@ class FakeDocking:
     status: str = QUOTED
     estimate_error: Exception | None = None
     cancel_error: Exception | None = None
+    start_error: Exception | None = None
 
     def __init__(self, **kwargs: Any) -> None:
         """Record the arguments."""
@@ -4645,6 +4652,8 @@ class FakeDocking:
     def start(self, **kwargs: Any) -> None:
         """Record the call; the execution gets an id and a status."""
         self.calls.append(("start", kwargs))
+        if type(self).start_error is not None:
+            raise type(self).start_error
         self.id = "probe-1"
         self.status = type(self).status
 
@@ -4678,6 +4687,7 @@ def probe(monkeypatch: pytest.MonkeyPatch) -> type[FakeDocking]:
     FakeDocking.status = QUOTED
     FakeDocking.estimate_error = None
     FakeDocking.cancel_error = None
+    FakeDocking.start_error = None
     monkeypatch.setattr(candidate_workflow, "ConstrainedDocking", FakeDocking)
     monkeypatch.setattr(candidate_workflow, "sync_inputs", lambda *args: None)
     return FakeDocking
@@ -4824,6 +4834,65 @@ def test_plan_remembers_the_quote_of_the_probe_for_the_check_before_registering(
 
     assert workflow._price.per_ligand == 0.1
     assert workflow._price.basis == "caller unit price"
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        httpx.ReadTimeout("the create timed out"),
+        DeepOriginException(message="gateway timeout", http_status=504),
+    ],
+    ids=["network", "platform"],
+)
+def test_a_probe_whose_create_fails_stops_the_plan_in_words(
+    monkeypatch: pytest.MonkeyPatch, probe: type[FakeDocking], error: Exception
+) -> None:
+    """A create that fails is no bare platform error: the text names the run and the probe, and says nothing was spent."""
+    workflow = probed_workflow(monkeypatch)
+    probe.start_error = error
+
+    with pytest.raises(StageError) as raised:
+        workflow.plan(probe_price=True)
+
+    message = str(raised.value)
+    assert f"price probe of run {RUN_ID} failed" in message
+    assert "nothing was spent" in message
+    assert "quote-probe-" in message
+    assert raised.value.stage == "dock"
+    assert raised.value.__cause__ is error
+    assert "client.executions.cancel" in raised.value.footer
+    [docking] = probe.instances
+    assert [name for name, _ in docking.calls] == ["start"], "nothing was made"
+
+
+def test_a_probe_that_fails_after_its_create_is_still_cancelled(
+    monkeypatch: pytest.MonkeyPatch, probe: type[FakeDocking]
+) -> None:
+    """A quote that was made and whose price cannot be read is cancelled, and the error says how to go on."""
+    workflow = probed_workflow(monkeypatch)
+    probe.estimate_error = httpx.ReadTimeout("the read timed out")
+
+    with pytest.raises(StageError, match="price probe of run") as raised:
+        workflow.plan(probe_price=True)
+
+    [docking] = probe.instances
+    assert [name for name, _ in docking.calls][-1] == "cancel"
+    assert "same run id" not in raised.value.footer
+    assert "unit_price" in raised.value.footer
+
+
+def test_a_platform_restriction_in_the_probe_is_not_turned_into_another_error(
+    monkeypatch: pytest.MonkeyPatch, probe: type[FakeDocking]
+) -> None:
+    """A restriction stays what it is."""
+    workflow = probed_workflow(monkeypatch)
+    restriction = PlatformRestrictionError(message="not allowed", http_status=403)
+    probe.start_error = restriction
+
+    with pytest.raises(PlatformRestrictionError) as raised:
+        workflow.plan(probe_price=True)
+
+    assert raised.value is restriction
 
 
 def test_probe_name_is_not_one_of_the_runs_executions(
@@ -5309,6 +5378,45 @@ def test_status_state_vocabulary(
     assert status_of(rows).state == expected
 
 
+def test_a_docking_execution_that_is_not_quoted_yet_does_not_hide_a_parked_quote() -> (
+    None
+):
+    """A created execution with no quote is not running, so a quote that waits for approval still shows."""
+    parked = dock_dto(QUOTED, quote=2.0, index="r0-s0")
+    waiting = dock_dto(CREATED, quote=None, index="r0-s1")
+
+    assert status_of([parked, waiting]).state == "awaiting_approval"
+    assert status_of([waiting]).state == "running", "it is still being quoted"
+    assert status_of([waiting, dock_dto(RUNNING, quote=1.0, index="r0-s2")]).state == (
+        "running"
+    )
+    assert status_of(
+        [waiting, dock_dto(COMPLETED, quote=1.0, index="r0-s2")]
+    ).state == ("running")
+    free = make_dto(
+        run_id=RUN_ID,
+        step=EXECUTION_STEP_SEARCH,
+        index="ecfp4",
+        status=CREATED,
+        session=RUN_ID,
+        project=PROJECT,
+    )
+    assert status_of([free, parked]).state == "running", (
+        "a free step that is created is waiting to run"
+    )
+
+
+def test_the_advice_for_a_search_that_returned_nothing_does_not_ask_for_a_refused_change() -> (
+    None
+):
+    """The same run id refuses a search with other inputs, so the advice names a new run id and not a limit."""
+    error = candidate_workflow._no_rows_error([], [])
+
+    assert "new run id" in error.footer
+    assert "raise the limit" not in error.footer
+    assert "same run id refuses" in error.footer
+
+
 def test_status_notes_a_free_step_the_platform_left_parked_as_a_quote() -> None:
     """A search or an enumeration parked as a quote is work nothing will finish and nothing will confirm: the run looks finished, so a note has to say it is there."""
     parked = make_dto(
@@ -5496,11 +5604,11 @@ def test_status_notes_what_the_totals_do_not_show() -> None:
     notes = status_of([enum, twin, dict(twin, executionId="twin-2")]).notes
 
     assert any("more than one live execution" in note for note in notes)
-    assert any(
-        "the oldest one that was confirmed is the one that counts, or the oldest "
-        "when none was" in note
-        for note in notes
-    )
+    twin_note = next(note for note in notes if "more than one live execution" in note)
+    assert "oldest one that is running or has finished" in twin_note
+    assert "else the oldest quote" in twin_note
+    assert "has not quoted yet only when nothing else can go on" in twin_note
+    assert "the oldest is the one that counts" not in twin_note
     assert any("cannot be cancelled" in note for note in notes)
     listing_note = next(note for note in notes if "no docking execution" in note)
     assert listing_note.startswith("the listing shows no docking execution")
@@ -5635,6 +5743,10 @@ def test_deep_status_counts_gaps_and_free_docked_poses(
     assert dock.reasons == {"no_pose": 1}
     assert seen["protein_id"] == "protein-1"
     assert seen["execution_ids"] == [rows[0]["executionId"]]
+    (note,) = [note for note in status.notes if "no pose row" in note]
+    assert note.startswith("1 candidate(s) have no pose row")
+    assert "may not have its results ingested yet" in note
+    assert "status(deep=True) again" in note
 
 
 def test_status_reads_no_results_unless_asked_to(
@@ -5679,6 +5791,7 @@ def test_deep_status_with_every_candidate_scored_has_no_gap(
     dock = next(stage for stage in status.stages if stage.stage == "dock")
     assert dock.n_failed == 0
     assert dock.reasons == {}
+    assert not any("ingested" in note for note in status.notes)
 
 
 def test_the_constrained_mask_reads_a_missing_value_as_constrained_without_a_warning() -> (

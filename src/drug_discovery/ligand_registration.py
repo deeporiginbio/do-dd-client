@@ -1144,8 +1144,13 @@ def _single_record(response: Any) -> dict[str, Any] | None:
 
 
 def _is_whole(value: Any) -> bool:
-    """Tell whether ``value`` is an integer (a ``bool`` is not)."""
-    return isinstance(value, int | np.integer) and not isinstance(value, bool)
+    """Tell whether ``value`` is an integer (a ``bool`` and a numpy time span are not).
+
+    A numpy time span is a numpy integer, but what it means depends on its unit.
+    """
+    return isinstance(value, int | np.integer) and not isinstance(
+        value, bool | np.timedelta64
+    )
 
 
 def _check_settings(
@@ -1170,7 +1175,10 @@ def _check_settings(
             f"got {ligand_headroom!r}."
         )
     if (
-        isinstance(max_unresolved_fraction, bool)
+        isinstance(
+            max_unresolved_fraction,
+            bool | np.timedelta64 | complex | np.complexfloating,
+        )
         or not isinstance(max_unresolved_fraction, int | float | np.number)
         or not 0 <= max_unresolved_fraction <= 1
     ):

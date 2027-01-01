@@ -90,6 +90,7 @@ from deeporigin.drug_discovery.run_identity import (
     EXECUTION_STEP_DOCK,
     EXECUTION_STEP_ENUM,
     EXECUTION_STEP_SEARCH,
+    _awaiting_quote,
     cancelled_after_an_unfinished_confirm,
     execution_name,
     list_run_executions,
@@ -1626,23 +1627,26 @@ class _StepRunner:
             return
         cancelled = self._cancel_quote(step, str(dto[_EXECUTION_ID]))
         raise ApprovalError(
-            f"The {step.kind} step {step.name!r} was parked as a quote, which "
-            "means its tool is no longer free. It was not confirmed, so nothing "
+            f"The {step.kind} step {step.name!r} was parked as a quote, which a "
+            "free step is not: its tool may no longer be free, or the platform "
+            "wants this execution approved. It was not confirmed, so nothing was "
+            "spent on it"
             + (
-                "was spent and the quote was cancelled."
+                " and the quote was cancelled."
                 if cancelled
-                else "has been spent, but the quote could not be cancelled and "
-                "is still parked. It costs nothing while nothing confirms it."
+                else ". The quote could not be cancelled, so it may still be "
+                "parked; it costs nothing while nothing confirms it."
             ),
             stage=_STAGE_SEARCH
             if step.kind == EXECUTION_STEP_SEARCH
             else _STAGE_ENUMERATE,
             fix=(
-                "Check what the tool costs before running the workflow again."
+                "Check what the tool costs, and why the platform wants it "
+                "approved, before running the workflow again."
                 if cancelled
                 else "Cancel the parked execution, with cancel() or in the "
-                "platform, and check what the tool costs before running the "
-                "workflow again."
+                "platform, and check what the tool costs, and why the platform "
+                "wants it approved, before running the workflow again."
             ),
         )
 
@@ -2069,17 +2073,22 @@ def _derive_state(rows: pd.DataFrame) -> str:
 
     Returns:
         ``not_started`` when there is none, ``running`` when any has not reached
-        a terminal state (a parked quote is terminal), ``awaiting_approval`` when
-        a docking execution is parked as a quote and nothing runs, else
-        ``finished``.
+        a terminal state (a parked quote is terminal, and so is a docking
+        execution the platform has not quoted yet, which is not running),
+        ``awaiting_approval`` when a docking execution is parked as a quote and
+        nothing runs, ``running`` when the only thing left is a docking
+        execution that is still being quoted, else ``finished``.
     """
     if rows.empty:
         return _STATE_NOT_STARTED
     statuses = rows[_COL_STATUS]
-    if (~statuses.isin(TERMINAL_STATES)).any():
+    docking = rows[_COL_STEP] == EXECUTION_STEP_DOCK
+    unquoted = docking & rows.apply(_awaiting_quote, axis=1)
+    if (~statuses.isin(TERMINAL_STATES) & ~unquoted).any():
         return _STATE_RUNNING
-    parked = (rows[_COL_STEP] == EXECUTION_STEP_DOCK) & (statuses == _QUOTED)
-    return _STATE_AWAITING_APPROVAL if parked.any() else _STATE_FINISHED
+    if (docking & (statuses == _QUOTED)).any():
+        return _STATE_AWAITING_APPROVAL
+    return _STATE_RUNNING if unquoted.any() else _STATE_FINISHED
 
 
 def _quoted_cost(rows: pd.DataFrame) -> float:
@@ -2122,8 +2131,9 @@ def _execution_notes(rows: pd.DataFrame) -> list[str]:
     if repeated:
         notes.append(
             f"{repeated} execution name(s) are used by more than one live execution: "
-            "the oldest one that was confirmed is the one that counts, or the "
-            "oldest when none was"
+            "the run goes on with the oldest one that is running or has finished, "
+            "else the oldest quote, and with one the platform has not quoted yet "
+            "only when nothing else can go on"
         )
     running = rows[
         (rows[_COL_STEP] == EXECUTION_STEP_ENUM)
@@ -4042,10 +4052,12 @@ class CandidateWorkflow:
             The quoted total, or ``None`` when the quote carries no price.
 
         Raises:
-            StageError: If the probe did not park as a quote.
+            StageError: If the probe did not park as a quote, or the platform or
+                the network failed it.
         """
         client = self._client
         sync_inputs(client, self._protein, self._reference_ligand, self._reference_pose)
+        probe_name = f"quote-probe-{self._run_id[:8]}"
         settings = self._docking
         chosen = {
             name: getattr(settings, name)
@@ -4059,12 +4071,12 @@ class CandidateWorkflow:
             reference_pose=self._reference_pose,
             ligands=LigandSet(ligands=[self._reference_ligand]),
             client=client,
-            name=f"quote-probe-{self._run_id[:8]}",
+            name=probe_name,
             **chosen,
         )
         self._guard.check()
-        docking.start(quote=True)
         try:
+            docking.start(quote=True)
             docking.sync()
             if docking.status != _QUOTED:
                 raise StageError(
@@ -4072,6 +4084,21 @@ class CandidateWorkflow:
                     stage=_STAGE_DOCK,
                 )
             return docking.estimate
+        except (PlatformRestrictionError, WorkflowError):
+            raise
+        except (DeepOriginException, httpx.TransportError) as error:
+            raise StageError(
+                f"The price probe of run {self._run_id} failed ({error}). It is a "
+                "quote that is never confirmed, so nothing was spent; if the "
+                "platform stored it before the answer was lost, a quote named "
+                f"{probe_name!r} is parked and costs nothing.",
+                stage=_STAGE_DOCK,
+                fix=(
+                    "Call plan() again, or pass a unit_price instead of "
+                    "probe_price. The parked quote, if there is one, can be "
+                    "cancelled with client.executions.cancel."
+                ),
+            ) from error
         finally:
             self._cancel_probe(docking)
 
@@ -4240,7 +4267,18 @@ class CandidateWorkflow:
             {CANDIDATE_REASON_NO_POSE: missing} if missing else {},
         )
         constrained = _constrained_mask(scores)
-        return missing > 0, int((~constrained).sum()), (stage,), []
+        remarks = (
+            [
+                f"{missing} candidate(s) have no pose row. A docking execution "
+                "that finished a moment ago may not have its results ingested "
+                "yet, and a candidate that is waiting for them looks like one "
+                "without a pose: call status(deep=True) again before treating "
+                "them as failed"
+            ]
+            if missing
+            else []
+        )
+        return missing > 0, int((~constrained).sum()), (stage,), remarks
 
     def cancel(self) -> WorkflowStatus:
         """Cancel every execution of the run that can still be cancelled.
@@ -4774,7 +4812,11 @@ def _no_rows_error(
     return StageError(
         f"No candidates: the searches and enumerations returned no rows ({counts}).",
         stage=_STAGE_ASSEMBLE,
-        fix="Widen the search (lower the threshold, raise the limit) or check the core.",
+        fix=(
+            "Lower the search threshold or check the core, and call again with a "
+            "new run id: the same run id refuses a search or an enumeration "
+            "whose inputs changed."
+        ),
     )
 
 
