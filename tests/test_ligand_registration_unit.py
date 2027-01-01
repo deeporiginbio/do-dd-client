@@ -13,6 +13,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import httpx
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -1088,6 +1089,21 @@ def test_duplicate_structure_keys_are_rejected() -> None:
         ({"max_unresolved_fraction": 1.1}, "max_unresolved_fraction"),
         ({"max_unresolved_fraction": "0.1"}, "max_unresolved_fraction"),
         ({"max_workers": 0}, "max_workers"),
+        # A numpy time span is a numpy integer and a complex number a numpy
+        # number, so the checks for a number used to take them.
+        ({"chunk_size": np.timedelta64(5, "s")}, "chunk_size"),
+        ({"chunk_size": np.timedelta64(5, "ns")}, "chunk_size"),
+        ({"ligand_headroom": np.timedelta64(5, "D")}, "ligand_headroom"),
+        ({"max_workers": np.timedelta64(2, "ns")}, "max_workers"),
+        (
+            {"max_unresolved_fraction": np.timedelta64(0, "s")},
+            "max_unresolved_fraction",
+        ),
+        (
+            {"max_unresolved_fraction": np.complex128(0.5 + 1j)},
+            "max_unresolved_fraction",
+        ),
+        ({"max_unresolved_fraction": np.complex64(0.5)}, "max_unresolved_fraction"),
         ({"allow_merges": "no"}, "allow_merges"),
         ({"allow_merges": 1}, "allow_merges"),
         ({"allow_merges": None}, "allow_merges"),
@@ -1103,6 +1119,15 @@ def test_invalid_settings_are_rejected_before_any_call(
         register(fake, make_candidates(2), **kwargs)
 
     assert fake.creates == [] and fake.searches == []
+
+
+def test_the_reference_of_the_batch_create_says_what_callers_can_rely_on() -> None:
+    """The public reference does not report how the behaviour was verified."""
+    text = " ".join(Entities.batch_create_ligands.__doc__.split())
+
+    assert "not checked against a live platform" not in text
+    assert "may be merged into a new version of the existing ligand" in text
+    assert "matched back to the rows by name" in text
 
 
 def test_settings_at_their_bounds_are_accepted() -> None:

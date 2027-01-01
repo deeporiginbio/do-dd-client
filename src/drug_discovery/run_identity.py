@@ -19,9 +19,10 @@ carries on from them. This module is the pure core of that idea:
 Names are not unique on the platform and nothing locks them, so two executions
 can carry one name. The rules here order them (oldest first), and the one a
 resumed call adopts is the oldest whose quote was confirmed, because that one is
-already paid for, or the oldest when none was: a caller that has to do something
-about the others reads the ordered rows itself, because the selection hands back
-one row.
+already paid for; when none was, the oldest quote; and only when there is none
+of those either, the oldest one the platform has not quoted yet, which has
+nothing to confirm. A caller that has to do something about the others reads the
+ordered rows itself, because the selection hands back one row.
 """
 
 from __future__ import annotations
@@ -100,6 +101,15 @@ _NAME_FIELDS = 5
 _FORBIDDEN_IN_INDEX = re.compile(r"[\s:]")
 _PAGE_SIZE = 1000
 _MAX_PAGES = 1000
+
+# What a stop of the listing says about the money. The listing is read at the
+# start of a call, between the rounds of a run that docks, and after a round was
+# confirmed, so the stop can come after executions of the run were confirmed:
+# those are not undone, and saying that nothing was confirmed would be false.
+_LISTING_BLIND = (
+    "so nothing more is started or confirmed. Executions confirmed before this "
+    "point keep running and are billed."
+)
 _LIST_ORDER = EXECUTION_LIST_ORDER_CREATED_DESC
 """The order every page of a listing is asked for, so that rows cannot move."""
 _COUNT = "count"
@@ -509,7 +519,7 @@ def _page_rows(response: Any) -> tuple[list[Mapping[str, Any]], int | None]:
             f"(it answered with {type(response).__name__}"
             f"{'' if data is None else ', data being ' + type(data).__name__}). "
             "A run that cannot see its executions cannot count what it has "
-            "spent, so nothing was started or confirmed.",
+            "spent, " + _LISTING_BLIND,
             fix="Call again with the same run id once the listing answers.",
         )
     count = response.get(_COUNT)
@@ -550,7 +560,7 @@ def _short_listing(seen: int, count: int) -> StageError:
         f"The platform's list of executions holds {seen} of the {count} "
         "executions it counts: its pages ran out before its own count was "
         "reached. A run that cannot see all of its executions cannot count "
-        "what it has spent, so nothing was started or confirmed.",
+        "what it has spent, " + _LISTING_BLIND,
         fix=(
             "Call again with the same run id; if this repeats, the platform is "
             "serving fewer executions than it counts."
@@ -605,8 +615,7 @@ def _list_pages(client: DeepOriginClient, **filters: Any) -> list[Mapping[str, A
     raise StageError(
         f"The platform's list of executions did not end within {_MAX_PAGES} "
         f"pages of {_PAGE_SIZE} ({seen} executions so far). A run that cannot "
-        "see all of its executions cannot count what it has spent, so nothing "
-        "was started or confirmed.",
+        "see all of its executions cannot count what it has spent, " + _LISTING_BLIND,
         fix=(
             "Call again with the same run id; if this repeats, the run holds "
             "more executions than one listing can read."

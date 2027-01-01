@@ -695,14 +695,13 @@ class Entities:
         ``formal_charge``, ``molecular_weight``, etc.).  The platform will
         compute ``canonical_smiles``, ``inchi``, and other derived fields.
 
-        The endpoint has no idempotency key. As far as the SDK can tell from
-        its schema, a structure that already exists in the project is merged
-        into a new version of the existing ligand rather than rejected; this
-        was not checked against a live platform, and the callers in this
-        package are written so that they stay correct either way. A caller that
-        must know whether a request landed should pass ``retry=False`` and look
-        the rows up after a failure, instead of letting the client send the
-        same request again.
+        The endpoint has no idempotency key. A structure that already exists
+        in the project may be merged into a new version of the existing ligand
+        rather than rejected, with its name and tags overwritten, and the answer
+        does not hold one record per row, so the records have to be matched
+        back to the rows by name. A caller that must know whether a request
+        landed should pass ``retry=False`` and look the rows up after a
+        failure, instead of letting the client send the same request again.
 
         Args:
             rows: List of dicts, each describing one ligand to create.  Every
