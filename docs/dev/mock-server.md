@@ -12,7 +12,7 @@ The mock server is organized into routers, each handling a group of related endp
 
 | Router | File | Responsibilities |
 |---|---|---|
-| **data_platform** | `routers/data_platform.py` | Entity CRUD (proteins, ligands), entity search (`offset` or `cursor`, with `meta.nextCursor` while more rows remain), result-explorer search |
+| **data_platform** | `routers/data_platform.py` | Entity CRUD (proteins, ligands, including a batch create that models the platform's endpoint as the SDK understands it: see [Ligand batch create and search](#ligand-batch-create-and-search)), entity search (`offset` or `cursor`, with `meta.nextCursor` while more rows remain), result-explorer search |
 | **tools** | `routers/tools.py` | Tool executions (list/get/cancel/confirm/run), clusters |
 | **files** | `routers/files.py` | File upload/download |
 | **entities** | `routers/entities.py` | Entity management |
@@ -251,6 +251,39 @@ The mock server maintains in-memory dicts for proteins and ligands. These start 
 3. `tests/fixtures/ligand_*.json`
 
 Ligand IDs are **deterministic** — derived from a SHA-256 hash of the canonical SMILES. This means the same ligand always gets the same ID across test runs, which is important for fixture matching.
+
+### Ligand batch create and search
+
+`POST /data-platform/{org}/ligands/batch/create` models the platform's endpoint as the SDK understands it. The behaviour below is that working model, read from the endpoint's schema and from how the SDK is written to survive it; it has not been checked against a live platform, so treat it as what the SDK assumes rather than as what the platform promises. Code that works against the mock is written for that assumption:
+
+- The whole batch is checked before anything is stored. Two rows that are the same structure (same canonical form, project and variant) fail the request with HTTP 409 and store nothing. A structure the database cannot read is skipped without an error and is absent from the answer. An empty `rows` list is HTTP 400.
+- A structure the project does not have yet is inserted with a new id (13 characters of the Crockford base32 alphabet), unless the row carries its own `id`. The row's `name`, `tags` and `project_id` are stored; a row without a `project_id` lands in the default mock project.
+- A structure the project already has is merged. When the row changes the name or the tags, the ligand gets a new `version` with the new values (its id stays); when the row changes neither, the ligand is returned as it is.
+- The answer lists the inserted records, then the updated ones, then the unchanged ones, each group in reverse input order, and `meta` counts `inserted`, `updated` and `already_existed`. It matches the rows neither in length nor in order, so code that binds ids by position or by count fails against the mock too. Rows are matched by the echoed `name`.
+- A ligand that was deleted is matched like any other by a batch create of its structure, when the mock kept it (see the `soft_delete_ligands` switch under Faults): it comes back as its next version, with the name and tags of the row, and counts as updated. Without that switch a deleted ligand is gone, and the same structure is inserted again with a new id.
+- The batch path is scoped by project. The single create and the update path share one index keyed only on the structure and the variant, and the batch create registers its inserts in it, so a single create or an update that collides with a batch-created ligand gets HTTP 409 even in another project. That asymmetry is the mock's, not a platform behaviour that was checked.
+
+A ligand search with a `project_id` filter matches only the ligands of exactly that project. The pre-loaded ligands belong to the default mock project, so a project of your own starts empty. A `props` entry with the operator `in` can filter on the stored `smiles` column as well as on `canonical_smiles`. `select` is honoured for ligands, and `meta.nextCursor` pages through larger results. The mock clamps a page to 1 to 1,000 rows: a search that asks for more rows than that gets the first 1,000 of them and a `meta.nextCursor`. `search_ligands` follows that cursor, a plain `search` call does not, so a test whose call site asks for one large page sees only the first 1,000 rows here. The 1,000 is the limit the SDK assumes the platform has; the real one was not measured.
+
+### Faults
+
+`tests/mock_server/faults.py` defines `MockFaults`, a small dataclass of switches that make the ligand registration endpoints behave in one chosen, unusual way, most of them by failing. The mock runs in the same process as the tests, so a test changes a field and the next request sees it. All fields default to a falsy value, and with the defaults nothing changes. The `mock_faults` fixture in `tests/conftest.py` hands the shared instance to a test and resets it afterwards.
+
+| Field | What it simulates |
+|---|---|
+| `registration_drop_canonical` | Structures (as sent, or in canonical form) that the database skips silently: not stored, not echoed, no error. |
+| `registration_unechoed` | A number of records that are stored but left out of the answer, so the answer is shorter than what landed. |
+| `registration_timeout_once` | The next batch create stores its rows and then answers HTTP 504, once: the request landed but its answer was lost. |
+| `registration_status_once` | The next batch create answers with the given status without storing anything, once. |
+| `registration_conflict_on_n_rows` | A batch with at least this many rows fails with HTTP 409 and stores nothing. |
+| `canonicalizer_mismatch` | For the listed structures the database stores and returns another valid spelling of the molecule as its canonical form, so a search by the expected canonical form misses it. The stored `smiles` is kept. |
+| `soft_delete_ligands` | Deleting a ligand keeps its record and marks it deleted, as a version of its own, instead of removing it. A batch create of the structure of a deleted ligand then matches it and brings it back as its next version, with the name and tags of the row, and a search that filters on `deleted: false` no longer returns it. |
+
+```{.python notest}
+def test_registration_survives_a_lost_answer(mock_faults):
+    mock_faults.registration_timeout_once = True
+    ...
+```
 
 ### Result-explorer pre-population
 

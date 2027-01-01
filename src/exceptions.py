@@ -10,6 +10,7 @@ __all__ = [
     "PlatformRestrictionError",
     "WorkflowError",
     "StageError",
+    "RegistrationError",
     "MethodDeprecatedError",
     "install_silent_error_handler",
 ]
@@ -182,6 +183,66 @@ class StageError(WorkflowError):
     that is a computation, such as assembling a pool, is simply called again
     once its arguments or its sources are corrected; nothing was left behind.
     """
+
+
+class RegistrationError(WorkflowError):
+    """Registering candidates as platform ligands stopped before any docking.
+
+    It is raised before the first write when the project has no room for the
+    new ligands, or when a look-up of the project's ligands cannot be trusted;
+    while the writing goes on, after a chunk whose create merged into an
+    existing ligand, after a single-row chunk whose ligand the look-up could
+    not find, after a run of single-row chunks that left no ligand at all
+    (``LIGAND_REGISTRATION_PROBE_ROWS`` of them), and when a look-up answer
+    stops being a listing part way through; and after the last write when too
+    many candidates could not be matched to a ligand. Ligands that were created
+    stay in every case. Calling the registration again finds them and sends
+    nothing for them, except where the stop is about a look-up that cannot see
+    them or about rows that leave no ligand: there the message says what has to
+    change first.
+
+    Attributes:
+        registered: Candidates that have a platform ligand (created or found)
+            when the stop came after the first write. It is 0 for a stop before
+            it, even though the look-ups for existing ligands have already run
+            by then.
+        unresolved: Candidates that could not be matched to a ligand.
+        remaining: Candidates that still have to be created: those in chunks
+            that were never sent. It is set for the stop because the project has
+            no room for the new ligands and for every stop during the writing.
+            It is 0 for the other stops.
+        outcome: The partial result of a stop after the first write, or ``None``
+            for a stop before it. It is typed loosely because the result type
+            belongs to the code that raises the error.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        registered: int = 0,
+        unresolved: int = 0,
+        remaining: int = 0,
+        outcome: object | None = None,
+        fix: str | None = None,
+    ):
+        """Store the message, the counts and the partial result.
+
+        Args:
+            message: What went wrong.
+            registered: Candidates that have a platform ligand (0 for a stop
+                before the first write).
+            unresolved: Candidates that could not be matched to a ligand.
+            remaining: Candidates that still have to be created.
+            outcome: The partial result, if there is one (none for a stop
+                before the first write).
+            fix: What the caller can do next.
+        """
+        super().__init__(message, stage="register", fix=fix)
+        self.registered = registered
+        self.unresolved = unresolved
+        self.remaining = remaining
+        self.outcome = outcome
 
 
 def _silent_error_handler(shell, etype, evalue, tb, tb_offset=None):

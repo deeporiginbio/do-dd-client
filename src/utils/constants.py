@@ -883,3 +883,67 @@ source labels per row. ``float64`` columns use NaN for a missing value, and
 value can be missing until it is computed; ``heavy_atoms``, which assembling
 always fills, is a nullable integer. Columns added by later steps (platform
 ids, docking results, ranks) are not listed."""
+
+CANDIDATE_REGISTRATION_CREATED = "created"
+"""Registration of a candidate: the run made the platform ligand, so it owns it."""
+
+CANDIDATE_REGISTRATION_EXISTING = "existing"
+"""Registration of a candidate: the ligand existed before the run (or was merged into)."""
+
+CANDIDATE_REGISTRATION_UNRESOLVED = "unresolved"
+"""Registration of a candidate: no platform ligand could be matched to it."""
+
+LIGAND_TAG_RUN_NAME = "cw_run_name"
+"""Ligand tag key that holds the run's name for the ligand.
+
+Writing it is part of annotating a ligand the run owns, so a ligand that carries
+it was annotated by the run whose session it also carries. Registration reads it
+to tell such a ligand from one an earlier write of the same run merely touched.
+"""
+
+LIGAND_TAG_PARENT = "cw_parent"
+"""Ligand tag key that holds the identifier of the ligand or structure a candidate was derived from."""
+
+LIGAND_TAG_RANK = "cw_rank"
+"""Ligand tag key that holds the rank a candidate reached in the run."""
+
+LIGAND_REGISTRATION_MAX_CHUNK_SIZE = 1000
+"""Largest number of ligands one registration request may carry."""
+
+LIGAND_REGISTRATION_FIRST_CHUNK_ROWS = 1
+"""Rows in each create request of the careful start of a registration.
+
+A look-up that cannot see the project's ligands cannot be told from an empty
+project, so a create is the first chance to see a merge. Every request of the
+careful start carries this many rows, so one such request puts at most this
+many ligands at risk; how many requests the careful start may make before it
+stops is ``LIGAND_REGISTRATION_PROBE_ROWS``.
+"""
+
+LIGAND_REGISTRATION_PROBE_ROWS = 3
+"""Single-row create requests that may leave no ligand before a registration stops.
+
+A row whose create produced no ligand the look-up can find says nothing: the
+database may have skipped its structure, or the look-up may be blind to the
+project's ligands. The registration sends the next row on its own as well, and
+stops once this many rows in a row have left it none the wiser.
+"""
+
+LIGAND_REGISTRATION_UNRESOLVED_TOLERATED = 2
+"""Candidates that may stay unresolved without the share limit stopping the call.
+
+A limit of ``0`` allows none.
+"""
+
+LIGAND_LOOKUP_BATCH_SIZE = 500
+"""Number of structures looked up per search request when finding ligands."""
+
+LIGAND_LOOKUP_KEY_MAX_CHARS = 1000
+"""Longest structure text the platform's canonical look-up accepts.
+
+The platform refuses a longer one for the whole request, so a structure above it
+is not looked up on its canonical form and is not sent for registration.
+"""
+
+LIGAND_REGISTRATION_MAX_SPLIT_DEPTH = 3
+"""How many times a timed-out registration request is split in two before giving up."""

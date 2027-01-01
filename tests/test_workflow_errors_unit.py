@@ -4,7 +4,12 @@ from __future__ import annotations
 
 import pytest
 
-from deeporigin.exceptions import DeepOriginException, StageError, WorkflowError
+from deeporigin.exceptions import (
+    DeepOriginException,
+    RegistrationError,
+    StageError,
+    WorkflowError,
+)
 
 _MESSAGE = "no candidates are left"
 
@@ -46,3 +51,34 @@ def test_workflow_error_defaults_leave_stage_status_and_fix_empty() -> None:
     assert error.status is None
     assert error.footer is None
     assert str(error).count(_MESSAGE) == 1
+
+
+def test_registration_error_defaults_and_attributes() -> None:
+    """A registration error is a workflow error of the register stage with zero counts."""
+    error = RegistrationError("stopped")
+
+    assert isinstance(error, WorkflowError)
+    assert error.stage == "register"
+    assert (error.registered, error.unresolved, error.remaining) == (0, 0, 0)
+    assert error.outcome is None
+    assert error.user_message == "stopped"
+
+
+def test_registration_error_keeps_its_counts_outcome_and_fix() -> None:
+    """The counts, the partial result and the fix are kept as given."""
+    partial = object()
+
+    error = RegistrationError(
+        "too many unresolved",
+        registered=9,
+        unresolved=1,
+        remaining=3,
+        outcome=partial,
+        fix="call again",
+    )
+
+    assert (error.registered, error.unresolved, error.remaining) == (9, 1, 3)
+    assert error.outcome is partial
+    assert error.footer == "call again"
+    with pytest.raises(WorkflowError, match="too many unresolved"):
+        raise error

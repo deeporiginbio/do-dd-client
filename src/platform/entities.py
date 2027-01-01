@@ -47,6 +47,34 @@ def _apply_entity_origin(
         set_dict["origin_entity_id"] = entity_id
 
 
+def _listing_records(response: Any) -> list[Any] | None:
+    """Return the records of one search page, or ``None`` when it is not a listing.
+
+    Args:
+        response: The body of one page of a search.
+
+    Returns:
+        The list under ``data``, or ``None`` when the body is not a mapping
+        with a list there.
+    """
+    records = response.get("data") if isinstance(response, dict) else None
+    return records if isinstance(records, list) else None
+
+
+def _not_a_listing(response: Any) -> dict[str, Any]:
+    """Return a page body that is not a listing, in the shape callers read.
+
+    Args:
+        response: The body of one page of a search.
+
+    Returns:
+        The body itself when it is a mapping, so that a caller which checks the
+        shape of ``data`` sees what came back; otherwise a mapping whose
+        ``data`` is not a list, which says the same thing.
+    """
+    return response if isinstance(response, dict) else {"data": None}
+
+
 def _writable_ligand_set_fields(set_dict: dict[str, Any]) -> dict[str, Any]:
     """Return a ligand create/update ``set`` payload without molprops fields.
 
@@ -415,6 +443,11 @@ class Entities:
         Returns:
             Dictionary containing all search results across pages, with ``data``
             holding the full list of records and ``meta`` from the final response.
+            A page whose body is not a mapping with a list under ``data`` is not
+            a listing and says nothing about what the entity holds, so that body
+            is returned as it came instead of being turned into an empty list of
+            records. A caller that must tell "none" from "no answer" therefore
+            has to check the shape of ``data`` itself.
 
         Raises:
             ValueError: If smiles_list is used together with smiles or
@@ -471,15 +504,44 @@ class Entities:
             existing_props = filter_dict.get("props", [])
             filter_dict["props"] = existing_props + props
 
+        return self._all_pages(
+            filter_dict=filter_dict,
+            select=select,
+            sort=sort,
+            limit=limit,
+            offset=offset,
+        )
+
+    def _all_pages(
+        self,
+        *,
+        filter_dict: dict[str, Any],
+        select: list[str] | None,
+        sort: dict[str, str] | None,
+        limit: int | None,
+        offset: int | None,
+    ) -> dict:
+        """Read every page of a ligand search and return them as one answer.
+
+        Args:
+            filter_dict: The filter, already built.
+            select: Fields to select.
+            sort: Sort order.
+            limit: Largest total number of records, or ``None`` for all of them.
+            offset: Records to skip, on the first page only.
+
+        Returns:
+            The last page's body with ``data`` holding every record read. A
+            page that is not a listing stops the reading and is returned as it
+            came, so that a caller which checks the shape of ``data`` can tell
+            such an answer from an empty result.
+        """
         all_data: list[dict[str, Any]] = []
         cursor: str | None = None
-        is_first_page = True
         response: dict[str, Any] = {}
-
+        page_size = DEFAULT_SEARCH_PAGE_SIZE
         if limit is not None:
             page_size = min(limit, DEFAULT_SEARCH_PAGE_SIZE)
-        else:
-            page_size = DEFAULT_SEARCH_PAGE_SIZE
 
         while True:
             response = self.search(
@@ -487,12 +549,15 @@ class Entities:
                 cursor=cursor,
                 filter_dict=filter_dict,
                 limit=page_size,
-                offset=offset if is_first_page else None,
+                offset=offset,
                 select=select,
                 sort=sort,
             )
-            all_data.extend(response.get("data", []))
-            is_first_page = False
+            offset = None
+            page = _listing_records(response)
+            if page is None:
+                return _not_a_listing(response)
+            all_data.extend(page)
 
             if limit is not None and len(all_data) >= limit:
                 all_data = all_data[:limit]
@@ -617,7 +682,12 @@ class Entities:
             body=body,
         )
 
-    def batch_create_ligands(self, *, rows: list[dict[str, Any]]) -> dict:
+    def batch_create_ligands(
+        self,
+        *,
+        rows: list[dict[str, Any]],
+        retry: bool = True,
+    ) -> dict:
         """Batch create ligands.
 
         Each row should contain at minimum a ``smiles`` key. Optional keys
@@ -625,10 +695,20 @@ class Entities:
         ``formal_charge``, ``molecular_weight``, etc.).  The platform will
         compute ``canonical_smiles``, ``inchi``, and other derived fields.
 
+        The endpoint has no idempotency key. A structure that already exists
+        in the project may be merged into a new version of the existing ligand
+        rather than rejected, with its name and tags overwritten, and the answer
+        does not hold one record per row, so the records have to be matched
+        back to the rows by name. A caller that must know whether a request
+        landed should pass ``retry=False`` and look the rows up after a
+        failure, instead of letting the client send the same request again.
+
         Args:
             rows: List of dicts, each describing one ligand to create.  Every
                 dict must contain ``smiles`` (str).  All other keys are
                 optional and mirror the ``set`` payload of ``create_ligand``.
+            retry: If False, perform a single HTTP attempt (no client-level
+                retries). Defaults to True.
 
         Returns:
             Dictionary containing the batch creation response with a ``data``
@@ -645,6 +725,7 @@ class Entities:
         return self._c.post_json(
             f"/data-platform/{self._c.org_key}/ligands/batch/create",
             body=body,
+            retry=retry,
         )
 
     def update_ligand(
