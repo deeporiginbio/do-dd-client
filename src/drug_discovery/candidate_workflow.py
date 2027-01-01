@@ -348,7 +348,9 @@ def _plain_int(
     """
     if value is None and optional:
         return None
-    if isinstance(value, bool) or not isinstance(value, int | np.integer):
+    if isinstance(value, bool | np.timedelta64) or not isinstance(
+        value, int | np.integer
+    ):
         raise ValueError(f"{name} must be a whole number, got {value!r}")
     number = int(value)
     if (minimum is not None and number < minimum) or (
@@ -418,8 +420,8 @@ def _finite_number(name: str, value: Any, *, positive: bool = False) -> float:
             integer too large for a float is not finite.
     """
     if (
-        isinstance(value, bool)
-        or not isinstance(value, int | float | np.number)
+        isinstance(value, bool | np.timedelta64)
+        or not isinstance(value, int | float | np.integer | np.floating)
         or not _is_finite(value)
     ):
         raise ValueError(f"{name} must be a finite number, got {value!r}")

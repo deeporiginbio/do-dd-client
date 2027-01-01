@@ -936,6 +936,34 @@ def test_numpy_whole_numbers_are_made_plain_ints() -> None:
 
 
 @pytest.mark.parametrize(
+    "value",
+    [
+        np.complex128(1 + 0j),
+        np.timedelta64(1, "s"),
+        np.datetime64("2020-01-01"),
+        1 + 0j,
+    ],
+    ids=["numpy complex", "numpy time delta", "numpy date", "python complex"],
+)
+def test_a_setting_that_is_not_a_real_number_is_refused_with_a_value_error(
+    value: Any,
+) -> None:
+    """A complex number would lose its imaginary part as a float and a time delta is not a count, so neither is taken for a number."""
+    builds: list[Callable[[], Any]] = [
+        lambda: SearchSettings(timeout_seconds=value),
+        lambda: SearchSettings(threshold=value),
+        lambda: SearchSettings(threshold={"ECFP4": 0.4, "MCS": value}),
+        lambda: SearchSettings(limit=value),
+        lambda: EnumerationSettings(seed=value),
+        lambda: RunLimits(poll_interval_seconds=value),
+    ]
+
+    for build in builds:
+        with pytest.raises(ValueError, match="must be a"):
+            build()
+
+
+@pytest.mark.parametrize(
     "kwargs",
     [
         {"enabled": 1},
