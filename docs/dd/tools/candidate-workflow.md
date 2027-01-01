@@ -145,8 +145,9 @@ your organization, outside `max_cost`.
   costs nothing and nothing runs until the call confirms it.
 - **Nothing is confirmed until the quotes fit.** The total of a round's quotes,
   added to what the run has already committed, must fit under the `max_cost`
-  you pass. If it does not, nothing is confirmed and `run()` raises
-  `ApprovalError`.
+  you pass. If it does not, nothing of that round is confirmed and `run()`
+  raises `ApprovalError`; what earlier rounds and earlier calls committed
+  stands.
 - **`max_cost` is required and has no default.** It bounds the sum of the quotes
   the run confirms, for the run id as a whole, so a resumed run cannot spend it
   twice. The SDK compares the platform's quotes with `max_cost` and has no
@@ -194,7 +195,11 @@ cancelled that quote. A probe needs the hit, the protein and the reference pose
 to be on the platform already and the pocket to give a docking box, and it can
 read zero, in which case there is no estimate and the basis is
 `probe quote read 0`. Without either source the
-estimate is `None` and the basis is `unavailable`.
+estimate is `None` and the basis is `unavailable`. If the probe fails, the call
+stops with a `StageError` that says nothing was spent; when the platform stored
+the quote before the answer was lost, one named `quote-probe-` followed by the
+first eight characters of the run id is parked and costs nothing, and
+`client.executions.cancel` cancels it.
 
 `n_shards` and `estimated_cost` both count the first round of shards over the
 candidates. The further rounds that dock the ligands that came back without a
@@ -238,7 +243,7 @@ The reasons you will meet:
 | `registration_unresolved` | A candidate could not be matched to a project ligand. `run()` lists it in `workflow.dropped`. A table with such a row that is given to the docking step on its own (see [Using the pieces on their own](#using-the-pieces-on-their-own)) keeps the row, which ends `skipped` with this reason and counts as a gap |
 | `execution_failed` | A search or an enumeration failed, after the attempts allowed |
 | `no_pose`, `cost_cap`, `ingestion_pending` | A candidate was docked and got no pose, it was not docked because of the cap, or its results were not stored in time |
-| `update_failed`, `annotate_skipped_existing` | Annotation: a rename that failed, or a ligand the project already had that was left alone |
+| `update_failed`, `annotate_skipped_existing` | Annotation: a rename that failed, or a ligand the run did not create (one the project already had, or one that a create of the run merged into) that was left alone |
 
 `workflow.dropped` lists the candidates that were removed, one row each, with
 the columns `smiles`, `source`, `stage`, `reason` and `detail`.
@@ -346,7 +351,9 @@ because the executions alone cannot say why a run ended: read `has_gaps` and the
 stage counts. The `has_gaps` a run establishes covers the candidates that ended
 `failed` or `skipped`, and not one whose result is only not readable yet
 (`pending`), because calling again reads it; a deep status cannot tell the two
-apart, so it counts that one too. It also carries `committed_cost`, `quoted_cost`, `free_docked`
+apart, so it counts that one too and says so in a note: a docking execution
+that finished a moment ago may not have its results stored yet, so call it
+again before treating those candidates as failed. It also carries `committed_cost`, `quoted_cost`, `free_docked`
 and the executions. `workflow.status(deep=True)` reads the docking results too
 and is slower. `workflow.cancel()` cancels every execution of the run that can
 still be cancelled, parked quotes included. An enumeration the service has taken
@@ -510,7 +517,8 @@ it is handled as described next. If it is never quoted, the call stops with a
 `StageError` that names it, and nothing was confirmed in that round (what the
 run committed before stands): cancel it with `client.executions.cancel` and the
 id in the message, then call again with the same run id, which makes a new
-execution for the shard, or start over with a new run id.
+execution for the shard. A new run id pays for every shard again, the ones the
+run has scored included.
 
 **A ligand the docking tool refuses.** The tool checks every ligand when a
 docking execution is created and rejects the whole execution for one it cannot
@@ -562,7 +570,7 @@ are not ranked.
 | `selected_by` | Which part of the budget took it: `score` (the most similar rows, on `similarity`), `diversity`, `coverage` or `fill`, or `all` when the pool was no larger than the budget |
 | `similarity` | Tanimoto similarity of the structure to the hit, on Morgan fingerprints |
 | `ligand_id` | The platform ligand the candidate is registered as. Two spellings of one new molecule share a ligand, and a ligand is ranked once |
-| `registration` | `created` (a ligand this run made and owns), `existing` (one the project already had) or `unresolved` |
+| `registration` | `created` (a ligand this run made and owns), `existing` (one the project already had, or one that a create of this run merged into) or `unresolved` |
 | `dock_status` | `scored`, `failed`, `skipped` (not docked, for example because of the cap, or because the row has no ligand) or `pending` (not docked yet, or its results are not stored yet) |
 | `dock_reason` | Why a candidate is not `scored`, as one of the reason codes above: `no_pose`, `cost_cap`, `dock_preflight_rejected`, `ingestion_pending` or `registration_unresolved` |
 | `dock_order` | The order the candidates were given to the docking step, most promising first |
@@ -594,9 +602,16 @@ A row whose pose carries no flag has `dock_constrained` missing and is ranked.
 
 **Annotation.** The ligands of the final batch that the run created are renamed
 `<run_name>-<rank>`, with the rank padded with zeros to at least four digits, and tagged with the run name,
-the hit they were derived from and the rank. A ligand that the project already had (`registration` is
-`existing`) is never renamed or tagged, whatever its rank; its rank is in the
-returned table. The run name defaults to `run-` and the first 8 characters of
+the hit they were derived from and the rank. A ligand counts as the run's own
+when any candidate on it is `created`. A ligand that every candidate on it
+reports as `existing` is never renamed or tagged, whatever its rank: it is one
+the project already had, or one that a create of the run merged into, which the
+registration has already given the name and tags of its candidate. Its rank is
+in the returned table, and the log says how many candidates of the final batch
+were left alone. A ligand that the run made and that a second candidate of the
+run merged into is reported as `existing` by a later call unless an earlier call
+annotated it, so a run whose final batch first reaches such a ligand on a later
+call leaves it unannotated. The run name defaults to `run-` and the first 8 characters of
 the run id, and the tag also tells a later call that the run annotated the
 ligand. The platform accepts at most 256 characters in a ligand name, so a
 `run_name` of more than 251 characters raises a `ValueError` when the workflow
@@ -606,8 +621,8 @@ A later call settles on the final batch of the last call: a ligand of the run
 that left the batch is given its candidate id back as a name and loses the run
 and rank tags, keeping the tag that says what it was derived from, and the
 annotate stage notes how many were taken back (`retracted:<n>`, and
-`retraction_failed:<n>` for the ones the platform refused). A ligand the project
-already had is left alone here too. The take-back goes by the run name of the
+`retraction_failed:<n>` for the ones the platform refused). A ligand that no
+candidate of the run made is left alone here too. The take-back goes by the run name of the
 call: if you change `run_name` between calls of one run id, the final batch is
 named under the new name and the ligands that left it keep the names and tags
 the old name gave them.
@@ -866,6 +881,9 @@ first, confirm within a cap, read back by ligand), `read_scores` and
   site.
 - **The enumerator service handles one request at a time**, so sites are
   enumerated one after the other (`EnumerationSettings.max_parallel_sites`).
+  When sites do run together, the first error ends the wait without waiting for
+  the sites that are still running, a platform restriction is raised ahead of
+  any other error, and the errors that are not raised are logged.
 - **Ligand registration creates project ligands for every candidate**, up to
   `budget`. The SDK cannot read how many more ligands your project may take.
   Check that yourself and set `RunLimits.ligand_headroom`: a run that would

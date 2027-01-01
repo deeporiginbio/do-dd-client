@@ -1047,8 +1047,12 @@ def test_the_page_says_what_becomes_of_an_execution_the_platform_has_not_quoted_
         "and nothing was confirmed in that round (what the run committed before "
         "stands): cancel it with `client.executions.cancel` and the id in the "
         "message, then call again with the same run id, which makes a new "
-        "execution for the shard, or start over with a new run id."
+        "execution for the shard. A new run id pays for every shard again, the "
+        "ones the run has scored included."
     ) in text
+    assert "A new run id pays for every shard again." in inspect.getsource(
+        sharded_docking._Driver._await_quote
+    )
 
 
 def test_the_page_says_how_long_a_run_name_can_be():
@@ -1078,3 +1082,84 @@ def test_the_page_says_a_round_that_scored_nothing_is_not_docked_again():
         "candidates end the same way, and their detail says so."
     ) in text
     assert "unreadable rather than missing" in sharded_docking._DETAIL_NONE_READ
+
+
+def test_the_page_says_the_cap_stops_the_round_and_what_earlier_rounds_committed_stands():
+    """A cap that stops a call leaves what was confirmed before it standing: the page and the text of run say so alike."""
+    page = _unwrapped_page()
+    run_doc = " ".join(CandidateWorkflow.run.__doc__.split())
+
+    assert (
+        "If it does not, nothing of that round is confirmed and `run()` raises "
+        "`ApprovalError`; what earlier rounds and earlier calls committed stands."
+    ) in page
+    assert "nothing more is confirmed" in run_doc
+    assert (
+        "nothing of that round was, and what earlier rounds and earlier calls "
+        "committed stands"
+    ) in run_doc
+
+
+def test_the_page_says_the_deep_status_notes_results_that_may_not_be_stored_yet():
+    """The note the deep status adds is the one the page describes."""
+    page = _unwrapped_page()
+
+    assert (
+        "so it counts that one too and says so in a note: a docking execution that "
+        "finished a moment ago may not have its results stored yet, so call it "
+        "again before treating those candidates as failed."
+    ) in page
+    assert "call status(deep=True) again before treating" in (
+        inspect.getsource(CandidateWorkflow._deep)
+    )
+
+
+def test_the_page_says_what_a_failed_price_probe_leaves_behind():
+    """The quote that a lost answer can leave is named as the code names it, and it costs nothing."""
+    page = _unwrapped_page()
+
+    assert (
+        "If the probe fails, the call stops with a `StageError` that says nothing "
+        "was spent; when the platform stored the quote before the answer was lost, "
+        "one named `quote-probe-` followed by the first eight characters of the run "
+        "id is parked and costs nothing, and `client.executions.cancel` cancels it."
+    ) in page
+    assert 'probe_name = f"quote-probe-{self._run_id[:8]}"' in inspect.getsource(
+        CandidateWorkflow._probe_quote
+    )
+
+
+def test_the_page_says_how_sites_that_run_together_report_an_error():
+    """Sites enumerated together are waited for like the two stages are."""
+    page = _unwrapped_page()
+
+    assert (
+        "When sites do run together, the first error ends the wait without waiting "
+        "for the sites that are still running, a platform restriction is raised "
+        "ahead of any other error, and the errors that are not raised are logged."
+    ) in page
+    assert "self._collect(pending)" in inspect.getsource(
+        CandidateWorkflow._enumeration_stage
+    )
+
+
+def test_the_page_says_when_a_ligand_is_the_runs_own_for_the_annotation():
+    """The ownership rule of the annotation is the one the page and the text of run give."""
+    page = _unwrapped_page()
+    run_doc = " ".join(CandidateWorkflow.run.__doc__.split())
+
+    assert (
+        "A ligand counts as the run's own when any candidate on it is `created`. A "
+        "ligand that every candidate on it reports as `existing` is never renamed or "
+        "tagged, whatever its rank: it is one the project already had, or one that a "
+        "create of the run merged into, which the registration has already given the "
+        "name and tags of its candidate."
+    ) in page
+    assert (
+        "A ligand is the run's own when a candidate bound to it is ``created``"
+    ) in run_doc
+    assert (
+        "A ligand that the run made and that a second candidate of the run merged "
+        "into is reported as `existing` by a later call unless an earlier call "
+        "annotated it"
+    ) in page

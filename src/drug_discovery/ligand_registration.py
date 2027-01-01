@@ -1592,7 +1592,9 @@ def register_ligands(
     that broke after the request was sent, looks up what
     landed and sends only the rest, in two halves, down to a depth of 3; rows
     left after that are unresolved. A platform restriction is logged and raised
-    as it is. Any other error propagates. Nothing is sent twice blindly, because
+    as it is. Any other error propagates; when rows sent one at a time fail for
+    different reasons, a platform restriction is raised ahead of the error of
+    an earlier row, and the errors that are not raised are logged. Nothing is sent twice blindly, because
     the client's own retries are switched off for these requests, and nothing
     sleeps. Calling again with the same inputs finds what was created and sends
     nothing for it, except for a candidate that shares its ligand with another
