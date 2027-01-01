@@ -177,7 +177,9 @@ enumerator 1.1.27 or newer: an older version rejects the whole request, naming
 `target_count` and `seed` as properties it did not expect. The SDK pins
 the enumerator by major version and so runs the newest release of that line,
 which picks the inputs up as soon as a release carries them; pass `tool_version`
-yourself to run a specific one.
+yourself to run a specific one. When the platform refuses a request that sets
+either input, the error keeps the platform's own message and adds which release
+accepts them, as a hint to check against that message.
 
 To recognise a run later, set a `name` before calling `run()` (for example
 `analogue.name = "site-1"`). The name is stored with the execution.
