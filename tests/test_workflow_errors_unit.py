@@ -163,6 +163,17 @@ def test_run_mismatch_error_is_not_a_stage_error() -> None:
     assert "RunMismatchError" in deeporigin.exceptions.__all__
 
 
+def test_the_advice_a_run_mismatch_error_gives_by_default_is_a_public_name() -> None:
+    """The docstring of ``fix`` points to the constant, so a caller can import it."""
+    exported = deeporigin.exceptions.__all__
+
+    assert "RUN_MISMATCH_FIX" in exported
+    assert all(hasattr(deeporigin.exceptions, name) for name in exported)
+    assert RunMismatchError("inputs changed").footer == (
+        deeporigin.exceptions.RUN_MISMATCH_FIX
+    )
+
+
 def test_run_mismatch_error_carries_the_stage_and_status_like_its_siblings() -> None:
     """The raiser can say which stage stopped and in what state, as elsewhere."""
     state = object()

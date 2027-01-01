@@ -326,6 +326,27 @@ def test_get_hands_back_a_body_that_is_not_a_page_of_records() -> None:
         assert "data" not in response
 
 
+@pytest.mark.parametrize(
+    "method",
+    ["get", "get_poses", "get_pockets", "get_prepared_systems", "get_abfe_results"],
+)
+def test_every_getter_says_a_body_that_is_not_a_page_comes_back_as_it_came(
+    method: str,
+) -> None:
+    """The getters hand back such a body, and each says that ``data`` may then be missing."""
+    fake_client = _RecordingResultsClient([{"error": "boom", "statusCode": 500}])
+    results = Results(fake_client)  # type: ignore[arg-type]
+    call = getattr(results, method)
+
+    response = (
+        call(limit=None) if method != "get" else call(result_type="pose", limit=None)
+    )
+
+    assert response == {"error": "boom", "statusCode": 500}
+    returns = " ".join(call.__doc__.split("Returns:")[1].split("Raises:")[0].split())
+    assert "may be missing or ``None``" in returns
+
+
 def test_get_hands_back_a_body_that_is_not_a_mapping() -> None:
     """A body that is not a mapping at all cannot be read as records either."""
     fake_client = _RecordingResultsClient([])
