@@ -79,13 +79,15 @@ a source that disagrees named rather than silently excluded later.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from fractions import Fraction
 from functools import lru_cache
 import math
 import operator
 import sys
+import threading
 from types import MappingProxyType
 from typing import Any, Literal
 import warnings
@@ -934,13 +936,11 @@ def _warn_key_overwritten(work: pd.DataFrame, keys: Sequence[str | None]) -> Non
         if _held_something_else(was, now)
     )
     if replaced:
-        warnings.warn(
+        _warn(
             f"deduplicate: column {CANDIDATE_STRUCTURE_KEY_COLUMN!r} already held "
             f"a value for {replaced} of {len(existing)} rows that is not the "
             "normalized structure, and was overwritten with it. Rename that "
-            "column first to keep what it held.",
-            UserWarning,
-            stacklevel=_caller_stacklevel(),
+            "column first to keep what it held."
         )
 
 
@@ -995,6 +995,49 @@ def _caller_stacklevel() -> int:
     return level
 
 
+# Whether this module warns is a property of the thread that calls it. A caller
+# that reports the same facts itself asks for quiet around its own calls, and a
+# call that another thread makes at the same moment still warns. The filters of
+# the warnings module cannot do that: they belong to the whole process, and a
+# thread that changes them and puts them back is undone by any other thread that
+# does the same while it is inside (pandas does, whenever it checks a dtype), so
+# a rule meant for one call could stay for good.
+_THREAD = threading.local()
+
+
+@contextmanager
+def _quiet() -> Iterator[None]:
+    """Keep the warnings of this module from being shown to calls of this thread.
+
+    Only the calls made by the thread that enters the block are affected, and
+    only until the block ends, whether it ends normally or with an error. Blocks
+    nest. The warning filters of the process are not touched.
+
+    Yields:
+        Nothing.
+    """
+    depth = getattr(_THREAD, "quiet", 0)
+    _THREAD.quiet = depth + 1
+    try:
+        yield
+    finally:
+        _THREAD.quiet = depth
+
+
+def _warn(message: str) -> None:
+    """Warn the caller of a function of this module, unless this thread asked for quiet.
+
+    The warning points at the first frame outside this module, so it names the
+    line that made the call.
+
+    Args:
+        message: The text of the warning.
+    """
+    if getattr(_THREAD, "quiet", 0):
+        return
+    warnings.warn(message, UserWarning, stacklevel=_caller_stacklevel())
+
+
 def _warn_excluded(
     excluded: int, total: int, column: str, caller: str, what: str
 ) -> None:
@@ -1006,12 +1049,10 @@ def _warn_excluded(
     without a signal.
     """
     if excluded:
-        warnings.warn(
+        _warn(
             f"{caller}: {excluded} of {total} rows have no usable structure in "
             f"column {column!r} ({what}) and were excluded. Check that every "
-            "source names its structure column the same way.",
-            UserWarning,
-            stacklevel=_caller_stacklevel(),
+            "source names its structure column the same way."
         )
 
 
@@ -2132,18 +2173,14 @@ def _check_score_column(
             "cannot be used to rank rows."
         )
     if unreadable:
-        warnings.warn(
+        _warn(
             f"{caller}: {unreadable} of {len(df)} values in score column "
-            f"{score_column!r} are not numeric and are treated as having no score.",
-            UserWarning,
-            stacklevel=_caller_stacklevel(),
+            f"{score_column!r} are not numeric and are treated as having no score."
         )
     elif not present:
-        warnings.warn(
+        _warn(
             f"{caller}: no row has a value in score column {score_column!r}, so "
-            "nothing can be ranked by score.",
-            UserWarning,
-            stacklevel=_caller_stacklevel(),
+            "nothing can be ranked by score."
         )
 
 
