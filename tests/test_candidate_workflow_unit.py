@@ -568,13 +568,24 @@ def test_exclude_is_read_once_so_a_generator_is_not_consumed() -> None:
 
 @pytest.mark.parametrize(
     ("argument", "value"),
-    [("shares", 5), ("exclude", 5), ("shares", "score"), ("exclude", object())],
+    [
+        ("shares", 5),
+        ("exclude", 5),
+        ("shares", "score"),
+        ("exclude", object()),
+        ("property_filters", 5),
+        ("property_filters", object()),
+        ("fixed_core", 5),
+        ("fixed_core", ""),
+        ("client", 5),
+        ("client", "a client"),
+    ],
 )
 def test_an_argument_of_the_wrong_type_is_refused_as_a_value_error(
     argument: str, value: Any
 ) -> None:
-    """Every bad argument of the constructor is a ValueError naming it, not the type error of the first thing that tried to use it."""
-    with pytest.raises(ValueError, match=argument):
+    """Every plain-value or settings argument of the constructor is a ValueError naming it, not the type error of the first thing that tried to use it."""
+    with pytest.raises(ValueError, match=rf"^{argument} "):
         make_workflow(**{argument: value})
 
 

@@ -2029,9 +2029,11 @@ class CandidateWorkflow:
             limits: Time and attempt limits.
 
         Raises:
-            ValueError: If an argument is not valid (the message names it), the
-                core does not match the hit or the hit has no group outside it, or
-                no project is given.
+            ValueError: If an argument is of the wrong type or outside its range
+                (the message names it; the protein, the pocket and the reference
+                pose are not type-checked here, and a wrong one fails when the
+                run first uses it), the core does not match the hit or the hit
+                has no group outside it, or no project is given.
             RunMismatchError: If this run id is already bound to another project
                 in this session.
         """
@@ -2062,8 +2064,11 @@ class CandidateWorkflow:
         self._fixed_core_scope = _checked_choice(
             "fixed_core_scope", fixed_core_scope, _SCOPES
         )
-        self._property_filters = checked_filters(property_filters)
+        self._property_filters = checked_filters(
+            _checked_iterable("property_filters", property_filters)
+        )
         self._exclude = checked_exclude(_checked_iterable("exclude", exclude))
+        fixed_core = _optional_text("fixed_core", fixed_core)
         self._fixed_core = core if fixed_core is None else fixed_core
         checked_core(self._fixed_core, self._core_format, self._fixed_core_scope)
         self._protein = protein
@@ -2074,7 +2079,7 @@ class CandidateWorkflow:
         self._sites = attachment_sites(
             self._hit_smiles, core, core_format=self._core_format
         )
-        base = client if client is not None else DeepOriginClient()
+        base = _checked_settings("client", client, DeepOriginClient)
         self._project_id = _checked_project(project_id, base)
         self._client = _build_run_client(
             base, run_id=self._run_id, project_id=self._project_id
