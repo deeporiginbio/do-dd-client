@@ -1044,6 +1044,9 @@ def test_duplicate_structure_keys_are_rejected() -> None:
         ({"max_unresolved_fraction": 1.1}, "max_unresolved_fraction"),
         ({"max_unresolved_fraction": "0.1"}, "max_unresolved_fraction"),
         ({"max_workers": 0}, "max_workers"),
+        ({"allow_merges": "no"}, "allow_merges"),
+        ({"allow_merges": 1}, "allow_merges"),
+        ({"allow_merges": None}, "allow_merges"),
     ],
 )
 def test_invalid_settings_are_rejected_before_any_call(
@@ -1806,10 +1809,16 @@ def test_registration_timeout_resends_only_missing_rows_in_halves() -> None:
         TimeoutError("timed out"),
         http_error(504),
         http_error(408),
+        httpx.ReadError("connection reset by peer"),
+        httpx.WriteError("broken pipe"),
+        httpx.CloseError("closed while answering"),
+        httpx.RemoteProtocolError("server disconnected without sending a response"),
     ],
 )
-def test_every_kind_of_timeout_is_looked_up_then_resent(error: BaseException) -> None:
-    """Client timeouts, builtin timeouts and HTTP 408 or 504 all take the same path."""
+def test_every_kind_of_lost_answer_is_looked_up_then_resent(
+    error: BaseException,
+) -> None:
+    """Timeouts, HTTP 408 or 504 and a connection that broke after the request was sent take the same path."""
     fake = FakeEntities()
     state = {"first": True}
 
@@ -1824,6 +1833,67 @@ def test_every_kind_of_timeout_is_looked_up_then_resent(error: BaseException) ->
 
     assert [len(call) for call in fake.creates] == [4, 2, 2]
     assert set(outcome.table["registration"]) == {CREATED}
+
+
+def test_a_dropped_connection_after_the_write_landed_is_looked_up_and_not_sent_again() -> (
+    None
+):
+    """A connection that breaks after the rows were stored is not a reason to send them a second time."""
+    fake = FakeEntities()
+    state = {"first": True}
+
+    def fault(rows: list[dict[str, Any]]) -> Fault | None:
+        if state["first"]:
+            state["first"] = False
+            return Fault(
+                httpx.ReadError("connection reset by peer"), lands=lambda row: True
+            )
+        return None
+
+    fake.fault = fault
+    outcome = register(fake, make_candidates(4))
+
+    assert [len(call) for call in fake.creates] == [4]
+    assert set(outcome.table["registration"]) == {CREATED}
+    assert outcome.table["ligand_id"].is_unique
+
+
+def test_a_dropped_connection_of_a_single_row_in_the_fallback_is_looked_up_not_resent() -> (
+    None
+):
+    """The single-row fallback treats a broken connection like a timeout."""
+    fake = FakeEntities()
+    candidates = make_candidates(4)
+    slow = candidates.loc[2, "structure_key"]
+
+    def fault(rows: list[dict[str, Any]]) -> Fault | None:
+        if len(rows) > 1:
+            return Fault(http_error(409))
+        if rows[0]["smiles"] == slow:
+            return Fault(
+                httpx.RemoteProtocolError("server disconnected"),
+                lands=lambda row: True,
+            )
+        return None
+
+    fake.fault = fault
+
+    outcome = register(fake, candidates)
+
+    singles = [call[0]["smiles"] for call in fake.creates[1:]]
+    assert singles.count(slow) == 1
+    assert set(outcome.table["registration"]) == {CREATED}
+
+
+def test_a_connection_that_was_never_made_is_not_taken_for_a_lost_answer() -> None:
+    """Nothing can have landed through a connection that was not made, so the call stops."""
+    fake = FakeEntities()
+    fake.fault = lambda rows: Fault(httpx.ConnectError("refused"))
+
+    with pytest.raises(httpx.ConnectError):
+        register(fake, make_candidates(3))
+
+    assert len(fake.creates) == 1, "nothing was looked up or sent again"
 
 
 def test_timeout_that_keeps_happening_stops_at_depth_three() -> None:
