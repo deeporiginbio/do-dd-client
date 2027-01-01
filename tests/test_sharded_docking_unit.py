@@ -3919,6 +3919,26 @@ def test_an_unquoted_execution_the_tool_rejects_while_the_call_waits_for_it_is_i
     )
 
 
+def test_the_listing_of_the_call_reaches_the_read_of_an_execution_found_after_its_wait(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """What the wait finds is read with the listing, so the halves an earlier call made can be adopted."""
+    seen: list[int] = []
+    read = sharded_docking._Driver._read_created
+
+    def spy(self: Any, shard: Any, rows: Any) -> Any:
+        seen.append(len(rows))
+        return read(self, shard, rows)
+
+    monkeypatch.setattr(sharded_docking._Driver, "_read_created", spy)
+    platform = FakePlatform(rejections={"L003": UNSUPPORTED_ELEMENT})
+    platform.create_script[:] = ["landed_504_checking"]
+
+    run_dock(platform, candidates_of(8), settings=ISOLATING)
+
+    assert any(seen), "the wait hands over the listing it found the execution in"
+
+
 def test_a_create_that_landed_as_a_rejection_is_isolated_too() -> None:
     """A create that raised an error but landed as a rejection is found by listing and isolated like any other."""
     platform = FakePlatform(rejections={"L003": UNSUPPORTED_ELEMENT})

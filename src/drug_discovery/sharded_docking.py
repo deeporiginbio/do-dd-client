@@ -334,24 +334,28 @@ def _require_text(name: str, value: Any) -> None:
         raise ValueError(f"{name} must be a string, got {value!r}")
 
 
-def _check_isolation_settings(max_rejected_fraction: Any, prescreen: Any) -> None:
+def _check_isolation_settings(max_rejected_fraction: Any, prescreen: Any) -> float:
     """Check the settings that govern the tool's input checks.
 
     Args:
         max_rejected_fraction: The share of a round's ligands that may be rejected.
         prescreen: Whether to screen the candidates locally.
 
+    Returns:
+        The fraction as a plain ``float``.
+
     Raises:
         ValueError: If the fraction is not a finite number from 0 to 1, or
             ``prescreen`` is not a ``bool``.
     """
-    _require_number("max_rejected_fraction", max_rejected_fraction)
-    if not 0 <= max_rejected_fraction <= 1:
+    fraction = _require_number("max_rejected_fraction", max_rejected_fraction)
+    if not 0 <= fraction <= 1:
         raise ValueError(
             f"max_rejected_fraction must be from 0 to 1, got {max_rejected_fraction}"
         )
     if not isinstance(prescreen, bool):
         raise ValueError(f"prescreen must be True or False, got {prescreen!r}")
+    return fraction
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -471,7 +475,11 @@ class DockingSettings:
                 _require_text(name, value)
         if self.mcs_smarts is not None and self.mcs_smiles is not None:
             raise ValueError("mcs_smarts and mcs_smiles are mutually exclusive")
-        _check_isolation_settings(self.max_rejected_fraction, self.prescreen)
+        object.__setattr__(
+            self,
+            "max_rejected_fraction",
+            _check_isolation_settings(self.max_rejected_fraction, self.prescreen),
+        )
         object.__setattr__(
             self, "allowed_elements", checked_elements(self.allowed_elements)
         )
