@@ -55,6 +55,7 @@ nav = [
   ]},
   {"Reference" = [
     {"chemistry" = "dd/ref/chemistry.md"},
+    {"candidate selection" = "dd/ref/candidate_selection.md"},
     {"plots" = "dd/ref/plots.md"},
     {"structures" = [
       {"Ligand" = "dd/ref/ligand.md"},
