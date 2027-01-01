@@ -57,6 +57,7 @@ from deeporigin import auth
 from deeporigin.drug_discovery.candidate_pool import (
     DEFAULT_PROPERTY_FILTERS,
     StageCount,
+    _AmbiguousCore,
     assemble_candidates,
     attachment_sites,
     checked_core,
@@ -2076,9 +2077,17 @@ class CandidateWorkflow:
         self._reference_ligand = reference_ligand
         self._reference_pose = reference_pose
         self._hit_smiles = _checked_hit_smiles(reference_ligand)
-        self._sites = attachment_sites(
-            self._hit_smiles, core, core_format=self._core_format
-        )
+        try:
+            self._sites = attachment_sites(
+                self._hit_smiles, core, core_format=self._core_format
+            )
+        except _AmbiguousCore as error:
+            raise ValueError(
+                "the core matches the hit in more than one place, so its position "
+                "is ambiguous; make the core more specific, or call "
+                "attachment_sites yourself with allow_multiple_matches=True to "
+                "see which match it would use"
+            ) from error
         base = _checked_settings("client", client, DeepOriginClient)
         self._project_id = _checked_project(project_id, base)
         self._client = _build_run_client(

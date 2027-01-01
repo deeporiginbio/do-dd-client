@@ -31,6 +31,7 @@ import pytest
 from deeporigin.drug_discovery import Ligand, candidate_workflow
 from deeporigin.drug_discovery.candidate_pool import (
     assemble_candidates,
+    attachment_sites,
     enumeration_to_candidates,
     search_hits_to_candidates,
 )
@@ -550,6 +551,26 @@ def test_bad_core_or_hit_without_substituents_fails_at_construction() -> None:
         make_workflow(core="C1CCCCC1N")
     with pytest.raises(ValueError):
         make_workflow(core=HIT)
+
+
+def test_an_ambiguous_core_is_refused_without_offering_an_argument_the_workflow_lacks() -> (
+    None
+):
+    """The helper offers allow_multiple_matches; the workflow has no such argument, so its message points at the helper instead."""
+    hit = "Cc1ccc(NC(=O)c2ccc(NC(=O)c3ccc(C)cc3)cc2)cc1"
+
+    with pytest.raises(ValueError, match="more than one place") as helper:
+        attachment_sites(hit, CORE, core_format="smiles")
+    with pytest.raises(ValueError, match="more than one place") as built:
+        make_workflow(reference_ligand=hit_ligand(hit))
+
+    assert "pass allow_multiple_matches=True" in str(helper.value)
+    assert (
+        "allow_multiple_matches" not in inspect.signature(CandidateWorkflow).parameters
+    )
+    assert "pass allow_multiple_matches" not in str(built.value)
+    assert "make the core more specific" in str(built.value)
+    assert "call attachment_sites yourself" in str(built.value)
 
 
 def test_sites_are_the_groups_outside_the_core() -> None:
