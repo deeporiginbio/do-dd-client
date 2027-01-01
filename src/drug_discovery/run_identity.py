@@ -859,9 +859,17 @@ def list_runs(
         that were confirmed, see :func:`counts_toward_cost`) and ``n_docking``.
 
     Raises:
+        ValueError: If ``created_after`` is neither a ``datetime``, a string nor
+            ``None`` (a plain date is refused: say at which time of the day it
+            starts). Nothing was requested.
         StageError: If a page of the platform's answer is not a list of
             executions, or the listing ends before the platform's own count.
     """
+    if created_after is not None and not isinstance(created_after, str | datetime):
+        raise ValueError(
+            "created_after must be a datetime, an ISO string or None, got "
+            f"{created_after!r}"
+        )
     rows = _list_pages(client, project_id=project_id, created_after=created_after)
     records = _own_rows(rows, lambda record: _is_a_run_of_its_own(record, project_id))
     frame = order_executions(_frame(records, _RECORD_DTYPES))

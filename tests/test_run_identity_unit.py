@@ -1513,6 +1513,31 @@ def test_list_runs_passes_created_after_and_handles_nothing_found() -> None:
     assert "states" in runs.columns
 
 
+@pytest.mark.parametrize(
+    "bound", [datetime.date(2026, 1, 1), 12345, 1.5, True, ["2026-01-01"]]
+)
+def test_list_runs_refuses_a_lower_bound_that_is_not_an_instant_before_any_request(
+    bound: object,
+) -> None:
+    """A date, a number or a bool is not an instant: the error names the argument and nothing is requested."""
+    client = FakeClient([make_dto(name="my own run")])
+
+    with pytest.raises(ValueError, match="created_after must be a datetime"):
+        list_runs(client, project_id=PROJECT, created_after=bound)  # type: ignore[arg-type]
+
+    assert client.executions.calls == []
+
+
+def test_list_runs_accepts_a_datetime_lower_bound() -> None:
+    """A timezone-aware datetime is passed on as it is."""
+    client = FakeClient([make_dto(name="my own run")])
+    bound = datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)
+
+    list_runs(client, project_id=PROJECT, created_after=bound)
+
+    assert client.executions.calls[0]["created_after"] == bound
+
+
 def test_list_runs_orders_runs_by_their_oldest_execution_and_ignores_input_order() -> (
     None
 ):
