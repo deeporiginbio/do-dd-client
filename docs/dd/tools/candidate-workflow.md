@@ -191,8 +191,9 @@ The estimate is an estimate, and `estimate_basis` says where it comes from:
 `caller unit price` when you passed `unit_price=`, or `probe quote` when
 `probe_price=True` asked the platform to quote docking the hit alone and then
 cancelled that quote. A probe needs the hit, the protein and the reference pose
-to be on the platform already, and it can read zero, in which case there is no
-estimate and the basis is `probe quote read 0`. Without either source the
+to be on the platform already and the pocket to give a docking box, and it can
+read zero, in which case there is no estimate and the basis is
+`probe quote read 0`. Without either source the
 estimate is `None` and the basis is `unavailable`.
 
 `n_shards` and `estimated_cost` both count the first round of shards over the
@@ -506,10 +507,10 @@ lost can leave an execution that is stored as created, with no quote. The next
 call waits for it, for up to 15 minutes, and then reads it as the answer to a
 create: it is quoted and confirmed like any other, or the tool rejected it and
 it is handled as described next. If it is never quoted, the call stops with a
-`StageError` that names it, and nothing was confirmed: cancel it with
-`client.executions.cancel` and the id in the message, then call again with the
-same run id, which makes a new execution for the shard, or start over with a new
-run id.
+`StageError` that names it, and nothing was confirmed in that round (what the
+run committed before stands): cancel it with `client.executions.cancel` and the
+id in the message, then call again with the same run id, which makes a new
+execution for the shard, or start over with a new run id.
 
 **A ligand the docking tool refuses.** The tool checks every ligand when a
 docking execution is created and rejects the whole execution for one it cannot

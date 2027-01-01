@@ -1015,6 +1015,22 @@ def test_the_page_says_which_twin_proceeds_when_two_executions_share_a_name():
     ) in text
 
 
+def test_the_page_and_the_docstrings_say_what_a_probe_and_a_run_need_of_the_pocket():
+    """A price probe builds the docking inputs of one ligand, so it refuses a pocket without a box before any request, as a run does."""
+    text = _unwrapped_page()
+
+    assert (
+        "A probe needs the hit, the protein and the reference pose to be on the "
+        "platform already and the pocket to give a docking box"
+    ) in text
+    plan_doc = " ".join(CandidateWorkflow.plan.__doc__.split())
+    assert "the pocket must give a docking box" in plan_doc
+    assert "the pocket gives no usable docking box" in plan_doc
+    run_doc = " ".join(CandidateWorkflow.run.__doc__.split())
+    assert "if the protein has neither an id nor a way to be registered" in run_doc
+    assert "or if the pocket gives no usable docking box" in run_doc
+
+
 def test_the_page_says_what_becomes_of_an_execution_the_platform_has_not_quoted_yet():
     """The wait the page names is the one the driver makes, and the way out it gives is the one the error gives."""
     text = _unwrapped_page()
@@ -1028,9 +1044,10 @@ def test_the_page_says_what_becomes_of_an_execution_the_platform_has_not_quoted_
     ) in text
     assert (
         "If it is never quoted, the call stops with a `StageError` that names it, "
-        "and nothing was confirmed: cancel it with `client.executions.cancel` and "
-        "the id in the message, then call again with the same run id, which makes a "
-        "new execution for the shard, or start over with a new run id."
+        "and nothing was confirmed in that round (what the run committed before "
+        "stands): cancel it with `client.executions.cancel` and the id in the "
+        "message, then call again with the same run id, which makes a new "
+        "execution for the shard, or start over with a new run id."
     ) in text
 
 
