@@ -533,9 +533,12 @@ class SearchSettings:
             what counts as similar differs between the methods.
         tool_version: The search tool version, or ``None`` for the SDK's pin.
         timeout_seconds: How long to wait for one free step to finish. It bounds
-            every step the plan waits for, the enumerations included, because
-            they have no wait of their own. The step keeps running on the
-            platform when this runs out, and the next call picks it up.
+            the wait for a search and for an enumeration that is already
+            running. A new enumeration is created with one request that returns
+            when the enumeration is done, so this setting does not bound it: the
+            SDK's own limit for creating a tool execution, 600 seconds, does.
+            The step keeps running on the platform when a wait runs out, and
+            the next call picks it up.
     """
 
     modes: tuple[str, ...] = ("ECFP4", "MCS")
@@ -600,8 +603,11 @@ class SearchSettings:
 class EnumerationSettings:
     """How analogues of the hit are enumerated, one execution per site.
 
-    There is no wait here: how long one enumeration is waited for is
-    :attr:`SearchSettings.timeout_seconds`, which bounds every free step.
+    There is no wait of its own here. A new enumeration is created with one
+    request that returns when it is done, which the SDK's limit for creating a
+    tool execution (600 seconds) bounds and
+    :attr:`SearchSettings.timeout_seconds` does not; an enumeration that is
+    already running is waited for up to that setting.
 
     Attributes:
         enabled: Whether to enumerate at all. ``False`` skips the stage: no site
@@ -1517,9 +1523,14 @@ class _StepFactory:
         Rebuilding moves the client it is given to the project written in the
         DTO, and the other worker thread reads and creates against the run's
         client at the same time, without a lock it could take. The rebuild is
-        therefore given a copy of that client: the shared one keeps the run's
-        project throughout, and the copy is put on the run's project before the
-        results are read through it.
+        therefore given a shallow copy of that client, so the move is made on
+        the copy: the shared one keeps the run's project throughout, and the
+        copy is put on the run's project again afterwards. The copy shares the
+        service objects of the run's client, which read the project of the run's
+        client, so what the tool object reads through them is scoped by the
+        run's project. That is the project of the execution too, because a run
+        adopts only executions of its own project. The copy shares the
+        connection of the run's client and must never be closed.
 
         Args:
             cls: The tool class.
@@ -2580,9 +2591,13 @@ class CandidateWorkflow:
 
         Two worker threads of an explicit pool (never a ``with`` block, which would
         wait for the slowest worker on an interrupt) carry the two stages. An
-        interrupt sets the stop flag, which a worker reads between two wait
-        slices, so its wait ends within a slice of the interrupt, and stops with
-        a message that names the run id.
+        interrupt sets the stop flag, which a worker reads before it creates a
+        step and between two wait slices, so a wait ends within a slice of the
+        interrupt, and the call stops with a message that names the run id. A
+        request that is already in flight is not cancelled: a worker that is
+        inside the request that creates an enumeration stays there until the
+        platform answers or the request limit is reached, and the process waits
+        for it when it exits.
 
         Returns:
             The outcomes of the searches and of the enumerations.

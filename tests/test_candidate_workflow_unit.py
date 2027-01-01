@@ -1907,7 +1907,7 @@ def test_plan_waits_for_a_search_as_long_and_as_often_as_its_settings_say(
 def test_plan_gives_the_enumerations_the_wait_budget_of_the_search_settings(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The enumerations have no wait of their own: the plan must hand them the timeout of the search settings, which is the setting its error tells the user to raise."""
+    """An enumeration that is already running has no wait of its own: the plan must hand it the timeout of the search settings, which is the setting its error tells the user to raise."""
     platform = FakePlatform()
     workflow = make_workflow(
         search=SearchSettings(modes=("MCS",), timeout_seconds=0.05),
@@ -1943,6 +1943,127 @@ def test_plan_gives_the_enumerations_the_wait_budget_of_the_search_settings(
     assert "search.timeout_seconds" in str(raised.value)
     timeouts = wait_timeouts(platform)
     assert timeouts and max(timeouts) == pytest.approx(0.05, abs=1e-3)
+
+
+def enumeration_only_workflow(
+    monkeypatch: pytest.MonkeyPatch, platform: FakePlatform, *, timeout: float
+) -> tuple[CandidateWorkflow, str]:
+    """Build a workflow with one site whose search is done and whose enumeration is not.
+
+    Returns the workflow and the site. A new enumeration is then created by
+    ``_create_enumeration``, which a test replaces.
+    """
+    workflow = make_workflow(
+        search=SearchSettings(modes=("MCS",), timeout_seconds=timeout),
+        enumeration=EnumerationSettings(),
+    )
+    workflow._client = platform
+    site, atoms = next(iter(workflow._sites.items()))
+    workflow._sites = {site: atoms}
+    platform.executions.rows.append(listed_search(workflow, COMPLETED))
+    monkeypatch.setattr(
+        _StepFactory,
+        "_read_search",
+        lambda self, dto: _Read(pd.DataFrame({"smiles": pool("O", 4)}), None),
+    )
+    return workflow, site
+
+
+def completed_enumeration(
+    platform: FakePlatform, site: str, name: str
+) -> tuple[dict[str, Any], _Read]:
+    """Answer a create of an enumeration the way the synchronous request does: done, with its products."""
+    dto = make_dto(
+        run_id=RUN_ID,
+        step=EXECUTION_STEP_ENUM,
+        index=site,
+        name=name,
+        status=COMPLETED,
+        session=RUN_ID,
+        project=PROJECT,
+    )
+    platform.executions.rows.append(dto)
+    return dto, _Read(pd.DataFrame({"smiles": pool("N", 4)}), None)
+
+
+def test_a_new_enumeration_is_one_request_that_the_wait_budget_does_not_bound(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A new enumeration is created with one request that returns when it is done: the plan makes no wait for it, so the timeout of the search settings is not what bounds it."""
+    platform = FakePlatform()
+    workflow, site = enumeration_only_workflow(monkeypatch, platform, timeout=0.05)
+    blocked_for = 0.3
+
+    def create(
+        self: _StepFactory, indices: Sequence[int], name: str
+    ) -> tuple[dict[str, Any], _Read]:
+        time.sleep(blocked_for)
+        return completed_enumeration(platform, site, name)
+
+    monkeypatch.setattr(_StepFactory, "_create_enumeration", create)
+
+    started = time.perf_counter()
+    plan = workflow.plan()
+
+    assert time.perf_counter() - started >= blocked_for
+    assert wait_timeouts(platform) == []
+    assert set(pool("N", 4)) <= set(plan.candidates["smiles"])
+
+
+def test_a_stopped_plan_does_not_wait_for_an_enumeration_request_that_is_in_flight(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The call ends at once, but the request that creates an enumeration is not cancelled: its worker learns of the stop only when the request returns."""
+    platform = FakePlatform()
+    workflow, site = enumeration_only_workflow(monkeypatch, platform, timeout=0.05)
+    platform.executions.rows.clear()
+    in_request = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+    stops: list[threading.Event] = []
+    seen: list[bool] = []
+    real_init = candidate_workflow._StepRunner.__init__
+
+    def init(self: Any, **kwargs: Any) -> None:
+        real_init(self, **kwargs)
+        stops.append(self._stop)
+
+    def create(
+        self: _StepFactory, indices: Sequence[int], name: str
+    ) -> tuple[dict[str, Any], _Read]:
+        in_request.set()
+        assert release.wait(5.0)
+        seen.append(stops[0].is_set())
+        try:
+            return completed_enumeration(platform, site, name)
+        finally:
+            finished.set()
+
+    def search(self: _StepFactory, mode: str, name: str) -> Any:
+        assert in_request.wait(5.0)
+        raise RuntimeError("the search failed")
+
+    monkeypatch.setattr(candidate_workflow._StepRunner, "__init__", init)
+    monkeypatch.setattr(_StepFactory, "_create_enumeration", create)
+    monkeypatch.setattr(_StepFactory, "_create_search", search)
+    errors: list[BaseException] = []
+
+    def call() -> None:
+        try:
+            workflow.plan()
+        except BaseException as error:  # noqa: BLE001
+            errors.append(error)
+
+    caller = threading.Thread(target=call)
+    caller.start()
+    caller.join(5.0)
+
+    assert not caller.is_alive(), "the plan waited for the worker inside the request"
+    assert len(errors) == 1 and isinstance(errors[0], RuntimeError)
+    assert stops[0].is_set() and not finished.is_set()
+    release.set()
+    assert finished.wait(5.0)
+    assert seen == [True]
 
 
 def test_plan_creates_a_failed_search_again_only_while_the_limit_allows(
