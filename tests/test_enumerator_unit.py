@@ -96,6 +96,32 @@ def test_a_rejected_count_or_seed_names_the_release_that_accepts_them(
     assert caught.value.__cause__ is error
 
 
+@pytest.mark.parametrize("tool_version", ["1", "1.1.20"])
+def test_the_note_on_the_version_fits_the_way_the_version_is_pinned(
+    tool_version: str,
+) -> None:
+    """A bare major is said to resolve to the newest release; a full version is not, because nothing resolves it."""
+    enumerator = _enumerator(target_count=500, seed=7, tool_version=tool_version)
+    _rejecting(enumerator, _bad_request())
+
+    with pytest.raises(DeepOriginException) as caught:
+        enumerator.run()
+
+    message = str(caught.value)
+    footer = caught.value.footer
+    assert f"tool_version={tool_version!r}" in message
+    assert f"enumerator {ENUMERATOR_SAMPLING_INPUTS_MIN_VERSION} or newer" in message
+    if "." in tool_version:
+        assert "resolves to" not in message
+        assert "was pinned by the caller" in message
+        assert f"pin enumerator {ENUMERATOR_SAMPLING_INPUTS_MIN_VERSION}" in footer
+        assert "registered" not in footer
+    else:
+        assert "resolves to the newest registered release" in message
+        assert "ask for the newer tool version to be registered" in footer
+        assert "was pinned by the caller" not in message
+
+
 @pytest.mark.parametrize(
     "error",
     [

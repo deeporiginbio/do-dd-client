@@ -45,11 +45,11 @@ from contextlib import contextmanager
 import copy
 from dataclasses import dataclass, replace
 from datetime import datetime
+from decimal import ROUND_CEILING, Decimal
 import logging
 import math
 import threading
 import time
-from types import MappingProxyType
 from typing import Any, Literal, get_args
 
 from beartype.roar import BeartypeException
@@ -347,7 +347,9 @@ def _plain_int(
     """
     if value is None and optional:
         return None
-    if isinstance(value, bool) or not isinstance(value, int | np.integer):
+    if isinstance(value, bool | np.timedelta64) or not isinstance(
+        value, int | np.integer
+    ):
         raise ValueError(f"{name} must be a whole number, got {value!r}")
     number = int(value)
     if (minimum is not None and number < minimum) or (
@@ -380,6 +382,26 @@ def _is_finite(value: Any) -> bool:
         return False
 
 
+def _not_below(value: float) -> str:
+    """Write a number with at most six significant digits, rounded up.
+
+    The usual short form rounds to the nearest, so an amount advised as it
+    prints could be below the amount it was advised for, and be refused again.
+
+    Args:
+        value: The number.
+
+    Returns:
+        The text, whose number is not below ``value``.
+    """
+    text = f"{value:g}"
+    if float(text) >= value:
+        return text
+    exact = Decimal(repr(value))
+    step = Decimal(1).scaleb(exact.adjusted() - 5)
+    return f"{float(exact.quantize(step, rounding=ROUND_CEILING)):g}"
+
+
 def _finite_number(name: str, value: Any, *, positive: bool = False) -> float:
     """Return a finite number as a ``float`` after a range check.
 
@@ -397,8 +419,8 @@ def _finite_number(name: str, value: Any, *, positive: bool = False) -> float:
             integer too large for a float is not finite.
     """
     if (
-        isinstance(value, bool)
-        or not isinstance(value, int | float | np.number)
+        isinstance(value, bool | np.timedelta64)
+        or not isinstance(value, int | float | np.integer | np.floating)
         or not _is_finite(value)
     ):
         raise ValueError(f"{name} must be a finite number, got {value!r}")
@@ -408,6 +430,73 @@ def _finite_number(name: str, value: Any, *, positive: bool = False) -> float:
             f"{name} must be {'greater than' if positive else 'at least'} zero, got {number}"
         )
     return number
+
+
+class _ModeNumbers(Mapping[str, float]):
+    """A read-only mapping of mode to number that can be copied, pickled and hashed.
+
+    A :class:`types.MappingProxyType` is read-only too, but neither it nor a
+    settings object that holds one can be copied or pickled.
+    """
+
+    __slots__ = ("_pairs",)
+
+    def __init__(self, numbers: Mapping[str, float]) -> None:
+        """Keep the numbers in the order they are given.
+
+        Args:
+            numbers: Mode to number.
+        """
+        self._pairs = tuple(numbers.items())
+
+    def __getitem__(self, mode: str) -> float:
+        """Return the number of a mode.
+
+        Args:
+            mode: The mode.
+
+        Returns:
+            Its number.
+
+        Raises:
+            KeyError: If the mode has none.
+        """
+        for key, number in self._pairs:
+            if key == mode:
+                return number
+        raise KeyError(mode)
+
+    def __iter__(self) -> Iterator[str]:
+        """Iterate over the modes, in the order they were given.
+
+        Returns:
+            An iterator of modes.
+        """
+        return (key for key, _ in self._pairs)
+
+    def __len__(self) -> int:
+        """Return how many modes have a number.
+
+        Returns:
+            The count.
+        """
+        return len(self._pairs)
+
+    def __hash__(self) -> int:
+        """Hash what equality compares, the modes with their numbers, in any order.
+
+        Returns:
+            The hash.
+        """
+        return hash(frozenset(self._pairs))
+
+    def __repr__(self) -> str:
+        """Show the mapping as a dict.
+
+        Returns:
+            The text.
+        """
+        return repr(dict(self._pairs))
 
 
 def _mode_numbers(
@@ -432,9 +521,9 @@ def _mode_numbers(
     if set(value) != set(modes):
         raise ValueError(
             f"{name} as a mapping must name every mode of search.modes once, "
-            f"{sorted(modes)}{_GOT}{sorted(value)}"
+            f"{sorted(modes)}{_GOT}{sorted(value, key=str)}"
         )
-    return MappingProxyType(
+    return _ModeNumbers(
         {mode: _finite_number(f"{name}[{mode!r}]", value[mode]) for mode in modes}
     )
 
@@ -544,9 +633,12 @@ class SearchSettings:
             what counts as similar differs between the methods.
         tool_version: The search tool version, or ``None`` for the SDK's pin.
         timeout_seconds: How long to wait for one free step to finish. It bounds
-            every step the plan waits for, the enumerations included, because
-            they have no wait of their own. The step keeps running on the
-            platform when this runs out, and the next call picks it up.
+            the wait for a search and for an enumeration that is already
+            running. A new enumeration is created with one request that returns
+            when the enumeration is done, so this setting does not bound it: the
+            SDK's own limit for creating a tool execution, 600 seconds, does.
+            The step keeps running on the platform when a wait runs out, and
+            the next call picks it up.
     """
 
     modes: tuple[str, ...] = ("ECFP4", "MCS")
@@ -611,8 +703,11 @@ class SearchSettings:
 class EnumerationSettings:
     """How analogues of the hit are enumerated, one execution per site.
 
-    There is no wait here: how long one enumeration is waited for is
-    :attr:`SearchSettings.timeout_seconds`, which bounds every free step.
+    There is no wait of its own here. A new enumeration is created with one
+    request that returns when it is done, which the SDK's limit for creating a
+    tool execution (600 seconds) bounds and
+    :attr:`SearchSettings.timeout_seconds` does not; an enumeration that is
+    already running is waited for up to that setting.
 
     Attributes:
         enabled: Whether to enumerate at all. ``False`` skips the stage: no site
@@ -662,7 +757,10 @@ class EnumerationSettings:
             raise ValueError(
                 f"enumeration.enabled must be a bool, got {self.enabled!r}"
             )
-        if self.job_type not in ENUMERATOR_MMP_JOB_TYPES:
+        if (
+            not isinstance(self.job_type, str)
+            or self.job_type not in ENUMERATOR_MMP_JOB_TYPES
+        ):
             raise ValueError(
                 f"enumeration.job_type must be one of "
                 f"{sorted(ENUMERATOR_MMP_JOB_TYPES)}{_GOT}{self.job_type!r}"
@@ -1640,9 +1738,14 @@ class _StepFactory:
         Rebuilding moves the client it is given to the project written in the
         DTO, and the other worker thread reads and creates against the run's
         client at the same time, without a lock it could take. The rebuild is
-        therefore given a copy of that client: the shared one keeps the run's
-        project throughout, and the copy is put on the run's project before the
-        results are read through it.
+        therefore given a shallow copy of that client, so the move is made on
+        the copy: the shared one keeps the run's project throughout, and the
+        copy is put on the run's project again afterwards. The copy shares the
+        service objects of the run's client, which read the project of the run's
+        client, so what the tool object reads through them is scoped by the
+        run's project. That is the project of the execution too, because a run
+        adopts only executions of its own project. The copy shares the
+        connection of the run's client and must never be closed.
 
         Args:
             cls: The tool class.
@@ -2649,6 +2752,14 @@ class CandidateWorkflow:
                 "Protein, built from a file or read back from the platform. "
                 "Nothing was done."
             )
+        self._require_usable_pocket()
+
+    def _require_usable_pocket(self) -> None:
+        """Check that the pocket gives a docking box, as the docking tool is given it.
+
+        Raises:
+            ValueError: If the pocket gives no usable docking box.
+        """
         try:
             resolve_docking_box_geometry(self._pocket, use_inferred_obb=False)
         except (AttributeError, TypeError, ValueError) as error:
@@ -2660,10 +2771,13 @@ class CandidateWorkflow:
     def _require_probe_inputs_on_platform(self) -> None:
         """Check that the price probe has nothing to upload or register.
 
+        The probe builds the docking inputs of a single ligand, so it needs the
+        pocket to give a box just as a run does.
+
         Raises:
             ValueError: If the hit has no id or no file on the platform, the
-                protein has no id, or the reference pose has no file on the
-                platform.
+                protein has no id, the reference pose has no file on the
+                platform, or the pocket gives no usable docking box.
         """
         if not getattr(self._reference_ligand, "id", None):
             raise ValueError(
@@ -2690,6 +2804,7 @@ class CandidateWorkflow:
                 "(reference_pose.remote_path is not set): a plan uploads and "
                 "registers nothing. Sync the pose first, or give unit_price."
             )
+        self._require_usable_pocket()
 
     def _free_state(self) -> _FreeState:
         """Return the free steps' results, running them the first time.
@@ -2866,9 +2981,13 @@ class CandidateWorkflow:
 
         Two worker threads of an explicit pool (never a ``with`` block, which would
         wait for the slowest worker on an interrupt) carry the two stages. An
-        interrupt sets the stop flag, which a worker reads between two wait
-        slices, so its wait ends within a slice of the interrupt, and stops with
-        a message that names the run id.
+        interrupt sets the stop flag, which a worker reads before it creates a
+        step and between two wait slices, so a wait ends within a slice of the
+        interrupt, and the call stops with a message that names the run id. A
+        request that is already in flight is not cancelled: a worker that is
+        inside the request that creates an enumeration stays there until the
+        platform answers or the request limit is reached, and the process waits
+        for it when it exits.
 
         Returns:
             The outcomes of the searches and of the enumerations.
@@ -3325,7 +3444,7 @@ class CandidateWorkflow:
                 "Call again with the settings of the first call. If they are "
                 "unchanged, the look-up is the reason: raise "
                 "RunLimits(max_unresolved_fraction=...) above "
-                f"{missing / len(candidates):.2f} and set "
+                f"{math.ceil(missing * 100 / len(candidates)) / 100:.2f} and set "
                 "RunLimits(allow_ligand_merges=True), and call again with the "
                 "same run id. That registers them again and pays for no docking "
                 "that the run already holds. Registering them again merges each "
@@ -3442,7 +3561,7 @@ class CandidateWorkflow:
             cap=cap,
             stage=_STAGE_REGISTER,
             fix=(
-                f"Raise max_cost to at least {estimate:g} and call again with the "
+                f"Raise max_cost to at least {_not_below(estimate)} and call again with the "
                 f"same run id, or lower budget (now {self._budget}) and call "
                 "again: nothing has been docked under this run id, so a smaller "
                 "pool is accepted. Once docking has started, a pool that changed "
@@ -3526,7 +3645,9 @@ class CandidateWorkflow:
             The candidates that have a ligand.
         """
         self._record(outcome.stages[0])
-        self._dropped = _join_dropped(self._dropped, outcome.dropped)
+        self._dropped = _join_dropped(
+            self._dropped, _as_written(outcome.dropped, outcome.table)
+        )
         self._owned_names = dict(outcome.owned_names)
         table = outcome.table
         registered = table[
@@ -3796,13 +3917,18 @@ class CandidateWorkflow:
 
         Returns:
             The rows whose ligand carried a name of this run's annotation when
-            the registration looked it up, in the order of the table.
+            the registration looked it up, in the order of the table, one row
+            for each ligand. A ligand that a candidate of the final batch shares
+            is left out, because the batch writes it again.
         """
         if not self._owned_names:
             return table.iloc[0:0]
+        final = table[_COL_FINAL].fillna(False).astype(bool)
+        in_batch = set(table.loc[final, _COL_LIGAND_ID])
         left = table[
-            ~table[_COL_FINAL].fillna(False).astype(bool)
+            ~final
             & (table[_COL_REGISTRATION] == CANDIDATE_REGISTRATION_CREATED)
+            & ~table[_COL_LIGAND_ID].isin(in_batch)
         ]
         named = [
             _is_annotation_name(
@@ -3810,7 +3936,8 @@ class CandidateWorkflow:
             )
             for candidate_id in left[_COL_CANDIDATE_ID]
         ]
-        return left[pd.Series(named, index=left.index, dtype=bool)]
+        stale = left[pd.Series(named, index=left.index, dtype=bool)]
+        return stale.drop_duplicates(subset=_COL_LIGAND_ID)
 
     def _parent_label(self) -> str:
         """Name the hit for the tag that says what a candidate was derived from.
@@ -4229,6 +4356,21 @@ def _checked_settings(name: str, value: Any, cls: type) -> Any:
     return value
 
 
+def _platform_length(text: str) -> int:
+    """Count a text the way the platform counts the length of a name.
+
+    The platform measures a name in UTF-16 code units, so a character outside
+    the basic plane counts as two.
+
+    Args:
+        text: The text.
+
+    Returns:
+        The number of UTF-16 code units. A lone surrogate counts as one.
+    """
+    return len(text.encode("utf-16-le", "surrogatepass")) // 2
+
+
 def _checked_run_name(run_name: str | None, run_id: str, final_size: int) -> str:
     """Return the run's label.
 
@@ -4252,9 +4394,15 @@ def _checked_run_name(run_name: str | None, run_id: str, final_size: int) -> str
         raise ValueError(f"run_name must be a non-empty string, got {run_name!r}")
     digits = max(_ANNOTATION_RANK_DIGITS, len(str(final_size)))
     room = LIGAND_NAME_MAX_CHARS - 1 - digits
-    if len(run_name) > room:
+    used = _platform_length(run_name)
+    if used > room:
+        counted = (
+            ""
+            if used == len(run_name)
+            else " as the platform counts them, a character outside the basic plane counting as two"
+        )
         raise ValueError(
-            f"run_name has {len(run_name)} characters, more than the {room} "
+            f"run_name has {used} characters{counted}, more than the {room} "
             "that fit: the name written on a ligand is the label, a dash and "
             f"the rank, and the platform accepts at most {LIGAND_NAME_MAX_CHARS} "
             "characters in a name"

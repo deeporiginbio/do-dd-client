@@ -57,6 +57,7 @@ __all__ = [
     "EXECUTION_STEP_DOCK",
     "EXECUTION_STEP_ENUM",
     "EXECUTION_STEP_SEARCH",
+    "cancelled_after_an_unfinished_confirm",
     "committed_cost",
     "counts_toward_cost",
     "execution_name",

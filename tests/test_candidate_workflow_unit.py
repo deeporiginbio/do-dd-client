@@ -11,10 +11,12 @@ from __future__ import annotations
 import _thread
 import base64
 from collections.abc import Callable, Iterator, Sequence
+import copy
 from dataclasses import FrozenInstanceError, fields, replace
 import inspect
 import json
 import logging
+import pickle
 import signal
 import threading
 import time
@@ -62,7 +64,10 @@ from deeporigin.drug_discovery.candidate_workflow import (
     _TokenGuard,
 )
 from deeporigin.drug_discovery.enumerator import Enumerator
-from deeporigin.drug_discovery.ligand_registration import RegistrationOutcome
+from deeporigin.drug_discovery.ligand_registration import (
+    RegistrationOutcome,
+    too_many_unresolved,
+)
 from deeporigin.drug_discovery.ligand_search import LigandSearch
 from deeporigin.drug_discovery.run_identity import (
     EXECUTION_STEP_DOCK,
@@ -886,6 +891,30 @@ def test_each_search_mode_can_be_given_its_own_similarity_cutoff() -> None:
     assert dict(per_mode.threshold) == {"ECFP4": 0.4, "MCS": 0.7}
 
 
+def test_settings_with_a_cutoff_per_mode_copy_pickle_and_hash_like_the_others() -> None:
+    """A settings object can be copied, pickled and used as a key whether the cutoff is one number or one per mode, and the mapping stays read-only."""
+    per_mode = SearchSettings(threshold={"ECFP4": 0.4, "MCS": 0.7})
+
+    for clone in (
+        copy.copy(per_mode),
+        copy.deepcopy(per_mode),
+        pickle.loads(pickle.dumps(per_mode)),
+        replace(per_mode, limit=per_mode.limit),
+    ):
+        assert clone == per_mode
+        assert hash(clone) == hash(per_mode)
+        assert clone.threshold_for("ECFP4") == 0.4
+        assert clone.threshold_for("MCS") == 0.7
+    assert per_mode != SearchSettings(threshold={"ECFP4": 0.4, "MCS": 0.8})
+    assert hash(SearchSettings()) == hash(pickle.loads(pickle.dumps(SearchSettings())))
+    with pytest.raises(TypeError):
+        per_mode.threshold["MCS"] = 0.9  # type: ignore[index]
+    assert list(per_mode.threshold) == ["ECFP4", "MCS"]
+    assert repr(per_mode.threshold) == "{'ECFP4': 0.4, 'MCS': 0.7}"
+    with pytest.raises(KeyError):
+        per_mode.threshold["TANIMOTO"]
+
+
 def test_a_cutoff_per_mode_reaches_the_search_object_and_only_its_own_step() -> None:
     """Each search is built and named with its own cutoff, so one mode's change leaves the other's step alone."""
     client = base_client()
@@ -913,6 +942,7 @@ def test_a_cutoff_per_mode_reaches_the_search_object_and_only_its_own_step() -> 
         {"ECFP4": 0.4, "MCS": 0.7, "TANIMOTO": 0.5},
         {"ECFP4": 0.4, "MCS": float("inf")},
         {"ECFP4": 0.4, "MCS": None},
+        {1: 0.4, "MCS": 0.7},
     ],
 )
 def test_a_cutoff_mapping_must_name_every_mode_with_a_number(threshold: Any) -> None:
@@ -933,10 +963,41 @@ def test_numpy_whole_numbers_are_made_plain_ints() -> None:
 
 
 @pytest.mark.parametrize(
+    "value",
+    [
+        np.complex128(1 + 0j),
+        np.timedelta64(1, "s"),
+        np.datetime64("2020-01-01"),
+        1 + 0j,
+    ],
+    ids=["numpy complex", "numpy time delta", "numpy date", "python complex"],
+)
+def test_a_setting_that_is_not_a_real_number_is_refused_with_a_value_error(
+    value: Any,
+) -> None:
+    """A complex number would lose its imaginary part as a float and a time delta is not a count, so neither is taken for a number."""
+    builds: list[Callable[[], Any]] = [
+        lambda: SearchSettings(timeout_seconds=value),
+        lambda: SearchSettings(threshold=value),
+        lambda: SearchSettings(threshold={"ECFP4": 0.4, "MCS": value}),
+        lambda: SearchSettings(limit=value),
+        lambda: EnumerationSettings(seed=value),
+        lambda: RunLimits(poll_interval_seconds=value),
+    ]
+
+    for build in builds:
+        with pytest.raises(ValueError, match="must be a"):
+            build()
+
+
+@pytest.mark.parametrize(
     "kwargs",
     [
         {"enabled": 1},
         {"job_type": "ANALOGS"},
+        {"job_type": ["SCAFFOLD"]},
+        {"job_type": {"SCAFFOLD": 1}},
+        {"job_type": None},
         {"target_count": True},
         {"seed": 1.5},
         {"radius": None},
@@ -2004,7 +2065,7 @@ def test_plan_waits_for_a_search_as_long_and_as_often_as_its_settings_say(
 def test_plan_gives_the_enumerations_the_wait_budget_of_the_search_settings(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The enumerations have no wait of their own: the plan must hand them the timeout of the search settings, which is the setting its error tells the user to raise."""
+    """An enumeration that is already running has no wait of its own: the plan must hand it the timeout of the search settings, which is the setting its error tells the user to raise."""
     platform = FakePlatform()
     workflow = make_workflow(
         search=SearchSettings(modes=("MCS",), timeout_seconds=0.05),
@@ -2040,6 +2101,127 @@ def test_plan_gives_the_enumerations_the_wait_budget_of_the_search_settings(
     assert "search.timeout_seconds" in str(raised.value)
     timeouts = wait_timeouts(platform)
     assert timeouts and max(timeouts) == pytest.approx(0.05, abs=1e-3)
+
+
+def enumeration_only_workflow(
+    monkeypatch: pytest.MonkeyPatch, platform: FakePlatform, *, timeout: float
+) -> tuple[CandidateWorkflow, str]:
+    """Build a workflow with one site whose search is done and whose enumeration is not.
+
+    Returns the workflow and the site. A new enumeration is then created by
+    ``_create_enumeration``, which a test replaces.
+    """
+    workflow = make_workflow(
+        search=SearchSettings(modes=("MCS",), timeout_seconds=timeout),
+        enumeration=EnumerationSettings(),
+    )
+    workflow._client = platform
+    site, atoms = next(iter(workflow._sites.items()))
+    workflow._sites = {site: atoms}
+    platform.executions.rows.append(listed_search(workflow, COMPLETED))
+    monkeypatch.setattr(
+        _StepFactory,
+        "_read_search",
+        lambda self, dto: _Read(pd.DataFrame({"smiles": pool("O", 4)}), None),
+    )
+    return workflow, site
+
+
+def completed_enumeration(
+    platform: FakePlatform, site: str, name: str
+) -> tuple[dict[str, Any], _Read]:
+    """Answer a create of an enumeration the way the synchronous request does: done, with its products."""
+    dto = make_dto(
+        run_id=RUN_ID,
+        step=EXECUTION_STEP_ENUM,
+        index=site,
+        name=name,
+        status=COMPLETED,
+        session=RUN_ID,
+        project=PROJECT,
+    )
+    platform.executions.rows.append(dto)
+    return dto, _Read(pd.DataFrame({"smiles": pool("N", 4)}), None)
+
+
+def test_a_new_enumeration_is_one_request_that_the_wait_budget_does_not_bound(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A new enumeration is created with one request that returns when it is done: the plan makes no wait for it, so the timeout of the search settings is not what bounds it."""
+    platform = FakePlatform()
+    workflow, site = enumeration_only_workflow(monkeypatch, platform, timeout=0.05)
+    blocked_for = 0.3
+
+    def create(
+        self: _StepFactory, indices: Sequence[int], name: str
+    ) -> tuple[dict[str, Any], _Read]:
+        time.sleep(blocked_for)
+        return completed_enumeration(platform, site, name)
+
+    monkeypatch.setattr(_StepFactory, "_create_enumeration", create)
+
+    started = time.perf_counter()
+    plan = workflow.plan()
+
+    assert time.perf_counter() - started >= blocked_for
+    assert wait_timeouts(platform) == []
+    assert set(pool("N", 4)) <= set(plan.candidates["smiles"])
+
+
+def test_a_stopped_plan_does_not_wait_for_an_enumeration_request_that_is_in_flight(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The call ends at once, but the request that creates an enumeration is not cancelled: its worker learns of the stop only when the request returns."""
+    platform = FakePlatform()
+    workflow, site = enumeration_only_workflow(monkeypatch, platform, timeout=0.05)
+    platform.executions.rows.clear()
+    in_request = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+    stops: list[threading.Event] = []
+    seen: list[bool] = []
+    real_init = candidate_workflow._StepRunner.__init__
+
+    def init(self: Any, **kwargs: Any) -> None:
+        real_init(self, **kwargs)
+        stops.append(self._stop)
+
+    def create(
+        self: _StepFactory, indices: Sequence[int], name: str
+    ) -> tuple[dict[str, Any], _Read]:
+        in_request.set()
+        assert release.wait(5.0)
+        seen.append(stops[0].is_set())
+        try:
+            return completed_enumeration(platform, site, name)
+        finally:
+            finished.set()
+
+    def search(self: _StepFactory, mode: str, name: str) -> Any:
+        assert in_request.wait(5.0)
+        raise RuntimeError("the search failed")
+
+    monkeypatch.setattr(candidate_workflow._StepRunner, "__init__", init)
+    monkeypatch.setattr(_StepFactory, "_create_enumeration", create)
+    monkeypatch.setattr(_StepFactory, "_create_search", search)
+    errors: list[BaseException] = []
+
+    def call() -> None:
+        try:
+            workflow.plan()
+        except BaseException as error:  # noqa: BLE001
+            errors.append(error)
+
+    caller = threading.Thread(target=call)
+    caller.start()
+    caller.join(5.0)
+
+    assert not caller.is_alive(), "the plan waited for the worker inside the request"
+    assert len(errors) == 1 and isinstance(errors[0], RuntimeError)
+    assert stops[0].is_set() and not finished.is_set()
+    release.set()
+    assert finished.wait(5.0)
+    assert seen == [True]
 
 
 def test_plan_creates_a_failed_search_again_only_while_the_limit_allows(
@@ -3518,6 +3700,40 @@ def test_a_prescreen_drop_is_listed_with_the_structure_as_it_was_written(
     assert as_written not in plan.candidates["smiles"].tolist()
 
 
+@pytest.mark.parametrize("stage", ["register", "dock"])
+def test_a_drop_of_the_registration_or_the_docking_is_listed_with_the_structure_as_it_was_written(
+    monkeypatch: pytest.MonkeyPatch, stage: str
+) -> None:
+    """A step that reads the normalised structure lists its rows under what the source wrote, as the screen does."""
+    as_written = "Oc1ccc(NC(=O)CCC)cc1"
+    structures = [pool("O", 3)[0], as_written, pool("O", 3)[2]]
+    registration = ScriptedRegistration()
+    docking = ScriptedDocking()
+    setup = rig(
+        monkeypatch,
+        structures=structures,
+        fake_registration=registration,
+        fake_docking=docking,
+    )
+    table = setup.workflow.plan().candidates
+    position = table.index[table["smiles"] == as_written].tolist()[0]
+    key = table.loc[position, "structure_key"]
+    assert key != as_written
+    if stage == "register":
+        registration.unresolved = {position}
+    else:
+        docking.specs = [{} for _ in range(position)] + [
+            {"status": "failed", "reason": "no_pose"}
+        ]
+
+    setup.workflow.run(max_cost=100.0)
+
+    dropped = setup.workflow.dropped
+    assert dropped.loc[dropped["stage"] == stage, "smiles"].tolist() == [as_written]
+    assert key not in dropped["smiles"].tolist()
+    assert_nothing_is_lost(setup.workflow)
+
+
 def test_the_dropped_table_is_one_list_numbered_from_zero_whichever_step_listed_the_rows(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -4056,6 +4272,37 @@ def test_plan_probe_refuses_inputs_that_are_not_on_the_platform_before_any_reque
         workflow.plan(probe_price=True)
 
     assert calls == []
+
+
+def test_plan_probe_refuses_a_pocket_that_gives_no_docking_box_as_run_does(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The probe builds the docking inputs of one ligand, so an unusable pocket is refused before anything is created, not met as a bare AttributeError."""
+    hit = hit_ligand()
+    hit.id = "hit-ligand-1"
+    hit.remote_path = "ligands/hit.sdf"
+    calls = scripted_steps(monkeypatch, [], [])
+    monkeypatch.setattr(
+        candidate_workflow,
+        "sync_inputs",
+        lambda *args: pytest.fail("nothing may be uploaded or registered by a plan"),
+    )
+    workflow = make_workflow(
+        reference_ligand=hit,
+        protein=SimpleNamespace(id="protein-1"),
+        reference_pose=SimpleNamespace(remote_path="poses/hit.sdf"),
+        pocket=SimpleNamespace(name="p1"),
+    )
+
+    with pytest.raises(
+        ValueError, match="pocket gives no usable docking box"
+    ) as raised:
+        workflow.plan(probe_price=True)
+
+    assert "Nothing was done" in str(raised.value)
+    assert calls == []
+    with pytest.raises(ValueError, match="pocket gives no usable docking box"):
+        workflow._require_dockable_inputs()
 
 
 def test_plan_probe_refuses_a_hit_that_has_no_structure_file(
@@ -6038,6 +6285,7 @@ def rig(
     monkeypatch: pytest.MonkeyPatch,
     *,
     n: int = 6,
+    structures: list[str] | None = None,
     fake_registration: ScriptedRegistration | None = None,
     fake_docking: ScriptedDocking | None = None,
     rows: list[dict[str, Any]] | None = None,
@@ -6047,7 +6295,8 @@ def rig(
 ) -> SimpleNamespace:
     """Build a workflow whose free steps, registration and docking are scripted.
 
-    The workflow assembles ``n`` real candidates; its client is a fake platform
+    The workflow assembles ``n`` real candidates, or the ``structures`` given
+    instead, spelled as they are; its client is a fake platform
     that lists ``rows`` and records every ligand update. The look-up that a
     resumed run makes finds every candidate but the last ``missing`` ones.
     Passing the ``platform`` of an earlier rig makes a second call of the same
@@ -6055,7 +6304,13 @@ def rig(
     """
     workflow = make_workflow(**overrides)
     free_calls = scripted_steps(
-        monkeypatch, [outcome_of(search_step("MCS"), pool("O", n))], []
+        monkeypatch,
+        [
+            outcome_of(
+                search_step("MCS"), pool("O", n) if structures is None else structures
+            )
+        ],
+        [],
     )
     registration = fake_registration or ScriptedRegistration()
     docking = fake_docking or ScriptedDocking()
@@ -6371,6 +6626,26 @@ def test_the_advice_after_an_estimate_stop_says_what_a_run_id_allows(
     footer = raised.value.footer
     assert "same run id" in footer and "new run id" in footer
     assert "nothing has been docked" in footer
+
+
+@pytest.mark.parametrize(
+    ("price", "advised"),
+    [(1.234562, "7.40738"), (0.5, "3"), (1.0, "6")],
+)
+def test_the_cap_advised_after_an_estimate_stop_is_not_below_the_estimate(
+    monkeypatch: pytest.MonkeyPatch, price: float, advised: str
+) -> None:
+    """The amount is rounded up where it is cut to six digits, so a cap set to it is not refused again."""
+    setup = rig(monkeypatch, n=6)
+
+    with pytest.raises(ApprovalError) as raised:
+        setup.workflow.run(max_cost=0.1, unit_price=price)
+
+    text = raised.value.footer.split("at least ")[1].split(" and call again")[0]
+    assert text == advised
+    again = rig(monkeypatch, n=6)
+    again.workflow.run(max_cost=float(text), unit_price=price)
+    assert len(again.registration.calls) == 1
 
 
 def test_run_uses_the_price_an_earlier_plan_read_and_a_given_price_wins(
@@ -8299,6 +8574,91 @@ def test_a_changed_run_name_leaves_the_old_names_on_the_ligands_that_left_the_ba
     )
 
 
+def run_the_same_run_twice_with_twins(
+    monkeypatch: pytest.MonkeyPatch, later_scores: Sequence[float]
+) -> tuple[SimpleNamespace, SimpleNamespace, int]:
+    """Call one run twice when two of its candidates share one ligand.
+
+    The first call ranks the shared ligand best, and the twin that did not make
+    it is an existing ligand. The second call is a new instance that finds the
+    ligand by the name the first call wrote, which binds both twins as owned, as
+    the look-up of a resumed run does. It is returned before it runs, with how
+    many requests the first call sent.
+    """
+    first = rig(
+        monkeypatch,
+        n=4,
+        fake_registration=ScriptedRegistration(shared={1: 0}, existing=[1]),
+        fake_docking=ScriptedDocking(
+            [{"score": 10.0}, {"score": 10.0}, {"score": 9.0}, {"score": 8.0}]
+        ),
+        final_size=2,
+        run_name="my-run",
+    )
+    first.workflow.run(max_cost=100.0)
+    second = rig(
+        monkeypatch,
+        n=4,
+        platform=first.platform,
+        fake_registration=ScriptedRegistration(shared={1: 0}),
+        fake_docking=ScriptedDocking([{"score": score} for score in later_scores]),
+        final_size=2,
+        run_name="my-run",
+    )
+    return first, second, len(first.platform.entities.requests)
+
+
+def test_a_twin_of_a_ranked_ligand_does_not_take_the_annotation_back_on_a_later_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two candidates share a ligand that stays in the final batch: the one that is not ranked leaves it alone, so the batch's own write is the only one."""
+    first, second, sent = run_the_same_run_twice_with_twins(
+        monkeypatch, [10.0, 10.0, 9.0, 8.0]
+    )
+
+    final = second.workflow.run(max_cost=100.0)
+
+    shared = f"{LIGAND_PREFIX}000"
+    writes = [
+        entry
+        for request in first.platform.entities.requests[sent:]
+        for entry in request["updates"]
+        if entry["id"] == shared
+    ]
+    assert [entry["set"]["name"] for entry in writes] == ["my-run-0001"]
+    assert shared in set(final["ligand_id"])
+    assert labelled(second)[shared] == {"name": "my-run-0001", "rank": 1}
+    annotate = next(s for s in second.workflow._stages if s.stage == "annotate")
+    assert not any(note.startswith("retract") for note in annotate.notes)
+
+
+def test_two_twins_that_both_left_the_final_batch_take_their_shared_ligand_back_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The ligand of two candidates is unnamed by one write, not by one for each of them."""
+    first, second, sent = run_the_same_run_twice_with_twins(
+        monkeypatch, [1.0, 1.0, 9.0, 8.0]
+    )
+
+    final = second.workflow.run(max_cost=100.0)
+
+    shared = f"{LIGAND_PREFIX}000"
+    assert shared not in set(final["ligand_id"])
+    writes = [
+        entry
+        for request in first.platform.entities.requests[sent:]
+        for entry in request["updates"]
+        if entry["id"] == shared
+    ]
+    twins = second.workflow.candidates.query("ligand_id == @shared")
+    assert len(twins) == 2
+    assert len(writes) == 1
+    assert writes[0]["set"]["name"] in set(twins["candidate_id"])
+    assert LIGAND_TAG_RUN_NAME not in writes[0]["set"]["tags"]
+    annotate = next(s for s in second.workflow._stages if s.stage == "annotate")
+    assert "retracted:1" in annotate.notes
+
+
 def test_a_candidate_that_scores_best_on_a_later_call_does_not_leave_a_twin(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -8449,6 +8809,23 @@ def test_the_longest_run_name_that_is_accepted_still_fits_in_a_ligand_name(
         )
     assert f"the {len(label)} that fit" in str(caught.value)
     assert str(LIGAND_NAME_MAX_CHARS) in str(caught.value)
+
+
+def test_a_run_name_is_measured_in_the_units_the_platform_measures_a_name_in() -> None:
+    """A character outside the basic plane counts as two, so a name that fits character by character can still be too long."""
+    astral = "\U0001d49c"
+    room = LIGAND_NAME_MAX_CHARS - 1 - 4
+    fits = astral * (room // 2)
+
+    assert candidate_workflow._checked_run_name(fits, RUN_ID, 1) == fits
+    too_long = astral * (room // 2 + 1)
+    assert len(too_long) < room
+    with pytest.raises(ValueError, match="as the platform counts them") as caught:
+        candidate_workflow._checked_run_name(too_long, RUN_ID, 1)
+    assert f"run_name has {2 * len(too_long)} characters" in str(caught.value)
+    assert f"the {room} that fit" in str(caught.value)
+    lone = "\ud800"
+    assert candidate_workflow._checked_run_name(lone, RUN_ID, 1) == lone
 
 
 def test_a_rank_above_four_digits_is_written_and_read_back() -> None:
@@ -8696,6 +9073,31 @@ def test_a_failed_chunk_does_not_stop_the_chunks_after_it() -> None:
 
     assert sent == 50
     assert len(platform.entities.requests) == 3
+
+
+def test_the_advice_on_the_unresolved_share_names_a_value_the_check_accepts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Three of nine is 0.3333: the advice says above 0.34, because a limit of 0.33 would still be refused."""
+    workflow = make_workflow(limits=RunLimits(max_unresolved_fraction=0.1))
+    key = candidate_workflow.CANDIDATE_STRUCTURE_KEY_COLUMN
+    structures = [f"C{'C' * i}O" for i in range(9)]
+    candidates = pd.DataFrame({key: structures})
+    rows = pd.DataFrame({candidate_workflow._COL_STEP: [EXECUTION_STEP_DOCK]})
+    monkeypatch.setattr(
+        candidate_workflow,
+        "find_ligands",
+        lambda client, keys, *, project_id: pd.DataFrame({key: structures[3:]}),
+    )
+
+    with pytest.raises(RunMismatchError, match="3 of 9 have no ligand") as raised:
+        workflow._require_same_pool(candidates, rows)
+
+    advice = raised.value.footer
+    assert "max_unresolved_fraction=...) above 0.34 and" in advice
+    assert "above 0.33 " not in advice
+    assert too_many_unresolved(3, 9, 0.33) is True, "the rounded-down value is refused"
+    assert too_many_unresolved(3, 9, 0.34) is False
 
 
 def test_the_pool_check_counts_candidates_not_distinct_structures(

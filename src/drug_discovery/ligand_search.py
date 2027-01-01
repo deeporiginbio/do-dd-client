@@ -532,11 +532,13 @@ class LigandSearch(
     def _submit(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Create the execution, explaining a rejection the tool version can cause.
 
-        The pinned tool version is a bare major, which the platform resolves to
+        The default tool version is a bare major, which the platform resolves to
         the newest registered release of that major. A ``limit`` above
         :data:`~deeporigin.utils.constants.LIGAND_SEARCH_CAPPED_LIMIT_MAX` is
         therefore accepted by the SDK but refused by an environment where only
         an older release is registered, with a message that names no version.
+        A caller that pinned a full version is told that the release it names
+        has to be that new, because nothing resolves it to a newer one.
         A request the platform refuses is refused with a status of 400 for other
         reasons as well, such as a name that is too long, and the platform's
         message does not always say which input it is about, so the explanation
@@ -564,6 +566,24 @@ class LigandSearch(
                 or self._limit <= LIGAND_SEARCH_CAPPED_LIMIT_MAX
             ):
                 raise
+            pinned_in_full = "." in self.tool_version
+            if pinned_in_full:
+                version_note = (
+                    f"tool_version={self.tool_version!r} was pinned by the "
+                    "caller, so the release it names has to be that new."
+                )
+                newer = (
+                    f"pin ligand-search {LIGAND_SEARCH_LARGE_LIMIT_MIN_VERSION} "
+                    "or newer"
+                )
+            else:
+                version_note = (
+                    f"tool_version={self.tool_version!r} resolves to the newest "
+                    "registered release of that major version, so an "
+                    "environment still on an older one caps limit at "
+                    f"{LIGAND_SEARCH_CAPPED_LIMIT_MAX}."
+                )
+                newer = "ask for the newer tool version to be registered"
             raise DeepOriginException(
                 title="Ligand search rejected the request",
                 message=(
@@ -571,16 +591,12 @@ class LigandSearch(
                     f"{self._limit}, and a limit above "
                     f"{LIGAND_SEARCH_CAPPED_LIMIT_MAX} needs ligand-search "
                     f"{LIGAND_SEARCH_LARGE_LIMIT_MIN_VERSION} or newer to be "
-                    f"registered. tool_version={self.tool_version!r} resolves to "
-                    "the newest registered release of that major version, so an "
-                    f"environment still on an older one caps limit at "
-                    f"{LIGAND_SEARCH_CAPPED_LIMIT_MAX}."
+                    f"registered. {version_note}"
                 ),
                 fix=(
                     "If the message above is about limit, lower it to "
-                    f"{LIGAND_SEARCH_CAPPED_LIMIT_MAX} or less, or ask for the "
-                    "newer tool version to be registered. If it is about "
-                    "something else, correct that input first."
+                    f"{LIGAND_SEARCH_CAPPED_LIMIT_MAX} or less, or {newer}. "
+                    "If it is about something else, correct that input first."
                 ),
                 http_status=error.http_status,
                 response_data=error.response_data,
