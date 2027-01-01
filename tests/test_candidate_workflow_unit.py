@@ -644,6 +644,36 @@ def test_a_construction_the_tool_classes_refuse_builds_no_client_for_the_run() -
     assert [key for key in DeepOriginClient._instances if key[4] == run_id] == []
 
 
+def test_workflows_of_one_run_id_built_in_many_threads_share_one_client() -> None:
+    """The registry of clients looks a client up and stores a new one without a lock, so the build of the client of a run is guarded, and every workflow of one run id gets the same client."""
+    for _ in range(5):
+        run_id = str(uuid.uuid4())
+        base = base_client()
+        barrier = threading.Barrier(8)
+        built: list[CandidateWorkflow] = []
+
+        def build(
+            run_id: str = run_id,
+            base: DeepOriginClient = base,
+            barrier: threading.Barrier = barrier,
+            built: list[CandidateWorkflow] = built,
+        ) -> None:
+            barrier.wait()
+            built.append(make_workflow(run_id=run_id, client=base))
+
+        threads = [threading.Thread(target=build) for _ in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(60)
+
+        assert len(built) == 8
+        assert len({id(workflow._client) for workflow in built}) == 1
+        assert [key for key in DeepOriginClient._instances if key[4] == run_id] == [
+            built[0]._client._cache_key
+        ]
+
+
 def test_bad_core_or_hit_without_substituents_fails_at_construction() -> None:
     """A core the hit does not contain, or one that leaves nothing to vary, stops construction."""
     with pytest.raises(ValueError):

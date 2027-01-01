@@ -952,6 +952,14 @@ def _reported(failed: list[BaseException]) -> BaseException:
     return chosen
 
 
+# The registry that the client class keeps looks a client up and stores a new one
+# in two steps without a lock, so two threads that build workflows for one run id
+# at the same moment could each make a client of their own, and the registry would
+# keep only one of them. One thread at a time builds the client of a run, so that
+# every workflow of a run id shares one client.
+_RUN_CLIENTS = threading.Lock()
+
+
 def _build_run_client(
     base: DeepOriginClient, *, run_id: str, project_id: str
 ) -> DeepOriginClient:
@@ -962,7 +970,9 @@ def _build_run_client(
     application and session, and it ignores the other arguments when it already
     exists, so the timeout and the retry settings of the caller's client are
     assigned after it is built, not passed. The project is not part of the key,
-    so it is checked first, and a client of another project is left as it is.
+    so it is checked first, and a client of another project is left as it is. One
+    thread at a time builds a run's client, because the registry of the client
+    class does not guard its look-up.
 
     Args:
         base: The caller's client.
@@ -976,30 +986,31 @@ def _build_run_client(
         RunMismatchError: If a client with this session already exists for
             another project.
     """
-    run_client = DeepOriginClient(
-        base_url=base.base_url,
-        token=base.token,
-        org_key=base._org_key,
-        project_id=project_id,
-        max_retries=base.max_retries,
-        retry_backoff_factor=base.retry_backoff_factor,
-        max_retry_delay=base.max_retry_delay,
-        record=base.record,
-        tag=base.tag,
-        billing_tag=base.billing_tag,
-        _app=base._app,
-        _session=run_id,
-        _visibility=base._visibility,
-    )
-    if run_client.project_id != project_id:
-        raise RunMismatchError(
-            "this run id is already in use for another project in this session: "
-            f"it is bound to project {run_client.project_id!r}, not {project_id!r}.",
-            fix="Use a new run id for a run in another project.",
+    with _RUN_CLIENTS:
+        run_client = DeepOriginClient(
+            base_url=base.base_url,
+            token=base.token,
+            org_key=base._org_key,
+            project_id=project_id,
+            max_retries=base.max_retries,
+            retry_backoff_factor=base.retry_backoff_factor,
+            max_retry_delay=base.max_retry_delay,
+            record=base.record,
+            tag=base.tag,
+            billing_tag=base.billing_tag,
+            _app=base._app,
+            _session=run_id,
+            _visibility=base._visibility,
         )
-    run_client._client.timeout = base._client.timeout
-    for name in _COPIED_CLIENT_SETTINGS:
-        setattr(run_client, name, getattr(base, name))
+        if run_client.project_id != project_id:
+            raise RunMismatchError(
+                "this run id is already in use for another project in this session: "
+                f"it is bound to project {run_client.project_id!r}, not {project_id!r}.",
+                fix="Use a new run id for a run in another project.",
+            )
+        run_client._client.timeout = base._client.timeout
+        for name in _COPIED_CLIENT_SETTINGS:
+            setattr(run_client, name, getattr(base, name))
     return run_client
 
 
