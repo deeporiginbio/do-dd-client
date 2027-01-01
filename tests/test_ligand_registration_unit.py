@@ -96,7 +96,9 @@ class FakeEntities:
     A deleted ligand is hidden from every look-up but is matched by a create,
     which brings it back as the next version, as the platform does. When
     ``max_key`` is set, a canonical look-up with a longer structure is refused
-    with an HTTP 400 for the whole request, as the platform does.
+    with an HTTP 400 for the whole request, as the platform does. A create
+    matches a ligand on its structure and its variant tag; a look-up filters on
+    the tag only when it is asked to.
     """
 
     def __init__(self, session: str = RUN_ID) -> None:
@@ -130,6 +132,7 @@ class FakeEntities:
         name: str = "user ligand",
         project_id: str = PROJECT,
         deleted: bool = False,
+        variant: str = "",
     ) -> dict[str, Any]:
         """Add a ligand to the project and return its record."""
         all_tags = dict(tags or {})
@@ -144,6 +147,7 @@ class FakeEntities:
             "tags": all_tags,
             "project_id": project_id,
             "deleted": deleted,
+            "variant_name_tag": variant,
             "_identity": self.identity_of.get(smiles, smiles),
         }
         self.records.append(record)
@@ -196,6 +200,7 @@ class FakeEntities:
                     for r in self.records
                     if r["_identity"] == identity
                     and r["project_id"] == row["project_id"]
+                    and r["variant_name_tag"] == row.get("variant_name_tag", "")
                 ),
                 None,
             )
@@ -254,6 +259,12 @@ class FakeEntities:
                 for r in self.records
                 if r["project_id"] == filter_dict.get("project_id") and not r["deleted"]
             ]
+            if "variant_name_tag" in filter_dict:
+                matches = [
+                    r
+                    for r in matches
+                    if r["variant_name_tag"] == filter_dict["variant_name_tag"]
+                ]
             for prop in filter_dict.get("props", []):
                 matches = [r for r in matches if r[prop["column"]] in prop["value"]]
             if smiles_list is not None:
@@ -3267,3 +3278,43 @@ def test_the_blind_stop_says_what_may_be_overwritten_and_promises_no_later_find(
     assert "allow_merges=True" in text
     assert "calling again finds them" not in text
     assert "Nothing was overwritten by this check" not in text
+
+
+def test_a_ligand_under_a_variant_tag_is_used_because_the_look_up_is_by_structure_only() -> (
+    None
+):
+    """A live ligand of the structure under a variant tag is found and used as it is, although a create would have made a ligand of its own."""
+    fake = FakeEntities()
+    variant = fake.add(ETHANOL, name="protomer A", variant="protomer-A")
+
+    found = find_ligands(make_client(fake), [ETHANOL], project_id=PROJECT)
+    outcome = register(fake, one_candidate(ETHANOL))
+
+    assert found["ligand_id"].tolist() == [variant["id"]]
+    assert fake.creates == []
+    assert outcome.table["ligand_id"].tolist() == [variant["id"]]
+    assert outcome.table["registration"].tolist() == [EXISTING]
+    assert (variant["version"], variant["name"]) == (1, "protomer A")
+
+
+def test_the_double_keeps_a_ligand_under_another_variant_tag_apart_from_a_created_one() -> (
+    None
+):
+    """The platform matches a create on the variant tag too, which the test above relies on."""
+    fake = FakeEntities()
+    variant = fake.add(ETHANOL, name="protomer A", variant="protomer-A")
+
+    answer = fake.batch_create_ligands(
+        rows=[
+            {
+                "smiles": ETHANOL,
+                "name": "own",
+                "project_id": PROJECT,
+                "variant_name_tag": "",
+            }
+        ]
+    )
+
+    assert [record["id"] for record in answer["data"]] != [variant["id"]]
+    assert len(fake.records) == 2
+    assert variant["version"] == 1

@@ -18,6 +18,10 @@ this module is written to survive, is:
   the deleted ligand back, as a new version that is not deleted, under the new
   name and tags. The look-up never returns deleted ligands, so it cannot tell
   beforehand.
+- It tells ligands of one structure apart by a variant tag, and the rows this
+  module sends carry an empty one. The look-up does not look at the tag: a live
+  ligand of the structure under a variant tag is found and used as it is,
+  although a create would have made a ligand of its own.
 - A request that times out may or may not have landed.
 
 That model was read from the endpoint's schema, not measured on a live
@@ -394,7 +398,9 @@ def find_ligands(
     database's canonical spelling of them is), then ``canonical_smiles`` (a
     ligand the project already had under another spelling). Deleted ligands are
     never returned, although a create of the same structure matches one and
-    brings it back (see :func:`register_ligands`). A key longer than
+    brings it back (see :func:`register_ligands`). The look-up is by structure
+    only: a ligand of the structure under a variant tag is returned like any
+    other, although a create would not have merged into it. A key longer than
     :data:`~deeporigin.utils.constants.LIGAND_LOOKUP_KEY_MAX_CHARS` characters
     is looked up on the stored text only, because the platform refuses it, and
     the whole request, in the canonical look-up. When the project has several
