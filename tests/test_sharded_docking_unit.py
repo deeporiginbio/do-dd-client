@@ -1704,6 +1704,7 @@ def test_shard_without_a_readable_quote_is_never_confirmed() -> None:
         run_dock(platform, candidates_of(9))
 
     assert "No readable quote" in info.value.user_message
+    assert "Nothing was confirmed in this round." in info.value.user_message
     assert platform.of("confirm") == []
 
 
@@ -1770,9 +1771,11 @@ def test_a_quote_that_cannot_be_cancelled_at_a_stop_is_named_in_the_error() -> N
     error = raises_approval(platform, candidates_of(4), max_cost=1.0)
 
     (execution,) = platform.statuses()
-    assert "still parked" in error.user_message
+    assert "could not be cancelled" in error.user_message
     assert execution in error.user_message
     assert execution in str(error.args[0])
+    assert "at no cost" not in error.user_message, "it is not known to be parked"
+    assert "one that was is billed" in error.user_message
 
 
 def test_quotes_kept_on_request_are_not_reported_as_left_over() -> None:
@@ -6294,6 +6297,7 @@ def test_a_resume_at_another_shard_size_says_which_setting_to_restore() -> None:
     assert counts(platform) == before, "nothing was created or confirmed"
     assert "shard_size" in caught.value.footer
     assert "new run id" in caught.value.footer
+    assert "second time" in caught.value.footer, "a new run id pays again"
     assert caught.value.step == "dock"
 
 
@@ -6365,7 +6369,7 @@ def test_a_shard_size_that_matches_no_part_of_a_split_is_refused_before_any_crea
     assert counts(platform) == (9, 6)
     message = str(caught.value)
     assert "r0-s0-0" in message and "up to 6 ligands" in message
-    assert "Nothing was created or confirmed" in message
+    assert "Nothing of this round was created or confirmed" in message
     assert caught.value.step == "dock"
 
 
@@ -6764,6 +6768,48 @@ def test_resume_with_a_lower_cap_stops_when_something_is_still_parked() -> None:
 
     assert error.committed == pytest.approx(3.0)
     assert len(platform.of("confirm")) == confirms
+
+
+def test_a_cap_refusal_of_a_run_that_has_spent_says_what_stands() -> None:
+    """The refusal names what the run has committed, so it does not say that nothing was spent."""
+    platform = FakePlatform()
+
+    def stop_before_second_wave() -> None:
+        if len(platform.of("confirm")) == 1:
+            raise RuntimeError("the first process ends here")
+
+    with pytest.raises(RuntimeError):
+        run_dock(
+            platform,
+            candidates_of(9),
+            max_cost=9.0,
+            settings=ONE_BY_ONE,
+            token_check=stop_before_second_wave,
+        )
+
+    error = raises_approval(
+        platform, candidates_of(9), max_cost=2.0, settings=ONE_BY_ONE
+    )
+
+    message = error.user_message
+    assert "already committed 3.00" in message
+    assert (
+        "Nothing was confirmed in this round, and what the run has already "
+        "committed stands." in message
+    )
+    assert "nothing was spent" not in message
+
+
+def test_a_cap_refusal_of_a_run_that_has_spent_nothing_claims_no_more() -> None:
+    """With nothing committed, the refusal says only that nothing of the round was confirmed."""
+    platform = FakePlatform()
+
+    error = raises_approval(platform, candidates_of(4), max_cost=1.0)
+
+    message = error.user_message
+    assert "already committed 0.00" in message
+    assert "Nothing was confirmed in this round." in message
+    assert "stands" not in message
 
 
 def test_plain_recall_of_a_completed_multi_round_run_changes_nothing() -> None:
@@ -7968,3 +8014,117 @@ def test_the_layout_names_listed_are_cut_after_a_few_and_counted_beyond_them() -
     )
     assert sharded_docking._listed(names) == ", ".join(names[:limit]) + " and 3 more"
     assert sharded_docking._listed([]) == ""
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        httpx.ReadTimeout("the read timed out"),
+        httpx.ReadError("connection reset by peer"),
+    ],
+)
+def test_a_lost_connection_in_the_read_of_a_round_says_the_round_is_billed(
+    error: Exception,
+) -> None:
+    """The scores are read after the money is spent, so a failed read names the run and says how to go on."""
+    platform = FakePlatform()
+    real = platform.results.get
+    state = {"calls": 0}
+
+    def get(*args: Any, **kwargs: Any) -> Any:
+        state["calls"] += 1
+        if state["calls"] == 1:
+            raise error
+        return real(*args, **kwargs)
+
+    platform.results.get = get  # type: ignore[method-assign]
+
+    with pytest.raises(StageError) as info:
+        run_dock(platform, candidates_of(4))
+
+    message = info.value.user_message
+    assert platform.run_id in message and "is billed" in message
+    assert str(error) in message
+    assert "same run id" in (info.value.footer or "")
+    assert info.value.__cause__ is error
+    assert len(platform.of("confirm")) == 1, "the shard was confirmed and is billed"
+
+    outcome = run_dock(platform, candidates_of(4))
+
+    assert len(platform.of("confirm")) == 1, "nothing is paid for twice"
+    assert statuses_of(outcome) == ["scored"] * 4
+
+
+def test_a_lost_connection_in_the_listing_after_a_confirm_says_the_run_is_billed() -> (
+    None
+):
+    """The listing is read after a confirm too, and a failed read of it is not a raw network error."""
+    platform = FakePlatform()
+    real = platform.executions.list
+    state = {"failed": False}
+
+    def listing(**kwargs: Any) -> dict[str, Any]:
+        if platform.of("confirm") and not state["failed"]:
+            state["failed"] = True
+            raise httpx.ReadTimeout("the list timed out")
+        return real(**kwargs)
+
+    platform.executions.list = listing  # type: ignore[method-assign]
+
+    with pytest.raises(StageError) as info:
+        run_dock(platform, candidates_of(4))
+
+    message = info.value.user_message
+    assert "The list of the run's executions failed" in message
+    assert platform.run_id in message and "is billed" in message
+    assert "same run id" in (info.value.footer or "")
+    assert len(platform.of("confirm")) == 1
+
+    outcome = run_dock(platform, candidates_of(4))
+
+    assert len(platform.of("confirm")) == 1, "nothing is paid for twice"
+    assert statuses_of(outcome) == ["scored"] * 4
+
+
+def test_a_platform_restriction_in_a_read_is_not_turned_into_another_error() -> None:
+    """A restriction stays what it is, as it does in the waits."""
+    platform = FakePlatform()
+    restriction = PlatformRestrictionError(message="not allowed", http_status=403)
+    real = platform.results.get
+
+    def get(*args: Any, **kwargs: Any) -> Any:
+        if platform.of("confirm"):
+            raise restriction
+        return real(*args, **kwargs)
+
+    platform.results.get = get  # type: ignore[method-assign]
+
+    with pytest.raises(PlatformRestrictionError) as info:
+        run_dock(platform, candidates_of(4))
+
+    assert info.value is restriction
+
+
+def test_docking_outcomes_compare_by_identity_and_can_be_hashed() -> None:
+    """An outcome holds tables, so comparing or hashing one must not look inside them."""
+    first = run_dock(FakePlatform(), candidates_of(4))
+    second = run_dock(FakePlatform(), candidates_of(4))
+
+    assert first == first
+    assert first != second
+    assert second in [first, second]
+    assert len({first, second}) == 2
+    assert dataclasses.is_dataclass(first)
+
+
+def test_the_text_of_the_module_states_the_adoption_rule_as_it_is_applied() -> None:
+    """The module text and the text of dock_in_shards say what the selection does, and the collector's text what it promises."""
+    for text in (sharded_docking.__doc__, sharded_docking.dock_in_shards.__doc__):
+        flat = " ".join(text.split())
+        assert "or the oldest when none was" not in flat
+        assert "the oldest quote" in flat
+        assert "has not quoted yet" in flat
+
+    collect = " ".join(sharded_docking._Driver._collect.__doc__.split())
+    assert "seen within one slice" in collect
+    assert "seen at once" not in collect

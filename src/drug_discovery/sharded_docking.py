@@ -32,9 +32,9 @@ and its rules are the reason this module exists:
   inputs, so a run that is called again adopts what exists and creates only what
   is missing, and the cost ledger is re-derived from the executions before every
   wave. Two executions can still carry one name (nothing on the platform stops
-  it): the oldest one that was confirmed proceeds, or the oldest when none was,
-  and a quote of this driver's that does not proceed is cancelled before any
-  confirm.
+  it): the oldest one that was confirmed proceeds, else the oldest quote, else
+  the oldest one the platform has not quoted yet, and a quote of this driver's
+  that does not proceed is cancelled before any confirm.
 - Results are read by ligand after ingestion has finished. A ligand has a score
   or it does not; the status of the execution never decides it.
 - The docking tool checks its inputs when an execution is created and rejects
@@ -1508,7 +1508,8 @@ _DETAIL_REJECTED = (
 _LAYOUT_FIX = (
     "Call again with the inputs, the candidates and the shard_size of the first "
     "call: its executions are then adopted and nothing is paid twice. Or use a "
-    "new run id."
+    "new run id, which docks every ligand again and pays for all of them a "
+    "second time, the ones this run has scored included."
 )
 _DETAIL_HELD_BY_UNREAD = (
     "no pose came back for this ligand, and it was not docked again because a "
@@ -1527,9 +1528,13 @@ _DETAIL_BY_REASON = {
 }
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class DockOutcome:
     """What docking a set of candidates produced.
+
+    Two outcomes are equal only when they are one object: an outcome holds
+    tables, which cannot be compared with ``==``, so neither comparing nor
+    hashing an outcome looks inside them.
 
     Attributes:
         table: The candidates that were passed in, in the same order, with the
@@ -2558,13 +2563,22 @@ class _Driver:
 
         Raises:
             StageError: If the list does not show an execution that this call
-                created or has seen listed before.
+                created or has seen listed before, or cannot be read.
         """
         with self._seen_lock:
             expected = self._seen | self._own_ids
-        rows = list_run_executions(
-            self._client, run_id=self._ctx.run_id, project_id=self._ctx.project_id
-        )
+        try:
+            rows = list_run_executions(
+                self._client,
+                run_id=self._ctx.run_id,
+                project_id=self._ctx.project_id,
+            )
+        except (PlatformRestrictionError, WorkflowError):
+            raise
+        except (DeepOriginException, httpx.TransportError) as error:
+            raise self._read_failed(
+                "The list of the run's executions", error
+            ) from error
         self._require_visible(rows, expected)
         return rows
 
@@ -2636,7 +2650,7 @@ class _Driver:
         )
 
     def _collect(self, pending: list[futures.Future]) -> None:
-        """Wait for the workers, in short slices so that an interrupt is seen at once.
+        """Wait for the workers, in short slices so that an interrupt is seen within one slice.
 
         If any worker raises, or the caller is interrupted, the stop flag is set
         and the work that has not started is cancelled before the error goes on.
@@ -3107,7 +3121,7 @@ class _Driver:
             f"contain: {_listed(names)}. This call plans shards of up to "
             f"{self._ctx.settings.shard_size} ligands, and the ligands of those "
             "executions may be docked again in a shard that does not exist yet. "
-            "Nothing was created or confirmed.",
+            "Nothing of this round was created or confirmed.",
             step=EXECUTION_STEP_DOCK,
             index=str(unknown[0][_INDEX]),
             fix=_LAYOUT_FIX,
@@ -3763,8 +3777,9 @@ class _Driver:
         unquoted = [shard.label for shard in parked if shard.quote is None]
         if unquoted:
             raise StageError(
-                "No readable quote for " + ", ".join(unquoted) + ". Nothing was "
-                "confirmed: a shard without a quote cannot be checked against the cap.",
+                "No readable quote for " + ", ".join(unquoted) + ": a shard "
+                "without a quote cannot be checked against the cap. Nothing was "
+                "confirmed in this round.",
                 stage=_DOCK_STAGE,
             )
         total = sum(shard.quote for shard in parked if shard.quote is not None)
@@ -3787,10 +3802,15 @@ class _Driver:
                 for ligand in shard.ligand_ids
             }
             self._read_paid(paid)
+            stands = (
+                ", and what the run has already committed stands"
+                if committed > DOCKING_COST_TOLERANCE
+                else ""
+            )
             raise ApprovalError(
                 f"The quotes for docking come to {total:.2f}, the run has already "
                 f"committed {committed:.2f} and the cap is {cap:.2f}. Nothing was "
-                "confirmed and nothing was spent.",
+                f"confirmed in this round{stands}.",
                 quoted=total,
                 committed=committed,
                 cap=cap,
@@ -4293,6 +4313,32 @@ class _Driver:
             ),
         )
 
+    def _read_failed(self, what: str, error: Exception) -> StageError:
+        """Build the error for a read that an error of the platform or the network cut short.
+
+        The reads of a run come after executions that this call or an earlier
+        one confirmed, and such an execution keeps running and is billed
+        whatever happens to a read, so the error says that and how to go on.
+
+        Args:
+            what: What was being read, as the subject of a sentence.
+            error: What the read raised.
+
+        Returns:
+            The error to raise. It names the run and says how to resume.
+        """
+        run_id = self._ctx.run_id
+        return StageError(
+            f"{what} failed ({error}). An execution of run {run_id} that was "
+            "confirmed keeps running on the platform and is billed, and nothing "
+            "more is confirmed.",
+            stage=_DOCK_STAGE,
+            fix=(
+                f"Call again with the same run id, {run_id}: what exists is "
+                "adopted and read, and nothing is paid for twice."
+            ),
+        )
+
     # reading the round
 
     def _read_round(
@@ -4309,12 +4355,19 @@ class _Driver:
             StageError: If a shard failed with no result for any of its ligands
                 after those ligands had already failed that way once.
         """
-        frame = read_scores(
-            self._client,
-            ligand_ids=ligand_ids,
-            execution_ids=_execution_ids_upto(self._list(), round_no),
-            protein_id=self._ctx.protein_id,
-        )
+        try:
+            frame = read_scores(
+                self._client,
+                ligand_ids=ligand_ids,
+                execution_ids=_execution_ids_upto(self._list(), round_no),
+                protein_id=self._ctx.protein_id,
+            )
+        except (PlatformRestrictionError, WorkflowError):
+            raise
+        except (DeepOriginException, httpx.TransportError) as error:
+            raise self._read_failed(
+                f"The read of the scores of round {round_no}", error
+            ) from error
         for record in frame.to_dict("records"):
             self.scores[record[_LIGAND_ID]] = record
         for shard in leaves:
@@ -4894,17 +4947,20 @@ def _verdicts(driver: _Driver, rows: pd.DataFrame) -> _Verdicts:
 def _name_parked(error: Exception, execution_ids: list[str]) -> None:
     """Say in the error of a stop which quotes could not be cancelled.
 
-    A quote costs nothing, but one that stays parked is not wanted by anyone, so
-    the text that the caller sees names it.
+    A quote that could not be cancelled is not known to be parked: the platform
+    may have confirmed it in the meantime. The text that the caller sees names
+    it and says what either case means.
 
     Args:
         error: The error the call is stopping with.
         execution_ids: The ids of the quotes that are still parked.
     """
     text = (
-        "These quotes could not be cancelled and are still parked, at no cost: "
+        "These quotes could not be cancelled: "
         + ", ".join(execution_ids)
-        + "."
+        + ". One that is still parked costs nothing, and the next call with the "
+        "same run id adopts it; the platform did not say whether one was "
+        "confirmed in the meantime, and one that was is billed."
     )
     logger.warning("dock: %s", text)
     if isinstance(error, DeepOriginException):
@@ -5001,10 +5057,11 @@ def dock_in_shards(
     each wave, so a resumed call cannot spend the cap twice. One live call per
     run id is the supported mode: two calls running together can both create the
     same shard in the milliseconds between listing and creating. The oldest
-    execution of a name whose quote was confirmed proceeds, or the oldest when
-    none was, and a quote of this call's that does not proceed is cancelled
-    before any confirm, but a second execution that is already confirmed is left
-    to run and billed (it is counted in the stage notes as ``duplicates``).
+    execution of a name whose quote was confirmed proceeds; when none was, the
+    oldest quote, and only when there is none the oldest one the platform has not
+    quoted yet. A quote of this call's that does not proceed is cancelled before
+    any confirm, but a second execution that is already confirmed is left to run
+    and billed (it is counted in the stage notes as ``duplicates``).
 
     The cost cap is only as good as the listing. A listing that is not a list,
     that holds fewer rows than it counts, or that does not show an execution this
