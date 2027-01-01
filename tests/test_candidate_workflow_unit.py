@@ -18,8 +18,11 @@ import inspect
 import json
 import logging
 import operator
+import os
 import pickle
 import signal
+import subprocess
+import sys
 import threading
 import time
 from types import SimpleNamespace
@@ -673,6 +676,45 @@ def test_workflows_of_one_run_id_built_in_many_threads_share_one_client() -> Non
         assert [key for key in DeepOriginClient._instances if key[4] == run_id] == [
             built[0]._client._cache_key
         ]
+
+
+_FORK_SCRIPT = """
+import os, signal, threading
+from deeporigin.drug_discovery import candidate_workflow as m
+
+held, release = threading.Event(), threading.Event()
+
+def hold():
+    with m._RUN_CLIENTS:
+        held.set()
+        release.wait()
+
+threading.Thread(target=hold, daemon=True).start()
+held.wait()
+pid = os.fork()
+if pid == 0:
+    signal.alarm(20)
+    with m._RUN_CLIENTS:
+        os._exit(0)
+_, status = os.waitpid(pid, 0)
+release.set()
+print('child exit', os.waitstatus_to_exitcode(status))
+"""
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
+def test_a_forked_child_does_not_inherit_the_run_client_lock_another_thread_holds() -> (
+    None
+):
+    """A thread holds the lock at fork time; the child must still be able to build a client instead of waiting for a release that never comes."""
+    done = subprocess.run(
+        [sys.executable, "-c", _FORK_SCRIPT],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+    assert "child exit 0" in done.stdout, done.stdout + done.stderr
 
 
 def test_bad_core_or_hit_without_substituents_fails_at_construction() -> None:

@@ -42,6 +42,7 @@ from dataclasses import dataclass
 from datetime import datetime
 import logging
 import math
+import os
 import threading
 import time
 from typing import Any, Literal, get_args
@@ -937,6 +938,21 @@ def _reported(failed: list[BaseException]) -> BaseException:
 # keep only one of them. One thread at a time builds the client of a run, so that
 # every workflow of a run id shares one client.
 _RUN_CLIENTS = threading.Lock()
+
+
+def _reset_run_clients_lock_in_child() -> None:
+    """Give a forked child a fresh lock.
+
+    A lock that another thread holds at the moment of ``fork()`` stays locked in
+    the child, where nothing can release it, so the first workflow the child
+    built would wait for it for ever.
+    """
+    global _RUN_CLIENTS
+    _RUN_CLIENTS = threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_run_clients_lock_in_child)
 
 
 def _build_run_client(
