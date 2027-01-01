@@ -402,6 +402,33 @@ def test_mcs_core_is_not_implemented():
         derive_core_from_mcs(df)
 
 
+def test_the_refusal_of_an_mcs_core_names_what_to_change_as_well_as_what_to_add():
+    """A core passed next to core_source='mcs' is refused the same way, so the message says to leave core_source alone and the advice, followed, works."""
+    df = _frame(["Cc1ccccc1", "CCc1ccccc1"])
+    calls = [
+        lambda: decompose_rgroups(df, core_source="mcs"),
+        lambda: decompose_rgroups(df, core=BENZENE_CORE, core_source="mcs"),
+        lambda: derive_core_from_mcs(df),
+    ]
+    for call in calls:
+        with pytest.raises(
+            NotImplementedError,
+            match=r"pass it as the `core` argument of decompose_rgroups\(\) "
+            r"and leave its `core_source` at \"given\"",
+        ):
+            call()
+
+    followed = decompose_rgroups(df, core=BENZENE_CORE)
+    assert list(followed["rgroup_status"]) == ["ok", "ok"]
+
+
+def test_the_reference_of_the_mcs_stub_does_not_report_the_state_of_the_work():
+    """What the reader can rely on is said, not that a policy is undecided."""
+    for text in (derive_core_from_mcs.__doc__, decompose_rgroups.__doc__):
+        assert "has not been decided" not in text
+        assert "boundary is in place" not in text
+
+
 def test_multiple_fragments_are_reported_not_dropped():
     df = _frame(["CC.c1ccccc1", "[Na+].Cc1ccccc1", "Cc1ccccc1"])
     out = decompose_rgroups(df, core=BENZENE_CORE)

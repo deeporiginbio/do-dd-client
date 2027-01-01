@@ -2542,6 +2542,117 @@ def test_a_number_that_is_not_a_bool_is_still_accepted() -> None:
     )
 
 
+#: Numbers an annotation lets through although they are none: a numpy time
+#: span is a numpy integer, so ``int | np.integer`` takes it, and a complex
+#: number is a numpy number, so ``float | int | np.number`` takes that.
+_TIME_SPANS = [
+    np.timedelta64(5, "s"),
+    np.timedelta64(5, "ns"),
+    np.timedelta64(5, "D"),
+]
+_COMPLEX_NUMBERS = [np.complex128(1 + 2j), np.complex64(1 + 2j)]
+
+
+@pytest.mark.parametrize("odd", _TIME_SPANS, ids=lambda value: str(value.dtype))
+@pytest.mark.parametrize(
+    ("call", "named"),
+    [
+        (lambda pool, odd: allocate_budget(odd, {"score": 1.0}), "total"),
+        (lambda pool, odd: allocate_budget(10, {"score": odd}), "share 'score'"),
+        (lambda pool, odd: pick_diverse(pool, odd), "count"),
+        (lambda pool, odd: pick_diverse(pool, 1, seed=odd), "seed"),
+        (lambda pool, odd: select_batch(pool, odd), "budget"),
+        (lambda pool, odd: select_batch(pool, 2, seed=odd), "seed"),
+        (
+            lambda pool, odd: select_batch(pool, 2, shares={"score": odd}),
+            "share 'score'",
+        ),
+        (
+            lambda pool, odd: filter_by_properties(
+                pool, [], on_missing="keep", max_failures=odd
+            ),
+            "max_failures",
+        ),
+    ],
+    ids=[
+        "total",
+        "share",
+        "count",
+        "diverse-seed",
+        "budget",
+        "batch-seed",
+        "batch-share",
+        "filter-max-failures",
+    ],
+)
+def test_a_time_span_is_not_read_as_a_number_by_the_public_helpers(
+    call, named, odd
+) -> None:
+    """A time span would count as a whole number of its own unit, so it is refused and the argument is named."""
+    pool = _pool(["CCO", "CCN", "CCC"])
+
+    with pytest.raises(
+        TypeError, match=rf"^{named} must be a real number, got timedelta64: "
+    ):
+        call(pool, odd)
+
+
+@pytest.mark.parametrize(
+    "odd", _COMPLEX_NUMBERS, ids=lambda value: type(value).__name__
+)
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda pool, odd: allocate_budget(10, {"score": odd}),
+        lambda pool, odd: select_batch(pool, 2, shares={"score": odd}),
+    ],
+    ids=["allocate-budget", "select-batch"],
+)
+def test_a_complex_number_is_not_read_as_a_share_by_the_public_helpers(
+    call, odd
+) -> None:
+    """A share is annotated as a numpy number, which a complex number is, and it has no order, so it is refused and named."""
+    pool = _pool(["CCO", "CCN", "CCC"])
+
+    with pytest.raises(
+        TypeError,
+        match=rf"^share 'score' must be a real number, got {type(odd).__name__}: ",
+    ):
+        call(pool, odd)
+
+
+@pytest.mark.parametrize(
+    "odd", [*_TIME_SPANS, *_COMPLEX_NUMBERS], ids=lambda value: str(value.dtype)
+)
+@pytest.mark.parametrize(
+    "bound", ["minimum", "maximum", "exclusive_minimum", "exclusive_maximum"]
+)
+def test_a_property_window_refuses_a_time_span_or_a_complex_number_as_a_bound(
+    bound, odd
+) -> None:
+    """Each is refused where the window is written and named, not turned into a float (a time span) or taken with a warning (a complex number)."""
+    with pytest.raises(
+        TypeError,
+        match=rf"PropertyFilter\.{bound} on 'mw' must be a number or None, got "
+        rf"{type(odd).__name__}",
+    ):
+        PropertyFilter("mw", **{bound: odd})
+
+
+def test_the_excluded_rows_warning_asks_about_the_structures_as_well_as_the_names() -> (
+    None
+):
+    """Five causes make a row unusable and only one of them is a column named differently, so the warning does not send the reader to the column names alone."""
+    pool = _pool(["CCO", "not a smiles"])
+
+    with pytest.warns(
+        UserWarning,
+        match=r"Check the structures in those rows and, when several sources were "
+        r"merged, that every source names its structure column the same way\.",
+    ):
+        pick_diverse(pool, 0)
+
+
 @pytest.mark.parametrize(
     ("settings", "got"),
     [
