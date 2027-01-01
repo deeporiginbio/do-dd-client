@@ -128,6 +128,24 @@ _Int = int | np.integer
 _Real = float | int | np.number
 
 
+def _refuse_bool(name: str, value: Any) -> None:
+    """Raise if ``value`` is a ``bool``, which a number annotation lets through.
+
+    Args:
+        name: What the value is, for the message.
+        value: The value to check.
+
+    Raises:
+        TypeError: If ``value`` is a ``bool``: it would act as 0 or 1 without
+            anyone having asked for that.
+    """
+    if isinstance(value, bool):
+        raise TypeError(
+            f"{name} must be a number, got bool: {value!r}. A bool is not "
+            "accepted: it would act as 0 or 1 without anyone having asked for that."
+        )
+
+
 #: Each bound a window can carry, lower ones first, with the comparison that
 #: fails a value: ``minimum`` fails a value below it, ``exclusive_minimum`` one
 #: below or equal to it, and so on for the upper bounds.
@@ -1374,7 +1392,9 @@ def allocate_budget(total: _Int, shares: Mapping[str, _Real]) -> dict[str, int]:
         ValueError: If ``total`` is negative, ``shares`` is empty, any share is
             negative, not a finite number (a whole number too large for a float
             included), their sum overflows, or all shares are zero.
+        TypeError: If ``total`` or a share is a ``bool``.
     """
+    _refuse_bool("total", total)
     total = int(total)
     if total < 0:
         raise ValueError(f"total must not be negative, got {total}.")
@@ -1414,6 +1434,7 @@ def _require_valid_shares(shares: Mapping[str, _Real]) -> dict[str, float]:
         raise ValueError("shares must name at least one strategy.")
     values: dict[str, float] = {}
     for name, value in shares.items():
+        _refuse_bool(f"share {name!r}", value)
         try:
             values[name] = float(value)
         except OverflowError as error:
@@ -1506,12 +1527,15 @@ def pick_diverse(
         KeyError: If a named column is not in the frame.
         ValueError: If ``count`` is negative, ``seed`` is outside 0 to 2**31 - 1,
             ``radius`` is negative or ``n_bits`` is below 1.
-        TypeError: If ``score_column`` has values but none of them is numeric.
+        TypeError: If ``score_column`` has values but none of them is numeric, or
+            ``count`` or ``seed`` is a ``bool``.
 
     Warns:
         UserWarning: If some ``score_column`` values are not numeric, or no row
             has one, since the score then anchors nothing.
     """
+    _refuse_bool("count", count)
+    _refuse_bool("seed", seed)
     count = int(count)
     seed = int(seed)
     _require_columns(df, [smiles_column] + ([score_column] if score_column else []))
@@ -1729,12 +1753,15 @@ def select_batch(
             ``strategy_column`` already exists.
         TypeError: If ``score_column`` has values but none of them is numeric,
             or ``group_column`` holds values that cannot be grouped, such as
-            lists (raised when the coverage strategy runs).
+            lists (raised when the coverage strategy runs), or ``budget``,
+            ``seed`` or a share is a ``bool``.
 
     Warns:
         UserWarning: If some ``score_column`` values are not numeric, or no row
             has one, since the score then ranks nothing.
     """
+    _refuse_bool("budget", budget)
+    _refuse_bool("seed", seed)
     budget = int(budget)
     seed = int(seed)
     if budget < 0:
