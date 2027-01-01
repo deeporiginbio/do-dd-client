@@ -48,6 +48,7 @@ from datetime import datetime
 from decimal import ROUND_CEILING, Decimal
 import logging
 import math
+import os
 import threading
 import time
 from typing import Any, Literal, get_args
@@ -401,6 +402,23 @@ def _not_below(value: float) -> str:
     exact = Decimal(repr(value))
     step = Decimal(1).scaleb(exact.adjusted() - 5)
     return f"{float(exact.quantize(step, rounding=ROUND_CEILING)):g}"
+
+
+def _advised_share(missing: int, total: int) -> str:
+    """Write the smallest share, with two decimals, that lets ``missing`` of ``total`` candidates stay unresolved.
+
+    The share is rounded up, not to the nearest: a limit of 0.33 still stops
+    three of nine, whose share is 0.3333. When nearly all of them are missing
+    it is 1.00, which the limit accepts and which turns the check off.
+
+    Args:
+        missing: How many candidates have no ligand.
+        total: How many candidates there are.
+
+    Returns:
+        The share as text, such as ``"0.34"``.
+    """
+    return f"{math.ceil(missing * 100 / total) / 100:.2f}"
 
 
 def _finite_number(name: str, value: Any, *, positive: bool = False) -> float:
@@ -1152,6 +1170,21 @@ def _reported(failed: list[BaseException]) -> BaseException:
 # keep only one of them. One thread at a time builds the client of a run, so that
 # every workflow of a run id shares one client.
 _RUN_CLIENTS = threading.Lock()
+
+
+def _reset_run_clients_lock_in_child() -> None:
+    """Give a forked child a fresh lock.
+
+    A lock that another thread holds at the moment of ``fork()`` stays locked in
+    the child, where nothing can release it, so the first workflow the child
+    built would wait for it for ever.
+    """
+    global _RUN_CLIENTS
+    _RUN_CLIENTS = threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_run_clients_lock_in_child)
 
 
 def _build_run_client(
@@ -3514,7 +3547,7 @@ class CandidateWorkflow:
                 "Call again with the settings of the first call. If they are "
                 "unchanged, the look-up is the reason: raise "
                 "RunLimits(max_unresolved_fraction=...) to at least "
-                f"{math.ceil(missing * 100 / len(candidates)) / 100:.2f} and set "
+                f"{_advised_share(missing, len(candidates))} and set "
                 "RunLimits(allow_ligand_merges=True), and call again with the "
                 "same run id. That registers them again and pays for no docking "
                 "that the run already holds. Registering them again merges each "
