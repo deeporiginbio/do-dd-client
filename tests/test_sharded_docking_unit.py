@@ -3837,6 +3837,34 @@ def test_a_create_whose_answer_was_lost_while_the_platform_still_checked_it_is_w
     assert len(reads) >= platform.checking_reads + 1, "it was read until it was quoted"
 
 
+def test_an_execution_of_the_same_ligands_at_another_position_that_is_not_quoted_yet_is_waited_for(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A shard whose ligands an earlier call made into an execution elsewhere does not take it for a running one."""
+    platform = FakePlatform(checking_reads=10**9)
+    platform.create_script[:] = ["ok", "landed_504_checking"]
+    settings = DockingSettings(shard_size=4, max_gap_rounds=0)
+    candidates = candidates_of(8)
+    monkeypatch.setattr(sharded_docking, "_QUOTE_WAIT_SECONDS", 0.05)
+    with pytest.raises(StageError):
+        run_dock(platform, candidates, settings=settings)
+    left = platform.of("create")[1]
+    assert platform.dtos[left.execution_id]["status"] == "Created"
+    platform.dtos[left.execution_id]["_checks"] = 3  # the checks end at the third read
+    monkeypatch.setattr(sharded_docking, "_QUOTE_WAIT_SECONDS", 900.0)
+    made = len(platform.of("create"))
+    alone = candidates[candidates["ligand_id"].isin(left.ligands)].reset_index(
+        drop=True
+    )
+
+    outcome = run_dock(platform, alone, settings=settings)
+
+    assert len(platform.of("create")) == made, "the execution that exists is used"
+    assert platform.confirms_of(left.execution_id) == 1
+    assert statuses_of(outcome) == ["scored"] * 4
+    assert outcome.committed_cost == pytest.approx(4.0)
+
+
 def test_a_create_that_the_platform_rejects_while_the_call_waits_for_it_is_read_as_a_failed_quote() -> (
     None
 ):
@@ -3867,6 +3895,7 @@ def test_an_execution_that_is_never_quoted_stops_the_call_with_nothing_confirmed
     assert "has not been quoted after 0.05 seconds" in message
     assert "Nothing was confirmed by this call" in message
     assert "Call again with the same run id" in info.value.footer
+    assert info.value.stage == "dock"
     assert platform.of("confirm") == []
 
 
