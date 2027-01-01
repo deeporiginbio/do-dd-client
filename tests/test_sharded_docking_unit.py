@@ -1688,7 +1688,7 @@ def test_a_created_execution_that_failed_without_a_rejection_is_an_error_not_a_s
 
     message = info.value.user_message
     assert "reports it as Failed: the tool could not start." in message
-    assert "Nothing was confirmed by this call." in message
+    assert "Nothing was confirmed and nothing has been spent." in message
     assert [len(call.ligands) for call in platform.of("create")] == [4], (
         "the shard was not split to find ligands"
     )
@@ -5188,7 +5188,7 @@ def test_a_create_that_the_platform_rejects_while_the_call_waits_for_it_is_read_
         run_dock(platform, candidates_of(9))
 
     assert "FailedQuotation" in str(info.value)
-    assert "Nothing was confirmed by this call" in str(info.value)
+    assert "Nothing was confirmed and nothing has been spent" in str(info.value)
     assert platform.of("confirm") == []
 
 
@@ -5205,12 +5205,38 @@ def test_an_execution_that_is_never_quoted_stops_the_call_with_nothing_confirmed
 
     message = str(info.value)
     assert "has not been quoted after 0.05 seconds" in message
-    assert "Nothing was confirmed by this call" in message
+    assert "Nothing was confirmed and nothing has been spent" in message
     assert "Call again with the same run id" in info.value.footer
     assert "client.executions.cancel" in info.value.footer
     assert platform.of("create")[0].execution_id in message, "the id to cancel"
     assert info.value.stage == "dock"
     assert platform.of("confirm") == []
+
+
+def test_an_execution_never_quoted_in_a_gap_round_says_what_the_round_before_committed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The stop does not say that nothing was confirmed by the call when an earlier round of it was paid for."""
+    platform = FakePlatform(checking_reads=10**9)
+    platform.verdict = never_scored("L001")
+    platform.create_script[:] = ["ok", "landed_504_checking"]
+    monkeypatch.setattr(sharded_docking, "_QUOTE_WAIT_SECONDS", 0.05)
+
+    with pytest.raises(StageError) as info:
+        run_dock(
+            platform,
+            candidates_of(4),
+            settings=DockingSettings(shard_size=4, max_gap_rounds=1),
+        )
+
+    message = str(info.value)
+    assert "has not been quoted after 0.05 seconds" in message
+    assert (
+        "Nothing was confirmed in this round; the run has committed 4.00 so far, "
+        "which stands."
+    ) in message
+    assert "by this call" not in message
+    assert len(platform.of("confirm")) == 1, "only the first round was confirmed"
 
 
 def test_a_resumed_call_waits_for_the_execution_an_earlier_call_left_unquoted(
@@ -5261,7 +5287,7 @@ def test_a_lost_connection_while_waiting_for_a_quote_says_nothing_was_confirmed(
     message = str(info.value)
     assert "to be quoted was cut short" in message
     assert "connection reset by peer" in message
-    assert "Nothing was confirmed by this call" in message
+    assert "Nothing was confirmed and nothing has been spent" in message
     assert "same run id" in info.value.footer
     assert platform.of("confirm") == []
 
