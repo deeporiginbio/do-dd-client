@@ -42,6 +42,7 @@ from deeporigin.utils.constants import (
     CANDIDATE_REASONS,
     CANDIDATE_TABLE_DTYPES,
     DOCKING_REJECTED_TOLERATED,
+    ENUMERATOR_SAMPLING_INPUTS_MIN_VERSION,
     LIGAND_LOOKUP_KEY_MAX_CHARS,
     LIGAND_NAME_MAX_CHARS,
     LIGAND_REGISTRATION_FIRST_CHUNK_ROWS,
@@ -288,16 +289,76 @@ def test_the_page_does_not_send_the_reader_to_an_argument_the_workflow_lacks():
 
 
 def test_the_page_says_which_arguments_building_the_workflow_does_not_check() -> None:
-    """The constructor leaves three inputs unchecked, and the page says which."""
+    """The constructor leaves three inputs unchecked for their type, and the page says which and where they are checked."""
     text = _unwrapped_page()
     doc = " ".join((CandidateWorkflow.__init__.__doc__ or "").split())
 
     assert "The protein, the pocket and the reference pose are the exceptions" in text
     assert (
-        "not checked here, and one of the wrong kind fails when the run first uses it"
+        "are not type-checked here, and `run()` checks them before it does anything"
         in text
     )
-    assert "protein" in doc and "not type-checked" in doc
+    assert "one of the wrong kind fails when the run first uses it" not in text
+    assert "protein" in doc
+    assert (
+        "not type-checked here, and ``run`` checks them before it does anything" in doc
+    )
+
+
+def test_the_page_says_what_run_checks_about_the_protein_and_the_pocket() -> None:
+    """The early check of the inputs the docking step reads is described the way the code makes it."""
+    text = _unwrapped_page()
+    source = inspect.getsource(CandidateWorkflow._require_dockable_inputs)
+
+    assert (
+        "`run()` checks the hit, the protein, the pocket and the reference pose "
+        "before it does anything" in text
+    )
+    assert (
+        "The protein needs an id on the platform or a way to be registered, and "
+        "the pocket needs a center and a box size or a volume." in text
+    )
+    assert "neither an id nor a way to be registered" in source
+    assert "a center and a box size or a volume" in source
+
+
+def test_the_page_says_a_lost_connection_keeps_the_execution_and_how_to_go_on() -> None:
+    """The paragraph says what happens to a confirmed execution, what to call, and that registration stops the same way."""
+    text = _unwrapped_page()
+    paragraph = text.split("**A lost connection.**", 1)[1].split(
+        "**Closing a workflow.**", 1
+    )[0]
+
+    assert "names the run id" in paragraph
+    assert "keeps running and is billed" in paragraph
+    assert "Call `run()` again with the same run id" in paragraph
+    assert "nothing is paid for twice" in paragraph
+    assert "stay in the project and are found again" in paragraph
+
+
+def test_the_page_says_how_a_workflow_is_closed_and_what_it_shares() -> None:
+    """Closing is described with the two ways to do it, what stays readable, and the shared connection."""
+    text = _unwrapped_page()
+    paragraph = text.split("**Closing a workflow.**", 1)[1].split(
+        "**A listing that lags.**", 1
+    )[0]
+    doc = " ".join((CandidateWorkflow.close.__doc__ or "").split())
+
+    assert "`workflow.close()`" in paragraph
+    assert "`with` block" in paragraph
+    assert "stay readable" in paragraph
+    assert "shares that connection" in paragraph
+    assert hasattr(CandidateWorkflow, "__enter__")
+    assert hasattr(CandidateWorkflow, "__exit__")
+    assert "stay readable" in doc
+    assert "shares this client" in doc
+
+
+def test_the_page_names_the_enumerator_release_the_count_and_the_seed_need() -> None:
+    """The release the page names is the one the error names."""
+    text = _unwrapped_page()
+
+    assert f"enumerator {ENUMERATOR_SAMPLING_INPUTS_MIN_VERSION} or newer" in text
 
 
 def test_the_page_describes_the_confirmation_of_a_run_by_what_it_does() -> None:

@@ -98,9 +98,11 @@ The hit needs a structure file on the platform, as it does for constrained
 docking (the [docking page](docking.md#constrained-docking) builds it with
 `Ligand.from_id(pocket.ligand_id)` when the pocket comes from a crystal
 ligand). A ligand made from a SMILES string alone may have none. `run()` checks
-the hit and the reference pose before it does anything, so a run that could
-never dock stops with a `ValueError` that names the argument, and no ligand is
-registered.
+the hit, the protein, the pocket and the reference pose before it does anything,
+so a run that could never dock stops with a `ValueError` that names the
+argument, and no ligand is registered. The protein needs an id on the platform
+or a way to be registered, and the pocket needs a center and a box size or a
+volume.
 
 The id has 8 to 64 letters, digits and hyphens, and its first 8 characters are
 letters or digits (a `str(uuid.uuid4())` qualifies). Two run ids of one project
@@ -118,8 +120,7 @@ fails here with a `ValueError`:
 
 - an argument that is of the wrong type or outside its range. The message names
   it. The protein, the pocket and the reference pose are the exceptions: they
-  are not checked here, and one of the wrong kind fails when the run first uses
-  it;
+  are not type-checked here, and `run()` checks them before it does anything;
 - a core that does not match the hit;
 - a core that matches the hit in more than one place, so the atoms it covers
   are ambiguous. The message says to make the core more specific, or to call
@@ -377,6 +378,24 @@ Call `run()` again with the same run id.
 Waits are made in slices of up to 60 seconds, so a plain script may need a
 moment to exit after Ctrl-C.
 
+**A lost connection.** If the connection to the platform is lost, or the
+platform answers with an error, while docking waits for an execution it has
+confirmed or for its results to be ingested, the call stops with a `StageError`
+that names the run id. The execution keeps running and is billed for what it
+uses. Call `run()` again with the same run id: that execution is found, waited
+for and read, and nothing is paid for twice. Registration stops the same way
+when the platform fails while ligands are being registered: the ligands that
+were registered stay in the project and are found again, and nothing was docked.
+
+**Closing a workflow.** A workflow keeps a connection of its own, named after
+its run id, until it is closed. A process that builds many workflows should
+close each one it has finished with, by calling `workflow.close()` or by
+building it in a `with` block. The tables it holds stay readable, and a call
+that needs the platform fails after it is closed, so build a new workflow with
+the same run id to go on with the run. A workflow built again with the same run
+id in the same process shares that connection, so close one only when no other
+workflow of its run is still in use.
+
 **A listing that lags.** A run finds its executions, and counts what it has
 spent, from the platform's listing of the run. If that listing does not show an
 execution the run has just created or found, `run()` stops with a `StageError`
@@ -584,6 +603,11 @@ There is no wait of its own here: how long one enumeration is waited for is
 | `max_fragment_size` | `10` | Most heavy atoms in an added fragment, 1 to 15 |
 | `max_parallel_sites` | `1` | Sites enumerated at once |
 | `tool_version` | `None` | Enumerator tool version; `None` is the SDK's pin |
+
+`target_count` and `seed` are sent only when you set them, and they need
+enumerator 1.1.27 or newer to be registered on the platform (see
+[Enumerator](enumerator.md)). If the platform refuses a request that sets them,
+the error keeps the platform's own message and adds which release accepts them.
 
 ### `DockingSettings`
 
