@@ -54,14 +54,16 @@ the next call finds it as it is then.
 
 One exception: two candidates whose structures the platform treats as one
 molecule, although they are written differently, end up with one ligand: the
-one the project already had, or, when both are new, the second is merged into
-the ligand of the first. In the second case a later call finds the ligand under
-the spelling RDKit writes for the second candidate's structure and sends nothing,
-as long as the platform stores the same spelling. When it stores another one, the
-second candidate's own spelling matches neither the stored text nor the canonical
-form of the ligand, and a later call may send it once more. Such candidates are counted (``shared`` in
-the stage notes) and logged, and the ``ligand_id`` column of the outcome is not
-unique when there are any.
+one the project already had, or, when both are new, the ligand that the request
+handled first made, into which the other request is merged. The candidate with
+the lowest id is the one labelled ``created``, whichever request that was. In
+the second case a later call finds the ligand under the spelling RDKit writes
+for the candidate whose text was not stored, and sends nothing, as long as the
+platform stores the same spelling. When it stores another one, that candidate's
+own spelling matches neither the stored text nor the canonical form of the
+ligand, and a later call may send it once more. Such candidates are counted
+(``shared`` in the stage notes) and logged, and the ``ligand_id`` column of the
+outcome is not unique when there are any.
 
 **Who owns a ligand.** A ligand is owned by the run, and its candidate is marked
 ``created``, when the run made it: a create call of this run answered with
@@ -94,7 +96,7 @@ run owns, so the name is not a key to join on; use the ligand id.
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import logging
@@ -216,6 +218,8 @@ class RegistrationOutcome:
             could be matched). Candidates whose structures the platform treats
             as one molecule share a ligand id, so ``ligand_id`` is not
             guaranteed to be unique; the stage notes count them (``shared``).
+            Of those that share a ligand the call made, the one with the lowest
+            candidate id is ``created`` and the others are ``existing``.
         dropped: The unresolved rows, with the columns ``smiles``, ``source``,
             ``stage``, ``reason`` and ``detail`` (all of ``object`` dtype).
             These rows must not be docked.
@@ -1172,6 +1176,42 @@ def _stage_count(total: int, unresolved: int, notes: tuple[str, ...]) -> StageCo
     )
 
 
+def _labels(
+    candidate_ids: Sequence[str], bound: Mapping[str, tuple[str, str]]
+) -> dict[str, str]:
+    """Return the registration label of each bound candidate.
+
+    Candidates the platform treats as one molecule share a ligand. When such a
+    ligand is new, the request that the platform handled first made it and the
+    others merged into it, and the requests of a fallback go out at the same
+    time, so which candidate made the ligand is a matter of timing. The
+    candidate that ranks, the one with the lowest id, is the one labelled
+    ``created`` whatever the order was, so the ligand is written by the
+    candidate that stands for it. The labels are exchanged, so the counts of
+    ``created`` and ``existing`` stay as they were. A ligand that no candidate
+    made keeps its labels, and so does one the run already owned.
+
+    Args:
+        candidate_ids: The candidates of the call.
+        bound: For each bound candidate, its ligand id and label.
+
+    Returns:
+        The label of every bound candidate; an unbound one is not in it.
+    """
+    labels = {c: bound[c][1] for c in candidate_ids if c in bound}
+    by_ligand: dict[str, list[str]] = {}
+    for candidate in sorted(labels):
+        by_ligand.setdefault(bound[candidate][0], []).append(candidate)
+    for group in by_ligand.values():
+        first = group[0]
+        made = next(
+            (c for c in group if labels[c] == CANDIDATE_REGISTRATION_CREATED), None
+        )
+        if made is not None:  # nothing changes when the lowest id made it
+            labels[first], labels[made] = labels[made], labels[first]
+    return labels
+
+
 def _outcome(candidates: pd.DataFrame, registrar: _Registrar) -> RegistrationOutcome:
     """Turn the bindings of a finished registration into the outcome."""
     table = candidates.copy()
@@ -1181,13 +1221,9 @@ def _outcome(candidates: pd.DataFrame, registrar: _Registrar) -> RegistrationOut
         index=table.index,
         dtype=object,
     )
+    labels = _labels(ids.tolist(), registrar.bound)
     table[_REGISTRATION] = pd.Series(
-        [
-            registrar.bound[c][1]
-            if c in registrar.bound
-            else CANDIDATE_REGISTRATION_UNRESOLVED
-            for c in ids
-        ],
+        [labels.get(c, CANDIDATE_REGISTRATION_UNRESOLVED) for c in ids],
         index=table.index,
         dtype=object,
     )

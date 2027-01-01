@@ -1360,6 +1360,40 @@ def test_foreign_ligand_found_after_a_request_that_never_landed_is_no_overwrite(
     assert not any("existing ligands" in r.getMessage() for r in caplog.records)
 
 
+def test_the_candidate_that_ranks_is_the_one_labelled_created_on_a_shared_ligand() -> (
+    None
+):
+    """Of the candidates bound to a ligand the call made, the lowest id is the created one."""
+    bound = {
+        "c1": ("L1", EXISTING),
+        "c2": ("L1", CREATED),
+        "c3": ("L1", EXISTING),
+        "c4": ("L2", CREATED),
+        "c5": ("L3", EXISTING),
+        "c6": ("L3", EXISTING),
+    }
+
+    labels = ligand_registration._labels(["c6", "c3", "c1", "c2", "c4", "c5"], bound)
+
+    assert labels == {
+        "c1": CREATED,
+        "c2": EXISTING,
+        "c3": EXISTING,
+        "c4": CREATED,
+        "c5": EXISTING,
+        "c6": EXISTING,
+    }
+
+
+def test_a_shared_ligand_the_run_already_owned_keeps_its_labels() -> None:
+    """Candidates found on a ligand the run owns are all created, and stay so."""
+    bound = {"c1": ("L1", CREATED), "c2": ("L1", CREATED), "c3": ("L2", EXISTING)}
+
+    labels = ligand_registration._labels(["c1", "c2", "c3", "c4"], bound)
+
+    assert labels == {"c1": CREATED, "c2": CREATED, "c3": EXISTING}
+
+
 def test_two_spellings_that_merge_into_one_ligand_are_reported_as_shared(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -1459,12 +1493,14 @@ def land_last(fake: FakeEntities, structure: str) -> None:
 def test_a_rolled_back_batch_of_two_spellings_shares_a_ligand_whatever_lands_first(
     held: str,
 ) -> None:
-    """The row whose request landed second is the shared one, and neither order stops the call.
+    """The lower candidate is the one created, whichever request landed second, and neither order stops the call.
 
     The two rows go out concurrently after the 409, so which of them inserts and
     which merges is decided by the platform, not by the order of the rows. The
     merge is into a ligand this very call made, so it is never a merge into a
-    ligand the run had not made.
+    ligand the run had not made. The candidate that ranks, the lower id, is the
+    one labelled created, so the ligand is written by the candidate that stands
+    for it whatever the order was.
     """
     fake, candidates = two_spellings_of_one_new_molecule()
     land_last(fake, held)
@@ -1472,7 +1508,7 @@ def test_a_rolled_back_batch_of_two_spellings_shares_a_ligand_whatever_lands_fir
     outcome = register(fake, candidates, max_workers=2)
 
     assert outcome.table["ligand_id"].nunique() == 1
-    assert sorted(outcome.table["registration"]) == [CREATED, EXISTING]
+    assert outcome.table["registration"].tolist() == [CREATED, EXISTING]
     assert outcome.n_overwritten == 1
     assert "shared:1" in outcome.stages[0].notes
     assert_stage_invariant(outcome)
