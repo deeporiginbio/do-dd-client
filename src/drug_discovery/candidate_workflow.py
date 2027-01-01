@@ -1364,8 +1364,10 @@ class _StepRunner:
             The execution's DTO.
 
         Raises:
-            StageError: If it does not finish within the timeout. It keeps
-                running on the platform.
+            PlatformRestrictionError: If the platform refuses the read.
+            StageError: If it does not finish within the timeout, or the wait is
+                cut short by an error of the platform or the network. It keeps
+                running on the platform in both cases.
             _Stopped: If the caller is leaving.
         """
         deadline = time.monotonic() + self._timeout
@@ -1392,6 +1394,22 @@ class _StepRunner:
                 )[0]
             except TimeoutError:
                 continue
+            except (PlatformRestrictionError, WorkflowError):
+                raise
+            except (DeepOriginException, httpx.TransportError) as error:
+                raise StageError(
+                    f"The wait for the {step.kind} step {step.name!r} of run "
+                    f"{self._run_id} to finish failed ({error}). The step keeps "
+                    "running on the platform.",
+                    stage=_STAGE_SEARCH
+                    if step.kind == EXECUTION_STEP_SEARCH
+                    else _STAGE_ENUMERATE,
+                    fix=(
+                        "Call plan() again with the same run id "
+                        f"({self._run_id}): the execution is adopted and waited "
+                        "for."
+                    ),
+                ) from error
 
 
 class _StepFactory:

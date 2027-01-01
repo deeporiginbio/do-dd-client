@@ -1528,6 +1528,72 @@ def test_runner_times_out_naming_the_step_and_keeps_the_execution_running() -> N
     assert "cancel" not in platform.executions.kinds()
 
 
+@pytest.mark.parametrize(
+    "error",
+    [
+        httpx.ReadError("the connection dropped"),
+        httpx.ConnectError("no route to the platform"),
+        DeepOriginException(message="internal error", http_status=500),
+    ],
+    ids=["read error", "connect error", "platform error"],
+)
+@pytest.mark.parametrize(
+    ("kind", "stage"),
+    [(EXECUTION_STEP_SEARCH, "search"), (EXECUTION_STEP_ENUM, "enumerate")],
+)
+def test_runner_reports_a_wait_that_a_lost_connection_cut_short(
+    error: Exception, kind: str, stage: str
+) -> None:
+    """An error of the network or the platform while a step is waited for is a stage error that names the run, the step and the way on, and the step is left running."""
+    step = step_of(kind, "ecfp4")
+    platform = FakePlatform([dto_of(step, status=RUNNING)])
+    platform.executions.wait_error = error
+
+    with pytest.raises(StageError) as raised:
+        runner_of(platform).run([step])
+
+    message = str(raised.value)
+    assert f"{kind} step {step.name!r} of run {RUN_ID} " in message
+    assert "keeps running" in message
+    assert raised.value.stage == stage
+    assert "same run id" in raised.value.footer
+    assert RUN_ID in raised.value.footer
+    assert raised.value.__cause__ is error
+    assert "cancel" not in platform.executions.kinds()
+
+
+def test_runner_reports_a_lost_connection_met_after_an_earlier_slice_timed_out() -> (
+    None
+):
+    """The error of a later slice is reported like the error of the first."""
+    step = step_of(EXECUTION_STEP_SEARCH, "ecfp4")
+    platform = FakePlatform([dto_of(step, status=RUNNING)])
+    platform.executions.wait_errors = [
+        TimeoutError("the slice is over"),
+        httpx.ReadError("the connection dropped"),
+    ]
+
+    with pytest.raises(StageError, match="failed"):
+        runner_of(platform, timeout=3600.0).run([step])
+
+    assert len(wait_timeouts(platform)) == 2
+
+
+def test_runner_lets_a_platform_restriction_met_while_waiting_through_as_it_is() -> (
+    None
+):
+    """The refusal of the platform keeps its own type and advice."""
+    step = step_of(EXECUTION_STEP_SEARCH, "ecfp4")
+    platform = FakePlatform([dto_of(step, status=RUNNING)])
+    refusal = PlatformRestrictionError("not allowed", action="upgrade")
+    platform.executions.wait_error = refusal
+
+    with pytest.raises(PlatformRestrictionError) as raised:
+        runner_of(platform).run([step])
+
+    assert raised.value is refusal
+
+
 # A coarse clock (Windows with Python 3.12 moves in steps of about 15 ms) can
 # return the same time twice. The time left is then a difference of two large
 # floats and can come out a few ulps above the setting it was taken from.
