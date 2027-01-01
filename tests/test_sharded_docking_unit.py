@@ -240,8 +240,9 @@ class FakePlatform:
         checking_reads: How many reads of an execution it takes the platform to
             finish checking one that a create left without a quote (the create
             action ``"landed_504_checking"``).
-        checked_as: What such an execution becomes: ``"Quoted"``, ``"Failed"``
-            (rejected by the tool's checks) or another status.
+        checked_as: What such an execution becomes when that is not what its
+            ligands decide (a quote, or the rejection of the tool's checks), for
+            instance ``"FailedQuotation"``.
     """
 
     run_id: str = RUN_ID
@@ -266,7 +267,7 @@ class FakePlatform:
     wait_hooks: list[Callable[[], None] | None] = field(default_factory=list)
     list_answer: Callable[[list[dict[str, Any]], int], Any] | None = None
     checking_reads: int = 2
-    checked_as: str = "Quoted"
+    checked_as: str | None = None
 
     def __post_init__(self) -> None:
         self.dtos: dict[str, dict[str, Any]] = {}
@@ -455,12 +456,13 @@ class FakePlatform:
             dto["_checks"] = reads - 1
             return
         del dto["_checks"]
-        dto["status"] = self.checked_as
-        if self.checked_as == "Quoted":
+        status, reason = dto.pop("_after")
+        if self.checked_as is not None:
+            status, reason = self.checked_as, None
+        dto["status"], dto["statusReason"] = status, reason
+        if status == "Quoted":
             total = self.price * len(self.ligands_of(dto))
             dto["quotationResult"] = {"successfulQuotations": [{"priceTotal": total}]}
-        elif self.checked_as == "Failed":
-            dto["statusReason"] = REJECTION
 
     def release(self) -> None:
         """Let calls that block on ``block`` go on."""
@@ -735,7 +737,9 @@ class FakeDocking:
         if action == "no_quote" or (status == "Failed" and reason is not None):
             dto["quotationResult"] = None
         if action == "landed_504_checking":
-            dto["status"], dto["quotationResult"] = "Created", None
+            dto["_after"] = (dto["status"], dto["statusReason"])
+            dto["status"], dto["statusReason"] = "Created", None
+            dto["quotationResult"] = None
             dto["_checks"] = self.p.checking_reads
             raise DeepOriginException(message="gateway timeout", http_status=504)
         if action in ("landed_504", "reject_landed"):
@@ -3896,6 +3900,23 @@ def test_isolation_quotes_use_minus_one_and_the_gate_covers_all_sub_shards() -> 
     outcome = run_dock(exact, candidates_of(8), settings=ISOLATING, max_cost=7.0)
     assert statuses_of(outcome).count("scored") == 7
     assert {c.approve_amount for c in exact.of("create")} == {-1}
+
+
+def test_an_unquoted_execution_the_tool_rejects_while_the_call_waits_for_it_is_isolated() -> (
+    None
+):
+    """A landed create with no quote yet that the tool's checks then reject is bisected like a rejected create."""
+    platform = FakePlatform(rejections={"L003": UNSUPPORTED_ELEMENT})
+    platform.create_script[:] = ["landed_504_checking"]
+
+    outcome = run_dock(platform, candidates_of(8), settings=ISOLATING)
+
+    assert statuses_of(outcome) == ["scored"] * 3 + ["failed"] + ["scored"] * 4
+    assert outcome.table.loc[3, "dock_reason"] == REJECTED
+    assert confirmed_ligands(platform) == {f"L{i:03d}" for i in range(8)} - {"L003"}
+    assert outcome.committed_cost == pytest.approx(7.0), (
+        "a rejected execution costs nothing"
+    )
 
 
 def test_a_create_that_landed_as_a_rejection_is_isolated_too() -> None:

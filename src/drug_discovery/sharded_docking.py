@@ -3176,9 +3176,9 @@ class _Driver:
         _adopt(shard, row)
         logger.debug("dock: adopted %s as %s", shard.label, shard.status)
         if _awaiting_quote(row):
-            self._await_quote(shard)
+            self._await_quote(shard, rows)
 
-    def _await_quote(self, shard: _Shard) -> None:
+    def _await_quote(self, shard: _Shard, rows: pd.DataFrame) -> None:
         """Wait for an execution the platform is still checking, then read it as a new quote.
 
         A create whose answer was lost, or a call that stopped while the tool's
@@ -3189,8 +3189,12 @@ class _Driver:
 
         Runs in a worker thread.
 
+        A rejection by the tool's input checks is not an error when it can be caused
+        by single ligands: the shard is split to find them (see :meth:`_isolate`).
+
         Args:
             shard: The shard, already pointed at that execution.
+            rows: The run's executions as listed at the start of the round.
 
         Raises:
             PlatformRestrictionError: If the platform refuses a read.
@@ -3224,7 +3228,7 @@ class _Driver:
                 stage=_DOCK_STAGE,
                 fix="Call again with the same run id.",
             ) from error
-        self._read_created(shard)
+        self._read_created(shard, rows)
 
     def _leave_created(self, shard: _Shard, seconds: float) -> None:
         """Return once an execution is no longer ``Created``.
