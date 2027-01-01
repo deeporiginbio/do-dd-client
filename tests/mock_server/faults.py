@@ -38,6 +38,13 @@ class MockFaults:
             its canonical form (for example written from another root atom).
             The stored input string is kept, and a search by canonical form
             matches only the stored spelling.
+        soft_delete_ligands: When true, deleting a ligand keeps its record and
+            marks it deleted, as a version of its own, as the platform does,
+            instead of removing it. A
+            batch create of the structure of a deleted ligand then matches it
+            and brings it back as its next version (with the name and tags of
+            the row), whatever this field is, and every search that filters on
+            ``deleted: false`` no longer returns it.
     """
 
     registration_drop_canonical: set[str] = field(default_factory=set)
@@ -46,6 +53,7 @@ class MockFaults:
     registration_status_once: int | None = None
     registration_conflict_on_n_rows: int | None = None
     canonicalizer_mismatch: set[str] = field(default_factory=set)
+    soft_delete_ligands: bool = False
 
     def reset(self) -> None:
         """Put every field back to its default."""
@@ -55,6 +63,7 @@ class MockFaults:
         self.registration_status_once = None
         self.registration_conflict_on_n_rows = None
         self.canonicalizer_mismatch = set()
+        self.soft_delete_ligands = False
 
 
 MOCK_FAULTS = MockFaults()

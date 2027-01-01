@@ -927,6 +927,13 @@ A limit of ``0`` allows none.
 LIGAND_LOOKUP_BATCH_SIZE = 500
 """Number of structures looked up per search request when finding ligands."""
 
+LIGAND_LOOKUP_KEY_MAX_CHARS = 1000
+"""Longest structure text the platform's canonical look-up accepts.
+
+The platform refuses a longer one for the whole request, so a structure above it
+is not looked up on its canonical form and is not sent for registration.
+"""
+
 LIGAND_REGISTRATION_MAX_SPLIT_DEPTH = 3
 """How many times a timed-out registration request is split in two before giving up."""
 

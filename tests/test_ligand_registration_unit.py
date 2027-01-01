@@ -36,6 +36,7 @@ from deeporigin.utils.constants import (
     CANDIDATE_REGISTRATION_EXISTING,
     CANDIDATE_REGISTRATION_UNRESOLVED,
     LIGAND_LOOKUP_BATCH_SIZE,
+    LIGAND_LOOKUP_KEY_MAX_CHARS,
     LIGAND_REGISTRATION_FIRST_CHUNK_ROWS,
     LIGAND_REGISTRATION_PROBE_ROWS,
     LIGAND_REGISTRATION_UNRESOLVED_TOLERATED,
@@ -91,6 +92,13 @@ class FakeEntities:
     ``skip``, and answers with the inserted records first, then the merged ones,
     each group in reverse order, so the answer matches the rows neither in
     length nor in order. Every call is recorded.
+
+    A deleted ligand is hidden from every look-up but is matched by a create,
+    which brings it back as the next version, as the platform does. When
+    ``max_key`` is set, a canonical look-up with a longer structure is refused
+    with an HTTP 400 for the whole request, as the platform does. A create
+    matches a ligand on its structure and its variant tag; a look-up filters on
+    the tag only when it is asked to.
     """
 
     def __init__(self, session: str = RUN_ID) -> None:
@@ -105,6 +113,7 @@ class FakeEntities:
         self.canonical_of: dict[str, str] = {}
         self.fault: Callable[[list[dict[str, Any]]], Fault | None] = lambda rows: None
         self.blind_searches = 0
+        self.max_key: int | None = None
         self.echo_names = True
         self.echo_versions = True
         self._lock = threading.Lock()
@@ -122,6 +131,8 @@ class FakeEntities:
         tags: dict[str, Any] | None = None,
         name: str = "user ligand",
         project_id: str = PROJECT,
+        deleted: bool = False,
+        variant: str = "",
     ) -> dict[str, Any]:
         """Add a ligand to the project and return its record."""
         all_tags = dict(tags or {})
@@ -135,6 +146,8 @@ class FakeEntities:
             "name": name,
             "tags": all_tags,
             "project_id": project_id,
+            "deleted": deleted,
+            "variant_name_tag": variant,
             "_identity": self.identity_of.get(smiles, smiles),
         }
         self.records.append(record)
@@ -187,6 +200,7 @@ class FakeEntities:
                     for r in self.records
                     if r["_identity"] == identity
                     and r["project_id"] == row["project_id"]
+                    and r["variant_name_tag"] == row.get("variant_name_tag", "")
                 ),
                 None,
             )
@@ -201,6 +215,7 @@ class FakeEntities:
                 existing["version"] += 1
                 existing["name"] = row["name"]
                 existing["tags"] = tags
+                existing["deleted"] = False
                 merged.append(existing)
         return inserted, merged
 
@@ -229,11 +244,27 @@ class FakeEntities:
             if self.blind_searches > 0:
                 self.blind_searches -= 1
                 return {"data": [], "count": 0}
+            if (
+                self.max_key is not None
+                and smiles_list is not None
+                and any(len(key) > self.max_key for key in smiles_list)
+            ):
+                raise DeepOriginException(
+                    "Request failed",
+                    "HTTP 400 canonical_smiles too_long",
+                    http_status=400,
+                )
             matches = [
                 r
                 for r in self.records
-                if r["project_id"] == filter_dict.get("project_id")
+                if r["project_id"] == filter_dict.get("project_id") and not r["deleted"]
             ]
+            if "variant_name_tag" in filter_dict:
+                matches = [
+                    r
+                    for r in matches
+                    if r["variant_name_tag"] == filter_dict["variant_name_tag"]
+                ]
             for prop in filter_dict.get("props", []):
                 matches = [r for r in matches if r[prop["column"]] in prop["value"]]
             if smiles_list is not None:
@@ -2028,7 +2059,8 @@ def test_find_ligands_batches_keys_and_looks_up_duplicates_once() -> None:
 def test_find_ligands_looks_keys_up_in_batches_of_five_hundred() -> None:
     """A thousand and one keys go out as 500, 500 and 1 on each of the two columns."""
     fake = FakeEntities()
-    keys = [f"{'C' * (i + 2)}O" for i in range(1001)]
+    keys = [f"{'C' * (i % 900 + 2)}{'N' * (i // 900)}O" for i in range(1001)]
+    assert len(set(keys)) == 1001 and max(map(len, keys)) <= LIGAND_LOOKUP_KEY_MAX_CHARS
 
     find_ligands(make_client(fake), keys, project_id=PROJECT)
 
@@ -2737,6 +2769,150 @@ def test_a_merge_into_a_ligand_the_call_had_not_met_stops_after_its_chunk() -> N
     assert theirs["version"] == 2  # the chunk that merged did write
 
 
+def deleted_ethanol_fake() -> tuple[FakeEntities, dict[str, Any]]:
+    """Return a fake holding a deleted ligand of ethanol that an earlier run had named."""
+    fake = FakeEntities()
+    deleted = fake.add(
+        ETHANOL, version=2, deleted=True, name="runA-rank1", session="run-aaaa"
+    )
+    return fake, deleted
+
+
+def test_a_create_brings_back_a_deleted_ligand_and_the_stop_says_so() -> None:
+    """A deleted ligand is invisible to the look-up and matched by the create: it comes back renamed, and the stop names that cause."""
+    fake, deleted = deleted_ethanol_fake()
+
+    with pytest.raises(RegistrationError, match="merged into by a create") as caught:
+        register(fake, one_candidate(ETHANOL))
+
+    assert fake.search_ligands(filter_dict={"project_id": PROJECT})["data"] != []
+    assert deleted["deleted"] is False
+    assert deleted["version"] == 3
+    assert deleted["name"] == "abcdefgh-000000"
+    assert deleted["tags"]["session"] == RUN_ID
+    error = caught.value
+    assert error.outcome.n_overwritten == 1
+    assert error.outcome.table["registration"].tolist() == [EXISTING]
+    text = str(error)
+    assert "was deleted from the project" in text
+    assert "brings it back under the new name and tags" in text
+    assert "the next call finds it as it is now" in text
+
+
+def test_a_deleted_ligand_is_hidden_from_the_look_up_until_a_create_brings_it_back() -> (
+    None
+):
+    """The look-up never returns a deleted ligand, and finds the one a create has brought back."""
+    fake, deleted = deleted_ethanol_fake()
+    client = make_client(fake)
+
+    assert find_ligands(client, [ETHANOL], project_id=PROJECT).empty
+    with pytest.raises(RegistrationError):
+        register(fake, one_candidate(ETHANOL))
+    found = find_ligands(client, [ETHANOL], project_id=PROJECT)
+
+    assert found["ligand_id"].tolist() == [deleted["id"]]
+    assert found["version"].tolist() == [3]
+
+
+def test_calling_again_after_a_deleted_ligand_came_back_uses_it_as_it_is_now() -> None:
+    """The stop is once: the ligand is live again, so the next call binds it and writes nothing."""
+    fake, deleted = deleted_ethanol_fake()
+    with pytest.raises(RegistrationError):
+        register(fake, one_candidate(ETHANOL))
+    creates = len(fake.creates)
+
+    outcome = register(fake, one_candidate(ETHANOL))
+
+    assert len(fake.creates) == creates
+    assert outcome.table.loc[0, "ligand_id"] == deleted["id"]
+    assert outcome.table.loc[0, "registration"] == EXISTING
+    assert outcome.n_overwritten == 0
+
+
+def test_allowing_merges_goes_on_after_a_deleted_ligand_came_back() -> None:
+    """With merges allowed the call is not stopped, and counts the ligand as overwritten."""
+    fake, deleted = deleted_ethanol_fake()
+
+    outcome = register(fake, one_candidate(ETHANOL), allow_merges=True)
+
+    assert outcome.table.loc[0, "ligand_id"] == deleted["id"]
+    assert outcome.table.loc[0, "registration"] == EXISTING
+    assert outcome.n_overwritten == 1
+
+
+LONG_KEY = "C" * LIGAND_LOOKUP_KEY_MAX_CHARS + "O"
+
+
+def test_a_structure_too_long_for_the_look_up_is_not_sent_and_stays_unresolved(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """One structure above the look-up limit does not fail the whole call: it is listed with its reason and the rest is registered."""
+    fake = FakeEntities()
+    fake.max_key = LIGAND_LOOKUP_KEY_MAX_CHARS
+    candidates = make_candidates(3)
+    candidates.loc[3] = ["abcdefgh-000003", LONG_KEY, "search:ecfp4"]
+    assert len(LONG_KEY) == LIGAND_LOOKUP_KEY_MAX_CHARS + 1
+
+    with caplog.at_level("WARNING", logger=LOGGER_NAME):
+        outcome = register(fake, candidates)
+
+    assert outcome.table["registration"].tolist() == [CREATED] * 3 + [UNRESOLVED]
+    assert outcome.dropped["reason"].tolist() == [
+        CANDIDATE_REASON_REGISTRATION_UNRESOLVED
+    ]
+    assert outcome.dropped["detail"].tolist() == [
+        "candidate abcdefgh-000003: its structure is longer than the 1,000 "
+        "characters the platform's look-up accepts, so it was not sent"
+    ]
+    sent = [row["smiles"] for rows in fake.creates for row in rows]
+    searched = [key for call in fake.searches for key in call["smiles_list"] or []]
+    assert LONG_KEY not in sent and LONG_KEY not in searched
+    assert any("not sent and stay unresolved" in r.getMessage() for r in caplog.records)
+
+
+def test_a_structure_at_the_look_up_limit_is_sent_like_any_other() -> None:
+    """The limit is inclusive: a structure of exactly that many characters is registered."""
+    fake = FakeEntities()
+    fake.max_key = LIGAND_LOOKUP_KEY_MAX_CHARS
+    key = "C" * (LIGAND_LOOKUP_KEY_MAX_CHARS - 1) + "O"
+    candidates = pd.DataFrame(
+        {
+            "candidate_id": ["abcdefgh-000000"],
+            "structure_key": [key],
+            "source": ["search:ecfp4"],
+        }
+    )
+    assert len(key) == LIGAND_LOOKUP_KEY_MAX_CHARS
+
+    outcome = register(fake, candidates)
+
+    assert outcome.table["registration"].tolist() == [CREATED]
+    assert [row["smiles"] for rows in fake.creates for row in rows] == [key]
+
+
+def test_find_ligands_looks_a_long_structure_up_on_its_stored_text_only() -> None:
+    """A key above the canonical look-up limit is still found by the stored text, and does not fail the request."""
+    fake = FakeEntities()
+    fake.max_key = LIGAND_LOOKUP_KEY_MAX_CHARS
+    mine = fake.add(LONG_KEY, session=RUN_ID)
+    fake.add(ETHANOL)
+    at_the_limit = "C" * (LIGAND_LOOKUP_KEY_MAX_CHARS - 1) + "O"
+    unknown_and_long = "N" + LONG_KEY
+
+    found = find_ligands(
+        make_client(fake),
+        [LONG_KEY, unknown_and_long, at_the_limit, ETHANOL, PROPANOL],
+        project_id=PROJECT,
+    )
+
+    assert sorted(found["structure_key"]) == sorted([LONG_KEY, ETHANOL])
+    assert found.set_index("structure_key").loc[LONG_KEY, "ligand_id"] == mine["id"]
+    asked = [key for call in fake.searches for key in call["smiles_list"] or []]
+    assert LONG_KEY not in asked
+    assert at_the_limit in asked, "a key of exactly the limit is still looked up"
+
+
 def test_a_merge_stop_counts_only_the_candidates_never_sent_as_remaining() -> None:
     """A row of the chunk that merged which the database skipped was sent, so it is not remaining."""
     fake, candidates, _ = spelling_clash_fake()
@@ -3102,3 +3278,43 @@ def test_the_blind_stop_says_what_may_be_overwritten_and_promises_no_later_find(
     assert "allow_merges=True" in text
     assert "calling again finds them" not in text
     assert "Nothing was overwritten by this check" not in text
+
+
+def test_a_ligand_under_a_variant_tag_is_used_because_the_look_up_is_by_structure_only() -> (
+    None
+):
+    """A live ligand of the structure under a variant tag is found and used as it is, although a create would have made a ligand of its own."""
+    fake = FakeEntities()
+    variant = fake.add(ETHANOL, name="protomer A", variant="protomer-A")
+
+    found = find_ligands(make_client(fake), [ETHANOL], project_id=PROJECT)
+    outcome = register(fake, one_candidate(ETHANOL))
+
+    assert found["ligand_id"].tolist() == [variant["id"]]
+    assert fake.creates == []
+    assert outcome.table["ligand_id"].tolist() == [variant["id"]]
+    assert outcome.table["registration"].tolist() == [EXISTING]
+    assert (variant["version"], variant["name"]) == (1, "protomer A")
+
+
+def test_the_double_keeps_a_ligand_under_another_variant_tag_apart_from_a_created_one() -> (
+    None
+):
+    """The platform matches a create on the variant tag too, which the test above relies on."""
+    fake = FakeEntities()
+    variant = fake.add(ETHANOL, name="protomer A", variant="protomer-A")
+
+    answer = fake.batch_create_ligands(
+        rows=[
+            {
+                "smiles": ETHANOL,
+                "name": "own",
+                "project_id": PROJECT,
+                "variant_name_tag": "",
+            }
+        ]
+    )
+
+    assert [record["id"] for record in answer["data"]] != [variant["id"]]
+    assert len(fake.records) == 2
+    assert variant["version"] == 1

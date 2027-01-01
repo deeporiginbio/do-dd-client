@@ -551,7 +551,11 @@ def _store_ligand_batch(
     A structure that is new to the project becomes a new ligand with a fresh id.
     A structure the project already has is merged: when the row changes the name
     or the tags the ligand gets a new version with them overwritten, and when it
-    changes nothing the ligand is returned as it is.
+    changes nothing the ligand is returned as it is. A structure the project
+    only has as a deleted ligand matches that ligand, as on the platform: the
+    create brings it back as its next version, no longer deleted, with the name
+    and tags of the row, and reports it among the updated ligands even when the
+    row changes nothing.
 
     Args:
         ligands: The ligand store (changed in place).
@@ -564,10 +568,11 @@ def _store_ligand_batch(
         The inserted, the updated and the already-existing records, each in
         reverse input order so that nothing can rely on the order of a request.
     """
+
     index = {
         key: ligand_id
         for ligand_id, record in ligands.items()
-        if not record.get("deleted") and (key := _ligand_identity_key(record))
+        if (key := _ligand_identity_key(record))
     }
     inserted: list[dict[str, Any]] = []
     updated: list[dict[str, Any]] = []
@@ -593,15 +598,16 @@ def _store_ligand_batch(
             inserted.append(record)
             continue
         previous = ligands[existing_id]
+        revived = bool(previous.get("deleted"))
         changes = {
             field: row[field]
             for field in ("name", "tags")
             if field in row and row[field] != previous.get(field)
         }
-        if not changes:
+        if not changes and not revived:
             already.append(previous)
             continue
-        record = {**previous, **changes}
+        record = {**previous, **changes, "deleted": False}
         record["version"] = previous.get("version", 1) + 1
         record["valid_from"] = (
             datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
@@ -1581,6 +1587,15 @@ def create_data_platform_router(
                 status_code=404,
                 detail=f"{entity} record '{entity_id}' not found",
             )
+
+        if entity == "ligands" and MOCK_FAULTS.soft_delete_ligands:
+            record = store[entity_id]
+            store[entity_id] = {
+                **record,
+                "deleted": True,
+                "version": record.get("version", 1) + 1,
+            }
+            return {"deleted": 1}
 
         del store[entity_id]
 
