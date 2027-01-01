@@ -381,7 +381,8 @@ Waits are made in slices of up to 60 seconds, so a plain script may need a
 moment to exit after Ctrl-C. A request that is already in flight is not
 cancelled: a new enumeration is created with one request, and a script that was
 interrupted while it ran waits for that request when it exits, for up to 600
-seconds.
+seconds, and for up to twice that when the answer is lost and the execution has
+to be found again.
 
 **A lost connection.** If the connection to the platform is lost, or the
 platform answers with an error, while docking waits for an execution it has

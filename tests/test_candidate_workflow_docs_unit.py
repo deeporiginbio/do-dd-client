@@ -228,6 +228,7 @@ def test_the_page_says_an_interrupt_leaves_the_request_that_creates_an_enumerati
     assert "A request that is already in flight is not cancelled" in paragraph
     assert "a new enumeration is created with one request" in paragraph
     assert "for up to 600 seconds" in paragraph
+    assert "for up to twice that when the answer is lost" in paragraph
 
 
 def test_the_mode_and_threshold_rows_say_what_a_catalogue_library_ignores():
