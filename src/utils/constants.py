@@ -494,6 +494,15 @@ ENUMERATOR_SEED_MIN = 0
 ENUMERATOR_SEED_MAX = 4_294_967_295
 """Maximum sampling ``seed`` the enumerator accepts (an unsigned 32-bit integer)."""
 
+ENUMERATOR_SAMPLING_INPUTS_MIN_VERSION = "1.1.27"
+"""Oldest enumerator release that accepts ``target_count`` and ``seed``.
+
+Older releases do not declare these inputs and refuse a request that carries
+them. The SDK cannot gate on this by itself: its pinned tool version is a bare
+major, which the platform resolves to the newest registered release of that
+major, so what a given environment accepts depends on what is registered
+there."""
+
 ENUMERATOR_RESULTS_CSV_COLUMNS: tuple[str, ...] = (
     "row_id",
     "smiles",

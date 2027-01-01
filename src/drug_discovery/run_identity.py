@@ -118,6 +118,7 @@ _NOT_COMMITTED = frozenset((_QUOTED, _FAILED_QUOTATION, _INSUFFICIENT_FUNDS))
 """Statuses of an execution whose quote was never confirmed, so it costs nothing."""
 
 _CREATE_REJECTION_CODE = "SubmissionFailed"
+_UNFINISHED_CONFIRM_CODE = "CancelledStaleClaim"
 _UNNAMED_CHECK = "unknown"
 _UNKNOWN_STATE = "unknown"
 
@@ -756,14 +757,43 @@ def _flag(row: Mapping[str, Any] | pd.Series, column: str) -> bool:
     return not _is_missing(value) and bool(value)
 
 
+def cancelled_after_an_unfinished_confirm(row: Mapping[str, Any] | pd.Series) -> bool:
+    """Return whether the platform cancelled an execution whose confirmation never finished.
+
+    When the process that was confirming an execution dies, the execution is
+    left claimed and never starts. The platform closes such an execution when it
+    is cancelled, and says so in its status reason, because it cannot tell
+    whether the organization was charged before the process died: the
+    execution shows no billing transaction either way, so the listing cannot
+    prove that nothing was billed.
+
+    Args:
+        row: An execution row with ``status``, as a mapping or a frame row. Its
+            ``status_reason`` is read when it carries one.
+
+    Returns:
+        ``True`` for a ``Cancelled`` execution whose status reason is that one;
+        ``False`` for anything else, including a row with no status reason.
+    """
+    if row[_STATUS] != _CANCELLED or _STATUS_REASON not in row:
+        return False
+    reason = row[_STATUS_REASON]
+    return (
+        isinstance(reason, Mapping) and reason.get("code") == _UNFINISHED_CONFIRM_CODE
+    )
+
+
 def counts_toward_cost(row: Mapping[str, Any] | pd.Series) -> bool:
     """Return whether the quote of a docking execution counts as committed cost.
 
     A quote counts once it was confirmed, so a status that never left the quote
     (``Quoted``, ``FailedQuotation`` or ``InsufficientFunds``) does not. A
     ``Cancelled`` execution counts only when the listing shows that it ran (a
-    ``startedAt``) or that it was confirmed (a billing transaction). One that
-    shows neither is a quote that was cancelled before it ran, which costs
+    ``startedAt``) or that it was confirmed (a billing transaction), or when the
+    platform cancelled it because its confirmation never finished (see
+    :func:`cancelled_after_an_unfinished_confirm`): nothing shows whether the
+    organization was charged then, so it is counted as charged. One that shows
+    none of these is a quote that was cancelled before it ran, which costs
     nothing: a listing may carry no ``startedAt`` key (as the recorded quote
     captures do) or a null one, and either way the row did not start.
 
@@ -778,7 +808,11 @@ def counts_toward_cost(row: Mapping[str, Any] | pd.Series) -> bool:
     if status in _NOT_COMMITTED:
         return False
     if status == _CANCELLED:
-        return _started(row) or _flag(row, _CONFIRMED)
+        return (
+            _started(row)
+            or _flag(row, _CONFIRMED)
+            or cancelled_after_an_unfinished_confirm(row)
+        )
     return True
 
 
@@ -859,9 +893,17 @@ def list_runs(
         that were confirmed, see :func:`counts_toward_cost`) and ``n_docking``.
 
     Raises:
+        ValueError: If ``created_after`` is neither a ``datetime``, a string nor
+            ``None`` (a plain date is refused: say at which time of the day it
+            starts). Nothing was requested.
         StageError: If a page of the platform's answer is not a list of
             executions, or the listing ends before the platform's own count.
     """
+    if created_after is not None and not isinstance(created_after, str | datetime):
+        raise ValueError(
+            "created_after must be a datetime, an ISO string or None, got "
+            f"{created_after!r}"
+        )
     rows = _list_pages(client, project_id=project_id, created_after=created_after)
     records = _own_rows(rows, lambda record: _is_a_run_of_its_own(record, project_id))
     frame = order_executions(_frame(records, _RECORD_DTYPES))
@@ -970,13 +1012,18 @@ def _is_dead_attempt(row: Mapping[str, Any]) -> bool:
         one the tool rejected at create time, one whose quote failed or could
         not be paid for, and one that was cancelled without ever running or
         being confirmed. A ``Quoted`` execution is not one of them: its quote is
-        still there to confirm.
+        still there to confirm. Nor is one the platform cancelled because its
+        confirmation never finished: it may have been charged.
     """
     status = row[_STATUS]
     if status == _FAILED:
         return is_create_rejection(row[_STATUS_REASON])
     if status == _CANCELLED:
-        return not _started(row) and not _flag(row, _CONFIRMED)
+        return (
+            not _started(row)
+            and not _flag(row, _CONFIRMED)
+            and not cancelled_after_an_unfinished_confirm(row)
+        )
     return status in (_FAILED_QUOTATION, _INSUFFICIENT_FUNDS)
 
 
@@ -1015,7 +1062,8 @@ def select_execution(
       inputs already paid for.
     - If every match with another hash is a dead attempt (one the tool
       rejected at create time, a quote that failed or could not be paid for, or
-      one cancelled before it ran), there is nothing to protect: ``None``, and
+      one cancelled before it ran and not because its confirmation never
+      finished), there is nothing to protect: ``None``, and
       the caller creates the step with the inputs it has now. This is how a
       step whose inputs the tool refused is corrected without a new run id.
     - Otherwise ``None``. Without ``adopt_failed`` a failed or cancelled match
