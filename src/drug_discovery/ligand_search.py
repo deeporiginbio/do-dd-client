@@ -57,6 +57,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import sys
 import tempfile
 from typing import Any, Self, TypeVar
 import warnings
@@ -135,6 +136,28 @@ def _is_positive_number(value: float | int) -> bool:
         ``True`` for a positive ``int`` or ``float`` (including infinity).
     """
     return not isinstance(value, bool) and value > 0
+
+
+def _caller_stacklevel() -> int:
+    """Return the ``stacklevel`` that attributes a warning to the caller's own code.
+
+    Python shows a warning once for each line it is attributed to, and a fixed
+    ``stacklevel`` lands on a line inside this package, the same line for every
+    caller, so the warning would be shown once in a whole session. The level is
+    counted up to the first frame that is outside the package, which is the
+    line of the caller's own code that submitted the search.
+
+    Returns:
+        The ``stacklevel`` to pass to ``warnings.warn`` from the function that
+        called this one.
+    """
+    inside = __name__.split(".", 1)[0] + "."
+    level = 1
+    frame = sys._getframe(1)
+    while frame is not None and frame.f_globals.get("__name__", "").startswith(inside):
+        frame = frame.f_back
+        level += 1
+    return level
 
 
 def _stored_number(stored: Any, kind: type[_Number], default: _Number) -> _Number:
@@ -398,7 +421,7 @@ class LigandSearch(
             f"This search sends the query structure outside Deep Origin: "
             f"{outside} are served by third parties, which receive the query "
             "SMILES. Drop them from libraries to keep the query in Deep Origin.",
-            stacklevel=3,
+            stacklevel=_caller_stacklevel(),
         )
 
     @property

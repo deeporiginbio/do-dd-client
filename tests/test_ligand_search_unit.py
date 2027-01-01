@@ -1504,6 +1504,32 @@ def test_the_egress_warning_says_the_query_leaves_deep_origin() -> None:
     assert "Deep Origin" in text
 
 
+def test_the_egress_warning_points_at_the_line_that_submitted_the_search() -> None:
+    """The warning is attributed to the caller's own file, whichever way the search is submitted."""
+    client = _recording_client()
+
+    with pytest.warns(UserWarning, match="onepot") as caught:
+        _search(client, libraries=["onepot"], limit=100).run()
+        _search(client, libraries=["onepot"], limit=100).start()
+
+    # Other warnings can come in the same call, such as one from the token library.
+    egress = [w for w in caught if "outside Deep Origin" in str(w.message)]
+    assert [Path(warning.filename) for warning in egress] == [Path(__file__)] * 2
+
+
+def test_the_egress_warning_is_shown_once_for_each_line_that_submits_a_search() -> None:
+    """Under the default filter a warning is shown once per line it points at, so a second line shows it again."""
+    client = _recording_client()
+
+    with warnings.catch_warnings(record=True) as shown:
+        warnings.simplefilter("default")
+        for _ in range(3):
+            _search(client, libraries=["onepot"], limit=100).run()
+        _search(client, libraries=["onepot"], limit=100).run()
+
+    assert len([w for w in shown if "outside Deep Origin" in str(w.message)]) == 2
+
+
 def test_a_search_without_a_third_party_library_does_not_warn() -> None:
     """The default search stays silent."""
     client = _recording_client()
