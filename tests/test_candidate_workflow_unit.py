@@ -8660,6 +8660,23 @@ def test_the_longest_run_name_that_is_accepted_still_fits_in_a_ligand_name(
     assert str(LIGAND_NAME_MAX_CHARS) in str(caught.value)
 
 
+def test_a_run_name_is_measured_in_the_units_the_platform_measures_a_name_in() -> None:
+    """A character outside the basic plane counts as two, so a name that fits character by character can still be too long."""
+    astral = "\U0001d49c"
+    room = LIGAND_NAME_MAX_CHARS - 1 - 4
+    fits = astral * (room // 2)
+
+    assert candidate_workflow._checked_run_name(fits, RUN_ID, 1) == fits
+    too_long = astral * (room // 2 + 1)
+    assert len(too_long) < room
+    with pytest.raises(ValueError, match="as the platform counts them") as caught:
+        candidate_workflow._checked_run_name(too_long, RUN_ID, 1)
+    assert f"run_name has {2 * len(too_long)} characters" in str(caught.value)
+    assert f"the {room} that fit" in str(caught.value)
+    lone = "\ud800"
+    assert candidate_workflow._checked_run_name(lone, RUN_ID, 1) == lone
+
+
 def test_a_rank_above_four_digits_is_written_and_read_back() -> None:
     """The writer and the reader of an annotated name agree past rank 9999."""
     row = pd.Series({"ligand_id": "lig-1", "rank": 10000})

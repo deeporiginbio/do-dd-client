@@ -4272,6 +4272,21 @@ def _checked_settings(name: str, value: Any, cls: type) -> Any:
     return value
 
 
+def _platform_length(text: str) -> int:
+    """Count a text the way the platform counts the length of a name.
+
+    The platform measures a name in UTF-16 code units, so a character outside
+    the basic plane counts as two.
+
+    Args:
+        text: The text.
+
+    Returns:
+        The number of UTF-16 code units. A lone surrogate counts as one.
+    """
+    return len(text.encode("utf-16-le", "surrogatepass")) // 2
+
+
 def _checked_run_name(run_name: str | None, run_id: str, final_size: int) -> str:
     """Return the run's label.
 
@@ -4295,9 +4310,15 @@ def _checked_run_name(run_name: str | None, run_id: str, final_size: int) -> str
         raise ValueError(f"run_name must be a non-empty string, got {run_name!r}")
     digits = max(_ANNOTATION_RANK_DIGITS, len(str(final_size)))
     room = LIGAND_NAME_MAX_CHARS - 1 - digits
-    if len(run_name) > room:
+    used = _platform_length(run_name)
+    if used > room:
+        counted = (
+            ""
+            if used == len(run_name)
+            else " as the platform counts them, a character outside the basic plane counting as two"
+        )
         raise ValueError(
-            f"run_name has {len(run_name)} characters, more than the {room} "
+            f"run_name has {used} characters{counted}, more than the {room} "
             "that fit: the name written on a ligand is the label, a dash and "
             f"the rank, and the platform accepts at most {LIGAND_NAME_MAX_CHARS} "
             "characters in a name"
