@@ -2570,7 +2570,7 @@ class _Driver:
         row = self._find_here(shard, rows)
         moved = None if row is not None else self._find_moved(shard, rows)
         if row is not None and row[_STATUS] != _QUOTED:
-            self._take(shard, row, rows)
+            self._take(shard, row)
         elif moved is not None:
             logger.info(
                 "dock: %s is for the same ligands as %s, which an earlier shard "
@@ -2578,11 +2578,11 @@ class _Driver:
                 shard.name,
                 moved[_NAME],
             )
-            self._take(shard, moved, rows)
+            self._take(shard, moved)
         elif self._has_parts(shard, rows):
             self._adopt_parts(shard, row, rows)
         elif row is not None:
-            self._take(shard, row, rows)
+            self._take(shard, row)
         else:
             self._create(shard)
 
@@ -2785,7 +2785,7 @@ class _Driver:
             adopt_failed=True,
         )
 
-    def _take(self, shard: _Shard, row: pd.Series, rows: pd.DataFrame) -> None:
+    def _take(self, shard: _Shard, row: pd.Series) -> None:
         """Point a shard at the execution that exists for it.
 
         An execution the platform has not quoted yet is waited for and then read
@@ -2795,7 +2795,6 @@ class _Driver:
         Args:
             shard: The shard.
             row: The execution's row of the run's listing.
-            rows: The run's executions as listed at the start of the round.
 
         Raises:
             PlatformRestrictionError: If the platform refuses a read.
@@ -3010,7 +3009,7 @@ class _Driver:
                 "creating %s raised an error, but the execution exists: adopting it",
                 shard.label,
             )
-            self._take(shard, row, rows)
+            self._take(shard, row)
         elif _too_large(error, len(shard.ligand_ids)):
             logger.warning(
                 "dock: %s with %d ligands is too large; splitting it in two",
