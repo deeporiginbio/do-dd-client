@@ -697,6 +697,8 @@ def test_search_settings_defaults_and_normalisation() -> None:
         {"modes": "MCS"},
         {"modes": {"MCS"}},
         {"modes": 5},
+        {"libraries": ()},
+        {"libraries": []},
         {"libraries": "onepot"},
         {"libraries": {"onepot"}},
         {"libraries": (1,)},
@@ -1559,6 +1561,7 @@ def test_runner_reports_a_wait_that_a_lost_connection_cut_short(
     assert "same run id" in raised.value.footer
     assert RUN_ID in raised.value.footer
     assert raised.value.__cause__ is error
+    assert f"failed ({error})" in message, "the message carries the cause"
     assert "cancel" not in platform.executions.kinds()
 
 
@@ -1577,6 +1580,21 @@ def test_runner_reports_a_lost_connection_met_after_an_earlier_slice_timed_out()
         runner_of(platform, timeout=3600.0).run([step])
 
     assert len(wait_timeouts(platform)) == 2
+
+
+def test_runner_lets_an_error_of_the_workflow_met_while_waiting_through_as_it_is() -> (
+    None
+):
+    """An error that already says what to do is not wrapped in the message of a lost connection."""
+    step = step_of(EXECUTION_STEP_SEARCH, "ecfp4")
+    platform = FakePlatform([dto_of(step, status=RUNNING)])
+    error = StageError("the run cannot go on", stage="search", fix="do it again")
+    platform.executions.wait_error = error
+
+    with pytest.raises(StageError) as raised:
+        runner_of(platform).run([step])
+
+    assert raised.value is error
 
 
 def test_runner_lets_a_platform_restriction_met_while_waiting_through_as_it_is() -> (
@@ -2974,6 +2992,9 @@ def test_a_library_that_came_back_with_no_row_is_named_in_the_stage_and_warned_a
     assert any(
         "onepot" in warning and "no rows" in warning for warning in plan.warnings
     )
+    [text] = [warning for warning in plan.warnings if "no rows" in warning]
+    for cause in ("similar enough", "threshold", "limit", "failed", "new run id"):
+        assert cause in text
 
 
 def test_every_library_answering_leaves_no_note_and_a_result_without_the_column_is_left_alone(
