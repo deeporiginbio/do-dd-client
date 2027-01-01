@@ -10,8 +10,10 @@ where money is concerned, not by the selection code:
   twice.
 * It never refuses a step whose position holds nothing but attempts that left
   nothing behind: an input the tool rejected must be correctable.
-* It adopts what it owns first, the oldest such execution, whatever else the
-  position holds.
+* It adopts what it owns first, whatever else the position holds: the oldest
+  execution whose quote was confirmed, and when none was, the oldest parked
+  quote. A parked quote is never chosen beside a twin that is already paid for,
+  or the call would confirm its own quote and pay for the position twice.
 * The order the rows arrive in does not change the answer, and neither does an
   attempt that left nothing behind.
 """
@@ -85,6 +87,8 @@ KINDS: dict[str, dict[str, Any]] = {
 
 LIVE = {"created", "queued", "quoted", "running", "completed"}
 """Work that a call with the same inputs takes over as it is."""
+CONFIRMED_LIVE = LIVE - {"quoted"}
+"""Live work whose quote was confirmed: it is paid for, or will be, whatever its age."""
 READ_BACK = {"failed_ran", "cancelled_ran"}
 """Ended after it ran: its result is read back, never made again, when asked to."""
 HOLDS_RESULTS = {"created", "queued", "running", "completed"} | READ_BACK
@@ -285,15 +289,17 @@ def test_a_step_is_refused_only_beside_other_inputs_that_are_worth_something() -
     assert not found, broken(found)
 
 
-def test_a_call_adopts_its_oldest_live_execution_first_and_then_its_oldest_failed_one() -> (
+def test_a_call_adopts_its_oldest_confirmed_execution_then_its_oldest_quote_then_its_oldest_failed_one() -> (
     None
 ):
-    """What the call owns is taken before anything else is looked at, the oldest first."""
+    """What the call owns is taken before anything else is looked at: a confirmed execution beats a parked quote, and the oldest of a kind wins."""
     found = []
     for slots in positions((1, 2, 3)):
         for adopt_failed in (False, True):
             got = answer(slots, adopt_failed)
-            want = slot_of(slots, True, LIVE)
+            want = slot_of(slots, True, CONFIRMED_LIVE)
+            if want is None:
+                want = slot_of(slots, True, LIVE)
             if want is None and adopt_failed:
                 want = slot_of(slots, True, READ_BACK)
             if want is not None and got != want:
