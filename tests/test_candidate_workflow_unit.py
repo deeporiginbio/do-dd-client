@@ -11,6 +11,7 @@ from __future__ import annotations
 import _thread
 import base64
 from collections.abc import Callable, Iterator, Sequence
+from concurrent import futures
 import copy
 from dataclasses import FrozenInstanceError, fields, replace
 import inspect
@@ -668,6 +669,75 @@ def test_run_client_is_shared_per_run_id_and_takes_the_callers_current_settings(
     assert second._client.timeout == httpx.Timeout(41.0)
 
 
+def failed_future(error: BaseException) -> futures.Future:
+    """Return a future that has already failed with an error."""
+    future: futures.Future = futures.Future()
+    future.set_exception(error)
+    return future
+
+
+def collect_failed(
+    *errors: BaseException, caplog: pytest.LogCaptureFixture
+) -> tuple[BaseException, str]:
+    """Collect workers that all failed before the wait began, and return the error that is raised and the log."""
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger=candidate_workflow.logger.name):
+        with pytest.raises(BaseException) as raised:
+            CandidateWorkflow._collect([failed_future(error) for error in errors])
+    return raised.value, caplog.text
+
+
+@pytest.mark.parametrize("restriction_first", [True, False])
+def test_both_stages_failing_together_report_a_platform_restriction_first_and_log_the_other(
+    restriction_first: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A restriction names a limit the caller must change, so it is the error that is raised whichever stage had it, and the other error is logged."""
+    for _ in range(25):
+        restriction = PlatformRestrictionError(
+            "the account is over its limit", action="raise the limit"
+        )
+        other = StageError(
+            "the enumeration failed", stage="enumerate", fix="call again"
+        )
+        errors = (restriction, other) if restriction_first else (other, restriction)
+
+        raised, log = collect_failed(*errors, caplog=caplog)
+
+        assert raised is restriction
+        assert "the enumeration failed" in log
+
+
+def test_of_two_errors_of_one_kind_the_stage_submitted_first_reports_and_the_other_is_logged(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The error does not depend on the order in which a set happens to hold the finished workers."""
+    for _ in range(25):
+        first = StageError("the search failed", stage="search", fix="call again")
+        second = StageError(
+            "the enumeration failed", stage="enumerate", fix="call again"
+        )
+
+        raised, log = collect_failed(first, second, caplog=caplog)
+
+        assert raised is first
+        assert "the enumeration failed" in log
+
+
+def test_an_error_that_only_says_the_workers_were_stopped_is_not_the_one_reported(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A worker that saw the stop flag gives way to the worker whose error set it, and is not logged as a failure."""
+    for _ in range(25):
+        other = StageError(
+            "the enumeration failed", stage="enumerate", fix="call again"
+        )
+
+        raised, log = collect_failed(_Stopped(), other, caplog=caplog)
+
+        assert raised is other
+        assert "another worker failed" not in log
+
+
 def test_run_id_bound_to_another_project_is_refused() -> None:
     """A client of this run id already exists for another project: the run is not moved."""
     base = base_client()
@@ -675,6 +745,33 @@ def test_run_id_bound_to_another_project_is_refused() -> None:
 
     with pytest.raises(RunMismatchError, match="another project"):
         make_workflow(client=base, project_id=OTHER_PROJECT)
+
+
+def test_a_run_id_bound_to_another_project_is_refused_before_the_settings_of_its_client_change() -> (
+    None
+):
+    """The refusal leaves the client of the first workflow as it was: no tag, retry or timeout of the refused caller is copied onto it."""
+    base = base_client()
+    base.billing_tag = "centre-a"
+    first = make_workflow(client=base, project_id=PROJECT)._client
+    base.billing_tag = "centre-b"
+    base.max_retries = 9
+
+    with pytest.raises(RunMismatchError, match="another project"):
+        make_workflow(client=base, project_id=OTHER_PROJECT)
+
+    assert first.billing_tag == "centre-a"
+    assert first.max_retries != 9
+
+
+def test_a_construction_the_tool_classes_refuse_builds_no_client_for_the_run() -> None:
+    """The run's client is built once the settings are accepted, so a refused workflow adds nothing to the registry of clients and nobody is left without a workflow to close."""
+    run_id = str(uuid.uuid4())
+
+    with pytest.raises(ValueError):
+        make_workflow(run_id=run_id, enumeration=EnumerationSettings(radius=0))
+
+    assert [key for key in DeepOriginClient._instances if key[4] == run_id] == []
 
 
 def test_bad_core_or_hit_without_substituents_fails_at_construction() -> None:

@@ -12,6 +12,9 @@ import operator
 from pathlib import Path
 import pickle
 import re
+import threading
+import time
+import warnings
 
 import numpy as np
 import pandas as pd
@@ -1406,6 +1409,50 @@ def test_filters_use_two_sided_windows_and_can_be_disabled() -> None:
         "tpsa",
     ]
     assert [f.maximum for f in DEFAULT_PROPERTY_FILTERS] == [500, 5, 5, 10, 10, 140]
+
+
+@pytest.mark.parametrize("region", ["deduplicate", "select_batch"])
+def test_two_assemblies_at_once_enter_each_region_that_silences_warnings_one_at_a_time(
+    region: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The region changes the filters of the whole process, which is only safe for one thread at a time, and the filters are what they were when both are done."""
+    real = getattr(candidate_pool, region)
+    guard = threading.Lock()
+    counts = {"inside": 0, "most": 0}
+
+    def watched(*args, **kwargs):
+        with guard:
+            counts["inside"] += 1
+            counts["most"] = max(counts["most"], counts["inside"])
+        try:
+            time.sleep(0.05)
+            return real(*args, **kwargs)
+        finally:
+            with guard:
+                counts["inside"] -= 1
+
+    monkeypatch.setattr(candidate_pool, region, watched)
+    before = list(warnings.filters)
+    errors: list[BaseException] = []
+
+    def assemble(number: int) -> None:
+        try:
+            _run(
+                {ENUM_S1: _enum([_para(s) for s in _SUBSTITUENTS])},
+                run_id=f"abcdefgh-{number:04d}",
+            )
+        except BaseException as error:  # noqa: BLE001
+            errors.append(error)
+
+    threads = [threading.Thread(target=assemble, args=(n,)) for n in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(30)
+
+    assert not errors
+    assert counts["most"] == 1
+    assert list(warnings.filters) == before
 
 
 def test_missing_property_is_counted_not_silent() -> None:
