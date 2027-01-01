@@ -117,13 +117,15 @@ Building the workflow checks the arguments and makes no request. Each of these
 fails here with a `ValueError`:
 
 - an argument that is of the wrong type or outside its range. The message names
+  it. The protein, the pocket and the reference pose are the exceptions: they
+  are not checked here, and one of the wrong kind fails when the run first uses
   it;
 - a core that does not match the hit;
 - a core that matches the hit in more than one place, so the atoms it covers
-  are ambiguous. The message offers `allow_multiple_matches=True`, which
-  [`attachment_sites`](#using-the-pieces-on-their-own) takes and the workflow
-  does not: make the core more specific, or call `attachment_sites` yourself to
-  see which match would be used;
+  are ambiguous. The message says to make the core more specific, or to call
+  [`attachment_sites`](#using-the-pieces-on-their-own) yourself with
+  `allow_multiple_matches=True`, an argument it takes and the workflow does not,
+  to see which match would be used;
 - a hit of more than one component, such as a mixture. A `Ligand` built from a
   salt drops an inorganic counter-ion before the workflow sees it, so this is
   about a hit whose components are both organic;
@@ -131,13 +133,12 @@ fails here with a `ValueError`:
 
 ## What costs money
 
-At the time of writing, only the docking step is quoted. The library searches,
-the enumerations and the local checks are free. The workflow does not rely on
-that: it never confirms a search or an enumeration itself, and one that the
-platform parks as a quote is cancelled and refused. Both are created with an
-approve amount of 0, so a search or an enumeration that becomes priced is parked
-as a quote, instead of being confirmed by the platform under the approval rules
-of your organization, outside `max_cost`. That was not checked against a live
+The workflow confirms only docking executions, and only within `max_cost`. It
+never confirms a search or an enumeration itself, and one that the platform
+parks as a quote is cancelled and refused. Both are created with an approve
+amount of 0, so a search or an enumeration that becomes priced is parked as a
+quote, instead of being confirmed by the platform under the approval rules of
+your organization, outside `max_cost`. That was not checked against a live
 platform.
 
 - **Every docking execution is quoted first**, a single ligand included. A quote
@@ -306,8 +307,12 @@ ligand in the project, and the error lists those settings, because the platform
 keeps a hash of the inputs and not their values. The other cause it names is a
 look-up that cannot match a candidate the project does hold, which happens when
 the platform treats two candidates of the pool as one molecule; if the settings
-are unchanged, that is what it is, and raising `max_unresolved_fraction` above
-the share the message gives lets the call go on. A smaller change is not caught
+are unchanged, that is what it is. Raising `max_unresolved_fraction` above the
+share the message gives registers those candidates again, and each create merges
+into the ligand the run already has for the candidate that shares its molecule,
+so the call also needs `RunLimits.allow_ligand_merges`: without it, the call
+stops after the first such merge (see [If something stops](#if-something-stops)),
+before anything is docked. A smaller change is not caught
 there: any new ligands are registered and the docking step then refuses the
 shards the run does not hold. Restore the
 input, or start a new run with a new run id (the ligands the first run
@@ -467,6 +472,14 @@ does not need the fraction raised; a fraction of 0 allows none. A rejection that
 not about single ligands stops the call with the platform's text, and nothing
 was spent.
 
+Some of those checks, the ones for an element the tool does not support, for a
+structure with metal atoms only and for a structure without 3D coordinates, also
+run on the reference pose, and the tool's message does not say which input it is
+about. When many ligands fail one of them, the stop says so: look at the
+reference pose first (it needs 3D coordinates and elements the tool supports),
+correct it, and call again with a new run id, because the run keeps the
+rejections it found and does not make those requests again.
+
 ## Reading the result
 
 `run()` returns the final batch: a copy of the `final_size` best candidates,
@@ -506,7 +519,7 @@ hands on.
 
 **The score.** `pose_score` is higher-is-better. Candidates are ranked on it
 alone: the binding energy, which is lower-is-better, only breaks a tie, then the
-candidate id. No trained model is applied. A score comes from one version of the
+candidate id. A score comes from one version of the
 docking tool (`dock_tool_version`) and scores of different versions are not
 comparable, so ranking scores from more than one version raises a `StageError`
 unless you set `RunLimits.allow_mixed_tool_versions`.
@@ -520,7 +533,7 @@ is listed apart: it is not ranked and is not in the final batch, unless you set
 A row whose pose carries no flag has `dock_constrained` missing and is ranked.
 
 **Annotation.** The ligands of the final batch that the run created are renamed
-`<run_name>-<rank>`, with the rank as four digits, and tagged with the run name,
+`<run_name>-<rank>`, with the rank padded with zeros to at least four digits, and tagged with the run name,
 the hit they were derived from and the rank. A ligand that the project already had (`registration` is
 `existing`) is never renamed or tagged, whatever its rank; its rank is in the
 returned table. The run name defaults to `run-` and the first 8 characters of

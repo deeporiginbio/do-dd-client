@@ -284,6 +284,68 @@ def test_the_page_does_not_send_the_reader_to_an_argument_the_workflow_lacks():
     sentence = text.split("more than one place", 1)[1].split("; - ", 1)[0]
     assert "the workflow does not" in sentence
     assert "make the core more specific" in sentence
+    assert "yourself with `allow_multiple_matches=True`" in sentence
+
+
+def test_the_page_says_which_arguments_building_the_workflow_does_not_check() -> None:
+    """The constructor leaves three inputs unchecked, and the page says which."""
+    text = _unwrapped_page()
+    doc = " ".join((CandidateWorkflow.__init__.__doc__ or "").split())
+
+    assert "The protein, the pocket and the reference pose are the exceptions" in text
+    assert (
+        "not checked here, and one of the wrong kind fails when the run first uses it"
+        in text
+    )
+    assert "protein" in doc and "not type-checked" in doc
+
+
+def test_the_page_describes_the_confirmation_of_a_run_by_what_it_does() -> None:
+    """The page says what the workflow confirms, not what the platform charges for at some time."""
+    text = _unwrapped_page()
+
+    assert (
+        "The workflow confirms only docking executions, and only within `max_cost`."
+        in text
+    )
+    assert "At the time of writing" not in text
+    assert "No trained model is applied" not in text
+
+
+def test_the_page_gives_the_width_of_the_rank_in_a_ligand_name() -> None:
+    """The rank is padded to four digits and is longer from ten thousand."""
+    text = _unwrapped_page()
+
+    assert "padded with zeros to at least four digits" in text
+    assert f"{9:04d}" == "0009" and f"{10000:04d}" == "10000"
+
+
+def test_the_page_names_the_reference_pose_when_many_ligands_fail_a_shared_check() -> (
+    None
+):
+    """Three checks run on the reference pose as well, and the page tells the reader to look there."""
+    text = _unwrapped_page()
+    sentence = text.split("Some of those checks", 1)[1].split("rejections it found", 1)[
+        0
+    ]
+
+    assert "also run on the reference pose" in sentence
+    assert "the tool's message does not say which input it is about" in sentence
+    assert "call again with a new run id" in sentence
+
+
+def test_the_page_says_a_resumed_run_with_shared_molecules_needs_the_merge_limit() -> (
+    None
+):
+    """Raising the unmatched share alone stops the call at the first merge, and the page says both settings."""
+    text = _unwrapped_page()
+    paragraph = text.split("that is what it is.", 1)[1].split(
+        "A smaller change is not caught", 1
+    )[0]
+
+    assert "`max_unresolved_fraction`" in paragraph
+    assert "`RunLimits.allow_ligand_merges`" in paragraph
+    assert "before anything is docked" in paragraph
 
 
 HIT_WITHOUT_CORE = "CC(=O)Nc1ccc(CN2CCN(C)CC2)cc1"
