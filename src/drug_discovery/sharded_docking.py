@@ -2296,10 +2296,14 @@ class _Driver:
 
         If any worker raises, or the caller is interrupted, the stop flag is set
         and the work that has not started is cancelled before the error goes on.
+        When several workers fail in the same wait, the error that goes on is a
+        platform restriction if there is one, and otherwise the error of the
+        worker that was submitted first; the others are logged.
 
         Args:
-            pending: The futures to wait for.
+            pending: The futures to wait for, in the order they were submitted.
         """
+        order = {future: number for number, future in enumerate(pending)}
         waiting = set(pending)
         try:
             while waiting:
@@ -2308,8 +2312,13 @@ class _Driver:
                     timeout=_COLLECT_SLICE_SECONDS,
                     return_when=futures.FIRST_COMPLETED,
                 )
-                for future in done:
-                    future.result()
+                failed = [
+                    error
+                    for future in sorted(done, key=order.__getitem__)
+                    if (error := future.exception()) is not None
+                ]
+                if failed:
+                    raise _reported(failed)
         except BaseException:
             self._stop.set()
             for future in waiting:
@@ -4179,6 +4188,39 @@ def _build_outcome(
 
 
 # -- docking in shards: the public function ----------------------------------------
+
+
+def _reported(failed: list[BaseException]) -> BaseException:
+    """Choose the error that a wait reports when several workers failed in it.
+
+    A platform restriction goes first, because it names a limit that the caller
+    has to change and that another call would meet again. An error that only
+    says the driver was stopped goes last. Among the rest the worker that was
+    submitted first reports. The errors that are not reported are logged, so
+    that none of them goes unseen.
+
+    Args:
+        failed: The errors of the workers that failed, in the order the workers
+            were submitted.
+
+    Returns:
+        The error to raise.
+    """
+    chosen = min(
+        failed,
+        key=lambda error: (
+            not isinstance(error, PlatformRestrictionError),
+            isinstance(error, _Stopped),
+        ),
+    )
+    for error in failed:
+        if error is not chosen and not isinstance(error, _Stopped):
+            logger.warning(
+                "another worker failed in the same wait: %s: %s",
+                type(error).__name__,
+                error,
+            )
+    return chosen
 
 
 def _interrupted(run_id: str) -> StageError:

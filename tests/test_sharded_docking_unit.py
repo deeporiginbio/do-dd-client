@@ -12,11 +12,13 @@ import _thread
 import ast
 from collections import Counter
 from collections.abc import Callable, Iterator
+from concurrent import futures
 import contextlib
 import copy
 import dataclasses
 from dataclasses import dataclass, field
 import itertools
+import logging
 from pathlib import Path
 import signal
 import threading
@@ -3628,6 +3630,73 @@ def await_workers() -> None:
             return
         time.sleep(0.005)
     pytest.fail("worker threads of the call are still alive")
+
+
+def failed_future(error: BaseException) -> futures.Future:
+    """Return a future that has already failed with an error."""
+    future: futures.Future = futures.Future()
+    future.set_exception(error)
+    return future
+
+
+def collect_failed(
+    *errors: BaseException, caplog: pytest.LogCaptureFixture
+) -> tuple[BaseException, str]:
+    """Collect workers that all failed before the wait began, and return the error that is raised and the log."""
+    driver = SimpleNamespace(_stop=threading.Event())
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger=sharded_docking.logger.name):
+        with pytest.raises(BaseException) as raised:
+            sharded_docking._Driver._collect(
+                driver, [failed_future(error) for error in errors]
+            )
+    assert driver._stop.is_set()
+    return raised.value, caplog.text
+
+
+@pytest.mark.parametrize("restriction_first", [True, False])
+def test_workers_that_fail_together_report_a_platform_restriction_first_and_log_the_rest(
+    restriction_first: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A restriction names a limit the caller must change, so it is the error that is raised whichever worker had it, and the other error is logged."""
+    for _ in range(25):
+        restriction = PlatformRestrictionError(
+            "the account is over its limit", action="raise the limit"
+        )
+        other = StageError("creating a shard failed", stage="dock", fix="call again")
+        errors = (restriction, other) if restriction_first else (other, restriction)
+
+        raised, log = collect_failed(*errors, caplog=caplog)
+
+        assert raised is restriction
+        assert "creating a shard failed" in log
+
+
+def test_of_two_errors_of_one_kind_the_worker_submitted_first_reports_and_the_other_is_logged(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The error does not depend on the order in which a set happens to hold the finished workers."""
+    for _ in range(25):
+        first = StageError("the first shard failed", stage="dock", fix="call again")
+        second = StageError("the second shard failed", stage="dock", fix="call again")
+
+        raised, log = collect_failed(first, second, caplog=caplog)
+
+        assert raised is first
+        assert "the second shard failed" in log
+
+
+def test_an_error_that_only_says_the_driver_was_stopped_is_not_the_one_reported(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A worker that saw the stop flag gives way to the worker whose error set it, and is not logged as a failure."""
+    for _ in range(25):
+        other = StageError("creating a shard failed", stage="dock", fix="call again")
+
+        raised, log = collect_failed(sharded_docking._Stopped(), other, caplog=caplog)
+
+        assert raised is other
+        assert "another worker failed" not in log
 
 
 def test_keyboard_interrupt_returns_without_waiting_and_names_the_run_id(
