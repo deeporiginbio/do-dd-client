@@ -5437,7 +5437,9 @@ def test_stage_invariant_holds_on_every_path(case: str) -> None:
 # -- arguments and the client ------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("bad", [0, -1.0, float("nan"), float("inf"), True, "5", None])
+@pytest.mark.parametrize(
+    "bad", [0, -1.0, float("nan"), float("inf"), True, "5", None, 10**400, -(10**400)]
+)
 def test_max_cost_must_be_a_finite_number_above_zero(bad: Any) -> None:
     """The cap is checked before anything is sent."""
     platform = FakePlatform()

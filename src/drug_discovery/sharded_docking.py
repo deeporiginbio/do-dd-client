@@ -1836,6 +1836,21 @@ def _candidate_ids(candidates: pd.DataFrame) -> tuple[list[str], dict[str, str]]
     return ids, found
 
 
+def _is_finite(value: Any) -> bool:
+    """Tell whether a real number is finite; an integer too large for a float is not.
+
+    Args:
+        value: A real number.
+
+    Returns:
+        ``True`` for a finite number.
+    """
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
 def _check_amount(max_cost: Any) -> float:
     """Check the spending cap.
 
@@ -1846,12 +1861,13 @@ def _check_amount(max_cost: Any) -> float:
         The cap as a ``float``.
 
     Raises:
-        ValueError: If it is not a finite number greater than zero.
+        ValueError: If it is not a finite number greater than zero (an integer
+            too large for a float is not finite).
     """
     if (
         isinstance(max_cost, bool)
         or not isinstance(max_cost, numbers.Real)
-        or not math.isfinite(max_cost)
+        or not _is_finite(max_cost)
         or max_cost <= 0
     ):
         raise _number_error("max_cost", max_cost, " above 0")
