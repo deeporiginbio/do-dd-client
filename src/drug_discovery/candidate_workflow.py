@@ -34,8 +34,7 @@ platform asks for one, and it never relies on what such a step is priced at
 today: a search or an enumeration the platform parks as a quote is cancelled
 and refused instead. Both are created with an approve amount of 0, so one that
 becomes priced is parked as a quote and is not confirmed by the platform under
-the approval rules of the organization, outside the cost limit. That was not
-checked against a live platform.
+the approval rules of the organization, outside the cost limit.
 """
 
 from __future__ import annotations
@@ -1556,8 +1555,10 @@ class _StepRunner:
             The execution's DTO.
 
         Raises:
-            StageError: If it does not finish within the timeout. It keeps
-                running on the platform.
+            PlatformRestrictionError: If the platform refuses the read.
+            StageError: If it does not finish within the timeout, or the wait is
+                cut short by an error of the platform or the network. It keeps
+                running on the platform in both cases.
             _Stopped: If the caller is leaving.
         """
         deadline = time.monotonic() + self._timeout
@@ -1584,6 +1585,22 @@ class _StepRunner:
                 )[0]
             except TimeoutError:
                 continue
+            except (PlatformRestrictionError, WorkflowError):
+                raise
+            except (DeepOriginException, httpx.TransportError) as error:
+                raise StageError(
+                    f"The wait for the {step.kind} step {step.name!r} of run "
+                    f"{self._run_id} to finish failed ({error}). The step keeps "
+                    "running on the platform.",
+                    stage=_STAGE_SEARCH
+                    if step.kind == EXECUTION_STEP_SEARCH
+                    else _STAGE_ENUMERATE,
+                    fix=(
+                        "Call plan() again with the same run id "
+                        f"({self._run_id}): the execution is adopted and waited "
+                        "for."
+                    ),
+                ) from error
 
 
 class _StepFactory:

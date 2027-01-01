@@ -237,6 +237,12 @@ class FakePlatform:
         list_answer: Turns the rows of a listing, the number of the listing (from
             1) included, into the answer the platform gives; a test that needs a
             listing that is blind, short, stale or malformed sets it.
+        checking_reads: How many reads of an execution it takes the platform to
+            finish checking one that a create left without a quote (the create
+            action ``"landed_504_checking"``).
+        checked_as: What such an execution becomes when that is not what its
+            ligands decide (a quote, or the rejection of the tool's checks), for
+            instance ``"FailedQuotation"``.
     """
 
     run_id: str = RUN_ID
@@ -260,6 +266,8 @@ class FakePlatform:
     reject_all: tuple[str, str] | None = None
     wait_hooks: list[Callable[[], None] | None] = field(default_factory=list)
     list_answer: Callable[[list[dict[str, Any]], int], Any] | None = None
+    checking_reads: int = 2
+    checked_as: str | None = None
 
     def __post_init__(self) -> None:
         self.dtos: dict[str, dict[str, Any]] = {}
@@ -439,6 +447,23 @@ class FakePlatform:
             dto["pending_verdict"] = verdict
         return verdict
 
+    def check(self, dto: dict[str, Any]) -> None:
+        """Let an execution that a create left unquoted move on, one read at a time."""
+        reads = dto.get("_checks")
+        if reads is None:
+            return
+        if reads > 1:
+            dto["_checks"] = reads - 1
+            return
+        del dto["_checks"]
+        status, reason = dto.pop("_after")
+        if self.checked_as is not None:
+            status, reason = self.checked_as, None
+        dto["status"], dto["statusReason"] = status, reason
+        if status == "Quoted":
+            total = self.price * len(self.ligands_of(dto))
+            dto["quotationResult"] = {"successfulQuotations": [{"priceTotal": total}]}
+
     def release(self) -> None:
         """Let calls that block on ``block`` go on."""
         self.released.set()
@@ -491,7 +516,9 @@ class FakeExecutions:
         """Return the execution, as the platform answers a read."""
         with self.p.lock:
             self.p.calls.append(Call("get", execution_id))
-            return copy.deepcopy(self.p.dtos[execution_id])
+            dto = self.p.dtos[execution_id]
+            self.p.check(dto)
+            return copy.deepcopy(dto)
 
     def list(self, **kwargs: Any) -> dict[str, Any]:
         """Return every execution, after running the triggers that are due."""
@@ -709,6 +736,12 @@ class FakeDocking:
         self.p.calls[-1].execution_id = dto["executionId"]
         if action == "no_quote" or (status == "Failed" and reason is not None):
             dto["quotationResult"] = None
+        if action == "landed_504_checking":
+            dto["_after"] = (dto["status"], dto["statusReason"])
+            dto["status"], dto["statusReason"] = "Created", None
+            dto["quotationResult"] = None
+            dto["_checks"] = self.p.checking_reads
+            raise DeepOriginException(message="gateway timeout", http_status=504)
         if action in ("landed_504", "reject_landed"):
             raise DeepOriginException(message="gateway timeout", http_status=504)
         if action == "landed_lost":
@@ -3869,6 +3902,23 @@ def test_isolation_quotes_use_minus_one_and_the_gate_covers_all_sub_shards() -> 
     assert {c.approve_amount for c in exact.of("create")} == {-1}
 
 
+def test_an_unquoted_execution_the_tool_rejects_while_the_call_waits_for_it_is_isolated() -> (
+    None
+):
+    """A landed create with no quote yet that the tool's checks then reject is bisected like a rejected create."""
+    platform = FakePlatform(rejections={"L003": UNSUPPORTED_ELEMENT})
+    platform.create_script[:] = ["landed_504_checking"]
+
+    outcome = run_dock(platform, candidates_of(8), settings=ISOLATING)
+
+    assert statuses_of(outcome) == ["scored"] * 3 + ["failed"] + ["scored"] * 4
+    assert outcome.table.loc[3, "dock_reason"] == REJECTED
+    assert confirmed_ligands(platform) == {f"L{i:03d}" for i in range(8)} - {"L003"}
+    assert outcome.committed_cost == pytest.approx(7.0), (
+        "a rejected execution costs nothing"
+    )
+
+
 def test_a_create_that_landed_as_a_rejection_is_isolated_too() -> None:
     """A create that raised an error but landed as a rejection is found by listing and isolated like any other."""
     platform = FakePlatform(rejections={"L003": UNSUPPORTED_ELEMENT})
@@ -4859,6 +4909,185 @@ def test_create_timeout_adopts_the_execution_that_landed() -> None:
     assert len(platform.of("confirm")) == 3
     assert statuses_of(outcome) == ["scored"] * 9
     assert outcome.committed_cost == pytest.approx(9.0)
+
+
+def test_a_create_whose_answer_was_lost_while_the_platform_still_checked_it_is_waited_for() -> (
+    None
+):
+    """A landed create with no quote yet is not a running execution: it is waited for, then quoted and confirmed once."""
+    platform = FakePlatform()
+    platform.create_script[:] = ["landed_504_checking"]
+
+    outcome = run_dock(platform, candidates_of(9))
+
+    assert len(platform.of("create")) == 3, "no shard was created twice"
+    assert len(platform.of("confirm")) == 3
+    assert statuses_of(outcome) == ["scored"] * 9
+    assert outcome.committed_cost == pytest.approx(9.0)
+    waited = platform.of("create")[0].execution_id
+    assert platform.confirms_of(waited) == 1
+    reads = [c for c in platform.of("get") if c.execution_id == waited]
+    assert len(reads) >= platform.checking_reads + 1, "it was read until it was quoted"
+
+
+def test_a_create_that_the_platform_rejects_while_the_call_waits_for_it_is_read_as_a_failed_quote() -> (
+    None
+):
+    """What an unquoted execution turns into is read like the answer to a create: a failed one stops the call."""
+    platform = FakePlatform(checked_as="FailedQuotation")
+    platform.create_script[:] = ["landed_504_checking"]
+
+    with pytest.raises(StageError) as info:
+        run_dock(platform, candidates_of(9))
+
+    assert "FailedQuotation" in str(info.value)
+    assert "Nothing was confirmed by this call" in str(info.value)
+    assert platform.of("confirm") == []
+
+
+def test_an_execution_that_is_never_quoted_stops_the_call_with_nothing_confirmed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The wait for a quote has a limit, and nothing is confirmed when it passes."""
+    platform = FakePlatform(checking_reads=10**9)
+    platform.create_script[:] = ["landed_504_checking"]
+    monkeypatch.setattr(sharded_docking, "_QUOTE_WAIT_SECONDS", 0.05)
+
+    with pytest.raises(StageError) as info:
+        run_dock(platform, candidates_of(9))
+
+    message = str(info.value)
+    assert "has not been quoted after 0.05 seconds" in message
+    assert "Nothing was confirmed by this call" in message
+    assert "Call again with the same run id" in info.value.footer
+    assert platform.of("confirm") == []
+
+
+def test_a_resumed_call_waits_for_the_execution_an_earlier_call_left_unquoted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The listing of a later call shows the unquoted execution: it is adopted after the wait, not created again."""
+    platform = FakePlatform(checking_reads=10**9)
+    platform.create_script[:] = ["landed_504_checking"]
+    monkeypatch.setattr(sharded_docking, "_QUOTE_WAIT_SECONDS", 0.05)
+    with pytest.raises(StageError):
+        run_dock(platform, candidates_of(9))
+    stuck = platform.of("create")[0]
+    platform.dtos[stuck.execution_id]["_checks"] = 1
+    monkeypatch.setattr(sharded_docking, "_QUOTE_WAIT_SECONDS", 30.0)
+
+    outcome = run_dock(platform, candidates_of(9))
+
+    names = [call.name for call in platform.of("create")]
+    assert names.count(stuck.name) == 1, "the unquoted execution was adopted"
+    assert platform.confirms_of(stuck.execution_id) == 1
+    assert statuses_of(outcome) == ["scored"] * 9
+    assert outcome.committed_cost == pytest.approx(9.0)
+
+
+def break_reads_of_unquoted(platform: FakePlatform, error: Exception) -> None:
+    """Make every read of an execution that is still being checked raise ``error``."""
+    real = platform.executions.get
+
+    def read(execution_id: str) -> dict[str, Any]:
+        if platform.dtos[execution_id].get("_checks") is not None:
+            raise error
+        return real(execution_id)
+
+    platform.executions.get = read  # type: ignore[method-assign]
+
+
+def test_a_lost_connection_while_waiting_for_a_quote_says_nothing_was_confirmed() -> (
+    None
+):
+    """The wait for a quote is cut short by a network error: the call stops and says that nothing was spent."""
+    platform = FakePlatform()
+    platform.create_script[:] = ["landed_504_checking"]
+    break_reads_of_unquoted(platform, httpx.ReadError("connection reset by peer"))
+
+    with pytest.raises(StageError) as info:
+        run_dock(platform, candidates_of(9))
+
+    message = str(info.value)
+    assert "to be quoted was cut short" in message
+    assert "connection reset by peer" in message
+    assert "Nothing was confirmed by this call" in message
+    assert "same run id" in info.value.footer
+    assert platform.of("confirm") == []
+
+
+def test_a_platform_restriction_while_waiting_for_a_quote_is_raised_as_it_is() -> None:
+    """A refusal by the platform is not reworded as a failed wait."""
+    platform = FakePlatform()
+    platform.create_script[:] = ["landed_504_checking"]
+    break_reads_of_unquoted(
+        platform,
+        PlatformRestrictionError(
+            "the account is over its limit", action="raise the limit"
+        ),
+    )
+
+    with pytest.raises(PlatformRestrictionError):
+        run_dock(platform, candidates_of(9))
+
+    assert platform.of("confirm") == []
+
+
+def test_a_stop_ends_the_wait_for_a_quote_at_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A worker that waits for a quote does not hold the call up when another worker's create stops it."""
+    platform = FakePlatform(checking_reads=10**9)
+    platform.create_script[:] = ["landed_504_checking", "restriction"]
+    monkeypatch.setattr(sharded_docking, "_QUOTE_WAIT_SECONDS", 5.0)
+    waiting = threading.Event()
+    real = platform.executions.get
+
+    def read(execution_id: str) -> dict[str, Any]:
+        waiting.set()
+        return real(execution_id)
+
+    def second_create_waits_until_the_first_is_waiting() -> None:
+        assert waiting.wait(_WAIT), "the first shard never waited for its quote"
+
+    platform.executions.get = read  # type: ignore[method-assign]
+    platform.create_hooks[:] = [None, second_create_waits_until_the_first_is_waiting]
+    started = time.monotonic()
+
+    with pytest.raises(PlatformRestrictionError):
+        run_dock(platform, candidates_of(8))
+
+    assert time.monotonic() - started < 4.0, "the wait went on after the stop"
+
+
+@pytest.mark.parametrize(
+    ("row", "awaiting"),
+    [
+        ({"status": "Created", "quote": None}, True),
+        ({"status": "Created", "quote": float("nan"), "confirmed": False}, True),
+        ({"status": "Created", "quote": None, "confirmed": True}, False),
+        ({"status": "Created", "quote": 4.0}, False),
+        ({"status": "Created", "quote": 4.0, "confirmed": False}, False),
+        ({"status": "Quoted", "quote": 4.0}, False),
+        ({"status": "Running", "quote": None, "confirmed": True}, False),
+        ({"status": "Failed", "quote": None, "status_reason": REJECTION}, False),
+    ],
+    ids=[
+        "created-without-a-quote",
+        "created-without-a-quote-and-not-confirmed",
+        "created-without-a-quote-but-confirmed",
+        "created-with-a-quote",
+        "created-with-a-quote-and-not-confirmed",
+        "quoted",
+        "running",
+        "rejected-at-create",
+    ],
+)
+def test_only_a_created_execution_with_no_quote_and_no_bill_is_awaiting_its_quote(
+    row: dict, awaiting: bool
+) -> None:
+    """An execution whose confirmation is being carried out shows Created too, but it has its quote."""
+    assert sharded_docking._awaiting_quote(pd.Series(row)) is awaiting
 
 
 def test_create_that_lost_its_response_is_adopted_too() -> None:
