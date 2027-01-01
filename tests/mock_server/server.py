@@ -448,6 +448,9 @@ class MockServer:
             host="127.0.0.1",
             port=self.port,
             log_level="error",  # Suppress uvicorn logs during tests
+            # Keep an idle connection longer than a client does (five seconds),
+            # so that the server never closes one just as a request arrives.
+            timeout_keep_alive=65,
         )
         self.server = uvicorn.Server(config)
 
