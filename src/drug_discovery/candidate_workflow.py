@@ -2220,10 +2220,10 @@ class CandidateWorkflow:
             ) from error
         base = _checked_settings("client", client, DeepOriginClient)
         self._project_id = _checked_project(project_id, base)
+        self._check_tool_inputs(base)
         self._client = _build_run_client(
             base, run_id=self._run_id, project_id=self._project_id
         )
-        self._check_tool_inputs()
         self._guard = _TokenGuard(
             self._client,
             margin_seconds=self._limits.token_margin_seconds,
@@ -2242,18 +2242,23 @@ class CandidateWorkflow:
 
     # -- construction checks -----------------------------------------------------
 
-    def _check_tool_inputs(self) -> None:
+    def _check_tool_inputs(self, client: DeepOriginClient) -> None:
         """Check the search and enumeration settings with throwaway tool objects.
 
         The tool classes check their own inputs, so the same checks apply here,
         and a bad setting fails at construction, before anything is created. Every
         site is checked, because the job type decides how many atoms a site may
-        have.
+        have. The objects are built with the caller's client, before the run's own
+        client exists, so that a refusal leaves no client behind for a workflow
+        that is never returned.
+
+        Args:
+            client: The caller's client.
 
         Raises:
             ValueError: If a setting is not accepted by its tool class.
         """
-        factory = self._factory()
+        factory = self._factory(client)
         try:
             for mode in factory.search_modes():
                 factory.make_search(mode)
@@ -2266,14 +2271,17 @@ class CandidateWorkflow:
                 f"must be a Ligand): {error}"
             ) from error
 
-    def _factory(self) -> _StepFactory:
+    def _factory(self, client: DeepOriginClient | None = None) -> _StepFactory:
         """Make the step factory of this run.
+
+        Args:
+            client: The client the steps use. Defaults to the run's client.
 
         Returns:
             The factory.
         """
         return _StepFactory(
-            client=self._client,
+            client=self._client if client is None else client,
             run_id=self._run_id,
             project_id=self._project_id,
             hit=self._reference_ligand,

@@ -634,6 +634,16 @@ def test_a_run_id_bound_to_another_project_is_refused_before_the_settings_of_its
     assert first.max_retries != 9
 
 
+def test_a_construction_the_tool_classes_refuse_builds_no_client_for_the_run() -> None:
+    """The run's client is built once the settings are accepted, so a refused workflow adds nothing to the registry of clients and nobody is left without a workflow to close."""
+    run_id = str(uuid.uuid4())
+
+    with pytest.raises(ValueError):
+        make_workflow(run_id=run_id, enumeration=EnumerationSettings(radius=0))
+
+    assert [key for key in DeepOriginClient._instances if key[4] == run_id] == []
+
+
 def test_bad_core_or_hit_without_substituents_fails_at_construction() -> None:
     """A core the hit does not contain, or one that leaves nothing to vary, stops construction."""
     with pytest.raises(ValueError):
