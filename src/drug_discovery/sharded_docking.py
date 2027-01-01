@@ -56,6 +56,7 @@ import time
 from typing import TYPE_CHECKING, Any, Literal
 
 import httpx
+import numpy as np
 import pandas as pd
 
 from deeporigin.drug_discovery.candidate_pool import StageCount
@@ -63,6 +64,9 @@ from deeporigin.drug_discovery.constrained_docking import ConstrainedDocking
 from deeporigin.drug_discovery.docking_common import resolve_docking_box_geometry
 from deeporigin.drug_discovery.run_identity import (
     EXECUTION_STEP_DOCK,
+    _awaiting_quote,
+    _never_quoted,
+    _proceeding_rank,
     cancelled_after_an_unfinished_confirm,
     committed_cost,
     counts_toward_cost,
@@ -192,7 +196,6 @@ _MCS_SMILES = "mcs_smiles"
 _POSE_RESULT_ID = "pose_result_id"
 _HTTP_STATUS = "http_status"
 _DTO_STATUS_REASON = "statusReason"
-_CONFIRMED = "confirmed"
 _CREATED = "Created"
 _LEDGER_COLUMNS = (_STEP, _STATUS, _QUOTE, "started_known", "started_at")
 _INTEGER_SETTINGS: tuple[tuple[str, int, int | None, bool], ...] = (
@@ -204,6 +207,23 @@ _INTEGER_SETTINGS: tuple[tuple[str, int, int | None, bool], ...] = (
 )
 """Integer settings: name, smallest value, largest value, and whether ``None`` is allowed."""
 _TEXT_SETTINGS = (_TOOL_VERSION, _MCS_SMARTS, _MCS_SMILES)
+
+
+def _is_number(value: Any, kind: type) -> bool:
+    """Tell whether ``value`` is a number of ``kind`` that can be read as one.
+
+    A ``bool`` is not a number here. Neither is a NumPy time span: it counts as
+    an integer and as a real number, but ``int`` and ``float`` refuse it in most
+    of its units and read a bare count from the rest.
+
+    Args:
+        value: Any value.
+        kind: ``numbers.Integral`` or ``numbers.Real``.
+
+    Returns:
+        ``True`` for a number of that kind.
+    """
+    return isinstance(value, kind) and not isinstance(value, (bool, np.timedelta64))
 
 
 def _require_integer(
@@ -225,7 +245,7 @@ def _require_integer(
     Raises:
         ValueError: If the value is not an integer or is out of range.
     """
-    if isinstance(value, bool) or not isinstance(value, numbers.Integral):
+    if not _is_number(value, numbers.Integral):
         raise ValueError(f"{name} must be an integer, got {value!r}")
     number = int(value)
     if number < minimum or (maximum is not None and number > maximum):
@@ -269,7 +289,7 @@ def _as_finite_float(name: str, value: Any) -> float:
     Raises:
         ValueError: If the value is a ``bool``, not a real number, or not finite.
     """
-    if isinstance(value, bool) or not isinstance(value, numbers.Real):
+    if not _is_number(value, numbers.Real):
         raise _number_error(name, value)
     try:
         number = float(value)
@@ -486,7 +506,7 @@ def _require_amount(name: str, value: Any) -> float:
         ValueError: If the value is a ``bool``, not a real number, not finite, or
             negative.
     """
-    if isinstance(value, bool) or not isinstance(value, numbers.Real):
+    if not _is_number(value, numbers.Real):
         raise _number_error(name, value, _AT_LEAST_0)
     try:
         number = float(value)
@@ -821,51 +841,6 @@ class CostLedger:
         return ledger
 
 
-def _never_quoted(row: pd.Series) -> bool:
-    """Return whether an execution was never quoted, so it can hide no spending.
-
-    Two kinds are: one the platform rejected when it was created, which is
-    stored as ``Failed`` before any quote exists, and one that is still
-    ``Created`` with no billing transaction shown, which is taken not to have
-    been quoted yet (a confirm that is in flight looks the same for a moment).
-    Both cost nothing, so a missing quote on them is no sign of hidden spending.
-
-    Args:
-        row: An execution row, with or without the ``status_reason`` and
-            ``confirmed`` columns.
-
-    Returns:
-        ``True`` when the execution has no quote to read because it never had one.
-    """
-    if _STATUS_REASON in row.index and is_create_rejection(row[_STATUS_REASON]):
-        return True
-    if row[_STATUS] != _CREATED:
-        return False
-    confirmed = row[_CONFIRMED] if _CONFIRMED in row.index else False
-    return not (bool(confirmed) and not bool(pd.isna(confirmed)))
-
-
-def _awaiting_quote(row: pd.Series) -> bool:
-    """Return whether the platform has not quoted an execution yet.
-
-    An execution is stored as ``Created`` before the tool's input checks run and
-    the quote is made, so a listing made right after a create whose answer was
-    lost can show one with no quote yet. An execution that was confirmed shows
-    ``Created`` too while its confirmation is carried out, but it has its quote.
-
-    Args:
-        row: An execution row of the run's listing, with the ``quote`` column
-            and, when it has them, the ``status_reason`` and ``confirmed`` columns.
-
-    Returns:
-        ``True`` for a ``Created`` execution with no quote and no billing
-        transaction: nothing was confirmed for it and it is not running.
-    """
-    return (
-        row[_STATUS] == _CREATED and bool(pd.isna(row[_QUOTE])) and _never_quoted(row)
-    )
-
-
 def _unquoted_confirmed(rows: pd.DataFrame) -> int:
     """Count the docking executions that count as confirmed but have no readable quote.
 
@@ -952,7 +927,7 @@ def _finite_number(value: Any) -> float | None:
     Returns:
         The number, or ``None``.
     """
-    if isinstance(value, bool) or not isinstance(value, numbers.Real):
+    if not _is_number(value, numbers.Real):
         return None
     try:
         number = float(value)
@@ -1305,7 +1280,9 @@ def read_scores(
     The executions are named in chunks of
     :data:`~deeporigin.utils.constants.EXECUTION_ID_QUERY_BATCH_SIZE`. If the
     platform refuses a filter, one search is made per execution instead, each
-    execution is read whole once for the call, and the result is the same.
+    execution is read whole, once for each way of reading (the best pose of
+    each ligand, or every pose), so at most twice for the whole call, and the
+    result is the same.
 
     Args:
         client: A client of the platform.
@@ -1722,26 +1699,6 @@ def _execution_ids_upto(rows: pd.DataFrame, last_round: int) -> list[str]:
     return ids
 
 
-def _proceeding_rank(row: pd.Series) -> int:
-    """Rank an execution by how near it is to being paid for.
-
-    ``Created`` does not say whether anything was paid: a confirmed execution
-    shows it while its confirmation is carried out, and so does one that the
-    platform has not quoted yet.
-
-    Args:
-        row: An execution row of the run's listing.
-
-    Returns:
-        ``0`` for an execution whose quote was confirmed, ``1`` for one that is
-        only a quote, ``2`` for one the platform has not quoted yet, which has
-        nothing to confirm.
-    """
-    if row[_STATUS] == _QUOTED:
-        return 1
-    return 2 if _awaiting_quote(row) else 0
-
-
 def _live_groups(rows: pd.DataFrame) -> dict[str, list[tuple[str, str]]]:
     """Group the live docking executions by name, the one that proceeds first.
 
@@ -1941,8 +1898,7 @@ def _check_amount(max_cost: Any) -> float:
             too large for a float is not finite).
     """
     if (
-        isinstance(max_cost, bool)
-        or not isinstance(max_cost, numbers.Real)
+        not _is_number(max_cost, numbers.Real)
         or not _is_finite(max_cost)
         or max_cost <= 0
     ):
@@ -2318,7 +2274,8 @@ class _Driver:
                     if (error := future.exception()) is not None
                 ]
                 if failed:
-                    raise _reported(failed)
+                    # Re-raises the error that a worker raised, whatever its class.
+                    raise _reported(failed)  # NOSONAR
         except BaseException:
             self._stop.set()
             for future in waiting:
