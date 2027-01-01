@@ -76,7 +76,7 @@ environment you run against; an environment still on an older release refuses
 it, and the SDK says so when that happens.
 
 The ceiling is what the tool accepts, not a promise about how long such a
-search takes. A limit in the tens of thousands takes proportionally longer and
+search takes. A limit in the tens of thousands may take much longer and
 can outlast the default `run()` timeout, so submit a large search with
 `start()` and collect it with `wait()`.
 

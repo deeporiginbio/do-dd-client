@@ -1418,10 +1418,17 @@ def checked_filters(
         The windows, as a tuple.
 
     Raises:
-        ValueError: If an entry is not a window on a numeric column of the table.
+        ValueError: If ``property_filters`` is a string, which would be read
+            letter by letter (an empty one as no windows at all), or an entry is
+            not a window on a numeric column of the table.
     """
     if property_filters is None:
         return DEFAULT_PROPERTY_FILTERS
+    if isinstance(property_filters, (str, bytes)):
+        raise ValueError(
+            "property_filters must be an iterable of PropertyFilter, not one "
+            f"string, got {_shown(property_filters)}."
+        )
     filters = tuple(property_filters)
     for window in filters:
         if not isinstance(window, PropertyFilter):

@@ -2948,6 +2948,11 @@ def test_the_checks_that_the_workflow_reuses_are_public_and_refuse_what_they_sho
         candidate_pool.checked_exclude("CCO")
     with pytest.raises(ValueError, match="PropertyFilter"):
         candidate_pool.checked_filters(["not a window"])
+    for text in ("", "abc", b"", b"abc"):
+        with pytest.raises(ValueError, match="not one string"):
+            candidate_pool.checked_filters(text)  # type: ignore[arg-type]
+    assert candidate_pool.checked_filters(()) == ()
+    assert candidate_pool.checked_filters([]) == ()
     with pytest.raises(ValueError, match="fixed_core_scope"):
         candidate_pool.checked_core("C", "smarts", "nowhere")
     with pytest.raises(ValueError, match="core_format"):
