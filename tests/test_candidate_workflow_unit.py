@@ -6888,7 +6888,10 @@ def test_mixed_tool_versions_refuse_to_rank() -> None:
 
     text = str(raised.value)
     assert f"{OTHER_TOOL_VERSION}: 1" in text and f"{TOOL_VERSION}: 2" in text
-    assert "allow_mixed_tool_versions" in raised.value.footer
+    footer = raised.value.footer
+    assert footer.startswith("Set limits.allow_mixed_tool_versions=True")
+    assert "new run id with docking.tool_version set" in footer
+    assert "paid for again" in footer
     assert raised.value.stage == "rank"
 
 

@@ -4535,8 +4535,11 @@ def _tool_versions(scored: pd.DataFrame, allow_mixed: bool) -> pd.Series:
             "so nothing was ranked.",
             stage=_STAGE_RANK,
             fix=(
-                "Dock again with one version (docking.tool_version), or set "
-                "limits.allow_mixed_tool_versions=True to rank them together anyway."
+                "Set limits.allow_mixed_tool_versions=True to rank them together "
+                "anyway. To rank the scores of one version only, dock again under "
+                "a new run id with docking.tool_version set: the version is part "
+                "of what a run is, so the same run id refuses it, and every "
+                "ligand is docked and paid for again."
             ),
         )
     return counts
