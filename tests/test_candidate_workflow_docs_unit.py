@@ -53,9 +53,12 @@ from deeporigin.utils.constants import (
     LIGAND_SEARCH_LIMIT_MAX,
 )
 from tests.test_candidate_workflow_unit import (
+    UNFINISHED_CONFIRM,
     base_client,
+    dock_dto,
     factory_of,
     make_workflow,
+    status_of,
 )
 
 PAGE = (
@@ -352,6 +355,36 @@ def test_the_page_says_how_a_workflow_is_closed_and_what_it_shares() -> None:
     assert hasattr(CandidateWorkflow, "__exit__")
     assert "stay readable" in doc
     assert "shares this client" in doc
+
+
+def test_the_page_says_an_execution_cancelled_after_an_unfinished_confirm_counts_as_committed() -> (
+    None
+):
+    """The paragraph says what the workflow does with such an execution, in the words of the note the status carries."""
+    text = _unwrapped_page()
+    paragraph = text.split("**A confirmation that never finished.**", 1)[1].split(
+        "**A look-up that cannot be trusted.**", 1
+    )[0]
+    (note,) = [
+        n
+        for n in status_of(
+            [dock_dto("Cancelled", quote=7.0, started=None, reason=UNFINISHED_CONFIRM)]
+        ).notes
+        if "confirmation that never finished" in n
+    ]
+
+    assert "counts its quote as committed" in paragraph
+    assert "cannot say whether the organization was charged" in paragraph
+    assert "cannot say whether the organization was charged" in note
+    assert "`status()` lists the execution id in its notes" in paragraph
+    assert "raise `max_cost` and call again with the same run id" in paragraph
+    assert "raise max_cost" in note
+    assert "`ApprovalError` instead of confirming the same shard again" in paragraph
+    assert (
+        "an execution cancelled after a confirmation that never finished is not dead"
+        in text
+    )
+    assert "together with the quotes of executions the platform cancelled after" in text
 
 
 def test_the_page_names_the_enumerator_release_the_count_and_the_seed_need() -> None:

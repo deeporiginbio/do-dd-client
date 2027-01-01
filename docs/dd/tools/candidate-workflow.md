@@ -266,8 +266,10 @@ first:
 If the quotes come to more than what is left under the cap, `run()` raises
 `ApprovalError` before anything of that round is confirmed. It carries
 `quoted`, `committed` and `cap`; `committed` is the total of the quotes the run
-has already confirmed, in this call or an earlier one, and it is zero only when
-nothing of the run has been confirmed yet. To go on, raise `max_cost` and call
+has already confirmed, in this call or an earlier one, together with the quotes
+of executions the platform cancelled after a confirmation that never finished
+(see [below](#if-something-stops)), and it is zero only when nothing of the run
+has been confirmed yet. To go on, raise `max_cost` and call
 `run()` again
 with the same run id: the shards that already ran are found again, and the
 others are quoted again at no cost. Lowering `budget` or changing what is docked
@@ -295,8 +297,9 @@ shards (the parts of an earlier split included) adopts them and pays nothing
 twice. A size that plans different shards finds another shard at the same
 position and raises `RunMismatchError` before anything is created, unless every
 earlier attempt at that position is dead (rejected when it was created, a quote
-that failed, or one cancelled before it ran): then nothing is protected and the
-shard is created at the new size. The message names `shard_size`, because
+that failed, or one cancelled before it ran; an execution cancelled after a
+confirmation that never finished is not dead, because it may have been
+charged): then nothing is protected and the shard is created at the new size. The message names `shard_size`, because
 restoring it costs nothing while a new run id pays for every shard again.
 
 The settings that define the pool (`budget`, `shares`, `exclude`, the property
@@ -412,6 +415,17 @@ is refused the same way and is never read as "the run has no executions". In
 every case nothing more is confirmed, and what the call has confirmed stays
 counted against the cap: the committed cost is never read lower than what this
 call confirmed. Wait a moment and call again with the same run id.
+
+**A confirmation that never finished.** If the process that was confirming a
+docking execution dies, the platform leaves the execution claimed, and closes it
+when someone cancels it, with a reason that says the confirmation never
+finished. The platform cannot say whether the organization was charged before
+the process died, and the execution shows no billing transaction either way, so
+the workflow counts its quote as committed: the committed cost and the cap
+include it, a call under a cap with room for one shard stops with
+`ApprovalError` instead of confirming the same shard again, and `status()` lists
+the execution id in its notes. Check billing for those ids. If the organization
+was not charged, raise `max_cost` and call again with the same run id.
 
 **A look-up that cannot be trusted.** Registration looks up each candidate's
 structure before it creates a ligand, because a create that finds an existing
