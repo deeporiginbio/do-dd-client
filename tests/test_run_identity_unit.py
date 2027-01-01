@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime
 import enum
 import hashlib
+import inspect
 import itertools
 import json
 import logging
@@ -1313,6 +1314,20 @@ def test_every_step_constant_is_a_known_step() -> None:
 def test_is_create_rejection_shapes(status_reason: Any, expected: bool) -> None:
     """Only a dictionary with the submission code and a non-empty detail list qualifies."""
     assert is_create_rejection(status_reason) is expected
+
+
+def test_the_export_list_names_every_public_function_of_the_module() -> None:
+    """The modules that use the helpers import them by name, so a helper left out of the list is one that a reader of the list does not see."""
+    public = {
+        name
+        for name, value in vars(run_identity).items()
+        if inspect.isfunction(value)
+        and value.__module__ == run_identity.__name__
+        and not name.startswith("_")
+    }
+
+    assert public <= set(run_identity.__all__), public - set(run_identity.__all__)
+    assert "cancelled_after_an_unfinished_confirm" in run_identity.__all__
 
 
 def test_rejection_check_names_prefers_check_name_and_falls_back_to_title() -> None:

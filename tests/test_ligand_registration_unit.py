@@ -91,7 +91,9 @@ class FakeEntities:
     not (new version, name and tags overwritten), skips the structures listed in
     ``skip``, and answers with the inserted records first, then the merged ones,
     each group in reverse order, so the answer matches the rows neither in
-    length nor in order. Every call is recorded.
+    length nor in order. Two rows that are both new to the project and have one
+    identity are refused with an HTTP 409 for the whole request and nothing is
+    written, as the platform's unique identity does. Every call is recorded.
 
     A deleted ligand is hidden from every look-up but is matched by a create,
     which brings it back as the next version, as the platform does. When
@@ -184,26 +186,47 @@ class FakeEntities:
                 record["version"] = None
         return {"data": echoed, "meta": {"inserted": len(inserted)}}
 
+    def _match(self, row: dict[str, Any]) -> dict[str, Any] | None:
+        """Return the stored ligand that a row matches, by identity, project and variant tag."""
+        identity = self.identity_of.get(row["smiles"], row["smiles"])
+        return next(
+            (
+                r
+                for r in self.records
+                if r["_identity"] == identity
+                and r["project_id"] == row["project_id"]
+                and r["variant_name_tag"] == row.get("variant_name_tag", "")
+            ),
+            None,
+        )
+
+    def _refuse_a_pair_that_is_new_twice(self, rows: list[dict[str, Any]]) -> None:
+        """Raise an HTTP 409 when two rows new to the project have one identity."""
+        new_slots: set[tuple[str, str, str]] = set()
+        for row in rows:
+            key = row["smiles"]
+            if key in self.skip or self._match(row) is not None:
+                continue
+            slot = (
+                self.identity_of.get(key, key),
+                row["project_id"],
+                row.get("variant_name_tag", ""),
+            )
+            if slot in new_slots:
+                raise http_error(409)
+            new_slots.add(slot)
+
     def _apply(
         self, rows: list[dict[str, Any]]
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        self._refuse_a_pair_that_is_new_twice(rows)
         inserted: list[dict[str, Any]] = []
         merged: list[dict[str, Any]] = []
         for row in rows:
             key = row["smiles"]
             if key in self.skip:
                 continue
-            identity = self.identity_of.get(key, key)
-            existing = next(
-                (
-                    r
-                    for r in self.records
-                    if r["_identity"] == identity
-                    and r["project_id"] == row["project_id"]
-                    and r["variant_name_tag"] == row.get("variant_name_tag", "")
-                ),
-                None,
-            )
+            existing = self._match(row)
             tags = {"app": "test", "session": self.session}
             if existing is None:
                 record = self.add(
@@ -271,6 +294,27 @@ class FakeEntities:
                 matches = [r for r in matches if r["canonical_smiles"] in smiles_list]
             data = [self._public(r) for r in matches]
         return {"data": data, "count": len(data)}
+
+
+def test_the_fake_refuses_two_new_rows_of_one_identity_in_one_request() -> None:
+    """The platform's unique identity refuses the pair for the whole request, so nothing is written and the answer is not one record twice."""
+    fake = FakeEntities()
+    fake.identity_of = {"OCC": "CCO"}
+    rows = [
+        {"smiles": "CCO", "name": "a", "project_id": PROJECT},
+        {"smiles": "OCC", "name": "b", "project_id": PROJECT},
+    ]
+
+    with pytest.raises(DeepOriginException) as caught:
+        fake.batch_create_ligands(rows=rows)
+
+    assert caught.value.http_status == 409
+    assert fake.records == []
+    fake.batch_create_ligands(rows=rows[:1])
+    answer = fake.batch_create_ligands(rows=rows[1:])
+    assert [record["version"] for record in answer["data"]] == [2], (
+        "a row that matches a stored ligand is merged, one at a time"
+    )
 
 
 def make_client(entities: FakeEntities | None = None, session: str = RUN_ID) -> Any:
