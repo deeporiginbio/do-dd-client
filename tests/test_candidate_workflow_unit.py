@@ -6644,6 +6644,56 @@ def test_registration_stopped_before_the_first_write_keeps_the_free_steps(
     assert [stage.stage for stage in setup.workflow._stages][-1] == "prescreen"
 
 
+@pytest.mark.parametrize(
+    "error",
+    [
+        httpx.ConnectError("the network is down"),
+        DeepOriginException(message="the platform failed", http_status=503),
+    ],
+)
+def test_an_error_of_the_platform_or_the_network_in_registration_says_how_to_go_on(
+    monkeypatch: pytest.MonkeyPatch, error: BaseException
+) -> None:
+    """The run stops with the run id and the way on, and nothing is docked."""
+    setup = rig(monkeypatch, fake_registration=ScriptedRegistration(error=error))
+
+    with pytest.raises(StageError) as raised:
+        setup.workflow.run(max_cost=100.0)
+
+    message, fix = raised.value.user_message, raised.value.footer
+    assert message.startswith("Registration stopped (")
+    assert str(error) in message
+    assert "stay in the project and are found again" in message
+    assert f"Run id: {RUN_ID}" in message
+    assert f"same run id ({RUN_ID})" in fix
+    assert raised.value.stage == "register"
+    assert setup.docking.calls == []
+    assert raised.value.__cause__ is error
+
+
+def test_errors_the_registration_words_itself_are_not_reworded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A refusal by the platform's rules and the run's own stage errors keep their words."""
+    restriction = PlatformRestrictionError(
+        "the account is over its limit", action="raise the limit"
+    )
+    setup = rig(monkeypatch, fake_registration=ScriptedRegistration(error=restriction))
+
+    with pytest.raises(PlatformRestrictionError) as raised:
+        setup.workflow.run(max_cost=100.0)
+
+    assert raised.value is restriction
+
+    own = StageError("the look-up answered with something unusual", stage="register")
+    setup = rig(monkeypatch, fake_registration=ScriptedRegistration(error=own))
+
+    with pytest.raises(StageError) as stopped:
+        setup.workflow.run(max_cost=100.0)
+
+    assert stopped.value is own
+
+
 def test_nothing_registered_stops_the_run(monkeypatch: pytest.MonkeyPatch) -> None:
     """When no candidate has a ligand there is nothing to dock, and the error says so."""
     registration = ScriptedRegistration(unresolved=range(6))

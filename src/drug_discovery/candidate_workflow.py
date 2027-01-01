@@ -3351,10 +3351,13 @@ class CandidateWorkflow:
             the dropped candidates.
 
         Raises:
+            PlatformRestrictionError: If the platform refuses the request.
             RegistrationError: If the project has no room, or too many candidates
                 could not be matched. The candidates that were matched stay on
                 the instance.
-            StageError: If no candidate could be matched.
+            StageError: If no candidate could be matched, or the registration is
+                cut short by an error of the platform or the network. The ligands
+                that were registered stay in the project and are found again.
         """
         self._guard.check()
         limits = self._limits
@@ -3378,6 +3381,20 @@ class CandidateWorkflow:
                     "allow_merges=True", "RunLimits(allow_ligand_merges=True)"
                 )
             raise
+        except (PlatformRestrictionError, WorkflowError):
+            raise
+        except (DeepOriginException, httpx.TransportError) as error:
+            raise StageError(
+                f"Registration stopped ({error}). Ligands that were registered "
+                "stay in the project and are found again, and nothing was docked. "
+                f"Run id: {self._run_id}.",
+                stage=_STAGE_REGISTER,
+                fix=(
+                    "Correct what the error says, if it names a problem, then call "
+                    f"again with the same run id ({self._run_id}): the ligands that "
+                    "exist are found again and only the rest is sent."
+                ),
+            ) from error
         registered = self._keep_registration(outcome)
         if registered.empty:
             raise StageError(
