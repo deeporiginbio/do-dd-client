@@ -229,6 +229,8 @@ def test_the_page_says_an_interrupt_leaves_the_request_that_creates_an_enumerati
     assert "a new enumeration is created with one request" in paragraph
     assert "for up to 600 seconds" in paragraph
     assert "for up to twice that when the answer is lost" in paragraph
+    assert "a confirmation that was being sent when the call stopped" in paragraph
+    assert "the platform may have accepted it" in paragraph
 
 
 def test_the_mode_and_threshold_rows_say_what_a_catalogue_library_ignores():
@@ -368,6 +370,8 @@ def test_the_page_says_how_a_workflow_is_closed_and_what_it_shares() -> None:
     assert "`with` block" in paragraph
     assert "stay readable" in paragraph
     assert "shares that connection" in paragraph
+    assert "the last workflow built for a run id decides them" in paragraph
+    assert "changes nothing" in paragraph
     assert hasattr(CandidateWorkflow, "__enter__")
     assert hasattr(CandidateWorkflow, "__exit__")
     assert "stay readable" in doc

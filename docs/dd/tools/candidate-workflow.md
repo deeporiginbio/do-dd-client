@@ -376,7 +376,10 @@ Executions that were already created keep running on the platform, and a docking
 execution that was already confirmed costs what it costs. Ligands that were
 already registered stay in the project and are found again. Quotes that were
 parked are not cancelled, which costs nothing, and the next call adopts them.
-Call `run()` again with the same run id.
+The one exception is a confirmation that was being sent when the call stopped:
+the platform may have accepted it, so that its execution runs and is billed, and
+the next call adopts that execution too. Call `run()` again with the same run
+id.
 Waits are made in slices of up to 60 seconds, so a plain script may need a
 moment to exit after Ctrl-C. A request that is already in flight is not
 cancelled: a new enumeration is created with one request, and a script that was
@@ -403,7 +406,11 @@ building it in a `with` block. The tables it holds stay readable, and a call
 that needs the platform fails after it is closed, so build a new workflow with
 the same run id to go on with the run. A workflow built again with the same run
 id in the same process shares that connection, so close one only when no other
-workflow of its run is still in use.
+workflow of its run is still in use. The shared connection takes the retry
+settings, the timeout, the recording flag, the tag and the billing tag of the
+client the latest workflow was built with, so the last workflow built for a run
+id decides them for all of its workflows; a workflow that is refused because the
+run id is bound to another project changes nothing.
 
 **A listing that lags.** A run finds its executions, and counts what it has
 spent, from the platform's listing of the run. If that listing does not show an
