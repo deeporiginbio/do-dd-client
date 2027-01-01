@@ -35,7 +35,7 @@ the approval rules of the organization, outside the cost limit.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent import futures
 import copy
 from dataclasses import dataclass
@@ -44,7 +44,6 @@ import logging
 import math
 import threading
 import time
-from types import MappingProxyType
 from typing import Any, Literal, get_args
 
 from beartype.roar import BeartypeException
@@ -333,6 +332,73 @@ def _finite_number(name: str, value: Any, *, positive: bool = False) -> float:
     return number
 
 
+class _ModeNumbers(Mapping[str, float]):
+    """A read-only mapping of mode to number that can be copied, pickled and hashed.
+
+    A :class:`types.MappingProxyType` is read-only too, but neither it nor a
+    settings object that holds one can be copied or pickled.
+    """
+
+    __slots__ = ("_pairs",)
+
+    def __init__(self, numbers: Mapping[str, float]) -> None:
+        """Keep the numbers in the order they are given.
+
+        Args:
+            numbers: Mode to number.
+        """
+        self._pairs = tuple(numbers.items())
+
+    def __getitem__(self, mode: str) -> float:
+        """Return the number of a mode.
+
+        Args:
+            mode: The mode.
+
+        Returns:
+            Its number.
+
+        Raises:
+            KeyError: If the mode has none.
+        """
+        for key, number in self._pairs:
+            if key == mode:
+                return number
+        raise KeyError(mode)
+
+    def __iter__(self) -> Iterator[str]:
+        """Iterate over the modes, in the order they were given.
+
+        Returns:
+            An iterator of modes.
+        """
+        return (key for key, _ in self._pairs)
+
+    def __len__(self) -> int:
+        """Return how many modes have a number.
+
+        Returns:
+            The count.
+        """
+        return len(self._pairs)
+
+    def __hash__(self) -> int:
+        """Hash what equality compares, the modes with their numbers, in any order.
+
+        Returns:
+            The hash.
+        """
+        return hash(frozenset(self._pairs))
+
+    def __repr__(self) -> str:
+        """Show the mapping as a dict.
+
+        Returns:
+            The text.
+        """
+        return repr(dict(self._pairs))
+
+
 def _mode_numbers(
     name: str, value: Any, modes: Sequence[str]
 ) -> float | Mapping[str, float]:
@@ -355,9 +421,9 @@ def _mode_numbers(
     if set(value) != set(modes):
         raise ValueError(
             f"{name} as a mapping must name every mode of search.modes once, "
-            f"{sorted(modes)}{_GOT}{sorted(value)}"
+            f"{sorted(modes)}{_GOT}{sorted(value, key=str)}"
         )
-    return MappingProxyType(
+    return _ModeNumbers(
         {mode: _finite_number(f"{name}[{mode!r}]", value[mode]) for mode in modes}
     )
 
@@ -585,7 +651,10 @@ class EnumerationSettings:
             raise ValueError(
                 f"enumeration.enabled must be a bool, got {self.enabled!r}"
             )
-        if self.job_type not in ENUMERATOR_MMP_JOB_TYPES:
+        if (
+            not isinstance(self.job_type, str)
+            or self.job_type not in ENUMERATOR_MMP_JOB_TYPES
+        ):
             raise ValueError(
                 f"enumeration.job_type must be one of "
                 f"{sorted(ENUMERATOR_MMP_JOB_TYPES)}{_GOT}{self.job_type!r}"

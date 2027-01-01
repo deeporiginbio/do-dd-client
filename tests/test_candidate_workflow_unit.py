@@ -11,10 +11,12 @@ from __future__ import annotations
 import _thread
 import base64
 from collections.abc import Callable, Iterator, Sequence
+import copy
 from dataclasses import FrozenInstanceError, fields, replace
 import inspect
 import json
 import logging
+import pickle
 import signal
 import threading
 import time
@@ -759,6 +761,30 @@ def test_each_search_mode_can_be_given_its_own_similarity_cutoff() -> None:
     assert dict(per_mode.threshold) == {"ECFP4": 0.4, "MCS": 0.7}
 
 
+def test_settings_with_a_cutoff_per_mode_copy_pickle_and_hash_like_the_others() -> None:
+    """A settings object can be copied, pickled and used as a key whether the cutoff is one number or one per mode, and the mapping stays read-only."""
+    per_mode = SearchSettings(threshold={"ECFP4": 0.4, "MCS": 0.7})
+
+    for clone in (
+        copy.copy(per_mode),
+        copy.deepcopy(per_mode),
+        pickle.loads(pickle.dumps(per_mode)),
+        replace(per_mode, limit=per_mode.limit),
+    ):
+        assert clone == per_mode
+        assert hash(clone) == hash(per_mode)
+        assert clone.threshold_for("ECFP4") == 0.4
+        assert clone.threshold_for("MCS") == 0.7
+    assert per_mode != SearchSettings(threshold={"ECFP4": 0.4, "MCS": 0.8})
+    assert hash(SearchSettings()) == hash(pickle.loads(pickle.dumps(SearchSettings())))
+    with pytest.raises(TypeError):
+        per_mode.threshold["MCS"] = 0.9  # type: ignore[index]
+    assert list(per_mode.threshold) == ["ECFP4", "MCS"]
+    assert repr(per_mode.threshold) == "{'ECFP4': 0.4, 'MCS': 0.7}"
+    with pytest.raises(KeyError):
+        per_mode.threshold["TANIMOTO"]
+
+
 def test_a_cutoff_per_mode_reaches_the_search_object_and_only_its_own_step() -> None:
     """Each search is built and named with its own cutoff, so one mode's change leaves the other's step alone."""
     client = base_client()
@@ -786,6 +812,7 @@ def test_a_cutoff_per_mode_reaches_the_search_object_and_only_its_own_step() -> 
         {"ECFP4": 0.4, "MCS": 0.7, "TANIMOTO": 0.5},
         {"ECFP4": 0.4, "MCS": float("inf")},
         {"ECFP4": 0.4, "MCS": None},
+        {1: 0.4, "MCS": 0.7},
     ],
 )
 def test_a_cutoff_mapping_must_name_every_mode_with_a_number(threshold: Any) -> None:
@@ -810,6 +837,9 @@ def test_numpy_whole_numbers_are_made_plain_ints() -> None:
     [
         {"enabled": 1},
         {"job_type": "ANALOGS"},
+        {"job_type": ["SCAFFOLD"]},
+        {"job_type": {"SCAFFOLD": 1}},
+        {"job_type": None},
         {"target_count": True},
         {"seed": 1.5},
         {"radius": None},
