@@ -5754,6 +5754,100 @@ def test_a_shard_docked_under_another_position_adopts_the_paid_execution_not_an_
     assert statuses_of(again) == ["scored"] * 4
 
 
+def test_a_quote_parked_at_the_planned_position_gives_way_to_a_finished_execution_of_the_same_ligands_elsewhere(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Confirming the quote would dock the same ligands a second time: the execution that stands is adopted and read."""
+    platform = FakePlatform()
+    candidates = candidates_of(4)
+    settings = DockingSettings(shard_size=4)
+    run_dock(platform, candidates, settings=settings)
+    made = platform.of("create")[0]
+    platform.dtos[made.execution_id]["name"] = made.name.replace(":r0-s0:", ":r0-s1:")
+    parked = platform.store(
+        made.name, list(made.ligands), status="Quoted", created_at=EARLIER
+    )
+    seen: list[bool] = []
+    original = sharded_docking._Driver._require_known_layout
+
+    def spy(self: Any, shards: list[Any], rows: pd.DataFrame) -> None:
+        seen.extend(self._needs_create(shard, rows) for shard in shards)
+        original(self, shards, rows)
+
+    monkeypatch.setattr(sharded_docking._Driver, "_require_known_layout", spy)
+    calls = len(platform.of("create")), len(platform.of("confirm"))
+
+    again = run_dock(platform, candidates, settings=settings)
+
+    assert seen == [False], "the layout check agrees with the preparation"
+    assert (len(platform.of("create")), len(platform.of("confirm"))) == calls
+    assert platform.confirms_of(parked["executionId"]) == 0
+    assert again.committed_cost == pytest.approx(4.0)
+    assert statuses_of(again) == ["scored"] * 4
+
+
+@pytest.mark.parametrize(
+    ("elsewhere", "creates"), [("finished", 0), ("quote", 1)], ids=["finished", "quote"]
+)
+def test_the_layout_check_decides_as_the_preparation_does_about_a_twin_elsewhere(
+    monkeypatch: pytest.MonkeyPatch, elsewhere: str, creates: int
+) -> None:
+    """A finished execution of the shard's ligands at another position means no create is to come although a part is missing; a quote does not."""
+    platform, candidates, settings = split_run("timeout")
+    run_dock(platform, candidates, settings=settings)
+    missing = platform.exec_id("r0-s0-1")
+    platform.dtos[missing]["status"] = "Cancelled"  # gone from the platform
+    platform.dtos[missing]["startedAt"] = None
+    parent = next(c for c in platform.of("create") if len(c.ligands) == 120)
+    platform.store(parent.name, list(parent.ligands), status="Quoted")
+    twin = platform.store(
+        parent.name.replace(":r0-s0:", ":r0-s1:"),
+        list(parent.ligands),
+        status="Running" if elsewhere == "finished" else "Quoted",
+        started=elsewhere == "finished",
+    )
+    if elsewhere == "finished":
+        platform.finish(twin)
+    seen: list[bool] = []
+    original = sharded_docking._Driver._require_known_layout
+
+    def spy(self: Any, shards: list[Any], rows: pd.DataFrame) -> None:
+        seen.extend(self._needs_create(shard, rows) for shard in shards)
+        original(self, shards, rows)
+
+    monkeypatch.setattr(sharded_docking._Driver, "_require_known_layout", spy)
+    made = len(platform.of("create"))
+
+    again = run_dock(platform, candidates, settings=settings)
+
+    assert seen == [bool(creates)]
+    assert len(platform.of("create")) == made + creates
+    assert statuses_of(again) == ["scored"] * 120
+
+
+def test_a_quote_parked_at_the_planned_position_is_kept_next_to_a_quote_elsewhere() -> (
+    None
+):
+    """Two quotes of the same ligands are twins, not a paid execution: the one at the planned position goes on, as before."""
+    platform = FakePlatform()
+    candidates = candidates_of(4)
+    settings = DockingSettings(shard_size=4)
+    raises_approval(platform, candidates, settings=settings, max_cost=1.0)
+    made = platform.of("create")[0]
+    platform.dtos[made.execution_id]["name"] = made.name.replace(":r0-s0:", ":r0-s1:")
+    platform.dtos[made.execution_id]["status"] = "Quoted"
+    platform.dtos[made.execution_id]["createdAt"] = EARLIER
+    here = platform.store(
+        made.name, list(made.ligands), status="Quoted", created_at=LATER
+    )
+
+    again = run_dock(platform, candidates, settings=settings)
+
+    assert platform.confirms_of(here["executionId"]) == 1
+    assert platform.confirms_of(made.execution_id) == 0
+    assert statuses_of(again) == ["scored"] * 4
+
+
 def test_parts_that_were_only_cancelled_quotes_are_not_adopted() -> None:
     """After a stop on the cap the parts are cancelled quotes: a call with a higher cap quotes the shard again, once."""
     platform, candidates, settings = split_run("timeout")
