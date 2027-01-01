@@ -1188,6 +1188,12 @@ The platform refuses a longer one for the whole request, so a structure above it
 is not looked up on its canonical form and is not sent for registration.
 """
 
+LIGAND_NAME_MAX_CHARS = 256
+"""Longest name the platform accepts for a ligand.
+
+The platform refuses an update that sets a longer name, for the whole request.
+"""
+
 LIGAND_REGISTRATION_MAX_SPLIT_DEPTH = 3
 """How many times a timed-out registration request is split in two before giving up."""
 

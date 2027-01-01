@@ -88,6 +88,7 @@ from deeporigin.utils.constants import (
     CANDIDATE_TABLE_DTYPES,
     DOCKING_COST_TOLERANCE,
     DOCKING_SUPPORTED_ELEMENTS,
+    LIGAND_NAME_MAX_CHARS,
     LIGAND_SEARCH_CAPPED_LIMIT_MAX,
     LIGAND_TAG_PARENT,
     LIGAND_TAG_RANK,
@@ -4705,6 +4706,11 @@ def test_status_notes_what_the_totals_do_not_show() -> None:
     notes = status_of([enum, twin, dict(twin, executionId="twin-2")]).notes
 
     assert any("more than one live execution" in note for note in notes)
+    assert any(
+        "the oldest one that was confirmed is the one that counts, or the oldest "
+        "when none was" in note
+        for note in notes
+    )
     assert any("cannot be cancelled" in note for note in notes)
     listing_note = next(note for note in notes if "no docking execution" in note)
     assert listing_note.startswith("the listing shows no docking execution")
@@ -8007,6 +8013,31 @@ def test_the_neutral_name_of_a_candidate_is_not_read_as_an_annotated_name() -> N
     candidate_id = f"{run_id[:8]}-000007"
 
     assert _is_annotation_name(candidate_id, run_id[:8]) is False
+
+
+@pytest.mark.parametrize("final_size", [1, 100, 9999, 10000, CANDIDATE_BUDGET_MAX])
+def test_the_longest_run_name_that_is_accepted_still_fits_in_a_ligand_name(
+    final_size: int,
+) -> None:
+    """The room the constructor leaves is what the name of the last rank needs, and no more."""
+    digits = max(4, len(str(final_size)))
+    label = "r" * (LIGAND_NAME_MAX_CHARS - 1 - digits)
+    workflow = make_workflow(
+        run_name=label, budget=CANDIDATE_BUDGET_MAX, final_size=final_size
+    )
+    row = pd.Series({"ligand_id": "lig-1", "rank": final_size})
+
+    update = candidate_workflow._annotation_update(
+        workflow._client, row, run_name=workflow.run_name, parent=HIT
+    )
+
+    assert len(update["set"]["name"]) == LIGAND_NAME_MAX_CHARS
+    with pytest.raises(ValueError, match="run_name has .* characters") as caught:
+        make_workflow(
+            run_name=label + "r", budget=CANDIDATE_BUDGET_MAX, final_size=final_size
+        )
+    assert f"the {len(label)} that fit" in str(caught.value)
+    assert str(LIGAND_NAME_MAX_CHARS) in str(caught.value)
 
 
 def test_a_rank_above_four_digits_is_written_and_read_back() -> None:

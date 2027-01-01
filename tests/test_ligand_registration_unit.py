@@ -465,6 +465,143 @@ def test_lookup_order_is_stored_smiles_then_canonical() -> None:
     assert found["matched_on"].tolist() == ["smiles", "canonical_smiles"]
 
 
+def test_a_key_written_another_way_than_the_ligand_is_found_by_its_spelling() -> None:
+    """The canonical look-up asks for the spelling RDKit writes, not only for the key."""
+    fake = FakeEntities()
+    theirs = fake.add(ETHANOL)
+
+    found = find_ligands(
+        make_client(fake), [ETHANOL_OTHER_SPELLING], project_id=PROJECT
+    )
+
+    assert found["structure_key"].tolist() == [ETHANOL_OTHER_SPELLING]
+    assert found["matched_on"].tolist() == ["canonical_smiles"]
+    assert found["ligand_id"].tolist() == [theirs["id"]]
+    assert fake.searches[0]["filter_dict"]["props"] == [
+        {"column": "smiles", "op": "in", "value": [ETHANOL_OTHER_SPELLING]}
+    ]
+    assert fake.searches[1]["smiles_list"] == [ETHANOL_OTHER_SPELLING, ETHANOL]
+
+
+def test_a_key_with_an_enhanced_stereo_group_finds_the_ligand_without_it() -> None:
+    """The platform stores no extension, so the key is looked up without one too."""
+    plain = "C[C@H](N)CO"
+    fake = FakeEntities()
+    theirs = fake.add(plain)
+
+    found = find_ligands(make_client(fake), [plain + " |&1:1|"], project_id=PROJECT)
+
+    assert found["structure_key"].tolist() == [plain + " |&1:1|"]
+    assert found["matched_on"].tolist() == ["canonical_smiles"]
+    assert found["ligand_id"].tolist() == [theirs["id"]]
+
+
+def test_a_structure_written_another_way_is_adopted_and_not_merged_into() -> None:
+    """A candidate whose key is spelled another way than the project's ligand sends nothing."""
+    fake = FakeEntities()
+    fake.identity_of = {ETHANOL_OTHER_SPELLING: ETHANOL}
+    theirs = fake.add(ETHANOL, name="THEIR-LIGAND")
+    candidates = pd.DataFrame(
+        {
+            "candidate_id": ["abcdefgh-000000"],
+            "structure_key": [ETHANOL_OTHER_SPELLING],
+            "source": ["search:ecfp4"],
+        }
+    )
+
+    outcome = register(fake, candidates)
+
+    assert fake.creates == []
+    assert outcome.table["registration"].tolist() == [EXISTING]
+    assert outcome.table["ligand_id"].tolist() == [theirs["id"]]
+    assert outcome.n_overwritten == 0
+    assert (theirs["name"], theirs["version"]) == ("THEIR-LIGAND", 1)
+
+
+def test_a_structure_rdkit_cannot_read_is_looked_up_as_it_is() -> None:
+    """Nothing is lost for a key that has no spelling: it is asked for as written."""
+    fake = FakeEntities()
+    theirs = fake.add("stored as another text", canonical="X1")
+
+    found = find_ligands(make_client(fake), ["X1"], project_id=PROJECT)
+
+    assert found["ligand_id"].tolist() == [theirs["id"]]
+    assert fake.searches[1]["smiles_list"] == ["X1"]
+
+
+def test_keys_that_share_a_spelling_each_find_the_ligand() -> None:
+    """Two keys written differently for one structure both match its ligand."""
+    fake = FakeEntities()
+    theirs = fake.add(ETHANOL)
+
+    found = find_ligands(
+        make_client(fake), [ETHANOL_OTHER_SPELLING, "C(C)O"], project_id=PROJECT
+    )
+
+    assert found["structure_key"].tolist() == [ETHANOL_OTHER_SPELLING, "C(C)O"]
+    assert found["ligand_id"].tolist() == [theirs["id"]] * 2
+    assert fake.searches[1]["smiles_list"] == [
+        ETHANOL_OTHER_SPELLING,
+        ETHANOL,
+        "C(C)O",
+    ]
+
+
+@pytest.mark.parametrize("key_text_first", [True, False])
+def test_of_two_ligands_the_smaller_id_is_found_whichever_text_matched(
+    key_text_first: bool,
+) -> None:
+    """A ligand stored under the key's own text and one under its spelling: the smaller id wins."""
+    fake = FakeEntities()
+    by_key = "by_key"
+    by_spelling = "by_spelling"
+    first_text, second_text = (
+        (ETHANOL_OTHER_SPELLING, ETHANOL)
+        if key_text_first
+        else (ETHANOL, ETHANOL_OTHER_SPELLING)
+    )
+    first = fake.add(by_key if key_text_first else by_spelling, canonical=first_text)
+    fake.add(by_spelling if key_text_first else by_key, canonical=second_text)
+
+    found = find_ligands(
+        make_client(fake), [ETHANOL_OTHER_SPELLING], project_id=PROJECT
+    )
+
+    assert found["ligand_id"].tolist() == [first["id"]]
+
+
+def test_a_spelling_longer_than_the_platform_accepts_is_not_asked_for(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """RDKit writes this nitro group longer than the key does; the limit holds for the text."""
+    monkeypatch.setattr(ligand_registration, "LIGAND_LOOKUP_KEY_MAX_CHARS", 10)
+    fake = FakeEntities()
+    key = "CN(=O)=O"
+
+    find_ligands(make_client(fake), [key], project_id=PROJECT)
+
+    assert len("C[N+](=O)[O-]") > 10 >= len(key)
+    assert fake.searches[1]["smiles_list"] == [key]
+
+
+def test_the_look_up_batch_size_bounds_the_texts_asked_for_not_the_keys(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A key asked for under two texts takes two places in a request."""
+    monkeypatch.setattr(ligand_registration, "LIGAND_LOOKUP_BATCH_SIZE", 2)
+    fake = FakeEntities()
+
+    find_ligands(
+        make_client(fake), [ETHANOL_OTHER_SPELLING, "OCCC"], project_id=PROJECT
+    )
+
+    canonical_calls = [c["smiles_list"] for c in fake.searches if c["smiles_list"]]
+    assert canonical_calls == [
+        [ETHANOL_OTHER_SPELLING, ETHANOL],
+        ["OCCC", PROPANOL],
+    ]
+
+
 def test_rows_sent_carry_name_project_smiles_and_the_variant_tag() -> None:
     """The client stamps the tags; the row itself holds the identity of the ligand.
 
@@ -1283,6 +1420,40 @@ def test_foreign_ligand_found_after_a_request_that_never_landed_is_no_overwrite(
     assert not any("existing ligands" in r.getMessage() for r in caplog.records)
 
 
+def test_the_candidate_that_ranks_is_the_one_labelled_created_on_a_shared_ligand() -> (
+    None
+):
+    """Of the candidates bound to a ligand the call made, the lowest id is the created one."""
+    bound = {
+        "c1": ("L1", EXISTING),
+        "c2": ("L1", CREATED),
+        "c3": ("L1", EXISTING),
+        "c4": ("L2", CREATED),
+        "c5": ("L3", EXISTING),
+        "c6": ("L3", EXISTING),
+    }
+
+    labels = ligand_registration._labels(["c6", "c3", "c1", "c2", "c4", "c5"], bound)
+
+    assert labels == {
+        "c1": CREATED,
+        "c2": EXISTING,
+        "c3": EXISTING,
+        "c4": CREATED,
+        "c5": EXISTING,
+        "c6": EXISTING,
+    }
+
+
+def test_a_shared_ligand_the_run_already_owned_keeps_its_labels() -> None:
+    """Candidates found on a ligand the run owns are all created, and stay so."""
+    bound = {"c1": ("L1", CREATED), "c2": ("L1", CREATED), "c3": ("L2", EXISTING)}
+
+    labels = ligand_registration._labels(["c1", "c2", "c3", "c4"], bound)
+
+    assert labels == {"c1": CREATED, "c2": CREATED, "c3": EXISTING}
+
+
 def test_two_spellings_that_merge_into_one_ligand_are_reported_as_shared(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -1382,12 +1553,14 @@ def land_last(fake: FakeEntities, structure: str) -> None:
 def test_a_rolled_back_batch_of_two_spellings_shares_a_ligand_whatever_lands_first(
     held: str,
 ) -> None:
-    """The row whose request landed second is the shared one, and neither order stops the call.
+    """The lower candidate is the one created, whichever request landed second, and neither order stops the call.
 
     The two rows go out concurrently after the 409, so which of them inserts and
     which merges is decided by the platform, not by the order of the rows. The
     merge is into a ligand this very call made, so it is never a merge into a
-    ligand the call had not met.
+    ligand the run had not made. The candidate that ranks, the lower id, is the
+    one labelled created, so the ligand is written by the candidate that stands
+    for it whatever the order was.
     """
     fake, candidates = two_spellings_of_one_new_molecule()
     land_last(fake, held)
@@ -1395,7 +1568,7 @@ def test_a_rolled_back_batch_of_two_spellings_shares_a_ligand_whatever_lands_fir
     outcome = register(fake, candidates, max_workers=2)
 
     assert outcome.table["ligand_id"].nunique() == 1
-    assert sorted(outcome.table["registration"]) == [CREATED, EXISTING]
+    assert outcome.table["registration"].tolist() == [CREATED, EXISTING]
     assert outcome.n_overwritten == 1
     assert "shared:1" in outcome.stages[0].notes
     assert_stage_invariant(outcome)
@@ -1404,7 +1577,7 @@ def test_a_rolled_back_batch_of_two_spellings_shares_a_ligand_whatever_lands_fir
 def test_a_merge_onto_a_ligand_of_the_same_batch_does_not_hide_a_foreign_merge() -> (
     None
 ):
-    """A ligand the call had not met is still a foreign merge in the same fallback."""
+    """A ligand the run had not made is still a foreign merge in the same fallback."""
     fake, candidates = two_spellings_of_one_new_molecule()
     candidates = pd.concat(
         [
@@ -3282,6 +3455,92 @@ def test_a_first_row_whose_structure_the_look_up_now_finds_as_existing_proves_th
     assert [len(call) for call in fake.creates] == [1, 3]
     assert keeps_its_name_and_tags(theirs)
     assert outcome.table["registration"].tolist() == [EXISTING] + [CREATED] * 3
+
+
+def project_ligand_one_candidate_adopts_and_another_merges_into(
+    *, siblings: int = 1
+) -> tuple[FakeEntities, pd.DataFrame, dict[str, Any]]:
+    """Return a fake, candidates and a project ligand, for the merge into an adopted ligand.
+
+    The first candidate is written as the project's ligand is and adopts it. The
+    others are written another way; the platform treats them as the same
+    molecule, and the look-up by spelling misses them, so their create merges
+    into the ligand.
+    """
+    others = [ETHANOL_OTHER_SPELLING, "C(C)O", "OC(C)"][:siblings]
+    fake = FakeEntities()
+    fake.identity_of = {ETHANOL: "ethanol", **{other: "ethanol" for other in others}}
+    fake.canonical_of = {ETHANOL: "the platform's own spelling"}
+    fake.fault = lambda rows: Fault(http_error(409)) if len(rows) > 1 else None
+    theirs = fake.add(ETHANOL, name="THEIR-LIGAND")
+    candidates = pd.DataFrame(
+        {
+            "candidate_id": [f"abcdefgh-{i:06d}" for i in range(len(others) + 1)],
+            "structure_key": [ETHANOL, *others],
+            "source": ["search:ecfp4"] * (len(others) + 1),
+        }
+    )
+    return fake, candidates, theirs
+
+
+def test_the_description_says_the_stop_is_for_a_ligand_the_run_did_not_make() -> None:
+    """The module and the function say which merge stops the call, and that an adopted ligand is one."""
+    overview = " ".join(ligand_registration.__doc__.split())
+    function = " ".join(ligand_registration.register_ligands.__doc__.split())
+
+    assert (
+        "A create that merged into a ligand the run had not made stops the call "
+        "after its chunk, unless merges were allowed, even when a candidate of the "
+        "call had already adopted that ligand."
+    ) in overview
+    assert "a ligand that the run had not made, whose name and tags" in function
+
+
+def test_a_merge_into_a_ligand_the_call_adopted_for_another_candidate_stops_the_call() -> (
+    None
+):
+    """A ligand of the project that one candidate adopted is still the project's.
+
+    Another candidate's create merges into it and replaces its name and tags,
+    which is the overwrite the stop is there for.
+    """
+    fake, candidates, theirs = (
+        project_ligand_one_candidate_adopts_and_another_merges_into()
+    )
+
+    with pytest.raises(RegistrationError, match="merged into by a create") as caught:
+        register(fake, candidates)
+
+    assert (theirs["name"], theirs["version"]) == ("abcdefgh-000001", 2)
+    assert "1 existing ligand(s)" in str(caught.value)
+    assert caught.value.outcome.n_overwritten == 1
+
+
+def test_two_merges_into_one_ligand_of_the_project_count_it_once() -> None:
+    """The message counts ligands that were overwritten, not the requests that did it."""
+    fake, candidates, theirs = (
+        project_ligand_one_candidate_adopts_and_another_merges_into(siblings=2)
+    )
+
+    with pytest.raises(RegistrationError, match="merged into by a create") as caught:
+        register(fake, candidates, max_workers=2)
+
+    assert theirs["version"] == 3
+    assert "1 existing ligand(s)" in str(caught.value)
+    assert caught.value.outcome.n_overwritten == 2
+
+
+def test_allowing_merges_goes_on_after_a_merge_into_an_adopted_ligand() -> None:
+    """With merges allowed the call ends, and the merge is counted as any other."""
+    fake, candidates, theirs = (
+        project_ligand_one_candidate_adopts_and_another_merges_into()
+    )
+
+    outcome = register(fake, candidates, allow_merges=True)
+
+    assert outcome.table["ligand_id"].nunique() == 1
+    assert outcome.table["registration"].tolist() == [EXISTING, EXISTING]
+    assert outcome.n_overwritten == 1
 
 
 def test_a_merge_into_a_ligand_the_same_batch_made_is_not_a_foreign_merge() -> None:
