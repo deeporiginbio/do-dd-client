@@ -8333,6 +8333,91 @@ def test_a_changed_run_name_leaves_the_old_names_on_the_ligands_that_left_the_ba
     )
 
 
+def run_the_same_run_twice_with_twins(
+    monkeypatch: pytest.MonkeyPatch, later_scores: Sequence[float]
+) -> tuple[SimpleNamespace, SimpleNamespace, int]:
+    """Call one run twice when two of its candidates share one ligand.
+
+    The first call ranks the shared ligand best, and the twin that did not make
+    it is an existing ligand. The second call is a new instance that finds the
+    ligand by the name the first call wrote, which binds both twins as owned, as
+    the look-up of a resumed run does. It is returned before it runs, with how
+    many requests the first call sent.
+    """
+    first = rig(
+        monkeypatch,
+        n=4,
+        fake_registration=ScriptedRegistration(shared={1: 0}, existing=[1]),
+        fake_docking=ScriptedDocking(
+            [{"score": 10.0}, {"score": 10.0}, {"score": 9.0}, {"score": 8.0}]
+        ),
+        final_size=2,
+        run_name="my-run",
+    )
+    first.workflow.run(max_cost=100.0)
+    second = rig(
+        monkeypatch,
+        n=4,
+        platform=first.platform,
+        fake_registration=ScriptedRegistration(shared={1: 0}),
+        fake_docking=ScriptedDocking([{"score": score} for score in later_scores]),
+        final_size=2,
+        run_name="my-run",
+    )
+    return first, second, len(first.platform.entities.requests)
+
+
+def test_a_twin_of_a_ranked_ligand_does_not_take_the_annotation_back_on_a_later_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two candidates share a ligand that stays in the final batch: the one that is not ranked leaves it alone, so the batch's own write is the only one."""
+    first, second, sent = run_the_same_run_twice_with_twins(
+        monkeypatch, [10.0, 10.0, 9.0, 8.0]
+    )
+
+    final = second.workflow.run(max_cost=100.0)
+
+    shared = f"{LIGAND_PREFIX}000"
+    writes = [
+        entry
+        for request in first.platform.entities.requests[sent:]
+        for entry in request["updates"]
+        if entry["id"] == shared
+    ]
+    assert [entry["set"]["name"] for entry in writes] == ["my-run-0001"]
+    assert shared in set(final["ligand_id"])
+    assert labelled(second)[shared] == {"name": "my-run-0001", "rank": 1}
+    annotate = next(s for s in second.workflow._stages if s.stage == "annotate")
+    assert not any(note.startswith("retract") for note in annotate.notes)
+
+
+def test_two_twins_that_both_left_the_final_batch_take_their_shared_ligand_back_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The ligand of two candidates is unnamed by one write, not by one for each of them."""
+    first, second, sent = run_the_same_run_twice_with_twins(
+        monkeypatch, [1.0, 1.0, 9.0, 8.0]
+    )
+
+    final = second.workflow.run(max_cost=100.0)
+
+    shared = f"{LIGAND_PREFIX}000"
+    assert shared not in set(final["ligand_id"])
+    writes = [
+        entry
+        for request in first.platform.entities.requests[sent:]
+        for entry in request["updates"]
+        if entry["id"] == shared
+    ]
+    twins = second.workflow.candidates.query("ligand_id == @shared")
+    assert len(twins) == 2
+    assert len(writes) == 1
+    assert writes[0]["set"]["name"] in set(twins["candidate_id"])
+    assert LIGAND_TAG_RUN_NAME not in writes[0]["set"]["tags"]
+    annotate = next(s for s in second.workflow._stages if s.stage == "annotate")
+    assert "retracted:1" in annotate.notes
+
+
 def test_a_candidate_that_scores_best_on_a_later_call_does_not_leave_a_twin(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

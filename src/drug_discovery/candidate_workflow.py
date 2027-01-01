@@ -3808,13 +3808,18 @@ class CandidateWorkflow:
 
         Returns:
             The rows whose ligand carried a name of this run's annotation when
-            the registration looked it up, in the order of the table.
+            the registration looked it up, in the order of the table, one row
+            for each ligand. A ligand that a candidate of the final batch shares
+            is left out, because the batch writes it again.
         """
         if not self._owned_names:
             return table.iloc[0:0]
+        final = table[_COL_FINAL].fillna(False).astype(bool)
+        in_batch = set(table.loc[final, _COL_LIGAND_ID])
         left = table[
-            ~table[_COL_FINAL].fillna(False).astype(bool)
+            ~final
             & (table[_COL_REGISTRATION] == CANDIDATE_REGISTRATION_CREATED)
+            & ~table[_COL_LIGAND_ID].isin(in_batch)
         ]
         named = [
             _is_annotation_name(
@@ -3822,7 +3827,8 @@ class CandidateWorkflow:
             )
             for candidate_id in left[_COL_CANDIDATE_ID]
         ]
-        return left[pd.Series(named, index=left.index, dtype=bool)]
+        stale = left[pd.Series(named, index=left.index, dtype=bool)]
+        return stale.drop_duplicates(subset=_COL_LIGAND_ID)
 
     def _parent_label(self) -> str:
         """Name the hit for the tag that says what a candidate was derived from.
