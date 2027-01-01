@@ -929,6 +929,23 @@ def test_settings_with_a_cutoff_per_mode_copy_pickle_and_hash_like_the_others() 
         per_mode.threshold["TANIMOTO"]
 
 
+def test_settings_with_the_same_cutoffs_given_another_way_are_equal_and_hash_alike() -> (
+    None
+):
+    """A cutoff given as a whole number or in another order of the modes is the same cutoff, so the settings and the mapping they hold hash alike."""
+    first = SearchSettings(threshold={"ECFP4": 1, "MCS": 0.5})
+    second = SearchSettings(threshold={"MCS": 0.5, "ECFP4": 1.0})
+
+    assert first == second
+    assert hash(first) == hash(second)
+    assert {first: "kept"}[second] == "kept"
+    assert first != SearchSettings(threshold={"MCS": 1, "ECFP4": 0.5})
+    one = candidate_workflow._ModeNumbers({"ECFP4": 1.0, "MCS": 0.5})
+    other = candidate_workflow._ModeNumbers({"MCS": 0.5, "ECFP4": 1.0})
+    assert one == other
+    assert hash(one) == hash(other)
+
+
 def test_a_cutoff_per_mode_reaches_the_search_object_and_only_its_own_step() -> None:
     """Each search is built and named with its own cutoff, so one mode's change leaves the other's step alone."""
     client = base_client()
