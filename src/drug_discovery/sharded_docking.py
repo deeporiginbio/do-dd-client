@@ -1722,6 +1722,24 @@ def _stands(row: pd.Series) -> bool:
     return _proceeding_rank(row) == 0
 
 
+def _nearer(moved: pd.Series, row: pd.Series | None) -> bool:
+    """Return whether an execution at another position is nearer to being paid for than the shard's own.
+
+    Nearer is confirmed or running or ended, then a quote, then an execution
+    the platform has not quoted yet. On a tie the shard's own position goes on.
+
+    Args:
+        moved: An execution of the shard's ligands that another layout made.
+        row: The execution at the shard's own position, or ``None`` when there
+            is none.
+
+    Returns:
+        ``True`` when there is no execution at the shard's own position, or
+        when ``moved`` is nearer to being paid for than it.
+    """
+    return row is None or _proceeding_rank(moved) < _proceeding_rank(row)
+
+
 def _live_groups(rows: pd.DataFrame) -> dict[str, list[tuple[str, str]]]:
     """Group the live docking executions by name, the one that proceeds first.
 
@@ -2565,9 +2583,11 @@ class _Driver:
         An execution of the whole shard that stands (it was confirmed, is running
         or has ended) is adopted, also when an earlier call split the shard and
         paid for its parts. One that is only a quote, or that the platform has
-        not quoted yet, gives way to those parts, and to an execution of the same
-        ligands that stands at another position: confirming it would pay for the
-        shard a second time.
+        not quoted yet, gives way to those parts: confirming it would pay for the
+        shard a second time. It gives way as well to an execution of the same
+        ligands at another position that is nearer to being paid for (see
+        :func:`_nearer`), so a quote is not confirmed beside one that stands,
+        and is not waited for beside one that is quoted.
 
         Runs in a worker thread.
 
@@ -2583,7 +2603,7 @@ class _Driver:
         moved = None if standing else self._find_moved(shard, rows)
         if standing:
             self._take(shard, row)
-        elif moved is not None and (row is None or _stands(moved)):
+        elif moved is not None and _nearer(moved, row):
             logger.info(
                 "dock: %s is for the same ligands as %s, which an earlier shard "
                 "layout made; adopting it",
@@ -2674,7 +2694,7 @@ class _Driver:
         if row is not None and _stands(row):
             return False
         moved = self._find_moved(shard, rows)
-        if moved is not None and (row is None or _stands(moved)):
+        if moved is not None and _nearer(moved, row):
             return False
         if self._has_parts(shard, rows):
             return any(self._needs_create(part, rows) for part in self._parts(shard))

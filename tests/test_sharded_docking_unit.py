@@ -4637,6 +4637,86 @@ def test_a_quote_parked_at_the_planned_position_is_kept_next_to_a_quote_elsewher
     assert statuses_of(again) == ["scored"] * 4
 
 
+SHARD_TWIN_STATES = ("none", "quote", "unquoted", "finished")
+SHARD_TWIN_NEARNESS = {"finished": 0, "quote": 1, "unquoted": 2}
+
+
+def shard_twin_cases() -> list[Any]:
+    """Return every pair of states of the two executions of one shard's ligands, the other one older and younger."""
+    cases = []
+    for own in SHARD_TWIN_STATES:
+        for other in SHARD_TWIN_STATES:
+            for older in (False, True):
+                if other == "none" and older:
+                    continue
+                label = f"own-{own}-other-{other}" + ("-older" if older else "")
+                cases.append(pytest.param(own, other, older, id=label))
+    return cases
+
+
+def store_shard_twin(
+    platform: FakePlatform, name: str, ligands: list[str], state: str, created_at: str
+) -> str | None:
+    """Store an execution of the ligands in a state (none stores nothing); return its id."""
+    if state == "none":
+        return None
+    if state == "quote":
+        return platform.store(name, ligands, created_at=created_at)["executionId"]
+    if state == "unquoted":
+        dto = platform.store(name, ligands, status="Created", created_at=created_at)
+        dto["quotationResult"] = None
+        dto["_checks"] = 2
+        dto["_after"] = ("Quoted", None)
+        return dto["executionId"]
+    dto = platform.store(
+        name, ligands, status="Running", created_at=created_at, started=True
+    )
+    platform.finish(dto)
+    return dto["executionId"]
+
+
+@pytest.mark.parametrize(("own", "other", "older"), shard_twin_cases())
+def test_a_shard_follows_the_execution_of_its_ligands_nearest_to_being_paid_for(
+    own: str, other: str, older: bool
+) -> None:
+    """Whatever two executions of a shard's ligands exist at two positions, one of them goes on, is confirmed once at most, and the ligands are paid for once."""
+    platform = FakePlatform()
+    candidates = candidates_of(4)
+    settings = DockingSettings(shard_size=4)
+    run_dock(platform, candidates, settings=settings)
+    made = platform.of("create")[0]
+    del platform.dtos[made.execution_id]
+    ligands = list(made.ligands)
+    own_id = store_shard_twin(platform, made.name, ligands, own, LATER)
+    other_id = store_shard_twin(
+        platform,
+        made.name.replace(":r0-s0:", ":r0-s1:"),
+        ligands,
+        other,
+        EARLIER if older else "2026-01-01T13:00:00.000Z",
+    )
+    creates, confirms = len(platform.of("create")), len(platform.of("confirm"))
+
+    again = run_dock(platform, candidates, settings=settings)
+
+    own_rank, other_rank = SHARD_TWIN_NEARNESS.get(own), SHARD_TWIN_NEARNESS.get(other)
+    if own_rank is not None and (other_rank is None or own_rank <= other_rank):
+        chosen, rank = own_id, own_rank
+    elif other_rank is not None:
+        chosen, rank = other_id, other_rank
+    else:
+        chosen, rank = None, None
+    confirmed = len(platform.of("confirm")) - confirms
+    assert len(platform.of("create")) - creates == (1 if chosen is None else 0)
+    assert confirmed == (0 if rank == 0 else 1)
+    for twin in (own_id, other_id):
+        if twin is not None:
+            assert platform.confirms_of(twin) == (1 if twin == chosen and rank else 0)
+    finished = (own == "finished") + (other == "finished")
+    assert again.committed_cost == pytest.approx(4.0 * (finished + (rank != 0)))
+    assert statuses_of(again) == ["scored"] * 4
+
+
 def test_parts_that_were_only_cancelled_quotes_are_not_adopted() -> None:
     """After a stop on the cap the parts are cancelled quotes: a call with a higher cap quotes the shard again, once."""
     platform, candidates, settings = split_run("timeout")
