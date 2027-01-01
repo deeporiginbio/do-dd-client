@@ -151,6 +151,7 @@ from deeporigin.utils.constants import (
     DOCKING_COST_TOLERANCE,
     ENUMERATOR_MMP_JOB_TYPES,
     ENUMERATOR_RADIUS_MIN,
+    LIGAND_NAME_MAX_CHARS,
     LIGAND_REGISTRATION_MAX_CHUNK_SIZE,
     LIGAND_SEARCH_CAPPED_LIBRARIES,
     LIGAND_SEARCH_CAPPED_LIMIT_MAX,
@@ -2209,7 +2210,11 @@ class CandidateWorkflow:
                 one of the two is required.
             client: The platform client. Defaults to ``DeepOriginClient()``.
             run_name: A label for the run, written on the final batch. Defaults to
-                ``run-`` and the first 8 characters of the run id.
+                ``run-`` and the first 8 characters of the run id. The name
+                written on a ligand is the label, a dash and the rank, which the
+                platform accepts up to 256 characters, so a label of more than
+                251 characters is refused, and fewer fit when the final size has
+                more than four digits.
             final_size: The size of the final batch, from 1 to ``budget``.
                 Defaults to 100, or ``budget`` when that is smaller.
             seed: The seed of the selection, from 0 to 2147483647. It only
@@ -2267,7 +2272,7 @@ class CandidateWorkflow:
         )
         self._docking = _checked_settings("docking settings", docking, DockingSettings)
         self._limits = _checked_settings("limits", limits, RunLimits)
-        self._run_name = _checked_run_name(run_name, self._run_id)
+        self._run_name = _checked_run_name(run_name, self._run_id, self._final_size)
         self._core = core
         self._core_format = _checked_choice("core_format", core_format, _FORMATS)
         self._fixed_core_scope = _checked_choice(
@@ -4072,23 +4077,36 @@ def _checked_settings(name: str, value: Any, cls: type) -> Any:
     return value
 
 
-def _checked_run_name(run_name: str | None, run_id: str) -> str:
+def _checked_run_name(run_name: str | None, run_id: str, final_size: int) -> str:
     """Return the run's label.
 
     Args:
         run_name: The caller's label, or ``None``.
         run_id: The run id.
+        final_size: The size of the final batch, which sets how many digits the
+            largest rank has.
 
     Returns:
         The label, ``run-`` and the first 8 characters of the run id by default.
 
     Raises:
-        ValueError: If a label is given that is not a non-empty string.
+        ValueError: If a label is given that is not a non-empty string, or that
+            is too long for the name written on a ligand: the label, a dash and
+            the rank.
     """
     if run_name is None:
         return f"run-{run_id[:8]}"
     if not isinstance(run_name, str) or not run_name.strip():
         raise ValueError(f"run_name must be a non-empty string, got {run_name!r}")
+    digits = max(_ANNOTATION_RANK_DIGITS, len(str(final_size)))
+    room = LIGAND_NAME_MAX_CHARS - 1 - digits
+    if len(run_name) > room:
+        raise ValueError(
+            f"run_name has {len(run_name)} characters, more than the {room} "
+            "that fit: the name written on a ligand is the label, a dash and "
+            f"the rank, and the platform accepts at most {LIGAND_NAME_MAX_CHARS} "
+            "characters in a name"
+        )
     return run_name
 
 
