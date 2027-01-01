@@ -3024,7 +3024,7 @@ class CandidateWorkflow:
             RegistrationError: If the project has no room for the new ligands
                 (``RunLimits.ligand_headroom``), if too many candidates could not
                 be matched to a ligand (``RunLimits.max_unresolved_fraction``),
-                if a create merged into a ligand this run had not met and
+                if a create merged into a ligand this run had not made and
                 ``RunLimits.allow_ligand_merges`` is false, or if the platform's
                 answer to a look-up cannot be read as a listing of ligands.
             StageError: If a step failed or was interrupted, the scores come from

@@ -808,6 +808,20 @@ def test_the_two_pages_point_to_the_notebooks_that_run_their_steps_offline():
         )
 
 
+def test_the_page_says_a_merge_into_a_ligand_the_run_did_not_make_stops_the_call():
+    """The stop is for a ligand the run did not make, even one a candidate adopted."""
+    text = _unwrapped_page()
+
+    assert (
+        "If a create merges into a ligand the run did not make, even one that a "
+        "candidate of the call had already adopted, registration stops after the "
+        "chunk that did it (unless merges are allowed)"
+    ) in text
+    assert "a ligand this run had not made and" in " ".join(
+        CandidateWorkflow.run.__doc__.split()
+    )
+
+
 def test_the_page_says_a_round_that_scored_nothing_is_not_docked_again():
     """Every execution completed and no ligand of the run has a score: the page says the rounds stop."""
     text = _unwrapped_page()

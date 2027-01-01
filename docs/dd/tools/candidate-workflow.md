@@ -405,11 +405,12 @@ before the next request is sent. A look-up that cannot find a ligand the call
 has just created stops it at once; a row that leaves no ligand at all proves
 nothing, so the next row goes out on its own as well, and three such rows in a
 row stop the call too. At most those few single-row writes are at risk. If a
-create merges into a ligand the call
-did not know about, registration stops after the chunk that did it (unless
-merges are allowed), with the partial result, so one chunk is the most that can
-be affected. Find out why the look-up missed the structure before calling again:
-the merged ligand is found and used as it is.
+create merges into a ligand the run
+did not make, even one that a candidate of the call had already adopted,
+registration stops after the chunk that did it (unless merges are allowed), with
+the partial result, so one chunk is the most that can be affected. Find out why
+the look-up missed the structure before calling again: the merged ligand is found
+and used as it is.
 A ligand that was deleted from the project is such a ligand: the look-up never
 returns a deleted ligand, but a create of the same structure matches it and
 brings it back, as a new version that is not deleted, under the new name and
