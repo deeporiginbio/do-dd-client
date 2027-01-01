@@ -372,6 +372,22 @@ def interruptible() -> Iterator[None]:
 # -- construction ----------------------------------------------------------------
 
 
+@pytest.mark.parametrize(
+    ("name", "message"),
+    [
+        ("core_format", "core_format must be one of"),
+        ("fixed_core_scope", "fixed_core_scope must be one of"),
+        ("project_id", "project_id must be a string or None"),
+    ],
+)
+def test_a_missing_table_value_is_refused_with_a_value_error_naming_the_argument(
+    name: str, message: str
+) -> None:
+    """Passing the pandas NA for a text argument raises the documented error, not a TypeError about its truth value."""
+    with pytest.raises(ValueError, match=message):
+        make_workflow(**{name: pd.NA})
+
+
 def test_run_id_is_required() -> None:
     """A workflow cannot be built without a run id."""
     kwargs: dict[str, Any] = {

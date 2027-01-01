@@ -4184,9 +4184,10 @@ def _checked_choice(name: str, value: Any, allowed: Sequence[str]) -> str:
         The value.
 
     Raises:
-        ValueError: If it is not one of them.
+        ValueError: If it is not one of them. A missing value of a table (the
+            pandas ``NA``) is not a string, so it is refused here too.
     """
-    if value not in allowed:
+    if not isinstance(value, str) or value not in allowed:
         raise ValueError(f"{name} must be one of {list(allowed)}{_GOT}{value!r}")
     return value
 
@@ -4220,8 +4221,12 @@ def _checked_project(project_id: str | None, client: DeepOriginClient | None) ->
         ``project_id``, or the client's project.
 
     Raises:
-        ValueError: If neither gives a project.
+        ValueError: If neither gives a project, or ``project_id`` is a missing
+            value of a table (the pandas ``NA``), which is not the same as
+            leaving it out.
     """
+    if project_id is pd.NA:
+        raise ValueError(f"project_id must be a string or None{_GOT}{project_id!r}")
     project = project_id or (
         getattr(client, "project_id", None) if client is not None else None
     )
