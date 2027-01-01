@@ -43,6 +43,7 @@ from deeporigin.utils.constants import (
     CANDIDATE_TABLE_DTYPES,
     DOCKING_REJECTED_TOLERATED,
     LIGAND_LOOKUP_KEY_MAX_CHARS,
+    LIGAND_NAME_MAX_CHARS,
     LIGAND_REGISTRATION_FIRST_CHUNK_ROWS,
     LIGAND_REGISTRATION_PROBE_ROWS,
     LIGAND_REGISTRATION_UNRESOLVED_TOLERATED,
@@ -833,6 +834,22 @@ def test_the_page_says_which_twin_proceeds_when_two_executions_share_a_name():
         "cannot be made fully safe: a twin that both of them confirmed is paid for "
         "twice. Keep one."
     ) in text
+
+
+def test_the_page_says_how_long_a_run_name_can_be():
+    """The limit the page states is the one the constructor applies, and the name the annotation builds fits."""
+    text = _unwrapped_page()
+    room = LIGAND_NAME_MAX_CHARS - 1 - 4
+
+    assert (
+        f"The platform accepts at most {LIGAND_NAME_MAX_CHARS} characters in a "
+        f"ligand name, so a `run_name` of more than {room} characters raises a "
+        "`ValueError` when the workflow is built, and fewer fit when `final_size` "
+        "has more than four digits."
+    ) in text
+    assert make_workflow(run_name="r" * room).run_name == "r" * room
+    with pytest.raises(ValueError, match="run_name has"):
+        make_workflow(run_name="r" * (room + 1))
 
 
 def test_the_page_says_a_round_that_scored_nothing_is_not_docked_again():

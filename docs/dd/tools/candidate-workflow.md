@@ -525,7 +525,9 @@ the hit they were derived from and the rank. A ligand that the project already h
 `existing`) is never renamed or tagged, whatever its rank; its rank is in the
 returned table. The run name defaults to `run-` and the first 8 characters of
 the run id, and the tag also tells a later call that the run annotated the
-ligand.
+ligand. The platform accepts at most 256 characters in a ligand name, so a
+`run_name` of more than 251 characters raises a `ValueError` when the workflow
+is built, and fewer fit when `final_size` has more than four digits.
 
 A later call settles on the final batch of the last call: a ligand of the run
 that left the batch is given its candidate id back as a name and loses the run
