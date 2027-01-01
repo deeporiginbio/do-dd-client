@@ -171,6 +171,7 @@ This is the most complex part of the mock server. When client code runs a tool (
 - `deeporigin.mol-props-combined` (`Molprops`) synthesizes per-ligand rows and a matching `quotationResult` (`_build_combined_molprops_execution`). When the request body includes `approveAmount: -1` (quote-only; `<= 0` also accepted), the mock clears `jobOutputs` and sets `status` to `Quoted`.
 - `deeporigin.bulk-docking` (`approveAmount<=0`) loads `tests/fixtures/tool-runs/deeporigin.bulk-docking/quote.json` and scales the quotation by ligand count.
 - `deeporigin.constrained-docking` (asynchronous) goes through the generic quote path, whose quotation the mock scales by ligand count and which finishes soon after a confirm, publishing pose rows for each of its ligands: see [Constrained docking runs](#constrained-docking-runs).
+- `deeporigin.ligand-search` returns 30 mock hits per library whatever the query is. An `MCS` search of the REAL library returns a chain of structures; an `ECFP4` search returns the same chain in another order with its last third replaced by another scaffold, so the two modes overlap in 20 of 30 structures and each finds some the other does not. Each hit's `inchikey` is derived from its own structure, so one structure has one key whichever mode or library returned it. The fault `search_empty_modes` makes a mode of the REAL library return no hit, and leaves a catalog library alone.
 - All other tool keys fall back to a generic `Quoted` execution DTO via `_create_execution_dto`, which keeps the request's `name`.
 
 ### 2. Request hashing for molprops fixtures
@@ -283,7 +284,7 @@ A ligand search with a `project_id` filter matches only the ligands of exactly t
 
 ### Faults
 
-`tests/mock_server/faults.py` defines `MockFaults`, a small dataclass of switches that make the mock behave in one chosen, unusual way, most of them by failing: the ligand registration endpoints, and constrained docking runs. The mock runs in the same process as the tests, so a test changes a field and the next request sees it. All fields default to a falsy value, and with the defaults nothing changes. The `mock_faults` fixture in `tests/conftest.py` hands the shared instance to a test and resets it afterwards.
+`tests/mock_server/faults.py` defines `MockFaults`, a small dataclass of switches that make the mock behave in one chosen, unusual way, most of them by failing: the ligand registration endpoints, constrained docking runs, ligand searches and the execution listing. The mock runs in the same process as the tests, so a test changes a field and the next request sees it. All fields default to a falsy value, and with the defaults nothing changes. The `mock_faults` fixture in `tests/conftest.py` hands the shared instance to a test and resets it afterwards.
 
 | Field | What it simulates |
 |---|---|
@@ -307,6 +308,8 @@ A ligand search with a `project_id` filter matches only the ligands of exactly t
 | `docking_preflight_reject_ligands` | Ligand ids or SMILES. A constrained docking create that includes one is stored `Failed` before it is quoted, with a `statusReason` that carries one problem per listed ligand, and is answered as an ordinary create response: the tool's input checks rejecting a whole request because of one ligand. |
 | `docking_preflight_reject_pocket` | When true, every constrained docking create is stored `Failed` before it is quoted with a problem that is not about a ligand: a rejection that splitting the request cannot help. |
 | `docking_preflight_skip_ligands` | Ligand ids the tool only blocks when the request holds one of them alone. A create of several is accepted and the ligand gets no pose; a create of that ligand alone is stored `Failed` with a `ligand_disconnected` problem that names it. |
+| `search_empty_modes` | Similarity modes (`ECFP4`, `MCS`) for which a ligand search of the REAL library completes with no hit at all. |
+| `listing_hidden_name_parts` | Texts that, when found in the name of an execution, leave it out of the tools execution list (`GET /tools/{org}/tools/executions`), while a read of the execution by id, and the data-platform execution search, still find it: a listing that lags behind the executions that exist. |
 
 ```{.python notest}
 def test_registration_survives_a_lost_answer(mock_faults):

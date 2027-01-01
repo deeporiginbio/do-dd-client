@@ -719,6 +719,14 @@ CANDIDATE_MAX_SEED = 2**31 - 1
 in a signed 32-bit integer: it refuses a larger one outright, raising an
 OverflowError from the conversion, and reads a negative one as 'random'."""
 
+CANDIDATE_BUDGET_MAX = 100_000
+"""Most candidates one run may keep, register and dock.
+
+A run registers a project ligand for every candidate it keeps and never removes
+one, so the budget is an upper bound on what a single run writes into a project.
+It is bounded so that a mistyped budget cannot turn into an unbounded
+registration before any price is known."""
+
 CANDIDATE_MAX_ATOMS = 500
 """Most atoms a structure may have to be used at all. It is checked wherever a
 structure is parsed, so it gates diversity picking and batch selection as well as

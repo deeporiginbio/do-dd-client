@@ -32,6 +32,8 @@ from deeporigin.drug_discovery.candidate_pool import (
     DEFAULT_PROPERTY_FILTERS,
     AssemblyResult,
     StageCount,
+    _AmbiguousCore,
+    _choose_match,
     assemble_candidates,
     attachment_sites,
     enumeration_to_candidates,
@@ -204,6 +206,23 @@ def test_ambiguous_core_raises_unless_allowed() -> None:
 
     assert list(sites) == ["s1"]
     assert len(sites["s1"]) == 7  # the other ring and the linking carbon
+
+
+def test_both_ways_to_find_an_ambiguous_core_raise_the_error_a_caller_can_catch() -> (
+    None
+):
+    """The decomposition's verdict and the chooser's count are one kind of error, a ValueError a caller with no such argument can word its own way."""
+    hit = "c1ccccc1Cc1ccccc1"
+    mol = Chem.MolFromSmiles(hit)
+    query = Chem.MolFromSmarts("c1ccccc1")
+
+    with pytest.raises(_AmbiguousCore, match="ambiguous"):
+        attachment_sites(hit, BENZENE)
+    with pytest.raises(_AmbiguousCore, match="2 different places"):
+        _choose_match(mol, query, False)
+
+    assert issubclass(_AmbiguousCore, ValueError)
+    assert len(_choose_match(mol, query, True)) == 6
 
 
 def test_core_without_attachment_labels_works() -> None:

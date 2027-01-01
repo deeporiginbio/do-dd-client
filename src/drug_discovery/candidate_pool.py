@@ -875,8 +875,17 @@ def _checked_core_query(
         if status != "no_core_match":
             break
     if status != "ok":
-        raise ValueError(_core_problem(status, result[REASON_COLUMN].iloc[0]))
+        problem = _core_problem(status, result[REASON_COLUMN].iloc[0])
+        raise (_AmbiguousCore if status == "ambiguous" else ValueError)(problem)
     return query
+
+
+class _AmbiguousCore(ValueError):
+    """The core matches the hit in more than one place, so its position is ambiguous.
+
+    A caller that has no ``allow_multiple_matches`` argument of its own catches it
+    to word the advice its own way.
+    """
 
 
 def _core_problem(status: str, reason: object) -> str:
@@ -905,7 +914,7 @@ def _choose_match(
     if not matches:
         raise ValueError(_NO_CORE_MATCH)
     if len(matches) > 1 and not allow_multiple_matches:
-        raise ValueError(
+        raise _AmbiguousCore(
             f"the core matches the hit in {len(matches)} different places, so its "
             "position is ambiguous; make the core more specific, or pass "
             "allow_multiple_matches=True to use the first match"

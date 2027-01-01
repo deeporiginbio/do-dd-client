@@ -39,6 +39,7 @@ __all__ = [
     "Patent",
     "Enumerator",
     "LigandSearch",
+    "CandidateWorkflow",
     "ProteinPrep",
     "ProteinPrepFindPockets",
     "StructureReport",
@@ -91,6 +92,10 @@ _LAZY_IMPORTS = {
     "Patent": ("deeporigin.drug_discovery.patent", "Patent"),
     "Enumerator": ("deeporigin.drug_discovery.enumerator", "Enumerator"),
     "LigandSearch": ("deeporigin.drug_discovery.ligand_search", "LigandSearch"),
+    "CandidateWorkflow": (
+        "deeporigin.drug_discovery.candidate_workflow",
+        "CandidateWorkflow",
+    ),
     "ProteinPrep": ("deeporigin.drug_discovery.protein_prep", "ProteinPrep"),
     "ProteinPrepFindPockets": (
         "deeporigin.drug_discovery.protein_prep",

@@ -94,6 +94,13 @@ class MockFaults:
             create that holds one of them alone is stored ``Failed`` before it
             is quoted, with a ``ligand_disconnected`` problem naming it. This
             simulates a check the tool only enforces on a request of one ligand.
+        search_empty_modes: Similarity modes (``ECFP4``, ``MCS``) for which a
+            ligand search of the REAL library returns no hit at all: a search that
+            completes with an empty result.
+        listing_hidden_name_parts: Texts that, when found in the name of an
+            execution, leave it out of the tools execution list (a read of the
+            execution by id, and the data-platform execution search, still find
+            it): a listing that lags behind the executions that exist.
     """
 
     registration_drop_canonical: set[str] = field(default_factory=set)
@@ -116,6 +123,8 @@ class MockFaults:
     docking_preflight_reject_ligands: set[str] = field(default_factory=set)
     docking_preflight_reject_pocket: bool = False
     docking_preflight_skip_ligands: set[str] = field(default_factory=set)
+    search_empty_modes: set[str] = field(default_factory=set)
+    listing_hidden_name_parts: set[str] = field(default_factory=set)
 
     def reset(self) -> None:
         """Put every field back to its default."""
@@ -139,6 +148,8 @@ class MockFaults:
         self.docking_preflight_reject_ligands = set()
         self.docking_preflight_reject_pocket = False
         self.docking_preflight_skip_ligands = set()
+        self.search_empty_modes = set()
+        self.listing_hidden_name_parts = set()
 
 
 MOCK_FAULTS = MockFaults()

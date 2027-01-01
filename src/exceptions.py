@@ -13,6 +13,7 @@ __all__ = [
     "RegistrationError",
     "RunMismatchError",
     "ApprovalError",
+    "TokenExpiryError",
     "RUN_MISMATCH_FIX",
     "MethodDeprecatedError",
     "install_silent_error_handler",
@@ -312,9 +313,15 @@ class ApprovalError(WorkflowError):
     caller gave. Nothing was spent by the stop. Quotes are free, so raising the
     cap and calling again quotes the work again at no cost.
 
+    It is also raised when a step that was expected to cost nothing is found
+    parked as a quote, which no cap would have let through: the message names
+    the step, and ``quoted``, ``committed`` and ``cap`` are then the defaults
+    below, because no cap was being applied.
+
     Attributes:
         quoted: The total of the quotes that were refused, or ``None`` when it
-            is not known (an estimate stopped before any quote).
+            is not known (an estimate stopped before any quote, or a step that
+            was never meant to be quoted at all).
         committed: What the run had already committed when it stopped.
         cap: The spending cap that applied, or ``None`` when there was none.
         outcome: The partial result when the stop came after some work had been
@@ -349,6 +356,47 @@ class ApprovalError(WorkflowError):
         self.committed = committed
         self.cap = cap
         self.outcome = outcome
+
+
+class TokenExpiryError(WorkflowError):
+    """The access token is too close to its expiry for the work that was asked.
+
+    The client reads its token once and never refreshes it, and every request is
+    refused once the token has expired. A long run is therefore stopped early,
+    before new work is created, instead of failing half way. Work that already
+    runs on the platform carries on, and the run can be resumed with a fresh
+    client and the same run id.
+
+    Attributes:
+        seconds_left: Seconds until the token expires, or ``None`` when that is
+            not known.
+        required: Seconds the next step needs at least, not counting the safety
+            margin.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        seconds_left: float | None = None,
+        required: float = 0.0,
+        stage: str | None = None,
+        status: object | None = None,
+        fix: str | None = None,
+    ):
+        """Store the message and the numbers that decided the stop.
+
+        Args:
+            message: What went wrong.
+            seconds_left: Seconds until the token expires, or ``None`` if unknown.
+            required: Seconds the next step needs at least.
+            stage: Name of the stage that stopped.
+            status: Snapshot of the workflow state when it stopped.
+            fix: What the caller can do next.
+        """
+        super().__init__(message, stage=stage, status=status, fix=fix)
+        self.seconds_left = seconds_left
+        self.required = required
 
 
 def _silent_error_handler(shell, etype, evalue, tb, tb_offset=None):

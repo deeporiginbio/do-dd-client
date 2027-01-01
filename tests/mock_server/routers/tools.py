@@ -3349,6 +3349,34 @@ def create_tools_router(
         execution["jobOutputs"] = {"enumeration_results": [row]}
         return execution
 
+    def _mock_search_hit_smiles(library: str, mode: str, k: int) -> str:
+        """Return the structure of the ``k``-th mock hit of a library.
+
+        Every search returns the same chain of structures, in the same order,
+        except an ECFP4 search of the REAL library: its hits are a fixed
+        reordering of that chain in which the last third is another scaffold, so
+        two modes overlap in part (20 of 30 structures) and each also finds some
+        the other does not.
+        """
+        if library != "enamine_real_synthons" or mode != "ECFP4":
+            return f"{'C' * (k + 1)}C(=O)Nc1ccc(O)cc1"
+        j = (k * 7) % MOCK_LIGAND_SEARCH_HITS_PER_LIBRARY
+        shared = MOCK_LIGAND_SEARCH_HITS_PER_LIBRARY * 2 // 3
+        if j >= shared:
+            return f"{'C' * (j - shared + 1)}C(=O)Nc1ccc(N)cc1"
+        return f"{'C' * (j + 1)}C(=O)Nc1ccc(O)cc1"
+
+    def _mock_inchikey(smiles: str) -> str:
+        """Return the key of a mock hit, derived from the structure beside it.
+
+        One structure has one key, whichever library or mode returned it, as on
+        the platform: a caller that joins or de-duplicates hits on the key then
+        sees the same overlap here as there.
+        """
+        digest = hashlib.sha256(smiles.encode()).digest()
+        block = "".join(string.ascii_uppercase[byte % 26] for byte in digest[:14])
+        return f"{block}-UHFFFAOYSA-N"
+
     def _synthesize_ligand_search_hits(inputs: dict[str, Any]) -> list[dict[str, Any]]:
         """Return ranked mock hits for a ``deeporigin.ligand-search`` request.
 
@@ -3368,16 +3396,23 @@ def create_tools_router(
         libraries = list(inputs.get("libraries") or LIGAND_SEARCH_DEFAULT_LIBRARIES)
         threshold = float(inputs.get("threshold", LIGAND_SEARCH_DEFAULT_THRESHOLD))
         limit = int(inputs.get("limit", LIGAND_SEARCH_DEFAULT_LIMIT))
+        mode = str(inputs.get("fingerprint") or "")
         hits: list[dict[str, Any]] = []
         for lib_index, library in enumerate(libraries):
+            if (
+                library == "enamine_real_synthons"
+                and mode in MOCK_FAULTS.search_empty_modes
+            ):
+                continue
             for k in range(MOCK_LIGAND_SEARCH_HITS_PER_LIBRARY):
                 score = round(0.98 - 0.01 * k - 0.001 * lib_index, 3)
                 # The tool applies the threshold to REAL only.
                 if library == "enamine_real_synthons" and score < threshold:
                     continue
+                smiles = _mock_search_hit_smiles(library, mode, k)
                 hit = {
-                    "smiles": f"{'C' * (k + 1)}C(=O)Nc1ccc(O)cc1",
-                    "inchikey": f"MOCK{lib_index}{k:09d}-UHFFFAOYSA-N",
+                    "smiles": smiles,
+                    "inchikey": _mock_inchikey(smiles),
                     "library": library,
                     "vendor_name": "Mock Vendor",
                     "vendor_catalog_id": "",
@@ -4517,6 +4552,14 @@ def create_tools_router(
                 exec
                 for exec in filtered_executions
                 if exec.get("session") == session_filter_value
+            ]
+
+        if MOCK_FAULTS.listing_hidden_name_parts:
+            hidden = MOCK_FAULTS.listing_hidden_name_parts
+            filtered_executions = [
+                exec
+                for exec in filtered_executions
+                if not any(part in str(exec.get("name", "")) for part in hidden)
             ]
 
         if filter_dict and "correlationId" in filter_dict:
