@@ -5622,6 +5622,134 @@ def test_a_late_parent_quote_is_left_alone_but_never_confirmed_when_quotes_are_k
     assert statuses_of(again) == ["scored"] * 120
 
 
+def store_late_parent(platform: FakePlatform, *, checks: int | None = 2) -> str:
+    """Store the create of the whole shard as it lands after the split, before the platform has quoted it; return its id.
+
+    ``checks`` is the read at which the platform ends its checks and the
+    execution becomes a quote; ``None`` leaves it unquoted for good.
+    """
+    parent = next(c for c in platform.of("create") if len(c.ligands) == 120)
+    dto = platform.store(parent.name, list(parent.ligands), status="Created")
+    dto["quotationResult"] = None
+    if checks is not None:
+        dto["_checks"] = checks
+    return dto["executionId"]
+
+
+def test_a_late_parent_that_is_not_quoted_yet_is_never_confirmed_next_to_paid_parts() -> (
+    None
+):
+    """The whole shard's create can land after the split while the platform still checks it: it is neither waited for nor confirmed, for that would pay for the shard a second time."""
+    platform, candidates, settings = split_run("timeout")
+    run_dock(platform, candidates, settings=settings)
+    confirms = len(platform.of("confirm"))
+    late = store_late_parent(platform)
+
+    again = run_dock(platform, candidates, settings=settings)
+
+    assert platform.confirms_of(late) == 0
+    assert len(platform.of("confirm")) == confirms
+    assert [c.execution_id for c in platform.of("cancel")] == [late]
+    assert platform.statuses()[late] == "Cancelled"
+    assert [c for c in platform.of("get") if c.execution_id == late] == [], (
+        "not waited for"
+    )
+    assert len(platform.of("create")) == 3
+    assert again.committed_cost == pytest.approx(120.0)
+    assert statuses_of(again) == ["scored"] * 120
+
+
+def test_a_late_parent_that_is_not_quoted_yet_is_left_alone_when_quotes_are_kept() -> (
+    None
+):
+    """With cancel_quoted_on_stop off nothing is cancelled, and the late parent is still neither waited for nor confirmed."""
+    platform, candidates, settings = split_run("timeout")
+    run_dock(platform, candidates, settings=settings)
+    late = store_late_parent(platform)
+
+    again = run_dock(
+        platform, candidates, settings=settings, cancel_quoted_on_stop=False
+    )
+
+    assert platform.confirms_of(late) == 0
+    assert platform.of("cancel") == []
+    assert [c for c in platform.of("get") if c.execution_id == late] == []
+    assert platform.statuses()[late] == "Created"
+    assert again.committed_cost == pytest.approx(120.0)
+    assert statuses_of(again) == ["scored"] * 120
+
+
+def test_a_late_parent_that_is_not_quoted_yet_does_not_fail_a_call_under_the_cap_of_the_first_spend() -> (
+    None
+):
+    """The late parent is not counted as a shard to pay for, so the cap that fitted the first call fits the second."""
+    platform, candidates, settings = split_run("timeout")
+    cap = float(len(candidates))
+    run_dock(platform, candidates, settings=settings, max_cost=cap)
+    late = store_late_parent(platform)
+
+    again = run_dock(platform, candidates, settings=settings, max_cost=cap)
+
+    assert platform.confirms_of(late) == 0
+    assert statuses_of(again) == ["scored"] * 120
+    assert again.committed_cost == pytest.approx(cap)
+
+
+def test_the_layout_check_decides_as_the_preparation_does_about_a_late_parent_not_quoted_yet(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Next to its parts a late parent does not stand, so a part that is missing means a create is to come."""
+    platform, candidates, settings = split_run("timeout")
+    run_dock(platform, candidates, settings=settings)
+    missing = platform.exec_id("r0-s0-1")
+    platform.dtos[missing]["status"] = "Cancelled"  # gone from the platform
+    platform.dtos[missing]["startedAt"] = None
+    store_late_parent(platform, checks=None)
+    seen: list[bool] = []
+    original = sharded_docking._Driver._require_known_layout
+
+    def spy(self: Any, shards: list[Any], rows: pd.DataFrame) -> None:
+        seen.extend(self._needs_create(shard, rows) for shard in shards)
+        original(self, shards, rows)
+
+    monkeypatch.setattr(sharded_docking._Driver, "_require_known_layout", spy)
+    made = len(platform.of("create"))
+
+    run_dock(platform, candidates, settings=settings)
+
+    assert seen == [True]
+    assert len(platform.of("create")) == made + 1, "the missing part, and nothing else"
+
+
+def test_a_shard_docked_under_another_position_adopts_the_paid_execution_not_an_older_unquoted_one() -> (
+    None
+):
+    """Of two executions of the shard's ligands at other positions the one nearer to being paid for is adopted, whichever is older."""
+    platform = FakePlatform()
+    candidates = candidates_of(4)
+    settings = DockingSettings(shard_size=4)
+    run_dock(platform, candidates, settings=settings)
+    made = platform.of("create")[0]
+    platform.dtos[made.execution_id]["name"] = made.name.replace(":r0-s0:", ":r0-s1:")
+    platform.dtos[made.execution_id]["createdAt"] = LATER
+    waiting = platform.store(
+        made.name.replace(":r0-s0:", ":r0-s2:"),
+        list(made.ligands),
+        status="Created",
+        created_at=EARLIER,
+    )
+    waiting["quotationResult"] = None
+    waiting["_checks"] = 2
+    calls = len(platform.of("create")), len(platform.of("confirm"))
+
+    again = run_dock(platform, candidates, settings=settings)
+
+    assert (len(platform.of("create")), len(platform.of("confirm"))) == calls
+    assert platform.confirms_of(waiting["executionId"]) == 0
+    assert again.committed_cost == pytest.approx(4.0)
+    assert statuses_of(again) == ["scored"] * 4
+
+
 def test_parts_that_were_only_cancelled_quotes_are_not_adopted() -> None:
     """After a stop on the cap the parts are cancelled quotes: a call with a higher cap quotes the shard again, once."""
     platform, candidates, settings = split_run("timeout")
