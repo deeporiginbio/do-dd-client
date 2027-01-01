@@ -1533,8 +1533,8 @@ class _Shard:
 
         A part's position is this shard's position with one more digit, and a
         part of a part has two more, so a position that does not begin like this
-        shard's own cannot be one. This is a quick test that leaves the hash to
-        the caller.
+        shard's own and go on cannot be one; the shard's own position is not a
+        part of it. This is a quick test that leaves the hash to the caller.
 
         Args:
             index: The position part of an execution name, such as ``r0-s0-01``.
@@ -1542,7 +1542,12 @@ class _Shard:
         Returns:
             ``False`` for a position that cannot belong to a part of this shard.
         """
-        return isinstance(index, str) and index.startswith(f"{self.base}-{self.path}")
+        prefix = f"{self.base}-{self.path}"
+        return (
+            isinstance(index, str)
+            and index.startswith(prefix)
+            and len(index) > len(prefix)
+        )
 
 
 def _leaves(shards: Sequence[_Shard]) -> list[_Shard]:
@@ -2340,20 +2345,19 @@ class _Driver:
 
     # rounds
 
-    def run(self, ligand_ids: list[str]) -> list[str]:
+    def run(self, ligand_ids: list[str]) -> None:
         """Dock the ligands, and dock again the ones that come back without a pose.
+
+        What the rounds found is left in the driver: the scores in ``scores``
+        and the ligands the cap held back in ``capped``. If the cap was reached
+        before the last round, the ligands that a further round would have
+        docked again are kept in ``unretried``; if a shard of the round could
+        not be read, they are kept in ``unread_blocked``; if every execution of
+        the round completed and not one ligand of the run has a score, they are
+        kept in ``none_read``.
 
         Args:
             ligand_ids: The ligands to dock, most important first.
-
-        Returns:
-            The ligands that still have no score once the rounds are over and
-            that were not skipped or left pending. If the cap was reached before
-            the last round, the ligands that a further round would have docked
-            again are also kept in ``unretried``; if a shard of the round could
-            not be read, they are kept in ``unread_blocked``; if every execution
-            of the round completed and not one ligand of the run has a score,
-            they are kept in ``none_read``.
         """
         pending = list(ligand_ids)
         for round_no in range(self._ctx.settings.max_gap_rounds + 1):
@@ -2364,7 +2368,6 @@ class _Driver:
             docked, pending = pending, self._gaps(pending)
             if self._stop_after(round_no, docked, pending):
                 break
-        return pending
 
     def _gaps(self, docked: list[str]) -> list[str]:
         """Return the ligands a further round would dock again.
@@ -2841,7 +2844,13 @@ class _Driver:
                 "seconds: the platform is still checking it. Nothing was confirmed "
                 "by this call.",
                 stage=_DOCK_STAGE,
-                fix="Call again with the same run id once it is quoted: the execution is adopted.",
+                fix=(
+                    "Call again with the same run id once it is quoted: the "
+                    "execution is adopted. If the platform never quotes it, "
+                    "cancel it with client.executions.cancel and the id above, "
+                    "then call again with the same run id: a new execution is "
+                    "made for the shard. A new run id starts the run over."
+                ),
             ) from None
         except (PlatformRestrictionError, WorkflowError):
             raise

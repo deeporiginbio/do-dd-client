@@ -1009,6 +1009,7 @@ def test_a_position_could_be_a_part_of_a_split_shard_only_below_its_own_path() -
 
     assert first_half.could_be_a_part("r0-s1-01") is True
     assert first_half.could_be_a_part("r0-s1-1") is False
+    assert first_half.could_be_a_part("r0-s1-0") is False, "its own position"
 
 
 @pytest.mark.parametrize(
@@ -3895,6 +3896,8 @@ def test_an_execution_that_is_never_quoted_stops_the_call_with_nothing_confirmed
     assert "has not been quoted after 0.05 seconds" in message
     assert "Nothing was confirmed by this call" in message
     assert "Call again with the same run id" in info.value.footer
+    assert "client.executions.cancel" in info.value.footer
+    assert platform.of("create")[0].execution_id in message, "the id to cancel"
     assert info.value.stage == "dock"
     assert platform.of("confirm") == []
 
