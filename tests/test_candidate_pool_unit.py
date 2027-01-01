@@ -13,7 +13,6 @@ from pathlib import Path
 import pickle
 import re
 import threading
-import time
 import warnings
 
 import numpy as np
@@ -28,7 +27,7 @@ from rdkit.Chem import (
     rdMolDescriptors,
 )
 
-from deeporigin.drug_discovery import candidate_pool
+from deeporigin.drug_discovery import candidate_pool, candidate_selection
 from deeporigin.drug_discovery.candidate_pool import (
     DEFAULT_PROPERTY_FILTERS,
     AssemblyResult,
@@ -1393,47 +1392,82 @@ def test_filters_use_two_sided_windows_and_can_be_disabled() -> None:
 
 
 @pytest.mark.parametrize("region", ["deduplicate", "select_batch"])
-def test_two_assemblies_at_once_enter_each_region_that_silences_warnings_one_at_a_time(
+def test_the_helpers_are_asked_to_be_quiet_without_changing_the_process_filters(
     region: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The region changes the filters of the whole process, which is only safe for one thread at a time, and the filters are what they were when both are done."""
+    """Inside the helper the filters are the very list the process had, with nothing added."""
     real = getattr(candidate_pool, region)
-    guard = threading.Lock()
-    counts = {"inside": 0, "most": 0}
+    held = warnings.filters
+    before = list(held)
+    seen: list[bool] = []
 
     def watched(*args, **kwargs):
-        with guard:
-            counts["inside"] += 1
-            counts["most"] = max(counts["most"], counts["inside"])
-        try:
-            time.sleep(0.05)
-            return real(*args, **kwargs)
-        finally:
-            with guard:
-                counts["inside"] -= 1
+        seen.append(warnings.filters is held and list(warnings.filters) == before)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(candidate_pool, region, watched)
+    _run({ENUM_S1: _enum([_para(s) for s in _SUBSTITUENTS])})
+
+    assert seen == [True]
+    assert warnings.filters is held
+    assert list(warnings.filters) == before
+
+
+@pytest.mark.parametrize("region", ["deduplicate", "select_batch"])
+def test_another_thread_changing_the_filters_meanwhile_cannot_leave_a_rule_behind(
+    region: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The other thread enters its own change while an assembly is inside the helper and leaves it after.
+
+    A change of the filters that the assembly made itself would be put back by
+    the other thread in the wrong order and stay for good.
+    """
+    real = getattr(candidate_pool, region)
+    inside = threading.Event()
+    entered = threading.Event()
+    assembled = threading.Event()
+
+    def watched(*args, **kwargs):
+        inside.set()
+        assert entered.wait(30)
+        return real(*args, **kwargs)
+
+    def neighbour() -> None:
+        inside.wait(30)
+        with warnings.catch_warnings():
+            entered.set()
+            assembled.wait(30)
 
     monkeypatch.setattr(candidate_pool, region, watched)
     before = list(warnings.filters)
-    errors: list[BaseException] = []
+    other = threading.Thread(target=neighbour)
+    other.start()
+    try:
+        _run({ENUM_S1: _enum([_para(s) for s in _SUBSTITUENTS])})
+    finally:
+        assembled.set()
+        other.join(30)
 
-    def assemble(number: int) -> None:
-        try:
-            _run(
-                {ENUM_S1: _enum([_para(s) for s in _SUBSTITUENTS])},
-                run_id=f"abcdefgh-{number:04d}",
-            )
-        except BaseException as error:  # noqa: BLE001
-            errors.append(error)
-
-    threads = [threading.Thread(target=assemble, args=(n,)) for n in range(2)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join(30)
-
-    assert not errors
-    assert counts["most"] == 1
     assert list(warnings.filters) == before
+
+
+@pytest.mark.parametrize("region", ["deduplicate", "select_batch"])
+def test_a_warning_that_a_helper_raises_inside_the_pool_is_not_shown_to_its_user(
+    region: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The pool reports the rows it leaves out itself, so the helper's own warning is not repeated."""
+    real = getattr(candidate_pool, region)
+
+    def noisy(*args, **kwargs):
+        candidate_selection._warn("the helper says what the pool reports itself")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(candidate_pool, region, noisy)
+    with warnings.catch_warnings(record=True) as shown:
+        warnings.simplefilter("always")
+        _run({ENUM_S1: _enum([_para(s) for s in _SUBSTITUENTS])})
+
+    assert [w for w in shown if "the helper says" in str(w.message)] == []
 
 
 def test_missing_property_is_counted_not_silent() -> None:
