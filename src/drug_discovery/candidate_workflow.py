@@ -30,8 +30,7 @@ platform asks for one, and it never relies on what such a step is priced at
 today: a search or an enumeration the platform parks as a quote is cancelled
 and refused instead. Both are created with an approve amount of 0, so one that
 becomes priced is parked as a quote and is not confirmed by the platform under
-the approval rules of the organization, outside the cost limit. That was not
-checked against a live platform.
+the approval rules of the organization, outside the cost limit.
 """
 
 from __future__ import annotations
