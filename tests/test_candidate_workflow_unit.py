@@ -5197,6 +5197,38 @@ def test_an_error_in_one_site_is_raised_without_waiting_for_the_sites_still_runn
     hold.set()
 
 
+def test_a_platform_restriction_in_a_later_site_is_raised_ahead_of_an_earlier_site_that_fails_after_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The limit a site met is the error the caller has to act on, whatever site was submitted first."""
+    workflow = make_workflow(enumeration=EnumerationSettings(max_parallel_sites=2))
+    first = next(iter(workflow._sites))
+    refused = threading.Event()
+    refusal = PlatformRestrictionError("not allowed", action="upgrade")
+
+    def run(self: _StepRunner, steps: list[_FreeStep]) -> list[_StepOutcome]:
+        if steps[0].kind != EXECUTION_STEP_ENUM:
+            return [outcome_of(step, pool("O", 2)) for step in steps]
+        if steps[0].index == first:
+            refused.wait(5.0)
+            time.sleep(0.3)
+            raise StageError(
+                "the first site failed", stage="enumerate", fix="call again"
+            )
+        refused.set()
+        raise refusal
+
+    monkeypatch.setattr(_StepRunner, "run", run)
+
+    with pytest.raises(PlatformRestrictionError) as raised:
+        workflow.plan()
+
+    assert raised.value is refusal
+    for thread in threading.enumerate():
+        if thread.name.startswith("ThreadPoolExecutor"):
+            thread.join(5.0)
+
+
 def test_sites_that_have_not_started_are_not_started_after_an_error_in_another(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
