@@ -121,6 +121,7 @@ from deeporigin.utils.constants import (
     DOCKING_FILE_DOWNLOAD_CHECK,
     DOCKING_PER_LIGAND_CHECKS,
     DOCKING_REJECTED_TOLERATED,
+    DOCKING_SHARED_INPUT_CHECKS,
     DOCKING_TRANSIENT_CHECKS,
     DOCKING_UNREADABLE_STRUCTURE_CHECK,
     DOCKING_UNSAFE_PATH_CHECK,
@@ -2380,6 +2381,35 @@ def _checks_summary(rejected: Mapping[str, tuple[str, ...]]) -> str:
     return f" (ligands: {_listed(list(rejected))}; checks: {checks})"
 
 
+def _shared_input_advice(failed: Iterable[tuple[str, ...]]) -> str:
+    """Say where else to look when checks that the reference pose goes through too were failed.
+
+    The tool makes three of the checks for the reference pose as well as for each
+    ligand, and the problem says the same whichever input it is about. When many
+    ligands fail one of them, the pose is the likelier cause.
+
+    Args:
+        failed: The checks that each rejection failed, one entry per rejected
+            ligand or shard.
+
+    Returns:
+        The sentence to add to the advice of a stop, or an empty string when none
+        of the failed checks is one that the reference pose goes through too.
+    """
+    names = {check for checks in failed for check in checks}
+    shared = sorted(names & DOCKING_SHARED_INPUT_CHECKS)
+    if not shared:
+        return ""
+    return (
+        f" {', '.join(shared)} also run on the reference pose, and the tool's "
+        "message does not say which input it is about: if many of the ligands "
+        "fail it, look at the reference pose first (it needs 3D coordinates and "
+        "elements the tool supports), correct it, and call again with a new run "
+        "id, because this run keeps the rejections it found and does not make "
+        "those requests again."
+    )
+
+
 # -- docking in shards: the driver -----------------------------------------------
 
 
@@ -3357,7 +3387,7 @@ class _Driver:
         if len(shard.ligand_ids) == 1:
             self._quarantine(shard, checks)
             return
-        self._count_isolation(shard)
+        self._count_isolation(shard, checks)
         logger.debug(
             "dock: %s with %d ligands was rejected by the tool's input checks (%s); "
             "splitting it to find the ligands at fault",
@@ -3385,7 +3415,7 @@ class _Driver:
         )
         self._check_rejected_fraction()
 
-    def _count_isolation(self, shard: _Shard) -> None:
+    def _count_isolation(self, shard: _Shard, checks: tuple[str, ...]) -> None:
         """Count the two creates that splitting a rejected shard takes, against the round's limit.
 
         The halves are counted when they are planned, so a call that finds the
@@ -3394,6 +3424,7 @@ class _Driver:
 
         Args:
             shard: The shard about to be split.
+            checks: The checks its rejection named.
 
         Raises:
             StageError: If the round has used more creates than
@@ -3422,7 +3453,7 @@ class _Driver:
                 "needs fewer creates, and the same run id takes the shorter list "
                 "as long as no round of this run has been paid for; after that a "
                 "new run id pays for every ligand again, this run's scored ones "
-                "included."
+                "included." + _shared_input_advice([*found.values(), checks])
             ),
         )
 
@@ -3497,7 +3528,7 @@ class _Driver:
                 "needs fewer creates still, and the same run id takes the shorter "
                 "list as long as no round of this run has been paid for; after "
                 "that a new run id pays for every ligand again, this run's scored "
-                "ones included."
+                "ones included." + _shared_input_advice(found.values())
             ),
         )
 
