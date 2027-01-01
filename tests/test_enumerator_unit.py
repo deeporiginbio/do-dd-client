@@ -16,9 +16,11 @@ from beartype.roar import BeartypeCallHintParamViolation
 import pytest
 
 from deeporigin.drug_discovery import Enumerator, Ligand
+from deeporigin.exceptions import DeepOriginException, PlatformRestrictionError
 from deeporigin.platform.constants import TOOL_KEYS_AND_VERSIONS
 from deeporigin.utils.constants import (
     ENUMERATOR_JOB_TYPES,
+    ENUMERATOR_SAMPLING_INPUTS_MIN_VERSION,
     ENUMERATOR_SEED_MAX,
     ENUMERATOR_SEED_MIN,
     ENUMERATOR_TARGET_COUNT_MAX,
@@ -44,6 +46,98 @@ _SAMPLED_JOB_TYPES = sorted(ENUMERATOR_JOB_TYPES - {"AVAILABLE_REACTIONS"})
 _DOCS_PAGE = (
     Path(__file__).resolve().parents[1] / "docs" / "dd" / "tools" / "enumerator.md"
 )
+
+
+def _rejecting(enumerator: Enumerator, error: Exception) -> None:
+    """Make the enumerator's create raise ``error``, as the platform's answer would."""
+
+    def refuse(*, data: dict[str, Any]) -> dict[str, Any]:
+        raise error
+
+    enumerator._create_execution = refuse  # type: ignore[method-assign]
+
+
+def _bad_request(message: str = "Input validation failed") -> DeepOriginException:
+    """The platform's rejection of a request, as the client raises it."""
+    return DeepOriginException(
+        title="Bad request",
+        message=message,
+        http_status=400,
+        response_data={"message": message},
+    )
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "asked"),
+    [
+        ({"target_count": 500}, "target_count=500"),
+        ({"seed": 7}, "seed=7"),
+        ({"target_count": 500, "seed": 7}, "target_count=500 and seed=7"),
+    ],
+)
+def test_a_rejected_count_or_seed_names_the_release_that_accepts_them(
+    kwargs: dict[str, Any], asked: str
+) -> None:
+    """The platform's words come first, then what was asked and which release takes it."""
+    error = _bad_request()
+    enumerator = _enumerator(**kwargs)
+    _rejecting(enumerator, error)
+
+    with pytest.raises(DeepOriginException) as caught:
+        enumerator.run()
+
+    message = str(caught.value)
+    assert message.index("Input validation failed") < message.index(asked)
+    assert ENUMERATOR_SAMPLING_INPUTS_MIN_VERSION in message
+    assert caught.value.footer.startswith("If the message above is about target_count")
+    assert "something else" in caught.value.footer
+    assert caught.value.http_status == 400
+    assert caught.value.response_data == {"message": "Input validation failed"}
+    assert caught.value.__cause__ is error
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        _bad_request(),
+        DeepOriginException(title="Server error", message="boom", http_status=500),
+        PlatformRestrictionError("over the limit", action="raise the limit"),
+    ],
+)
+def test_a_refusal_is_left_as_it_is_when_the_count_and_seed_cannot_be_the_cause(
+    error: Exception,
+) -> None:
+    """A request without them, a refusal by the platform's rules, and another status are not reworded."""
+    enumerator = _enumerator()
+    _rejecting(enumerator, error)
+
+    with pytest.raises(DeepOriginException) as caught:
+        enumerator.run()
+
+    assert caught.value is error
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        DeepOriginException(title="Server error", message="boom", http_status=500),
+        PlatformRestrictionError("over the limit", action="raise the limit"),
+        PlatformRestrictionError(
+            "over the limit", action="raise the limit", http_status=400
+        ),
+    ],
+)
+def test_a_count_and_seed_do_not_change_the_words_of_other_refusals(
+    error: Exception,
+) -> None:
+    """Only a bad request can be explained by the tool release."""
+    enumerator = _enumerator(target_count=500, seed=7)
+    _rejecting(enumerator, error)
+
+    with pytest.raises(DeepOriginException) as caught:
+        enumerator.run()
+
+    assert caught.value is error
 
 
 def test_every_job_type_is_exercised_here() -> None:
@@ -391,6 +485,15 @@ def test_limit_constants_match_the_ranges_the_published_page_states() -> None:
         ENUMERATOR_TARGET_COUNT_MAX,
     )
     assert _documented_range("seed") == (ENUMERATOR_SEED_MIN, ENUMERATOR_SEED_MAX)
+
+
+def test_the_release_the_error_names_is_the_one_the_published_page_states() -> None:
+    """The release an error names for the count and the seed is the one the page says they need."""
+    page = " ".join(_DOCS_PAGE.read_text().split())
+
+    assert f"enumerator {ENUMERATOR_SAMPLING_INPUTS_MIN_VERSION} or newer" in page, (
+        "the page and the constant name different releases"
+    )
 
 
 def test_repr_is_unchanged_by_the_new_inputs() -> None:
