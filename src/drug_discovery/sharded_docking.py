@@ -63,6 +63,7 @@ from deeporigin.drug_discovery.constrained_docking import ConstrainedDocking
 from deeporigin.drug_discovery.docking_common import resolve_docking_box_geometry
 from deeporigin.drug_discovery.run_identity import (
     EXECUTION_STEP_DOCK,
+    cancelled_after_an_unfinished_confirm,
     committed_cost,
     counts_toward_cost,
     execution_name,
@@ -869,7 +870,9 @@ def _committed_from(rows: pd.DataFrame) -> float:
     """Sum the confirmed quotes of the docking executions in ``rows``.
 
     A confirmed execution whose quote cannot be read adds nothing, which can
-    hide spending, so it is reported in the log.
+    hide spending, so it is reported in the log. So is an execution the
+    platform cancelled because its confirmation never finished: it is counted as
+    charged, because nothing shows that it was not.
 
     Args:
         rows: Executions with the columns of
@@ -893,6 +896,21 @@ def _committed_from(rows: pd.DataFrame) -> float:
             "%d confirmed docking execution(s) have no readable quote and add "
             "nothing to the committed cost, so the total may be too low",
             unquoted,
+        )
+    unfinished = [
+        str(row[_EXECUTION_ID])
+        for _, row in _docking_rows(rows).iterrows()
+        if cancelled_after_an_unfinished_confirm(row)
+    ]
+    if unfinished:
+        logger.warning(
+            "%d docking execution(s) were cancelled after a confirmation that "
+            "never finished (%s): the platform cannot say whether the "
+            "organization was charged for them, so each counts as committed "
+            "until billing has been checked; raise max_cost to go on if it was "
+            "not charged",
+            len(unfinished),
+            ", ".join(unfinished),
         )
     return committed_cost(rows)
 

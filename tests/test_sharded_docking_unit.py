@@ -4150,6 +4150,79 @@ def test_resume_after_cap_stop_requotes_cancelled_quotes_and_respects_the_ledger
     assert statuses_of(outcome) == ["scored"] * 9
 
 
+UNFINISHED_CONFIRM = {
+    "code": "CancelledStaleClaim",
+    "message": "Cancelled a Created execution whose confirm claim went stale.",
+    "detail": {"billingTransactionRecorded": False},
+}
+"""The status reason of an execution the platform cancelled because its confirmation never finished."""
+
+
+def test_a_shard_cancelled_after_an_unfinished_confirm_counts_against_the_cap_on_resume() -> (
+    None
+):
+    """The platform cannot say whether the confirmation charged before it died, so the resume treats the quote as spent.
+
+    A resume that read the execution as a quote cancelled before it ran would
+    confirm the same shard again under a cap that has room for one shard only,
+    and could pay for it twice.
+    """
+    platform = FakePlatform()
+    raises_approval(platform, candidates_of(4), max_cost=0.5)
+    (stale,) = platform.statuses()
+    assert platform.dtos[stale]["startedAt"] is None
+    platform.dtos[stale]["statusReason"] = UNFINISHED_CONFIRM
+    assert CostLedger.from_executions(listing_of(platform), 9.0).committed == (
+        pytest.approx(4.0)
+    )
+
+    error = raises_approval(platform, candidates_of(4), max_cost=5.0)
+
+    assert error.committed == pytest.approx(4.0)
+    assert error.quoted == pytest.approx(4.0)
+    assert platform.of("confirm") == [], "nothing was confirmed under the cap"
+
+    outcome = run_dock(platform, candidates_of(4), max_cost=8.0)
+
+    assert len(platform.of("confirm")) == 1
+    assert outcome.committed_cost == pytest.approx(8.0)
+    assert statuses_of(outcome) == ["scored"] * 4
+
+
+def test_a_cancelled_quote_with_no_reason_does_not_take_room_under_the_cap(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The same resume without the reason is the free cancel it always was: the shard is quoted and confirmed again, with nothing said about a charge."""
+    platform = FakePlatform()
+    raises_approval(platform, candidates_of(4), max_cost=0.5)
+
+    with caplog.at_level("WARNING", logger="deeporigin.drug_discovery.sharded_docking"):
+        outcome = run_dock(platform, candidates_of(4), max_cost=5.0)
+
+    assert len(platform.of("confirm")) == 1
+    assert outcome.committed_cost == pytest.approx(4.0)
+    assert not [r for r in caplog.records if "confirmation" in r.getMessage()]
+
+
+def test_the_ledger_names_the_executions_cancelled_after_an_unfinished_confirm(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The warning carries the execution ids, so the charge can be looked for in billing."""
+    platform = FakePlatform()
+    raises_approval(platform, candidates_of(4), max_cost=0.5)
+    (stale,) = platform.statuses()
+    platform.dtos[stale]["statusReason"] = UNFINISHED_CONFIRM
+
+    with caplog.at_level("WARNING", logger="deeporigin.drug_discovery.sharded_docking"):
+        CostLedger.from_executions(listing_of(platform), 9.0)
+
+    messages = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert len(messages) == 1
+    assert stale in messages[0]
+    assert "cannot say whether the organization was charged" in messages[0]
+    assert "raise max_cost" in messages[0]
+
+
 def test_resume_never_exceeds_cap_across_two_processes() -> None:
     """What the first call confirmed counts against the cap of the next call, which stops where it would overspend."""
     platform = FakePlatform()
