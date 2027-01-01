@@ -27,6 +27,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import httpx
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -7212,7 +7213,20 @@ def test_stage_invariant_holds_on_every_path(case: str) -> None:
 
 
 @pytest.mark.parametrize(
-    "bad", [0, -1.0, float("nan"), float("inf"), True, "5", None, 10**400, -(10**400)]
+    "bad",
+    [
+        0,
+        -1.0,
+        float("nan"),
+        float("inf"),
+        True,
+        "5",
+        None,
+        10**400,
+        -(10**400),
+        np.timedelta64(5, "ns"),
+        np.timedelta64(5, "D"),
+    ],
 )
 def test_max_cost_must_be_a_finite_number_above_zero(bad: Any) -> None:
     """The cap is checked before anything is sent."""
@@ -7242,6 +7256,24 @@ def test_waiting_arguments_are_checked(name: str, value: Any) -> None:
         run_dock(platform, candidates_of(4), **{name: value})
 
     assert platform.calls == []
+
+
+@pytest.mark.parametrize("unit", ["D", "h", "s", "ns"])
+def test_a_numpy_time_span_is_not_a_number_wherever_the_module_reads_one(
+    unit: str,
+) -> None:
+    """``int`` and ``float`` refuse a time span in most units and read a bare count from the rest, so every check names the value instead."""
+    span = np.timedelta64(5, unit)
+
+    with pytest.raises(ValueError, match="shard_size"):
+        sharded_docking._require_integer("shard_size", span, minimum=4)
+    with pytest.raises(ValueError, match="energy"):
+        sharded_docking._as_finite_float("energy", span)
+    with pytest.raises(ValueError, match="amount"):
+        sharded_docking._require_amount("amount", span)
+    with pytest.raises(ValueError, match="max_cost"):
+        sharded_docking._check_amount(span)
+    assert sharded_docking._finite_number(span) is None
 
 
 def test_the_client_must_belong_to_the_run_and_its_project() -> None:
