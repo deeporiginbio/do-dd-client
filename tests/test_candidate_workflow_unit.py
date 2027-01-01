@@ -6780,6 +6780,19 @@ def test_ranking_treats_higher_pose_score_as_better() -> None:
     assert (stage.n_in, stage.n_out) == (4, 4)
 
 
+def test_a_scored_candidate_with_no_pose_score_is_neither_counted_nor_ranked() -> None:
+    """A status of scored is not enough: the pose score must be a number, and 0.0 is one."""
+    table = ranking_input([{"score": 4.0}, {"score": np.nan}, {"score": 0.0}])
+
+    mask = candidate_workflow._scored_mask(table)
+    ranked, stage = rank(table)
+
+    assert mask.tolist() == [True, False, True]
+    assert ranked_ids(ranked) == ["c-0", "c-2"]
+    assert ranked["rank"].isna().tolist() == [False, True, False]
+    assert "ranked:2" in stage.notes
+
+
 def test_ranking_uses_the_pose_score_alone() -> None:
     """Similarity, binding energy and any other column that points the other way do not enter the order."""
     table = ranking_input(
