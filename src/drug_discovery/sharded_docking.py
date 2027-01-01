@@ -2565,8 +2565,9 @@ class _Driver:
         An execution of the whole shard that stands (it was confirmed, is running
         or has ended) is adopted, also when an earlier call split the shard and
         paid for its parts. One that is only a quote, or that the platform has
-        not quoted yet, gives way to those parts: confirming it would pay for
-        the shard a second time.
+        not quoted yet, gives way to those parts, and to an execution of the same
+        ligands that stands at another position: confirming it would pay for the
+        shard a second time.
 
         Runs in a worker thread.
 
@@ -2578,10 +2579,11 @@ class _Driver:
             return
         self._identify(shard)
         row = self._find_here(shard, rows)
-        moved = None if row is not None else self._find_moved(shard, rows)
-        if row is not None and _stands(row):
+        standing = row is not None and _stands(row)
+        moved = None if standing else self._find_moved(shard, rows)
+        if standing:
             self._take(shard, row)
-        elif moved is not None:
+        elif moved is not None and (row is None or _stands(moved)):
             logger.info(
                 "dock: %s is for the same ligands as %s, which an earlier shard "
                 "layout made; adopting it",
@@ -2671,7 +2673,8 @@ class _Driver:
         row = self._find_here(shard, rows)
         if row is not None and _stands(row):
             return False
-        if row is None and self._find_moved(shard, rows) is not None:
+        moved = self._find_moved(shard, rows)
+        if moved is not None and (row is None or _stands(moved)):
             return False
         if self._has_parts(shard, rows):
             return any(self._needs_create(part, rows) for part in self._parts(shard))
@@ -3137,7 +3140,9 @@ class _Driver:
         meets none does not undo a round that met one. Each shard is then
         pointed at the execution that proceeds and takes its status from the
         listing, so a quote that another driver confirmed in the meantime is no
-        longer taken for one that is still parked.
+        longer taken for one that is still parked. A shard that follows an
+        execution of its ligands made at another position follows it, not the
+        quote that may be parked under the shard's own name.
 
         Args:
             shards: The shards to refresh.
@@ -3150,7 +3155,9 @@ class _Driver:
         self.n_duplicates = len(self._duplicate_ids)
         by_id = rows.set_index(_EXECUTION_ID, drop=False)
         for shard in shards:
-            chosen = keep.get(shard.name, shard.execution_id)
+            held = shard.execution_id in by_id.index
+            name = by_id.loc[shard.execution_id, _NAME] if held else shard.name
+            chosen = keep.get(name, shard.execution_id)
             if chosen in by_id.index:
                 _adopt(shard, by_id.loc[chosen])
 
