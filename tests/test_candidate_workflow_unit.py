@@ -3521,6 +3521,40 @@ def test_a_prescreen_drop_is_listed_with_the_structure_as_it_was_written(
     assert as_written not in plan.candidates["smiles"].tolist()
 
 
+@pytest.mark.parametrize("stage", ["register", "dock"])
+def test_a_drop_of_the_registration_or_the_docking_is_listed_with_the_structure_as_it_was_written(
+    monkeypatch: pytest.MonkeyPatch, stage: str
+) -> None:
+    """A step that reads the normalised structure lists its rows under what the source wrote, as the screen does."""
+    as_written = "Oc1ccc(NC(=O)CCC)cc1"
+    structures = [pool("O", 3)[0], as_written, pool("O", 3)[2]]
+    registration = ScriptedRegistration()
+    docking = ScriptedDocking()
+    setup = rig(
+        monkeypatch,
+        structures=structures,
+        fake_registration=registration,
+        fake_docking=docking,
+    )
+    table = setup.workflow.plan().candidates
+    position = table.index[table["smiles"] == as_written].tolist()[0]
+    key = table.loc[position, "structure_key"]
+    assert key != as_written
+    if stage == "register":
+        registration.unresolved = {position}
+    else:
+        docking.specs = [{} for _ in range(position)] + [
+            {"status": "failed", "reason": "no_pose"}
+        ]
+
+    setup.workflow.run(max_cost=100.0)
+
+    dropped = setup.workflow.dropped
+    assert dropped.loc[dropped["stage"] == stage, "smiles"].tolist() == [as_written]
+    assert key not in dropped["smiles"].tolist()
+    assert_nothing_is_lost(setup.workflow)
+
+
 def test_the_dropped_table_is_one_list_numbered_from_zero_whichever_step_listed_the_rows(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -6072,6 +6106,7 @@ def rig(
     monkeypatch: pytest.MonkeyPatch,
     *,
     n: int = 6,
+    structures: list[str] | None = None,
     fake_registration: ScriptedRegistration | None = None,
     fake_docking: ScriptedDocking | None = None,
     rows: list[dict[str, Any]] | None = None,
@@ -6081,7 +6116,8 @@ def rig(
 ) -> SimpleNamespace:
     """Build a workflow whose free steps, registration and docking are scripted.
 
-    The workflow assembles ``n`` real candidates; its client is a fake platform
+    The workflow assembles ``n`` real candidates, or the ``structures`` given
+    instead, spelled as they are; its client is a fake platform
     that lists ``rows`` and records every ligand update. The look-up that a
     resumed run makes finds every candidate but the last ``missing`` ones.
     Passing the ``platform`` of an earlier rig makes a second call of the same
@@ -6089,7 +6125,13 @@ def rig(
     """
     workflow = make_workflow(**overrides)
     free_calls = scripted_steps(
-        monkeypatch, [outcome_of(search_step("MCS"), pool("O", n))], []
+        monkeypatch,
+        [
+            outcome_of(
+                search_step("MCS"), pool("O", n) if structures is None else structures
+            )
+        ],
+        [],
     )
     registration = fake_registration or ScriptedRegistration()
     docking = fake_docking or ScriptedDocking()

@@ -3538,7 +3538,9 @@ class CandidateWorkflow:
             The candidates that have a ligand.
         """
         self._record(outcome.stages[0])
-        self._dropped = _join_dropped(self._dropped, outcome.dropped)
+        self._dropped = _join_dropped(
+            self._dropped, _as_written(outcome.dropped, outcome.table)
+        )
         self._owned_names = dict(outcome.owned_names)
         table = outcome.table
         registered = table[
