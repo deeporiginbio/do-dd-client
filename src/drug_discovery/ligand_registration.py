@@ -69,12 +69,11 @@ outcome is not unique when there are any.
 ``created``, when the run made it: a create call of this run answered with
 ``version == 1``, or a look-up found it carrying the run's session and either
 ``version == 1`` or one of the tags an annotation writes
-(:data:`~deeporigin.utils.constants.LIGAND_TAG_RUN_NAME` or
-:data:`~deeporigin.utils.constants.LIGAND_TAG_PARENT`, written when a ligand is
-annotated, which adds a version; the parent tag is kept when a later call takes
-the annotation back, so the run keeps the ligand). Everything else is
-``existing``. In
-particular a ligand the project already had under another spelling, which a
+(``LIGAND_TAG_RUN_NAME`` or ``LIGAND_TAG_PARENT`` of
+``deeporigin.utils.constants``, written when a ligand is annotated, which adds a
+version; the parent tag is kept when a later call takes the annotation back, so
+the run keeps the ligand). Everything else is ``existing``. In particular a
+ligand the project already had under another spelling, which a
 create call merged into (so its name and tags now carry this run's session), is
 ``existing``: it was not made by the run and must not be renamed or re-tagged
 by it.
@@ -1593,7 +1592,9 @@ def register_ligands(
     that broke after the request was sent, looks up what
     landed and sends only the rest, in two halves, down to a depth of 3; rows
     left after that are unresolved. A platform restriction is logged and raised
-    as it is. Any other error propagates. Nothing is sent twice blindly, because
+    as it is. Any other error propagates; when rows sent one at a time fail for
+    different reasons, a platform restriction is raised ahead of the error of
+    an earlier row, and the errors that are not raised are logged. Nothing is sent twice blindly, because
     the client's own retries are switched off for these requests, and nothing
     sleeps. Calling again with the same inputs finds what was created and sends
     nothing for it, except for a candidate that shares its ligand with another

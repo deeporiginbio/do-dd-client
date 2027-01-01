@@ -10,7 +10,8 @@ echo "📦 Installing dependencies..."
 uv sync --extra docs --extra core --extra tools --extra test --extra plots
 echo "✅ Dependencies installed"
 
-# Convert notebooks to HTML — same set as tests/test_notebooks.py (test_*_notebook)
+# Convert the notebooks that the site shows to HTML. Each of them is also run by
+# tests/test_notebooks.py, which runs more notebooks than these
 DOC_NOTEBOOKS=(
   docs/notebooks/clean/pocketfinder.ipynb
   docs/notebooks/clean/pocket-finder-selection.ipynb
@@ -52,7 +53,7 @@ EOF
   echo "🔧 Registering Python kernel..."
   uv run python -m ipykernel install --user --name python3 --display-name "Python 3"
   
-  # Convert notebooks to HTML with execution (only notebooks covered by test_notebooks.py)
+  # Convert notebooks to HTML with execution (each is covered by test_notebooks.py)
   uv run jupyter nbconvert --to html --execute "${DOC_NOTEBOOKS[@]}" --output-dir docs/notebooks/html
   echo "✅ Notebooks converted and executed"
   

@@ -6,16 +6,16 @@ shape and one assembly step, using only pandas and RDKit: nothing here touches
 the platform, so every function can be tested offline and called from a notebook
 on its own.
 
-- :func:`attachment_sites` finds, in the atom numbering of the very string that
-  will be sent to an enumeration, the groups of the hit that hang off a core.
-- :func:`search_hits_to_candidates` and :func:`enumeration_to_candidates` turn
-  the two kinds of result into the common table.
-- :func:`assemble_candidates` merges the tables, removes what must not be
-  proposed, cuts the pool to a budget and numbers what is left, and counts every
-  row that leaves in a :class:`StageCount` so that nothing disappears unseen.
+- ``attachment_sites`` finds, in the atom numbering of the very string that will
+  be sent to an enumeration, the groups of the hit that hang off a core.
+- ``search_hits_to_candidates`` and ``enumeration_to_candidates`` turn the two
+  kinds of result into the common table.
+- ``assemble_candidates`` merges the tables, removes what must not be proposed,
+  cuts the pool to a budget and numbers what is left, and counts every row that
+  leaves in a ``StageCount`` so that nothing disappears unseen.
 
-The columns and dtypes of the table are listed in
-:data:`~deeporigin.utils.constants.CANDIDATE_TABLE_DTYPES`.
+The columns and dtypes of the table are listed in ``CANDIDATE_TABLE_DTYPES`` of
+``deeporigin.utils.constants``.
 """
 
 from __future__ import annotations
