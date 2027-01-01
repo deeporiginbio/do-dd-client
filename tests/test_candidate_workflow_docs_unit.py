@@ -325,7 +325,9 @@ def test_the_page_says_which_arguments_building_the_workflow_does_not_check() ->
 def test_the_page_says_what_run_checks_about_the_protein_and_the_pocket() -> None:
     """The early check of the inputs the docking step reads is described the way the code makes it."""
     text = _unwrapped_page()
-    source = inspect.getsource(CandidateWorkflow._require_dockable_inputs)
+    source = inspect.getsource(
+        CandidateWorkflow._require_dockable_inputs
+    ) + inspect.getsource(CandidateWorkflow._require_usable_pocket)
 
     assert (
         "`run()` checks the hit, the protein, the pocket and the reference pose "
