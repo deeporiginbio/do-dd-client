@@ -82,6 +82,7 @@ from deeporigin.utils.constants import (
     CANDIDATE_STAGES,
     CANDIDATE_STRUCTURE_KEY_COLUMN,
     CANDIDATE_TABLE_DTYPES,
+    RUN_ID_PATTERN,
 )
 
 __all__ = [
@@ -170,7 +171,7 @@ _NO_CORE_MATCH = (
 )
 _SCOPE_ENUMERATION = "enumeration"
 _SCOPE_ALL = "all"
-_RUN_ID_PATTERN = re.compile(r"[A-Za-z0-9]{8}[A-Za-z0-9-]{0,56}")
+_RUN_ID = re.compile(RUN_ID_PATTERN)
 _RUN_PREFIX_LENGTH = 8
 
 # Property windows read from the text `filter_by_properties` writes.
@@ -1321,7 +1322,7 @@ def _checked_run_id(run_id: object) -> str:
     Raises:
         ValueError: If the run id does not have the required form.
     """
-    if not isinstance(run_id, str) or not _RUN_ID_PATTERN.fullmatch(run_id):
+    if not isinstance(run_id, str) or not _RUN_ID.fullmatch(run_id):
         raise ValueError(
             "run_id must be 8 to 64 characters of letters, digits and hyphens, "
             f"the first 8 of them letters or digits, got {run_id!r}."

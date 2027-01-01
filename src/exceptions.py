@@ -11,6 +11,8 @@ __all__ = [
     "WorkflowError",
     "StageError",
     "RegistrationError",
+    "RunMismatchError",
+    "RUN_MISMATCH_FIX",
     "MethodDeprecatedError",
     "install_silent_error_handler",
 ]
@@ -243,6 +245,62 @@ class RegistrationError(WorkflowError):
         self.unresolved = unresolved
         self.remaining = remaining
         self.outcome = outcome
+
+
+RUN_MISMATCH_FIX = (
+    "Use a new run id to start a new run, or restore the earlier inputs to "
+    "continue this one."
+)
+"""What :class:`RunMismatchError` advises when the raiser gives no ``fix``."""
+
+
+class RunMismatchError(WorkflowError):
+    """A run id was used again for work it does not match.
+
+    Every platform step of a run is recognised by its name, and the name carries
+    a short hash of the step's inputs. Finding an execution of the same step and
+    position under another hash, one the run could still adopt or has already
+    paid for, means the run was started with other inputs, so it must not adopt
+    that execution. Where a run id is bound to something else it no longer
+    matches, such as another project, the raiser leaves ``step`` and ``index``
+    empty; a step that has no position sets ``step`` alone.
+
+    Attributes:
+        step: The step whose inputs changed (``""`` when no step is involved).
+        index: The position of the step (``""`` when no step is involved, and
+            also when the step has no position).
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        step: str = "",
+        index: str = "",
+        stage: str | None = None,
+        status: object | None = None,
+        fix: str | None = None,
+    ):
+        """Store the message, the step, its position and the state it stopped in.
+
+        Args:
+            message: What went wrong.
+            step: The step whose inputs changed.
+            index: The position of the step.
+            stage: Name of the stage that stopped, as on every workflow error.
+            status: Snapshot of the workflow state when it stopped.
+            fix: What the caller can do next. ``None`` means
+                :data:`RUN_MISMATCH_FIX`; an empty string means no advice at
+                all.
+        """
+        super().__init__(
+            message,
+            stage=stage,
+            status=status,
+            fix=(RUN_MISMATCH_FIX if fix is None else fix),
+        )
+        self.step = step
+        self.index = index
 
 
 def _silent_error_handler(shell, etype, evalue, tb, tb_offset=None):

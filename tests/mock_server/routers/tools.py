@@ -1474,7 +1474,7 @@ def create_tools_router(
             "resourcesRequested": None,
             "progressReport": None,
             "statusReason": None,
-            "name": None,
+            "name": body.get("name"),
             "orgKey": org_key,
             "tool": {"key": tool_key, "version": tool_version},
             "type": "ToolExecution",
@@ -4163,12 +4163,15 @@ def create_tools_router(
                 ]
 
         if filter_dict and "session" in filter_dict:
+            # Exact here: an execution created without a session is not
+            # returned for a session filter (pinned by
+            # tests/test_run_identity_local.py::test_mock_session_filter_is_exact).
+            # The platform's own session filter is not reproduced.
             session_filter_value = filter_dict["session"]
             filtered_executions = [
                 exec
                 for exec in filtered_executions
-                if exec.get("session") is None
-                or exec.get("session") == session_filter_value
+                if exec.get("session") == session_filter_value
             ]
 
         if filter_dict and "correlationId" in filter_dict:

@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import pytest
 
+import deeporigin.exceptions
 from deeporigin.exceptions import (
+    RUN_MISMATCH_FIX,
     DeepOriginException,
     RegistrationError,
+    RunMismatchError,
     StageError,
     WorkflowError,
 )
@@ -82,3 +85,76 @@ def test_registration_error_keeps_its_counts_outcome_and_fix() -> None:
     assert error.footer == "call again"
     with pytest.raises(WorkflowError, match="too many unresolved"):
         raise error
+
+
+def test_run_mismatch_error_names_the_step_and_suggests_a_new_run_id() -> None:
+    """A run mismatch is a workflow error that keeps its step and position."""
+    error = RunMismatchError("inputs changed", step="dock", index="r0-s1")
+
+    assert isinstance(error, WorkflowError)
+    assert isinstance(error, DeepOriginException)
+    assert (error.step, error.index) == ("dock", "r0-s1")
+    assert error.stage is None
+    assert error.level == "warning"
+    assert error.user_message == "inputs changed"
+    assert "new run id" in error.footer
+    with pytest.raises(WorkflowError, match="inputs changed"):
+        raise error
+
+
+def test_run_mismatch_error_without_a_step_and_with_its_own_fix() -> None:
+    """The step and position may be left out, and the fix may be replaced."""
+    error = RunMismatchError("another project", fix="use the first project")
+
+    assert (error.step, error.index) == ("", "")
+    assert error.footer == "use the first project"
+
+
+def test_run_mismatch_error_is_not_a_stage_error() -> None:
+    """A mismatch is not a stage that can be resumed: calling again cannot help.
+
+    A stage error says the step is called again once its arguments or its
+    sources are corrected; a run whose inputs changed has to be given a new run
+    id or its earlier inputs, so code that resumes every stage error must not
+    resume this one.
+    """
+    error = RunMismatchError("inputs changed", step="dock", index="r0-s1")
+
+    assert isinstance(error, WorkflowError)
+    assert not isinstance(error, StageError)
+    assert "RunMismatchError" in deeporigin.exceptions.__all__
+
+
+def test_the_advice_a_run_mismatch_error_gives_by_default_is_a_public_name() -> None:
+    """The docstring of ``fix`` points to the constant, so a caller can import it."""
+    exported = deeporigin.exceptions.__all__
+
+    assert "RUN_MISMATCH_FIX" in exported
+    assert all(hasattr(deeporigin.exceptions, name) for name in exported)
+    assert RunMismatchError("inputs changed").footer == (
+        deeporigin.exceptions.RUN_MISMATCH_FIX
+    )
+
+
+def test_run_mismatch_error_carries_the_stage_and_status_like_its_siblings() -> None:
+    """The raiser can say which stage stopped and in what state, as elsewhere."""
+    state = object()
+
+    error = RunMismatchError(
+        "inputs changed", step="dock", index="r0-s1", stage="dock", status=state
+    )
+
+    assert error.stage == "dock"
+    assert error.status is state
+
+
+def test_run_mismatch_error_default_advice_can_be_replaced_or_dropped() -> None:
+    """No ``fix`` means the standard advice; an empty one means no advice at all."""
+    assert RunMismatchError("inputs changed").footer == RUN_MISMATCH_FIX
+    assert "new run id" in RUN_MISMATCH_FIX
+
+    silent = RunMismatchError("inputs changed", fix="")
+
+    assert not silent.footer
+    assert silent.user_message == "inputs changed"
+    assert "new run id" not in str(silent)

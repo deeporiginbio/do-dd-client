@@ -947,3 +947,19 @@ is not looked up on its canonical form and is not sent for registration.
 
 LIGAND_REGISTRATION_MAX_SPLIT_DEPTH = 3
 """How many times a timed-out registration request is split in two before giving up."""
+
+RUN_ID_PATTERN = r"^[A-Za-z0-9]{8}[A-Za-z0-9-]{0,56}\Z"
+"""Format of a run id: 8 to 64 characters, the first 8 letters or digits.
+
+A run id is the session of the client that runs a candidate workflow, so every
+platform step of the run can be found again from it. The first 8 characters are
+part of every execution name, which is why they must not contain a separator,
+and why two run ids of one project must differ within them. A pasted
+``str(uuid.uuid4())`` matches. The pattern ends with ``\\Z`` and not ``$`` so
+that a trailing newline is refused however it is matched."""
+
+EXECUTION_NAME_PREFIX = "cw"
+"""Prefix of the name of every execution a candidate run creates.
+
+Names read ``<prefix>:<run8>:<step>:<index>:<hash>``, so the executions of a run
+can be told from any other execution of the project."""
