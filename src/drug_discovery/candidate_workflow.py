@@ -32,10 +32,10 @@ The workflow confirms one kind of execution: the docking of the candidates that
 were chosen. It never confirms a library search or an enumeration, whatever the
 platform asks for one, and it never relies on what such a step is priced at
 today: a search or an enumeration the platform parks as a quote is cancelled
-and refused instead. A search is created with an approve amount of 0. An
-enumeration is created without one, so a price on the enumerator would not be
-checked against that cap: the platform's own approval rules would apply. That
-was not checked against a live platform.
+and refused instead. Both are created with an approve amount of 0, so one that
+becomes priced is parked as a quote and is not confirmed by the platform under
+the approval rules of the organization, outside the cost limit. That was not
+checked against a live platform.
 """
 
 from __future__ import annotations
@@ -62,6 +62,7 @@ from deeporigin import auth
 from deeporigin.drug_discovery.candidate_pool import (
     DEFAULT_PROPERTY_FILTERS,
     StageCount,
+    _AmbiguousCore,
     assemble_candidates,
     attachment_sites,
     checked_core,
@@ -2152,8 +2153,8 @@ class CandidateWorkflow:
 
     Docking the chosen candidates is the only work this workflow confirms. A
     search or an enumeration that the platform parks as a quote is cancelled and
-    refused, never confirmed here. An enumeration is created without an approve
-    amount (see the module docstring).
+    refused, never confirmed here. Both are created with an approve amount of 0
+    (see the module docstring).
     """
 
     def __init__(
@@ -2246,9 +2247,11 @@ class CandidateWorkflow:
             limits: Time and attempt limits.
 
         Raises:
-            ValueError: If an argument is not valid (the message names it), the
-                core does not match the hit or the hit has no group outside it, or
-                no project is given.
+            ValueError: If an argument is of the wrong type or outside its range
+                (the message names it; the protein, the pocket and the reference
+                pose are not type-checked here, and a wrong one fails when the
+                run first uses it), the core does not match the hit or the hit
+                has no group outside it, or no project is given.
             RunMismatchError: If this run id is already bound to another project
                 in this session.
         """
@@ -2279,8 +2282,11 @@ class CandidateWorkflow:
         self._fixed_core_scope = _checked_choice(
             "fixed_core_scope", fixed_core_scope, _SCOPES
         )
-        self._property_filters = checked_filters(property_filters)
+        self._property_filters = checked_filters(
+            _checked_iterable("property_filters", property_filters)
+        )
         self._exclude = checked_exclude(_checked_iterable("exclude", exclude))
+        fixed_core = _optional_text("fixed_core", fixed_core)
         self._fixed_core = core if fixed_core is None else fixed_core
         checked_core(self._fixed_core, self._core_format, self._fixed_core_scope)
         self._protein = protein
@@ -2288,10 +2294,18 @@ class CandidateWorkflow:
         self._reference_ligand = reference_ligand
         self._reference_pose = reference_pose
         self._hit_smiles = _checked_hit_smiles(reference_ligand)
-        self._sites = attachment_sites(
-            self._hit_smiles, core, core_format=self._core_format
-        )
-        base = client if client is not None else DeepOriginClient()
+        try:
+            self._sites = attachment_sites(
+                self._hit_smiles, core, core_format=self._core_format
+            )
+        except _AmbiguousCore as error:
+            raise ValueError(
+                "the core matches the hit in more than one place, so its position "
+                "is ambiguous; make the core more specific, or call "
+                "attachment_sites yourself with allow_multiple_matches=True to "
+                "see which match it would use"
+            ) from error
+        base = _checked_settings("client", client, DeepOriginClient)
         self._project_id = _checked_project(project_id, base)
         self._client = _build_run_client(
             base, run_id=self._run_id, project_id=self._project_id
@@ -3200,10 +3214,14 @@ class CandidateWorkflow:
                 "Call again with the settings of the first call. If they are "
                 "unchanged, the look-up is the reason: raise "
                 "RunLimits(max_unresolved_fraction=...) above "
-                f"{missing / len(candidates):.2f} and call again with the same "
-                "run id, which registers them again and pays for no docking that "
-                "the run already holds. A new run id pays for the whole pool "
-                "again."
+                f"{missing / len(candidates):.2f} and set "
+                "RunLimits(allow_ligand_merges=True), and call again with the "
+                "same run id. That registers them again and pays for no docking "
+                "that the run already holds. Registering them again merges each "
+                "one into the ligand the run already has for the candidate that "
+                "shares its molecule, which overwrites that ligand's name and "
+                "tags, and without allow_ligand_merges the call stops after the "
+                "first such merge. A new run id pays for the whole pool again."
             ),
         )
 
@@ -3354,6 +3372,11 @@ class CandidateWorkflow:
         except RegistrationError as error:
             if isinstance(error.outcome, RegistrationOutcome):
                 self._keep_registration(error.outcome)
+            if error.footer:
+                # The registration names its own argument; a run sets it in its limits.
+                error.footer = error.footer.replace(
+                    "allow_merges=True", "RunLimits(allow_ligand_merges=True)"
+                )
             raise
         registered = self._keep_registration(outcome)
         if registered.empty:
@@ -4535,8 +4558,11 @@ def _tool_versions(scored: pd.DataFrame, allow_mixed: bool) -> pd.Series:
             "so nothing was ranked.",
             stage=_STAGE_RANK,
             fix=(
-                "Dock again with one version (docking.tool_version), or set "
-                "limits.allow_mixed_tool_versions=True to rank them together anyway."
+                "Set limits.allow_mixed_tool_versions=True to rank them together "
+                "anyway. To rank the scores of one version only, dock again under "
+                "a new run id with docking.tool_version set: the version is part "
+                "of what a run is, so the same run id refuses it, and every "
+                "ligand is docked and paid for again."
             ),
         )
     return counts

@@ -32,6 +32,7 @@ from deeporigin.drug_discovery import Ligand, candidate_workflow
 from deeporigin.drug_discovery.candidate_pool import (
     StageCount,
     assemble_candidates,
+    attachment_sites,
     enumeration_to_candidates,
     search_hits_to_candidates,
 )
@@ -620,6 +621,26 @@ def test_bad_core_or_hit_without_substituents_fails_at_construction() -> None:
         make_workflow(core=HIT)
 
 
+def test_an_ambiguous_core_is_refused_without_offering_an_argument_the_workflow_lacks() -> (
+    None
+):
+    """The helper offers allow_multiple_matches; the workflow has no such argument, so its message points at the helper instead."""
+    hit = "Cc1ccc(NC(=O)c2ccc(NC(=O)c3ccc(C)cc3)cc2)cc1"
+
+    with pytest.raises(ValueError, match="more than one place") as helper:
+        attachment_sites(hit, CORE, core_format="smiles")
+    with pytest.raises(ValueError, match="more than one place") as built:
+        make_workflow(reference_ligand=hit_ligand(hit))
+
+    assert "pass allow_multiple_matches=True" in str(helper.value)
+    assert (
+        "allow_multiple_matches" not in inspect.signature(CandidateWorkflow).parameters
+    )
+    assert "pass allow_multiple_matches" not in str(built.value)
+    assert "make the core more specific" in str(built.value)
+    assert "call attachment_sites yourself" in str(built.value)
+
+
 def test_sites_are_the_groups_outside_the_core() -> None:
     """The workflow knows the sites before any request is made."""
     workflow = make_workflow()
@@ -636,13 +657,24 @@ def test_exclude_is_read_once_so_a_generator_is_not_consumed() -> None:
 
 @pytest.mark.parametrize(
     ("argument", "value"),
-    [("shares", 5), ("exclude", 5), ("shares", "score"), ("exclude", object())],
+    [
+        ("shares", 5),
+        ("exclude", 5),
+        ("shares", "score"),
+        ("exclude", object()),
+        ("property_filters", 5),
+        ("property_filters", object()),
+        ("fixed_core", 5),
+        ("fixed_core", ""),
+        ("client", 5),
+        ("client", "a client"),
+    ],
 )
 def test_an_argument_of_the_wrong_type_is_refused_as_a_value_error(
     argument: str, value: Any
 ) -> None:
-    """Every bad argument of the constructor is a ValueError naming it, not the type error of the first thing that tried to use it."""
-    with pytest.raises(ValueError, match=argument):
+    """Every plain-value or settings argument of the constructor is a ValueError naming it, not the type error of the first thing that tried to use it."""
+    with pytest.raises(ValueError, match=rf"^{argument} "):
         make_workflow(**{argument: value})
 
 
@@ -2172,6 +2204,22 @@ def test_an_enumeration_is_created_with_a_spending_cap_of_zero_on_the_wire(
 
     assert len(sent) == 1
     assert sent[0]["approveAmount"] == 0
+
+
+def test_the_docstrings_say_a_search_and_an_enumeration_are_both_created_with_a_cap_of_zero() -> (
+    None
+):
+    """Both docstrings describe what the wire tests pin: an approve amount of 0 for each, never none."""
+    module_text = " ".join((candidate_workflow.__doc__ or "").split())
+    class_text = " ".join((CandidateWorkflow.__doc__ or "").split())
+
+    assert (
+        "Both are created with an approve amount of 0, so one that becomes priced "
+        "is parked as a quote" in module_text
+    )
+    assert "is created without one" not in module_text
+    assert "Both are created with an approve amount of 0" in class_text
+    assert "created without an approve" not in class_text
 
 
 def test_a_search_is_created_with_a_spending_cap_of_zero_on_the_wire(
@@ -6888,7 +6936,10 @@ def test_mixed_tool_versions_refuse_to_rank() -> None:
 
     text = str(raised.value)
     assert f"{OTHER_TOOL_VERSION}: 1" in text and f"{TOOL_VERSION}: 2" in text
-    assert "allow_mixed_tool_versions" in raised.value.footer
+    footer = raised.value.footer
+    assert footer.startswith("Set limits.allow_mixed_tool_versions=True")
+    assert "new run id with docking.tool_version set" in footer
+    assert "paid for again" in footer
     assert raised.value.stage == "rank"
 
 

@@ -56,6 +56,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import sys
 import tempfile
 from typing import Any, Self, TypeVar
 import warnings
@@ -134,6 +135,28 @@ def _is_positive_number(value: float | int) -> bool:
         ``True`` for a positive ``int`` or ``float`` (including infinity).
     """
     return not isinstance(value, bool) and value > 0
+
+
+def _caller_stacklevel() -> int:
+    """Return the ``stacklevel`` that attributes a warning to the caller's own code.
+
+    Python shows a warning once for each line it is attributed to, and a fixed
+    ``stacklevel`` lands on a line inside this package, the same line for every
+    caller, so the warning would be shown once in a whole session. The level is
+    counted up to the first frame that is outside the package, which is the
+    line of the caller's own code that submitted the search.
+
+    Returns:
+        The ``stacklevel`` to pass to ``warnings.warn`` from the function that
+        called this one.
+    """
+    inside = __name__.split(".", 1)[0] + "."
+    level = 1
+    frame = sys._getframe(1)
+    while frame is not None and frame.f_globals.get("__name__", "").startswith(inside):
+        frame = frame.f_back
+        level += 1
+    return level
 
 
 def _stored_number(stored: Any, kind: type[_Number], default: _Number) -> _Number:
@@ -397,7 +420,7 @@ class LigandSearch(
             f"This search sends the query structure outside Deep Origin: "
             f"{outside} are served by third parties, which receive the query "
             "SMILES. Drop them from libraries to keep the query in Deep Origin.",
-            stacklevel=3,
+            stacklevel=_caller_stacklevel(),
         )
 
     @property
@@ -507,13 +530,18 @@ class LigandSearch(
         return payload
 
     def _submit(self, payload: dict[str, Any]) -> dict[str, Any]:
-        """Create the execution, explaining a rejection the tool version causes.
+        """Create the execution, explaining a rejection the tool version can cause.
 
         The pinned tool version is a bare major, which the platform resolves to
         the newest registered release of that major. A ``limit`` above
         :data:`~deeporigin.utils.constants.LIGAND_SEARCH_CAPPED_LIMIT_MAX` is
         therefore accepted by the SDK but refused by an environment where only
         an older release is registered, with a message that names no version.
+        A request the platform refuses is refused with a status of 400 for other
+        reasons as well, such as a name that is too long, and the platform's
+        message does not always say which input it is about, so the explanation
+        is given as what to do if the message is about ``limit``, and the
+        platform's own words come first.
 
         Args:
             payload: Body for ``executions.create``.
@@ -540,7 +568,8 @@ class LigandSearch(
                 title="Ligand search rejected the request",
                 message=(
                     f"{error.user_message} This search asks for limit="
-                    f"{self._limit}, which needs ligand-search "
+                    f"{self._limit}, and a limit above "
+                    f"{LIGAND_SEARCH_CAPPED_LIMIT_MAX} needs ligand-search "
                     f"{LIGAND_SEARCH_LARGE_LIMIT_MIN_VERSION} or newer to be "
                     f"registered. tool_version={self.tool_version!r} resolves to "
                     "the newest registered release of that major version, so an "
@@ -548,8 +577,10 @@ class LigandSearch(
                     f"{LIGAND_SEARCH_CAPPED_LIMIT_MAX}."
                 ),
                 fix=(
-                    f"Lower limit to {LIGAND_SEARCH_CAPPED_LIMIT_MAX} or less, or "
-                    "ask for the newer tool version to be registered."
+                    "If the message above is about limit, lower it to "
+                    f"{LIGAND_SEARCH_CAPPED_LIMIT_MAX} or less, or ask for the "
+                    "newer tool version to be registered. If it is about "
+                    "something else, correct that input first."
                 ),
                 http_status=error.http_status,
                 response_data=error.response_data,

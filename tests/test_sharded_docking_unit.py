@@ -41,6 +41,7 @@ from deeporigin.drug_discovery.sharded_docking import (
     DockingSettings,
     DockOutcome,
     _settle_duplicates,
+    _shared_input_advice,
     dock_in_shards,
 )
 from deeporigin.drug_discovery.structures.pocket import Pocket, PocketBox
@@ -51,7 +52,11 @@ from deeporigin.exceptions import (
     StageError,
 )
 from deeporigin.platform.constants import TERMINAL_STATES
-from deeporigin.utils.constants import DOCKING_COST_TOLERANCE
+from deeporigin.utils.constants import (
+    DOCKING_COST_TOLERANCE,
+    DOCKING_PER_LIGAND_CHECKS,
+    DOCKING_SHARED_INPUT_CHECKS,
+)
 from tests.ligand_registration_helpers import alcohols
 from tests.mock_server.faults import MockFaults
 from tests.test_docking_readback_unit import _ABSENT, FakeResults, pose_row
@@ -74,6 +79,16 @@ UNSUPPORTED_ELEMENT = (
     "ligand_pdbqt_unsupported_elements",
     "Ligand contains unsupported element B for PDBQT docking.",
 )
+POSE_WITHOUT_3D = (
+    "constrained_ligand_structure_3d",
+    "Structure file /work/reference/pose.sdf has no 3D coordinates (conformer required)",
+)
+"""What the tool says when the reference pose is flat: it does not say the input is the pose."""
+LIGAND_EMBED = (
+    "ligand_smiles_embed",
+    "Could not generate 3D coordinates for the ligand.",
+)
+"""A check that only a ligand can fail, and that the reference pose never goes through."""
 RESOLVE_LIGAND = (
     "input_entity_resolution",
     "Failed to resolve ligand L000: the platform did not answer.",
@@ -1809,6 +1824,19 @@ def listing_of(platform: FakePlatform) -> pd.DataFrame:
     )
 
 
+def test_the_docstring_of_the_dock_function_gives_the_three_reasons_the_rounds_stop_early() -> (
+    None
+):
+    """The rule that sends unscored ligands to another round names what ends the rounds before the setting does."""
+    text = " ".join((dock_in_shards.__doc__ or "").split())
+
+    assert (
+        "up to ``settings.max_gap_rounds`` times, unless the cost cap was reached, "
+        "a shard of the round could not be read, or every execution of the round "
+        "completed and not one ligand of the run has a score" in text
+    )
+
+
 def test_settle_duplicates_keeps_the_oldest_confirmed_twin_and_cancels_own_quotes() -> (
     None
 ):
@@ -3330,6 +3358,83 @@ def test_a_transient_resolution_error_is_absorbed_by_the_split() -> None:
     assert len(platform.of("confirm")) == 2
     assert outcome.stages[0].n_failed == 0
     assert not outcome.has_gaps
+
+
+def test_a_flat_reference_pose_is_named_as_a_possible_cause_when_every_create_is_rejected() -> (
+    None
+):
+    """The tool's message is the same for the pose as for a ligand, so the stop says the pose may be the cause."""
+    platform = FakePlatform(reject_all=POSE_WITHOUT_3D)
+    settings = DockingSettings(shard_size=8, max_rejected_fraction=0.05)
+
+    with pytest.raises(StageError) as info:
+        run_dock(platform, candidates_of(32), settings=settings)
+
+    footer = info.value.footer
+    assert "constrained_ligand_structure_3d also run on the reference pose" in footer
+    assert "look at the reference pose first" in footer
+    assert "call again with a new run id" in footer
+    assert "max_rejected_fraction" in info.value.user_message
+    assert platform.of("confirm") == []
+
+
+def test_the_isolation_limit_stop_names_the_reference_pose_too() -> None:
+    """The stop that reports too many creates to find the ligands gives the same hint."""
+    platform = FakePlatform(reject_all=POSE_WITHOUT_3D)
+    settings = DockingSettings(
+        shard_size=16, max_isolation_creates=6, max_rejected_fraction=1.0
+    )
+
+    with pytest.raises(StageError) as info:
+        run_dock(platform, candidates_of(16), settings=settings)
+
+    assert "max_isolation_creates" in info.value.user_message
+    assert "also run on the reference pose" in info.value.footer
+    assert platform.of("confirm") == []
+
+
+def test_a_stop_for_a_check_only_a_ligand_can_fail_does_not_point_at_the_pose() -> None:
+    """The hint belongs to the three checks the pose goes through; a ligand's own check does not get it."""
+    platform = FakePlatform(rejections={f"L{i:03d}": LIGAND_EMBED for i in range(32)})
+    settings = DockingSettings(shard_size=8, max_rejected_fraction=0.05)
+
+    with pytest.raises(StageError) as info:
+        run_dock(platform, candidates_of(32), settings=settings)
+
+    assert "ligand_smiles_embed=" in info.value.user_message
+    assert "reference pose" not in info.value.footer
+
+
+def test_the_advice_names_every_shared_check_that_was_failed_and_only_those() -> None:
+    """The helper reads the failed checks of all rejected ligands, in name order."""
+    assert _shared_input_advice([]) == ""
+    assert _shared_input_advice([("ligand_smiles_embed",)]) == ""
+    advice = _shared_input_advice(
+        [
+            ("ligand_pdbqt_unsupported_elements", "ligand_smiles_embed"),
+            ("constrained_ligand_structure_3d",),
+        ]
+    )
+    assert advice.startswith(
+        " constrained_ligand_structure_3d, ligand_pdbqt_unsupported_elements also "
+        "run on the reference pose"
+    )
+    assert "ligand_smiles_embed" not in advice
+
+
+def test_the_checks_the_reference_pose_goes_through_are_per_ligand_checks_without_a_ligand_in_their_message() -> (
+    None
+):
+    """They stay isolated by splitting (a subset of the per-ligand checks) and none of them is one that the message tells apart."""
+    assert DOCKING_SHARED_INPUT_CHECKS <= DOCKING_PER_LIGAND_CHECKS
+    assert DOCKING_SHARED_INPUT_CHECKS == {
+        "ligand_pdbqt_unsupported_elements",
+        "ligand_pdbqt_metal_only",
+        "constrained_ligand_structure_3d",
+    }
+    assert not DOCKING_SHARED_INPUT_CHECKS & set(
+        sharded_docking._LIGAND_MESSAGE_PREFIXES
+    )
 
 
 def test_isolation_is_bounded() -> None:

@@ -934,6 +934,21 @@ ligand, and rejects the request when it holds that ligand alone. So the check is
 only ever reported for a request of one ligand, where its message names that
 ligand."""
 
+DOCKING_SHARED_INPUT_CHECKS: frozenset[str] = frozenset(
+    {
+        "ligand_pdbqt_unsupported_elements",
+        "ligand_pdbqt_metal_only",
+        "constrained_ligand_structure_3d",
+    }
+)
+"""Names of per-ligand checks that the docking tool also makes for the reference pose.
+
+The problem does not say which input it is about, and unlike the three checks
+that name a ligand in their message, these say the same for a ligand as for the
+pose. A rejection by one of them is therefore isolated like any other
+per-ligand rejection, but a stop that reports it says the reference pose may be
+the cause."""
+
 DOCKING_PER_LIGAND_CHECKS: frozenset[str] = frozenset(
     {
         "ligand_smiles_parseable",
@@ -958,6 +973,9 @@ it says that the request itself is wrong, and splitting it would not help; so
 does one of the three that are made for the other inputs too
 (:data:`DOCKING_ENTITY_RESOLUTION_CHECK`, :data:`DOCKING_FILE_DOWNLOAD_CHECK`
 and :data:`DOCKING_UNSAFE_PATH_CHECK`) when its message does not name a ligand.
+Three more are made for the reference pose too, but their message is the same
+for the pose as for a ligand (:data:`DOCKING_SHARED_INPUT_CHECKS`), so they stay
+here and a stop that reports them names the pose as a possible cause.
 
 This is a copy of the tool's rules: a check the tool adds is unknown here until
 this package is released again, and a request rejected for it stops the call
