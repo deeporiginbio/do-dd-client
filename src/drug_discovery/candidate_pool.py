@@ -736,12 +736,11 @@ def attachment_sites(
     rules apply as for :func:`~deeporigin.drug_discovery.rgroup_decomposition.decompose_rgroups`
     (attachment labels, a core that must be found). That check is made on the
     standardised structure the candidates are kept in, in which a sulfoxide
-    written ``S=O`` reads ``[S+][O-]`` and a charged group is neutralised, so a
-    core that matches only the written hit is refused, and so is one that
-    matches only the standardised structure. A SMILES core is also tried in its
-    own standardised spelling there, so a sulfoxide is written ``S=O`` in the hit
-    and in the core; a SMARTS core is not, and uses ``~`` for the bond of such a
-    group. The core is then matched
+    written ``S=O`` reads ``[S+][O-]`` and a charged group is neutralised. A
+    SMILES core is tried there as written and in its own standardised spelling;
+    a SMARTS core is tried as written only, so it uses ``~`` for the bond of such
+    a group. The core must also match the hit as written, so a sulfoxide is
+    written the same way in the hit and in the core. The core is then matched
     against the hit with its attachment points removed: they mark open
     positions, so they must not have to match an atom, and a wildcard would
     otherwise match atoms of a neighbouring group. Atoms of the hit that are not
