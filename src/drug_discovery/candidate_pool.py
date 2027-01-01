@@ -26,10 +26,8 @@ from functools import partial
 import logging
 import re
 import reprlib
-import threading
 import time
 from typing import Any
-import warnings
 
 import numpy as np
 import pandas as pd
@@ -50,6 +48,9 @@ from deeporigin.drug_discovery.candidate_selection import (
     merge_candidates,
     normalize_structure,
     select_batch,
+)
+from deeporigin.drug_discovery.candidate_selection import (
+    _quiet as _quiet_helper_warnings,
 )
 from deeporigin.drug_discovery.rgroup_decomposition import (
     REASON_COLUMN,
@@ -1626,19 +1627,9 @@ def _fixed_order(frame: pd.DataFrame) -> pd.DataFrame:
     return frame.loc[order].reset_index(drop=True)
 
 
-# The filters of the warnings module belong to the whole process. A context
-# manager that changes them puts back the filters that its own thread saw when it
-# entered, so when the regions of two threads overlap without one lying inside the
-# other (the thread that entered first also leaves first), the thread that leaves
-# last puts back a list that still holds the ignore rule of the first, and the
-# rule stays for good. One thread at a time enters the regions below.
-_QUIET_HELPERS = threading.RLock()
-
-
 def _collapse_duplicates(frame: pd.DataFrame, *, ledger: _Ledger) -> pd.DataFrame:
     """Key rows on their normalised structure, list the unusable ones and merge the rest."""
-    with _QUIET_HELPERS, warnings.catch_warnings():
-        warnings.simplefilter("ignore", UserWarning)
+    with _quiet_helper_warnings():
         keyed = deduplicate(
             frame,
             smiles_column=_SMILES,
@@ -1905,8 +1896,7 @@ def _cut_to_budget(
 ) -> pd.DataFrame:
     """Choose the rows to keep within the budget; the rest are removed as below budget."""
     pool = frame.drop(columns=[_MOL])
-    with _QUIET_HELPERS, warnings.catch_warnings():
-        warnings.simplefilter("ignore", UserWarning)
+    with _quiet_helper_warnings():
         chosen = select_batch(
             pool,
             request.budget,
