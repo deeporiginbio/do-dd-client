@@ -50,7 +50,6 @@ import logging
 import math
 import threading
 import time
-from types import MappingProxyType
 from typing import Any, Literal, get_args
 
 from beartype.roar import BeartypeException
@@ -433,6 +432,73 @@ def _finite_number(name: str, value: Any, *, positive: bool = False) -> float:
     return number
 
 
+class _ModeNumbers(Mapping[str, float]):
+    """A read-only mapping of mode to number that can be copied, pickled and hashed.
+
+    A :class:`types.MappingProxyType` is read-only too, but neither it nor a
+    settings object that holds one can be copied or pickled.
+    """
+
+    __slots__ = ("_pairs",)
+
+    def __init__(self, numbers: Mapping[str, float]) -> None:
+        """Keep the numbers in the order they are given.
+
+        Args:
+            numbers: Mode to number.
+        """
+        self._pairs = tuple(numbers.items())
+
+    def __getitem__(self, mode: str) -> float:
+        """Return the number of a mode.
+
+        Args:
+            mode: The mode.
+
+        Returns:
+            Its number.
+
+        Raises:
+            KeyError: If the mode has none.
+        """
+        for key, number in self._pairs:
+            if key == mode:
+                return number
+        raise KeyError(mode)
+
+    def __iter__(self) -> Iterator[str]:
+        """Iterate over the modes, in the order they were given.
+
+        Returns:
+            An iterator of modes.
+        """
+        return (key for key, _ in self._pairs)
+
+    def __len__(self) -> int:
+        """Return how many modes have a number.
+
+        Returns:
+            The count.
+        """
+        return len(self._pairs)
+
+    def __hash__(self) -> int:
+        """Hash what equality compares, the modes with their numbers, in any order.
+
+        Returns:
+            The hash.
+        """
+        return hash(frozenset(self._pairs))
+
+    def __repr__(self) -> str:
+        """Show the mapping as a dict.
+
+        Returns:
+            The text.
+        """
+        return repr(dict(self._pairs))
+
+
 def _mode_numbers(
     name: str, value: Any, modes: Sequence[str]
 ) -> float | Mapping[str, float]:
@@ -455,9 +521,9 @@ def _mode_numbers(
     if set(value) != set(modes):
         raise ValueError(
             f"{name} as a mapping must name every mode of search.modes once, "
-            f"{sorted(modes)}{_GOT}{sorted(value)}"
+            f"{sorted(modes)}{_GOT}{sorted(value, key=str)}"
         )
-    return MappingProxyType(
+    return _ModeNumbers(
         {mode: _finite_number(f"{name}[{mode!r}]", value[mode]) for mode in modes}
     )
 
@@ -567,9 +633,12 @@ class SearchSettings:
             what counts as similar differs between the methods.
         tool_version: The search tool version, or ``None`` for the SDK's pin.
         timeout_seconds: How long to wait for one free step to finish. It bounds
-            every step the plan waits for, the enumerations included, because
-            they have no wait of their own. The step keeps running on the
-            platform when this runs out, and the next call picks it up.
+            the wait for a search and for an enumeration that is already
+            running. A new enumeration is created with one request that returns
+            when the enumeration is done, so this setting does not bound it: the
+            SDK's own limit for creating a tool execution, 600 seconds, does.
+            The step keeps running on the platform when a wait runs out, and
+            the next call picks it up.
     """
 
     modes: tuple[str, ...] = ("ECFP4", "MCS")
@@ -634,8 +703,11 @@ class SearchSettings:
 class EnumerationSettings:
     """How analogues of the hit are enumerated, one execution per site.
 
-    There is no wait here: how long one enumeration is waited for is
-    :attr:`SearchSettings.timeout_seconds`, which bounds every free step.
+    There is no wait of its own here. A new enumeration is created with one
+    request that returns when it is done, which the SDK's limit for creating a
+    tool execution (600 seconds) bounds and
+    :attr:`SearchSettings.timeout_seconds` does not; an enumeration that is
+    already running is waited for up to that setting.
 
     Attributes:
         enabled: Whether to enumerate at all. ``False`` skips the stage: no site
@@ -685,7 +757,10 @@ class EnumerationSettings:
             raise ValueError(
                 f"enumeration.enabled must be a bool, got {self.enabled!r}"
             )
-        if self.job_type not in ENUMERATOR_MMP_JOB_TYPES:
+        if (
+            not isinstance(self.job_type, str)
+            or self.job_type not in ENUMERATOR_MMP_JOB_TYPES
+        ):
             raise ValueError(
                 f"enumeration.job_type must be one of "
                 f"{sorted(ENUMERATOR_MMP_JOB_TYPES)}{_GOT}{self.job_type!r}"
@@ -1663,9 +1738,14 @@ class _StepFactory:
         Rebuilding moves the client it is given to the project written in the
         DTO, and the other worker thread reads and creates against the run's
         client at the same time, without a lock it could take. The rebuild is
-        therefore given a copy of that client: the shared one keeps the run's
-        project throughout, and the copy is put on the run's project before the
-        results are read through it.
+        therefore given a shallow copy of that client, so the move is made on
+        the copy: the shared one keeps the run's project throughout, and the
+        copy is put on the run's project again afterwards. The copy shares the
+        service objects of the run's client, which read the project of the run's
+        client, so what the tool object reads through them is scoped by the
+        run's project. That is the project of the execution too, because a run
+        adopts only executions of its own project. The copy shares the
+        connection of the run's client and must never be closed.
 
         Args:
             cls: The tool class.
@@ -2901,9 +2981,13 @@ class CandidateWorkflow:
 
         Two worker threads of an explicit pool (never a ``with`` block, which would
         wait for the slowest worker on an interrupt) carry the two stages. An
-        interrupt sets the stop flag, which a worker reads between two wait
-        slices, so its wait ends within a slice of the interrupt, and stops with
-        a message that names the run id.
+        interrupt sets the stop flag, which a worker reads before it creates a
+        step and between two wait slices, so a wait ends within a slice of the
+        interrupt, and the call stops with a message that names the run id. A
+        request that is already in flight is not cancelled: a worker that is
+        inside the request that creates an enumeration stays there until the
+        platform answers or the request limit is reached, and the process waits
+        for it when it exits.
 
         Returns:
             The outcomes of the searches and of the enumerations.
