@@ -4085,8 +4085,12 @@ def dock_in_shards(
        ingested. A failed shard is read like any other: ligands that have a
        pose keep it.
     5. Results are read by ligand. The ligands of a round that have no score are
-       docked again in the next round, up to ``settings.max_gap_rounds`` times.
-       A shard that failed with no result for any ligand is docked again once at
+       docked again in the next round, up to ``settings.max_gap_rounds`` times,
+       unless the cost cap was reached, a shard of the round could not be read,
+       or every execution of the round completed and not one ligand of the run
+       has a score (the results may be unreadable rather than missing); the
+       ligands that a further round would have docked are then reported, not
+       docked. A shard that failed with no result for any ligand is docked again once at
        half the size (not below the smallest shard size), and a second time of
        the same is an error. Those ligands are planned after the others of the
        round, so that a cap that runs out leaves them undocked first.

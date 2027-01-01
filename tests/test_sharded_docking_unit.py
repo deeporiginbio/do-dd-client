@@ -1677,6 +1677,19 @@ def listing_of(platform: FakePlatform) -> pd.DataFrame:
     )
 
 
+def test_the_docstring_of_the_dock_function_gives_the_three_reasons_the_rounds_stop_early() -> (
+    None
+):
+    """The rule that sends unscored ligands to another round names what ends the rounds before the setting does."""
+    text = " ".join((dock_in_shards.__doc__ or "").split())
+
+    assert (
+        "up to ``settings.max_gap_rounds`` times, unless the cost cap was reached, "
+        "a shard of the round could not be read, or every execution of the round "
+        "completed and not one ligand of the run has a score" in text
+    )
+
+
 def test_settle_duplicates_keeps_the_oldest_confirmed_twin_and_cancels_own_quotes() -> (
     None
 ):
