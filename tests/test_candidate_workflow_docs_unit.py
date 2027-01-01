@@ -774,6 +774,40 @@ def test_the_page_says_which_structures_registration_does_not_send_and_how_it_ma
     )
 
 
+def test_the_page_shows_where_the_errors_it_names_are_imported_from():
+    """Each error type the page names is in ``deeporigin.exceptions``, and the page shows the import."""
+    text = _unwrapped_page()
+    exceptions = importlib.import_module("deeporigin.exceptions")
+    named = set(re.findall(r"`([A-Za-z]+Error)`", text)) - {"ValueError"}
+
+    assert named == {
+        "ApprovalError",
+        "RegistrationError",
+        "RunMismatchError",
+        "StageError",
+        "TokenExpiryError",
+    }
+    assert all(name in exceptions.__all__ for name in named)
+    assert (
+        "The errors this page names are imported from `deeporigin.exceptions`: "
+        "```python from deeporigin.exceptions import ( ApprovalError, "
+        "RegistrationError, RunMismatchError, StageError, TokenExpiryError, ) ```"
+    ) in text
+
+
+def test_the_two_pages_point_to_the_notebooks_that_run_their_steps_offline():
+    """Both notebooks exist, and the pages name them by path, as the other pages do."""
+    root = PAGE.parent.parent.parent.parent
+    for page, notebook in (
+        (PAGE, "candidate-workflow.ipynb"),
+        (SELECTION_PAGE, "candidate-selection.ipynb"),
+    ):
+        assert (root / "docs" / "notebooks" / "clean" / notebook).is_file()
+        assert f"`docs/notebooks/clean/{notebook}`" in " ".join(
+            page.read_text(encoding="utf-8").split()
+        )
+
+
 def test_the_page_says_a_round_that_scored_nothing_is_not_docked_again():
     """Every execution completed and no ligand of the run has a score: the page says the rounds stop."""
     text = _unwrapped_page()

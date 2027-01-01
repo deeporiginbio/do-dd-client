@@ -19,6 +19,10 @@ from deeporigin.drug_discovery.candidate_selection import (
 )
 ```
 
+!!! tip "Notebook"
+    The `docs/notebooks/clean/candidate-selection.ipynb` notebook runs these
+    steps on a small table.
+
 ## What you provide and what you get back
 
 You provide one `DataFrame` per source of compounds. Each needs a column of

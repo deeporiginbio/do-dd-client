@@ -31,6 +31,24 @@ To run it you need:
 The calls that talk to the platform need you to be
 [authenticated](../../how-to/auth.md).
 
+The errors this page names are imported from `deeporigin.exceptions`:
+
+```python
+from deeporigin.exceptions import (
+    ApprovalError,
+    RegistrationError,
+    RunMismatchError,
+    StageError,
+    TokenExpiryError,
+)
+```
+
+!!! tip "Notebook"
+    The `docs/notebooks/clean/candidate-workflow.ipynb` notebook runs, on your
+    machine and without authentication, the steps that cost nothing: assembling
+    the candidates, the reason each row is removed, and the screen of the docking
+    input.
+
 ## Choose a run id and keep it
 
 The run id names the run. Every step of the chain is an execution on the
