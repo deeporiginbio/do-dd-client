@@ -6449,6 +6449,26 @@ def test_the_advice_after_an_estimate_stop_says_what_a_run_id_allows(
     assert "nothing has been docked" in footer
 
 
+@pytest.mark.parametrize(
+    ("price", "advised"),
+    [(1.234562, "7.40738"), (0.5, "3"), (1.0, "6")],
+)
+def test_the_cap_advised_after_an_estimate_stop_is_not_below_the_estimate(
+    monkeypatch: pytest.MonkeyPatch, price: float, advised: str
+) -> None:
+    """The amount is rounded up where it is cut to six digits, so a cap set to it is not refused again."""
+    setup = rig(monkeypatch, n=6)
+
+    with pytest.raises(ApprovalError) as raised:
+        setup.workflow.run(max_cost=0.1, unit_price=price)
+
+    text = raised.value.footer.split("at least ")[1].split(" and call again")[0]
+    assert text == advised
+    again = rig(monkeypatch, n=6)
+    again.workflow.run(max_cost=float(text), unit_price=price)
+    assert len(again.registration.calls) == 1
+
+
 def test_run_uses_the_price_an_earlier_plan_read_and_a_given_price_wins(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

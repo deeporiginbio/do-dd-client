@@ -45,6 +45,7 @@ from contextlib import contextmanager
 import copy
 from dataclasses import dataclass, replace
 from datetime import datetime
+from decimal import ROUND_CEILING, Decimal
 import logging
 import math
 import threading
@@ -378,6 +379,26 @@ def _is_finite(value: Any) -> bool:
         return math.isfinite(value)
     except OverflowError:
         return False
+
+
+def _not_below(value: float) -> str:
+    """Write a number with at most six significant digits, rounded up.
+
+    The usual short form rounds to the nearest, so an amount advised as it
+    prints could be below the amount it was advised for, and be refused again.
+
+    Args:
+        value: The number.
+
+    Returns:
+        The text, whose number is not below ``value``.
+    """
+    text = f"{value:g}"
+    if float(text) >= value:
+        return text
+    exact = Decimal(repr(value))
+    step = Decimal(1).scaleb(exact.adjusted() - 5)
+    return f"{float(exact.quantize(step, rounding=ROUND_CEILING)):g}"
 
 
 def _finite_number(name: str, value: Any, *, positive: bool = False) -> float:
@@ -3454,7 +3475,7 @@ class CandidateWorkflow:
             cap=cap,
             stage=_STAGE_REGISTER,
             fix=(
-                f"Raise max_cost to at least {estimate:g} and call again with the "
+                f"Raise max_cost to at least {_not_below(estimate)} and call again with the "
                 f"same run id, or lower budget (now {self._budget}) and call "
                 "again: nothing has been docked under this run id, so a smaller "
                 "pool is accepted. Once docking has started, a pool that changed "
