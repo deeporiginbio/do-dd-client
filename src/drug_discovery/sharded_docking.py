@@ -32,8 +32,9 @@ and its rules are the reason this module exists:
   inputs, so a run that is called again adopts what exists and creates only what
   is missing, and the cost ledger is re-derived from the executions before every
   wave. Two executions can still carry one name (nothing on the platform stops
-  it): the oldest proceeds and a younger twin that is still only a quote is
-  cancelled before any confirm.
+  it): the oldest one that was confirmed proceeds, or the oldest when none was,
+  and a quote of this driver's that does not proceed is cancelled before any
+  confirm.
 - Results are read by ligand after ingestion has finished. A ligand has a score
   or it does not; the status of the execution never decides it.
 """
@@ -1674,20 +1675,25 @@ def _execution_ids_upto(rows: pd.DataFrame, last_round: int) -> list[str]:
 
 
 def _live_groups(rows: pd.DataFrame) -> dict[str, list[tuple[str, str]]]:
-    """Group the live docking executions by name, oldest first.
+    """Group the live docking executions by name, the one that proceeds first.
 
     Args:
         rows: The run's executions.
 
     Returns:
         For each docking name, the ``(execution_id, status)`` of the executions
-        that are not failed, cancelled or refused, ordered by creation time and id.
+        that are not failed, cancelled or refused. The ones whose quote was
+        confirmed come first, then the ones that are still only a quote, each
+        kind ordered by creation time and id, so the first is the oldest
+        execution that is already paid for, or the oldest quote when none is.
     """
     docking = _docking_rows(rows)
     live = docking[~docking[_STATUS].isin(_DEAD_STATUSES)]
     groups: dict[str, list[tuple[str, str]]] = {}
     for _, row in order_executions(live).iterrows():
         groups.setdefault(row[_NAME], []).append((row[_EXECUTION_ID], row[_STATUS]))
+    for group in groups.values():
+        group.sort(key=lambda item: item[1] == _QUOTED)
     return groups
 
 
@@ -1697,10 +1703,11 @@ def _settle_duplicates(
     """Decide which execution of each name proceeds and which of ours to cancel.
 
     Names are not unique on the platform, so two executions can carry one name.
-    Only the oldest live one (by creation time, then id) proceeds. A younger one
-    that this driver created and that is still only a quote is cancelled; a
-    younger one that is already confirmed or running, or that another driver
-    created, is not touched.
+    Only one live execution proceeds: the oldest (by creation time, then id)
+    whose quote was confirmed, because it is already paid for, or the oldest
+    when none was. Any other one that this driver created and that is still only
+    a quote is cancelled, whether it is older or younger; one that is already
+    confirmed or running, or that another driver created, is not touched.
 
     Args:
         rows: The run's executions, as
@@ -1710,7 +1717,7 @@ def _settle_duplicates(
 
     Returns:
         A mapping from each docking name with a live execution to the id of the
-        one that proceeds, and the ids of this driver's younger quotes to cancel.
+        one that proceeds, and the ids of this driver's other quotes to cancel.
     """
     keep: dict[str, str] = {}
     cancel: list[str] = []
@@ -1724,14 +1731,14 @@ def _settle_duplicates(
     return keep, cancel
 
 
-def _younger_ids(rows: pd.DataFrame) -> set[str]:
-    """Return the live docking executions that have an older live one of their name.
+def _set_aside_ids(rows: pd.DataFrame) -> set[str]:
+    """Return the live docking executions that another live one of their name replaces.
 
     Args:
         rows: The run's executions.
 
     Returns:
-        The ids of the younger duplicates, whoever created them.
+        The ids of the duplicates that do not proceed, whoever created them.
     """
     return {
         execution_id
@@ -2929,10 +2936,11 @@ class _Driver:
     # duplicates and the gate
 
     def _settle(self, shards: list[_Shard], rows: pd.DataFrame) -> None:
-        """Let only the oldest execution of each name proceed, and refresh the shards.
+        """Let only one execution of each name proceed, and refresh the shards.
 
-        This driver's younger quotes of a name that already has an older live
-        execution are cancelled now, before any confirm. Every twin that was
+        The one that proceeds is the oldest whose quote was confirmed, or the
+        oldest when none was. This driver's other quotes of a name that has one
+        are cancelled now, before any confirm. Every twin that was
         seen is kept in the count, which a later round cannot lower: one that
         this driver cancelled is dead by the next listing, and a round that
         meets none does not undo a round that met one. Each shard is then
@@ -2947,7 +2955,7 @@ class _Driver:
         keep, cancel = _settle_duplicates(rows, self._own_ids)
         for execution_id in cancel:
             self._cancel_id(execution_id)
-        self._duplicate_ids |= _younger_ids(rows)
+        self._duplicate_ids |= _set_aside_ids(rows)
         self.n_duplicates = len(self._duplicate_ids)
         by_id = rows.set_index(_EXECUTION_ID, drop=False)
         for shard in shards:
@@ -4089,8 +4097,9 @@ def dock_in_shards(
     each wave, so a resumed call cannot spend the cap twice. One live call per
     run id is the supported mode: two calls running together can both create the
     same shard in the milliseconds between listing and creating. The oldest
-    execution of a name proceeds and a younger quote of this call's is cancelled
-    before any confirm, but a younger execution that is already confirmed is left
+    execution of a name whose quote was confirmed proceeds, or the oldest when
+    none was, and a quote of this call's that does not proceed is cancelled
+    before any confirm, but a second execution that is already confirmed is left
     to run and billed (it is counted in the stage notes as ``duplicates``).
 
     The cost cap is only as good as the listing. A listing that is not a list,
