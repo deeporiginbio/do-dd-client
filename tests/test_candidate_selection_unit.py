@@ -9,6 +9,7 @@ import math
 import subprocess
 import sys
 import textwrap
+import threading
 import warnings
 
 from beartype.roar import BeartypeCallHintParamViolation
@@ -3811,3 +3812,82 @@ def test_deduplicate_returns_exactly_the_columns_it_promises() -> None:
     assert list(deduplicate(out.set_index("smiles", drop=False)).columns) == list(
         out.columns
     )
+
+
+# -- warnings that one thread asks not to see ---------------------------------
+
+
+def _warning_calls() -> list:
+    """Calls that each raise one warning, one for every place the module warns."""
+    excluded = pd.DataFrame({"smiles": ["CCO", "not a smiles"], "score": [1.0, 2.0]})
+    mixed = pd.DataFrame({"smiles": ["CCO", "CCN"], "score": [1.0, "x"]})
+    unscored = pd.DataFrame({"smiles": ["CCO", "CCN"], "score": [None, None]})
+    held = _pool(["CCO", "CCN"])
+    held[STRUCTURE_KEY_COLUMN] = ["LIG-1", "LIG-2"]
+    return [
+        lambda: deduplicate(excluded),
+        lambda: select_batch(excluded, 1),
+        lambda: deduplicate(mixed, score_column="score"),
+        lambda: select_batch(unscored, 1, score_column="score"),
+        lambda: deduplicate(held),
+    ]
+
+
+@pytest.mark.parametrize("index", range(5))
+def test_a_thread_can_keep_the_warnings_of_its_own_calls_from_being_shown(
+    index: int,
+) -> None:
+    """Every place that warns is covered, and the warning is back when the block ends."""
+    call = _warning_calls()[index]
+    with warnings.catch_warnings(record=True) as shown:
+        warnings.simplefilter("always")
+        call()
+        with candidate_selection._quiet():
+            call()
+        call()
+    assert len(shown) == 2
+
+
+def test_quiet_is_a_property_of_the_thread_that_asked_for_it() -> None:
+    """A call that another thread makes meanwhile still warns."""
+    call = _warning_calls()[0]
+    with warnings.catch_warnings(record=True) as shown:
+        warnings.simplefilter("always")
+        with candidate_selection._quiet():
+            other = threading.Thread(target=call)
+            other.start()
+            other.join(30)
+            call()
+    assert len(shown) == 1
+
+
+def test_quiet_blocks_nest_and_end_with_the_error_that_leaves_them() -> None:
+    """Only the outermost block turns the warnings back on, and an error turns them on too."""
+    call = _warning_calls()[0]
+    with warnings.catch_warnings(record=True) as shown:
+        warnings.simplefilter("always")
+        with candidate_selection._quiet():
+            with candidate_selection._quiet():
+                call()
+            call()
+        assert shown == []
+        with pytest.raises(RuntimeError, match="boom"):
+            with candidate_selection._quiet():
+                raise RuntimeError("boom")
+        call()
+    assert len(shown) == 1
+
+
+def test_quiet_leaves_the_warning_filters_of_the_process_alone() -> None:
+    """Those belong to every thread, and a rule that one thread puts back can be undone by another."""
+    before = list(warnings.filters)
+    held = warnings.filters
+    call = _warning_calls()[0]
+    with candidate_selection._quiet():
+        assert warnings.filters is held
+        assert list(warnings.filters) == before
+        call()
+        assert warnings.filters is held
+        assert list(warnings.filters) == before
+    assert warnings.filters is held
+    assert list(warnings.filters) == before
