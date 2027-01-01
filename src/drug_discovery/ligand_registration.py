@@ -1601,6 +1601,8 @@ def register_ligands(
     """
     _check_candidates(candidates)
     _check_settings(chunk_size, ligand_headroom, max_unresolved_fraction, max_workers)
+    if not isinstance(allow_merges, bool):
+        raise ValueError(f"allow_merges must be a bool, got {allow_merges!r}.")
     _check_run(client, project_id, run_id)
     registrar = _Registrar(
         client,

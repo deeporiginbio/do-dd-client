@@ -1044,6 +1044,9 @@ def test_duplicate_structure_keys_are_rejected() -> None:
         ({"max_unresolved_fraction": 1.1}, "max_unresolved_fraction"),
         ({"max_unresolved_fraction": "0.1"}, "max_unresolved_fraction"),
         ({"max_workers": 0}, "max_workers"),
+        ({"allow_merges": "no"}, "allow_merges"),
+        ({"allow_merges": 1}, "allow_merges"),
+        ({"allow_merges": None}, "allow_merges"),
     ],
 )
 def test_invalid_settings_are_rejected_before_any_call(
