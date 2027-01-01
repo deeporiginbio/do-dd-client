@@ -1986,6 +1986,24 @@ def test_fused_substituent_is_flagged_and_counted_once_in_an_ok_row():
     assert [bool(v) for v in kept["rgroup_fused"]] == [True, False]
 
 
+def test_the_fused_examples_of_the_module_docstring_hold():
+    # indole keeps the status ok; naphthalene matches the core twice
+    doc = " ".join((rgd_module.__doc__ or "").split())
+    indole = decompose_rgroups(_frame(["c1ccc2[nH]ccc2c1"]), core=BENZENE_CORE)
+    naphthalene = decompose_rgroups(_frame(["c1ccc2ccccc2c1"]), core="c1ccccc1")
+    allowed = decompose_rgroups(
+        _frame(["c1ccc2ccccc2c1"]), core="c1ccccc1", allow_multiple_matches=True
+    )
+
+    assert "five-membered ring of indole against a benzene core" in doc
+    assert list(indole["rgroup_status"]) == ["ok"]
+    assert [bool(v) for v in indole["rgroup_fused"]] == [True]
+    assert "naphthalene against a benzene core is fused in the same way" in doc
+    assert list(naphthalene["rgroup_status"]) == ["ambiguous"]
+    assert [bool(v) for v in naphthalene["rgroup_fused"]] == [True]
+    assert list(allowed["rgroup_status"]) == ["ok"]
+
+
 def test_two_substituents_in_one_cell_are_counted_separately_and_not_fused():
     # a dotted cell is two substituents, each with one attachment point
     out = decompose_rgroups(_frame(["CC1(C)CCCCC1"]), core="C1CCCCC1")
