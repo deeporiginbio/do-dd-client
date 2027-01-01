@@ -515,11 +515,13 @@ class Enumerator(Execution, SyncExecutableMixin):
     def _submit(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Create the execution, explaining a rejection the tool version can cause.
 
-        The pinned tool version is a bare major, which the platform resolves to
+        The default tool version is a bare major, which the platform resolves to
         the newest registered release of that major. ``target_count`` and
         ``seed`` are therefore accepted by the SDK but refused by an environment
         where only an older release is registered, with a message that names no
-        version. A request the platform refuses is refused with a status of 400
+        version. A caller that pinned a full version is told that the release it
+        names has to be that new, because nothing resolves it to a newer one. A
+        request the platform refuses is refused with a status of 400
         for other reasons as well, and its message does not always say which
         input it is about, so the explanation is given as what to do if the
         message is about those inputs, and the platform's own words come first.
@@ -546,21 +548,33 @@ class Enumerator(Execution, SyncExecutableMixin):
             if error.http_status != 400 or not sampling:
                 raise
             asked = " and ".join(f"{name}={value}" for name, value in sampling.items())
+            if "." in self.tool_version:
+                version_note = (
+                    f"tool_version={self.tool_version!r} was pinned by the "
+                    "caller, so the release it names has to be that new."
+                )
+                newer = (
+                    f"pin enumerator {ENUMERATOR_SAMPLING_INPUTS_MIN_VERSION} or newer"
+                )
+            else:
+                version_note = (
+                    f"tool_version={self.tool_version!r} resolves to the newest "
+                    "registered release of that major version, so an "
+                    "environment still on an older one refuses them."
+                )
+                newer = "ask for the newer tool version to be registered"
             raise DeepOriginException(
                 title="Enumerator rejected the request",
                 message=(
                     f"{error.user_message} This enumeration sets {asked}, and "
                     f"those inputs need enumerator "
                     f"{ENUMERATOR_SAMPLING_INPUTS_MIN_VERSION} or newer to be "
-                    f"registered. tool_version={self.tool_version!r} resolves to "
-                    "the newest registered release of that major version, so an "
-                    "environment still on an older one refuses them."
+                    f"registered. {version_note}"
                 ),
                 fix=(
                     "If the message above is about target_count or seed, leave "
-                    "them out, or ask for the newer tool version to be "
-                    "registered. If it is about something else, correct that "
-                    "input first."
+                    f"them out, or {newer}. If it is about something else, "
+                    "correct that input first."
                 ),
                 http_status=error.http_status,
                 response_data=error.response_data,
