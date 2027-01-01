@@ -2624,7 +2624,8 @@ class _Driver:
         and the work that has not started is cancelled before the error goes on.
         When several workers fail in the same wait, the error that goes on is a
         platform restriction if there is one, and otherwise the error of the
-        worker that was submitted first; the others are logged.
+        worker that was submitted first, except that an error that only says
+        the driver was stopped goes last; the others are logged.
 
         Args:
             pending: The futures to wait for, in the order they were submitted.
