@@ -77,6 +77,7 @@ from deeporigin.drug_discovery.candidate_selection import (
     normalize_structure,
 )
 from deeporigin.drug_discovery.constrained_docking import ConstrainedDocking
+from deeporigin.drug_discovery.docking_common import resolve_docking_box_geometry
 from deeporigin.drug_discovery.docking_prescreen import screen_for_docking
 from deeporigin.drug_discovery.enumerator import Enumerator
 from deeporigin.drug_discovery.ligand_registration import (
@@ -2249,8 +2250,8 @@ class CandidateWorkflow:
         Raises:
             ValueError: If an argument is of the wrong type or outside its range
                 (the message names it; the protein, the pocket and the reference
-                pose are not type-checked here, and a wrong one fails when the
-                run first uses it), the core does not match the hit or the hit
+                pose are not type-checked here, and ``run`` checks them before it
+                does anything), the core does not match the hit or the hit
                 has no group outside it, or no project is given.
             RunMismatchError: If this run id is already bound to another project
                 in this session.
@@ -2521,16 +2522,20 @@ class CandidateWorkflow:
         return price
 
     def _require_dockable_inputs(self) -> None:
-        """Check that the docking step will have the structure files it needs.
+        """Check that the docking step will have the inputs it needs.
 
         The tool docks against the structure file of the hit and of the
         reference pose, and a structure built from a string alone has none, not
-        even once it is registered. The check is made before anything is done,
-        so a run that could never dock does not create ligands first.
+        even once it is registered. The protein must be registered or able to
+        be, and the pocket must give a docking box. The check is made before
+        anything is done, so a run that could never dock does not create ligands
+        first.
 
         Raises:
             ValueError: If the hit or the reference pose has no structure file
-                on the platform and none to upload.
+                on the platform and none to upload, the protein has neither an
+                id nor a way to be registered, or the pocket gives no usable
+                docking box.
         """
         for name, entity in (
             ("reference_ligand", self._reference_ligand),
@@ -2547,6 +2552,22 @@ class CandidateWorkflow:
                 "once it is registered. Build it from a file, or read it back "
                 "from the platform, before the run. Nothing was done."
             )
+        if not (
+            getattr(self._protein, "id", None)
+            or callable(getattr(self._protein, "sync", None))
+        ):
+            raise ValueError(
+                "protein has neither an id nor a way to be registered: pass a "
+                "Protein, built from a file or read back from the platform. "
+                "Nothing was done."
+            )
+        try:
+            resolve_docking_box_geometry(self._pocket, use_inferred_obb=False)
+        except (AttributeError, TypeError, ValueError) as error:
+            raise ValueError(
+                f"pocket gives no usable docking box ({error}): pass a Pocket "
+                "with a center and a box size or a volume. Nothing was done."
+            ) from error
 
     def _require_probe_inputs_on_platform(self) -> None:
         """Check that the price probe has nothing to upload or register.

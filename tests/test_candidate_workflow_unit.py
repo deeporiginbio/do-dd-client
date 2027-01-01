@@ -144,6 +144,18 @@ def hit_ligand(smiles: str = HIT) -> Ligand:
     return ligand
 
 
+def fake_pocket() -> SimpleNamespace:
+    """Return a pocket that has the geometry a docking box is made from."""
+    return SimpleNamespace(
+        volume=1000.0,
+        box=None,
+        box_size_x=20.0,
+        box_size_y=20.0,
+        box_size_z=20.0,
+        get_center=lambda: np.array([1.0, 2.0, 3.0]),
+    )
+
+
 def make_workflow(**overrides: Any) -> CandidateWorkflow:
     """Build a workflow with valid arguments, changing the ones given.
 
@@ -152,7 +164,7 @@ def make_workflow(**overrides: Any) -> CandidateWorkflow:
     """
     kwargs: dict[str, Any] = {
         "protein": SimpleNamespace(id="protein-1"),
-        "pocket": SimpleNamespace(),
+        "pocket": fake_pocket(),
         "reference_ligand": hit_ligand(),
         "reference_pose": SimpleNamespace(remote_path="poses/hit.sdf"),
         "core": CORE,
@@ -3731,6 +3743,25 @@ def test_plan_rejects_both_price_sources(monkeypatch: pytest.MonkeyPatch) -> Non
         ({"reference_ligand": Ligand.from_smiles(HIT)}, "reference_ligand"),
         ({"reference_pose": SimpleNamespace()}, "reference_pose"),
         ({"reference_pose": SimpleNamespace(remote_path=None)}, "reference_pose"),
+        ({"protein": None}, "protein"),
+        ({"protein": "brd4.pdb"}, "protein"),
+        ({"protein": SimpleNamespace(id=None)}, "protein"),
+        ({"pocket": None}, "pocket"),
+        ({"pocket": "pocket-1"}, "pocket"),
+        ({"pocket": SimpleNamespace()}, "pocket"),
+        (
+            {
+                "pocket": SimpleNamespace(
+                    volume=None,
+                    box=None,
+                    box_size_x=None,
+                    box_size_y=None,
+                    box_size_z=None,
+                    get_center=lambda: np.array([0.0, 0.0, 0.0]),
+                )
+            },
+            "pocket",
+        ),
     ],
 )
 def test_run_refuses_an_input_the_docking_tool_has_no_file_for_before_anything(
@@ -3746,6 +3777,36 @@ def test_run_refuses_an_input_the_docking_tool_has_no_file_for_before_anything(
     assert setup.free_calls == []
     assert setup.registration.calls == [] and setup.docking.calls == []
     assert setup.platform.entities.requests == []
+
+
+def test_run_accepts_a_protein_that_is_not_registered_yet(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A protein without an id is registered by the docking step, so the run goes on."""
+    protein = SimpleNamespace(id=None, sync=lambda **kwargs: None)
+    setup = rig(monkeypatch, n=3, protein=protein)
+
+    setup.workflow.run(max_cost=100.0)
+
+    assert len(setup.docking.calls) == 1
+
+
+def test_the_pocket_is_checked_the_way_the_docking_step_reads_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The check resolves the box with the lab-frame sizes, as the docking step does."""
+    seen: list[tuple[Any, bool]] = []
+
+    def record(pocket: Any, *, use_inferred_obb: bool = True) -> tuple[list, list]:
+        seen.append((pocket, use_inferred_obb))
+        return [0.0, 0.0, 0.0], [20.0, 20.0, 20.0]
+
+    monkeypatch.setattr(candidate_workflow, "resolve_docking_box_geometry", record)
+    setup = rig(monkeypatch, n=3)
+
+    setup.workflow.run(max_cost=100.0)
+
+    assert seen[0] == (setup.workflow._pocket, False)
 
 
 def test_run_accepts_an_input_whose_file_is_still_local(
