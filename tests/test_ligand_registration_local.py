@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import threading
+
 import pandas as pd
 import pytest
 
@@ -235,6 +237,54 @@ def test_mock_existing_ligand_under_another_spelling_is_adopted_by_canonical_loo
     assert found["matched_on"].tolist() == ["canonical_smiles"]
 
 
+def test_mock_a_structure_written_another_way_is_found_and_not_merged_into() -> None:
+    """The project holds the canonical spelling and the key is another one: adopted, not merged."""
+    run_id, project = new_run_id(), new_project_id()
+    create_rows(run_client(new_run_id(), project), [ETHANOL], name="THEIR-LIGAND")
+    rc = run_client(run_id, project)
+    candidates = pd.DataFrame(
+        {
+            "candidate_id": ["abcdefgh-000000"],
+            "structure_key": [ETHANOL_OTHER_SPELLING],
+            "source": ["s"],
+        }
+    )
+
+    found = find_ligands(rc, [ETHANOL_OTHER_SPELLING], project_id=project)
+    outcome = register(rc, candidates, run_id)
+
+    assert found["matched_on"].tolist() == ["canonical_smiles"]
+    (ligand,) = project_ligands(rc)
+    assert (ligand["name"], ligand["version"]) == ("THEIR-LIGAND", 1)
+    assert outcome.table["registration"].tolist() == [EXISTING]
+    assert outcome.table["ligand_id"].tolist() == [ligand["id"]]
+    assert outcome.n_overwritten == 0
+
+
+def test_mock_a_key_with_an_enhanced_stereo_group_is_found_and_not_merged_into() -> (
+    None
+):
+    """The platform drops the group when it stores a structure, so the look-up does too."""
+    plain = "C[C@H](N)CO"
+    run_id, project = new_run_id(), new_project_id()
+    create_rows(run_client(new_run_id(), project), [plain], name="THEIR-LIGAND")
+    rc = run_client(run_id, project)
+    candidates = pd.DataFrame(
+        {
+            "candidate_id": ["abcdefgh-000000"],
+            "structure_key": [plain + " |&1:1|"],
+            "source": ["s"],
+        }
+    )
+
+    outcome = register(rc, candidates, run_id)
+
+    (ligand,) = project_ligands(rc)
+    assert (ligand["name"], ligand["version"]) == ("THEIR-LIGAND", 1)
+    assert outcome.table["registration"].tolist() == [EXISTING]
+    assert outcome.n_overwritten == 0
+
+
 def test_find_ligands_scopes_to_the_project() -> None:
     """Another project's ligands, and the mock's pre-loaded ones, are not found."""
     project_a, project_b = new_project_id(), new_project_id()
@@ -308,6 +358,42 @@ def test_two_spellings_of_a_new_molecule_roll_back_the_batch_and_merge_one_row()
     assert outcome.n_overwritten == 1
     assert "shared:1" in outcome.stages[0].notes
     assert len(project_ligands(rc)) == 2
+
+
+def test_the_lower_candidate_is_created_when_the_request_of_the_other_lands_first(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Which request the platform handles first does not change which candidate is created."""
+    run_id, project = new_run_id(), new_project_id()
+    rc = run_client(run_id, project)
+    candidates = pd.DataFrame(
+        {
+            "candidate_id": ["abcdefgh-000000", "abcdefgh-000001"],
+            "structure_key": [ETHANOL, ETHANOL_OTHER_SPELLING],
+            "source": ["search:ecfp4"] * 2,
+        }
+    )
+    original = ligand_registration._Registrar._post
+    other_done = threading.Event()
+
+    def post(self, rows):
+        if len(rows) == 1 and rows[0]["smiles"] == ETHANOL:
+            assert other_done.wait(20), "the other request never finished"
+        try:
+            return original(self, rows)
+        finally:
+            if len(rows) == 1 and rows[0]["smiles"] == ETHANOL_OTHER_SPELLING:
+                other_done.set()
+
+    monkeypatch.setattr(ligand_registration._Registrar, "_post", post)
+
+    outcome = register(rc, candidates, run_id, max_workers=2)
+
+    assert outcome.table["registration"].tolist() == [CREATED, EXISTING]
+    assert outcome.table["ligand_id"].nunique() == 1
+    (ligand,) = project_ligands(rc)
+    assert ligand["version"] == 2
+    assert outcome.n_overwritten == 1
 
 
 def test_rerun_with_canonicaliser_mismatch_sends_nothing_on_mock(
