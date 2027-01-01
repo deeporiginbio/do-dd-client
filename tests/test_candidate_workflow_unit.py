@@ -9266,7 +9266,7 @@ def test_a_failed_chunk_does_not_stop_the_chunks_after_it() -> None:
 def test_the_advice_on_the_unresolved_share_names_a_value_the_check_accepts(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Three of nine is 0.3333: the advice says above 0.34, because a limit of 0.33 would still be refused."""
+    """Three of nine is 0.3333: the advice says at least 0.34, because a limit of 0.33 would still be refused."""
     workflow = make_workflow(limits=RunLimits(max_unresolved_fraction=0.1))
     key = candidate_workflow.CANDIDATE_STRUCTURE_KEY_COLUMN
     structures = [f"C{'C' * i}O" for i in range(9)]
@@ -9282,10 +9282,33 @@ def test_the_advice_on_the_unresolved_share_names_a_value_the_check_accepts(
         workflow._require_same_pool(candidates, rows)
 
     advice = raised.value.footer
-    assert "max_unresolved_fraction=...) above 0.34 and" in advice
-    assert "above 0.33 " not in advice
+    assert "max_unresolved_fraction=...) to at least 0.34 and" in advice
+    assert "to at least 0.33 " not in advice
     assert too_many_unresolved(3, 9, 0.33) is True, "the rounded-down value is refused"
     assert too_many_unresolved(3, 9, 0.34) is False
+
+
+def test_the_advice_on_the_unresolved_share_can_be_followed_when_every_candidate_is_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When nearly all candidates have no ligand the advised share is 1.00, a value the limit accepts and that lets the run go on."""
+    workflow = make_workflow(limits=RunLimits(max_unresolved_fraction=0.1))
+    key = candidate_workflow.CANDIDATE_STRUCTURE_KEY_COLUMN
+    structures = [f"C{'C' * i}O" for i in range(200)]
+    candidates = pd.DataFrame({key: structures})
+    rows = pd.DataFrame({candidate_workflow._COL_STEP: [EXECUTION_STEP_DOCK]})
+    monkeypatch.setattr(
+        candidate_workflow,
+        "find_ligands",
+        lambda client, keys, *, project_id: pd.DataFrame({key: []}),
+    )
+
+    with pytest.raises(RunMismatchError, match="200 of 200 have no ligand") as raised:
+        workflow._require_same_pool(candidates, rows)
+
+    assert "max_unresolved_fraction=...) to at least 1.00 and" in raised.value.footer
+    assert RunLimits(max_unresolved_fraction=1.0).max_unresolved_fraction == 1.0
+    assert too_many_unresolved(200, 200, 1.0) is False
 
 
 def test_the_pool_check_counts_candidates_not_distinct_structures(
