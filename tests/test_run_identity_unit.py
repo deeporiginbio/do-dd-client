@@ -1676,6 +1676,17 @@ def test_list_runs_counts_a_repeated_row_once() -> None:
     assert runs["committed_cost"].tolist() == [300.0]
 
 
+def test_list_runs_counts_an_execution_with_no_status_as_unknown() -> None:
+    """A row that carries no status is counted under "unknown", neither dropped nor named "None"."""
+    known = make_dto(execution_id="e1", status=COMPLETED, created=T0)
+    silent = make_dto(execution_id="e2", index="r0-s2", status=None, created=T1)
+
+    runs = list_runs(FakeClient([known, silent]), project_id=PROJECT)
+
+    assert runs["n_executions"].tolist() == [2]
+    assert runs["states"].tolist() == [{COMPLETED: 1, "unknown": 1}]
+
+
 # -- ordering, hashing and the cost of a frame ----------------------------------
 
 
