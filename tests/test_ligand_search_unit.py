@@ -1897,6 +1897,32 @@ def test_a_rejected_large_limit_names_the_version_that_accepts_it() -> None:
     assert caught.value.__cause__ is error
 
 
+def test_a_rejection_about_another_input_is_not_blamed_on_the_limit() -> None:
+    """The platform refuses a name that is too long with the same status, so the limit is named as a possibility, after the platform's own words."""
+    error = DeepOriginException(
+        title="Bad request",
+        message="name must be at most 255 characters",
+        http_status=400,
+        response_data={"message": "name must be at most 255 characters"},
+    )
+    client = _rejecting(error)
+    search = _search(client, limit=50_000)
+
+    with pytest.raises(DeepOriginException) as caught:
+        search.run()
+
+    message = str(caught.value)
+    assert message.index("name must be at most 255 characters") < message.index(
+        "limit=50000"
+    )
+    assert "which needs" not in message
+    assert caught.value.footer.startswith("If the message above is about limit")
+    assert "something else" in caught.value.footer
+    assert caught.value.response_data == {
+        "message": "name must be at most 255 characters"
+    }
+
+
 def test_start_names_the_version_that_accepts_a_large_limit_too() -> None:
     """The asynchronous route gives the same hint."""
     client = _rejecting(_bad_request())

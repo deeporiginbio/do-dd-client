@@ -531,13 +531,18 @@ class LigandSearch(
         return payload
 
     def _submit(self, payload: dict[str, Any]) -> dict[str, Any]:
-        """Create the execution, explaining a rejection the tool version causes.
+        """Create the execution, explaining a rejection the tool version can cause.
 
         The pinned tool version is a bare major, which the platform resolves to
         the newest registered release of that major. A ``limit`` above
         :data:`~deeporigin.utils.constants.LIGAND_SEARCH_CAPPED_LIMIT_MAX` is
         therefore accepted by the SDK but refused by an environment where only
         an older release is registered, with a message that names no version.
+        A request the platform refuses is refused with a status of 400 for other
+        reasons as well, such as a name that is too long, and the platform's
+        message does not always say which input it is about, so the explanation
+        is given as what to do if the message is about ``limit``, and the
+        platform's own words come first.
 
         Args:
             payload: Body for ``executions.create``.
@@ -564,7 +569,8 @@ class LigandSearch(
                 title="Ligand search rejected the request",
                 message=(
                     f"{error.user_message} This search asks for limit="
-                    f"{self._limit}, which needs ligand-search "
+                    f"{self._limit}, and a limit above "
+                    f"{LIGAND_SEARCH_CAPPED_LIMIT_MAX} needs ligand-search "
                     f"{LIGAND_SEARCH_LARGE_LIMIT_MIN_VERSION} or newer to be "
                     f"registered. tool_version={self.tool_version!r} resolves to "
                     "the newest registered release of that major version, so an "
@@ -572,8 +578,10 @@ class LigandSearch(
                     f"{LIGAND_SEARCH_CAPPED_LIMIT_MAX}."
                 ),
                 fix=(
-                    f"Lower limit to {LIGAND_SEARCH_CAPPED_LIMIT_MAX} or less, or "
-                    "ask for the newer tool version to be registered."
+                    "If the message above is about limit, lower it to "
+                    f"{LIGAND_SEARCH_CAPPED_LIMIT_MAX} or less, or ask for the "
+                    "newer tool version to be registered. If it is about "
+                    "something else, correct that input first."
                 ),
                 http_status=error.http_status,
                 response_data=error.response_data,
