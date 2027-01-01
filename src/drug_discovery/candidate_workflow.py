@@ -2596,8 +2596,9 @@ class CandidateWorkflow:
         interrupt, and the call stops with a message that names the run id. A
         request that is already in flight is not cancelled: a worker that is
         inside the request that creates an enumeration stays there until the
-        platform answers or the request limit is reached, and the process waits
-        for it when it exits.
+        platform answers or the request limit is reached, and for up to as long
+        again when the answer is lost and the execution has to be found again.
+        The process waits for it when it exits.
 
         Returns:
             The outcomes of the searches and of the enumerations.
