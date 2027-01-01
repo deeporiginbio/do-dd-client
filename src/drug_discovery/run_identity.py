@@ -17,9 +17,11 @@ carries on from them. This module is the pure core of that idea:
   as a result.
 
 Names are not unique on the platform and nothing locks them, so two executions
-can carry one name. The rules here order them (oldest first), and the oldest is
-the one a resumed call adopts: a caller that has to do something about a younger
-twin reads the ordered rows itself, because the selection hands back one row.
+can carry one name. The rules here order them (oldest first), and the one a
+resumed call adopts is the oldest whose quote was confirmed, because that one is
+already paid for, or the oldest when none was: a caller that has to do something
+about the others reads the ordered rows itself, because the selection hands back
+one row.
 """
 
 from __future__ import annotations
@@ -990,9 +992,13 @@ def select_execution(
 
     The matches are the rows of ``rows`` with this ``step`` and ``index``.
 
-    - The OLDEST match with this hash whose status is not ``Failed``,
-      ``Cancelled``, ``FailedQuotation`` or ``InsufficientFunds`` is adopted,
-      whatever else the position holds.
+    - Of the matches with this hash whose status is not ``Failed``,
+      ``Cancelled``, ``FailedQuotation`` or ``InsufficientFunds``, the OLDEST
+      one whose quote was confirmed (its status is not ``Quoted``) is adopted,
+      and when none was confirmed, the OLDEST one. A quote that is only parked is
+      never preferred to a twin that is already paid for, whatever else the
+      position holds, so that a call that meets a twin another call confirmed
+      does not confirm its own older quote and pay for the position twice.
     - With ``adopt_failed`` and no such match, a ``Failed`` match is returned
       for reading back (never re-creating it), except one that is a create-time
       rejection, which holds no result. A ``Cancelled`` match is returned only
@@ -1040,7 +1046,8 @@ def select_execution(
     same = order_executions(matches[matches[_HASH_COLUMN] == hash])
     live = same[~same[_STATUS].isin(_NEVER_ADOPTED)]
     if not live.empty:
-        return live.iloc[0]
+        confirmed = live[~live[_STATUS].isin(_NOT_COMMITTED)]
+        return (confirmed if not confirmed.empty else live).iloc[0]
     if adopt_failed:
         for _, row in same.iterrows():
             if _adoptable_failure(row):
