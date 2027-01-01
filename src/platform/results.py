@@ -76,6 +76,23 @@ def _page_records(response: Any) -> list[dict[str, Any]] | None:
     return data if isinstance(data, list) else None
 
 
+def _next_cursor(response: dict[str, Any]) -> str | None:
+    """Return the cursor of the next page of a cursor-paged search, if the body names one.
+
+    A body whose ``meta`` is missing, null or not a mapping names no next page,
+    so the search ends there instead of failing on it.
+
+    Args:
+        response: The body of the page just read.
+
+    Returns:
+        The cursor, or ``None`` when the body names none.
+    """
+    meta = response.get("meta")
+    cursor = meta.get("nextCursor") if isinstance(meta, dict) else None
+    return cursor or None
+
+
 def _has_another_offset_page(
     response: dict[str, Any], *, page_count: int, page_size: int
 ) -> bool:
@@ -422,7 +439,7 @@ class Results:
                 all_data = all_data[:limit]
                 break
 
-            next_cursor = response.get("meta", {}).get("nextCursor")
+            next_cursor = _next_cursor(response)
             if not next_cursor:
                 break
             cursor = next_cursor

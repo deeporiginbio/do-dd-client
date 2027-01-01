@@ -259,7 +259,7 @@ class LigandSearch(
                 (:data:`~deeporigin.utils.constants.LIGAND_SEARCH_LARGE_LIMIT_MIN_VERSION`);
                 an environment still on an older release refuses it. Applied
                 once, after hits from every library are merged and ranked
-                together. A limit in the tens of thousands takes proportionally
+                together. A limit in the tens of thousands may take much
                 longer to run: submit it with :meth:`start` and collect it with
                 :meth:`~deeporigin.drug_discovery.execution.Execution.wait`
                 rather than relying on the default :meth:`run` timeout.
