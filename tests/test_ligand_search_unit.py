@@ -1897,6 +1897,33 @@ def test_a_rejected_large_limit_names_the_version_that_accepts_it() -> None:
     assert caught.value.__cause__ is error
 
 
+@pytest.mark.parametrize("tool_version", ["3", "3.0.3"])
+def test_the_note_on_the_version_fits_the_way_the_version_is_pinned(
+    tool_version: str,
+) -> None:
+    """A bare major is said to resolve to the newest release; a full version is not, because nothing resolves it."""
+    client = _rejecting(_bad_request())
+    search = _search(client, limit=50_000)
+    search.tool_version = tool_version
+
+    with pytest.raises(DeepOriginException) as caught:
+        search.run()
+
+    message = str(caught.value)
+    footer = caught.value.footer
+    assert f"tool_version={tool_version!r}" in message
+    assert f"ligand-search {LIGAND_SEARCH_LARGE_LIMIT_MIN_VERSION} or newer" in message
+    if "." in tool_version:
+        assert "resolves to" not in message
+        assert "was pinned by the caller" in message
+        assert f"pin ligand-search {LIGAND_SEARCH_LARGE_LIMIT_MIN_VERSION}" in footer
+        assert "registered" not in footer
+    else:
+        assert "resolves to the newest registered release" in message
+        assert "ask for the newer tool version to be registered" in footer
+        assert "was pinned by the caller" not in message
+
+
 def test_a_rejection_about_another_input_is_not_blamed_on_the_limit() -> None:
     """The platform refuses a name that is too long with the same status, so the limit is named as a possibility, after the platform's own words."""
     error = DeepOriginException(
