@@ -1617,10 +1617,12 @@ def _fixed_order(frame: pd.DataFrame) -> pd.DataFrame:
     return frame.loc[order].reset_index(drop=True)
 
 
-# The filters of the warnings module belong to the whole process, and a context
-# manager that changes them puts back what its own thread saw when it entered, so
-# two threads whose regions overlap and end in another order than they began can
-# leave a filter behind for good. One thread at a time enters the regions below.
+# The filters of the warnings module belong to the whole process. A context
+# manager that changes them puts back the filters that its own thread saw when it
+# entered, so when the regions of two threads overlap without one lying inside the
+# other (the thread that entered first also leaves first), the thread that leaves
+# last puts back a list that still holds the ignore rule of the first, and the
+# rule stays for good. One thread at a time enters the regions below.
 _QUIET_HELPERS = threading.RLock()
 
 
