@@ -3070,7 +3070,8 @@ class CandidateWorkflow:
         Raises:
             Exception: The exception a worker raised. When both workers failed
                 in the same wait, a platform restriction if there is one, and
-                otherwise the exception of the worker that was submitted first;
+                otherwise the exception of the worker that was submitted first,
+                except that one that only says the call was stopped goes last;
                 the other one is logged.
         """
         order = {future: number for number, future in enumerate(pending)}
