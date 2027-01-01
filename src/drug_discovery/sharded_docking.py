@@ -334,24 +334,28 @@ def _require_text(name: str, value: Any) -> None:
         raise ValueError(f"{name} must be a string, got {value!r}")
 
 
-def _check_isolation_settings(max_rejected_fraction: Any, prescreen: Any) -> None:
+def _check_isolation_settings(max_rejected_fraction: Any, prescreen: Any) -> float:
     """Check the settings that govern the tool's input checks.
 
     Args:
         max_rejected_fraction: The share of a round's ligands that may be rejected.
         prescreen: Whether to screen the candidates locally.
 
+    Returns:
+        The fraction as a plain ``float``.
+
     Raises:
         ValueError: If the fraction is not a finite number from 0 to 1, or
             ``prescreen`` is not a ``bool``.
     """
-    _require_number("max_rejected_fraction", max_rejected_fraction)
-    if not 0 <= max_rejected_fraction <= 1:
+    fraction = _require_number("max_rejected_fraction", max_rejected_fraction)
+    if not 0 <= fraction <= 1:
         raise ValueError(
             f"max_rejected_fraction must be from 0 to 1, got {max_rejected_fraction}"
         )
     if not isinstance(prescreen, bool):
         raise ValueError(f"prescreen must be True or False, got {prescreen!r}")
+    return fraction
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -471,7 +475,11 @@ class DockingSettings:
                 _require_text(name, value)
         if self.mcs_smarts is not None and self.mcs_smiles is not None:
             raise ValueError("mcs_smarts and mcs_smiles are mutually exclusive")
-        _check_isolation_settings(self.max_rejected_fraction, self.prescreen)
+        object.__setattr__(
+            self,
+            "max_rejected_fraction",
+            _check_isolation_settings(self.max_rejected_fraction, self.prescreen),
+        )
         object.__setattr__(
             self, "allowed_elements", checked_elements(self.allowed_elements)
         )
@@ -902,7 +910,8 @@ def _never_quoted(row: pd.Series) -> bool:
 
     Two kinds are: one the platform rejected when it was created, which is
     stored as ``Failed`` before any quote exists, and one that is still
-    ``Created`` without a billing transaction, which has not been quoted yet.
+    ``Created`` with no billing transaction shown, which is taken not to have
+    been quoted yet (a confirm that is in flight looks the same for a moment).
     Both cost nothing, so a missing quote on them is no sign of hidden spending.
 
     The rejection reason alone is not enough: the shape of the stored row is
@@ -1127,9 +1136,10 @@ class _PoseReader:
     the filter does not grow with the number of shards. When the platform
     refuses a filter it was sent, the reader asks for one execution at a time
     instead, for this and every later read, and the answer is the same: it then
-    reads each execution whole, once for the whole call, and keeps the rows of
-    the ligands it was asked for, rather than asking every execution again for
-    every batch of ligands.
+    reads each execution whole, once for each way of reading (the best pose of
+    each ligand, or every pose), so at most twice for the whole call, and keeps
+    the rows of the ligands it was asked for, rather than asking every
+    execution again for every batch of ligands.
     """
 
     def __init__(
@@ -1655,8 +1665,8 @@ class _Shard:
 
         A part's position is this shard's position with one more digit, and a
         part of a part has two more, so a position that does not begin like this
-        shard's own cannot be one. This is a quick test that leaves the hash to
-        the caller.
+        shard's own and go on cannot be one; the shard's own position is not a
+        part of it. This is a quick test that leaves the hash to the caller.
 
         Args:
             index: The position part of an execution name, such as ``r0-s0-01``.
@@ -1664,7 +1674,12 @@ class _Shard:
         Returns:
             ``False`` for a position that cannot belong to a part of this shard.
         """
-        return isinstance(index, str) and index.startswith(f"{self.base}-{self.path}")
+        prefix = f"{self.base}-{self.path}"
+        return (
+            isinstance(index, str)
+            and index.startswith(prefix)
+            and len(index) > len(prefix)
+        )
 
 
 def _leaves(shards: Sequence[_Shard]) -> list[_Shard]:
@@ -1848,6 +1863,26 @@ def _execution_ids_upto(rows: pd.DataFrame, last_round: int) -> list[str]:
     return ids
 
 
+def _proceeding_rank(row: pd.Series) -> int:
+    """Rank an execution by how near it is to being paid for.
+
+    ``Created`` does not say whether anything was paid: a confirmed execution
+    shows it while its confirmation is carried out, and so does one that the
+    platform has not quoted yet.
+
+    Args:
+        row: An execution row of the run's listing.
+
+    Returns:
+        ``0`` for an execution whose quote was confirmed, ``1`` for one that is
+        only a quote, ``2`` for one the platform has not quoted yet, which has
+        nothing to confirm.
+    """
+    if row[_STATUS] == _QUOTED:
+        return 1
+    return 2 if _awaiting_quote(row) else 0
+
+
 def _live_groups(rows: pd.DataFrame) -> dict[str, list[tuple[str, str]]]:
     """Group the live docking executions by name, the one that proceeds first.
 
@@ -1857,18 +1892,25 @@ def _live_groups(rows: pd.DataFrame) -> dict[str, list[tuple[str, str]]]:
     Returns:
         For each docking name, the ``(execution_id, status)`` of the executions
         that are not failed, cancelled or refused. The ones whose quote was
-        confirmed come first, then the ones that are still only a quote, each
-        kind ordered by creation time and id, so the first is the oldest
-        execution that is already paid for, or the oldest quote when none is.
+        confirmed come first, then the ones that are still only a quote, then
+        the ones the platform has not quoted yet, each kind ordered by creation
+        time and id, so the first is the oldest execution that is already paid
+        for, else the oldest quote, else the oldest one still being checked.
     """
     docking = _docking_rows(rows)
     live = docking[~docking[_STATUS].isin(_DEAD_STATUSES)]
-    groups: dict[str, list[tuple[str, str]]] = {}
+    ranked: dict[str, list[tuple[int, str, str]]] = {}
     for _, row in order_executions(live).iterrows():
-        groups.setdefault(row[_NAME], []).append((row[_EXECUTION_ID], row[_STATUS]))
-    for group in groups.values():
-        group.sort(key=lambda item: item[1] == _QUOTED)
-    return groups
+        ranked.setdefault(row[_NAME], []).append(
+            (_proceeding_rank(row), row[_EXECUTION_ID], row[_STATUS])
+        )
+    return {
+        name: [
+            (execution_id, status)
+            for _, execution_id, status in sorted(group, key=lambda item: item[0])
+        ]
+        for name, group in ranked.items()
+    }
 
 
 def _settle_duplicates(
@@ -1879,9 +1921,11 @@ def _settle_duplicates(
     Names are not unique on the platform, so two executions can carry one name.
     Only one live execution proceeds: the oldest (by creation time, then id)
     whose quote was confirmed, because it is already paid for, or the oldest
-    when none was. Any other one that this driver created and that is still only
-    a quote is cancelled, whether it is older or younger; one that is already
-    confirmed or running, or that another driver created, is not touched.
+    quote when none was. One the platform has not quoted yet comes last: it has
+    no quote to confirm, so it does not take the place of one that has. Any other
+    one that this driver created and that is still only a quote is cancelled,
+    whether it is older or younger; one that is already confirmed or running, or
+    that another driver created, is not touched.
 
     Args:
         rows: The run's executions, as
@@ -2683,22 +2727,21 @@ class _Driver:
 
     # rounds
 
-    def run(self, ligand_ids: list[str]) -> list[str]:
+    def run(self, ligand_ids: list[str]) -> None:
         """Dock the ligands, and dock again the ones that come back without a pose.
+
+        What the rounds found is left in the driver: the scores in ``scores``,
+        the ligands the cap held back in ``capped`` and the ligands the tool's
+        input checks rejected in ``quarantined``, which no round docks again
+        because they would be rejected again. If the cap was reached before the
+        last round, the ligands that a further round would have docked again are
+        kept in ``unretried``; if a shard of the round could not be read, they
+        are kept in ``unread_blocked``; if every execution of the round
+        completed and not one ligand of the run has a score, they are kept in
+        ``none_read``.
 
         Args:
             ligand_ids: The ligands to dock, most important first.
-
-        Returns:
-            The ligands that still have no score once the rounds are over and
-            that were not skipped, left pending or rejected by the tool's input
-            checks (a rejected ligand would be rejected again, so no round docks
-            it again). If the cap was reached before the last round, the ligands
-            that a further round would have docked again are also kept in
-            ``unretried``; if a shard of the round could not be read, they are
-            kept in ``unread_blocked``; if every execution of the round completed
-            and not one ligand of the run has a score, they are kept in
-            ``none_read``.
         """
         pending = list(ligand_ids)
         for round_no in range(self._ctx.settings.max_gap_rounds + 1):
@@ -2709,7 +2752,6 @@ class _Driver:
             docked, pending = pending, self._gaps(pending)
             if self._stop_after(round_no, docked, pending):
                 break
-        return pending
 
     def _gaps(self, docked: list[str]) -> list[str]:
         """Return the ligands a further round would dock again.
@@ -3217,7 +3259,13 @@ class _Driver:
                 "seconds: the platform is still checking it. Nothing was confirmed "
                 "by this call.",
                 stage=_DOCK_STAGE,
-                fix="Call again with the same run id once it is quoted: the execution is adopted.",
+                fix=(
+                    "Call again with the same run id once it is quoted: the "
+                    "execution is adopted. If the platform never quotes it, "
+                    "cancel it with client.executions.cancel and the id above, "
+                    "then call again with the same run id: a new execution is "
+                    "made for the shard. A new run id starts the run over."
+                ),
             ) from None
         except (PlatformRestrictionError, WorkflowError):
             raise
@@ -3682,7 +3730,8 @@ class _Driver:
         """Let only one execution of each name proceed, and refresh the shards.
 
         The one that proceeds is the oldest whose quote was confirmed, or the
-        oldest when none was. This driver's other quotes of a name that has one
+        oldest quote when none was, and an execution not quoted yet only when
+        there is nothing else. This driver's other quotes of a name that has one
         are cancelled now, before any confirm. Every twin that was
         seen is kept in the count, which a later round cannot lower: one that
         this driver cancelled is dead by the next listing, and a round that

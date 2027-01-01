@@ -560,9 +560,9 @@ class SearchSettings:
         """Check the fields that need no search object and normalise the types.
 
         Raises:
-            ValueError: If a field is not valid. The limit, the threshold and the
-                libraries are checked by the search object when the workflow is
-                built.
+            ValueError: If a field is not valid. The limit and the threshold, and
+                whether a library is one the tool knows, are checked by the
+                search object when the workflow is built.
         """
         modes = _text_tuple("search.modes", self.modes)
         unknown = sorted(set(modes) - LIGAND_SEARCH_FINGERPRINTS)
@@ -573,9 +573,10 @@ class SearchSettings:
                 f"one of them, got {list(modes)}"
             )
         object.__setattr__(self, "modes", modes)
-        object.__setattr__(
-            self, "libraries", _text_tuple("search.libraries", self.libraries)
-        )
+        libraries = _text_tuple("search.libraries", self.libraries)
+        if not libraries:
+            raise ValueError("search.libraries must name at least one library")
+        object.__setattr__(self, "libraries", libraries)
         object.__setattr__(self, "limit", _plain_int("search.limit", self.limit))
         object.__setattr__(
             self,
@@ -2330,7 +2331,6 @@ class CandidateWorkflow:
         self._docking = _checked_settings("docking settings", docking, DockingSettings)
         self._limits = _checked_settings("limits", limits, RunLimits)
         self._run_name = _checked_run_name(run_name, self._run_id, self._final_size)
-        self._core = core
         self._core_format = _checked_choice("core_format", core_format, _FORMATS)
         self._fixed_core_scope = _checked_choice(
             "fixed_core_scope", fixed_core_scope, _SCOPES
@@ -2846,10 +2846,12 @@ class CandidateWorkflow:
                 logger.warning("%s", text)
         for library in silent:
             text = (
-                f"the search of {library} came back with no rows at all: a "
-                "library that fails while a search runs is still reported as "
-                "complete, so its hits may be missing from this pool. Searching "
-                "it again needs a new run id"
+                f"the search of {library} came back with no rows at all. Nothing "
+                "in it may be similar enough (a lower threshold finds more), "
+                "other libraries may have filled the limit (a larger limit finds "
+                "more), or it may have failed while the search ran: a library "
+                "that fails is still reported as complete, so its hits may be "
+                "missing from this pool. Searching it again needs a new run id"
             )
             warnings.append(text)
             logger.warning("%s", text)
