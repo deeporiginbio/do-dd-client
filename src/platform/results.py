@@ -546,9 +546,9 @@ class Results:
             from the final response. A body that is not a page of the search (a
             mapping with a list of records under ``data``) is returned as it
             came instead of being turned into an empty list of records, so that
-            a caller can tell "the search matched nothing" from "the search did
-            not answer". A caller that reads ``data`` with a default is no worse
-            off than before.
+            a caller can tell "the search matched nothing" (an empty list) from
+            "the search did not answer". In that case ``data`` may be missing or
+            ``None``, so check that it is a list before reading records from it.
 
         Raises:
             ValueError: If ``result_type`` is passed both as a kwarg and inside
@@ -618,7 +618,9 @@ class Results:
 
         Returns:
             Dictionary with ``data`` (all records across pages) and ``meta``
-            from the final response.
+            from the final response. When the search does not answer with a page
+            of records, the body comes back as it came and ``data`` may be
+            missing or ``None``; see :meth:`get`.
         """
         return self.get(
             result_type=_RESULT_TYPE_POSE,
@@ -667,7 +669,9 @@ class Results:
 
         Returns:
             Dictionary with ``data`` (all records across pages) and ``meta``
-            from the final response.
+            from the final response. When the search does not answer with a page
+            of records, the body comes back as it came and ``data`` may be
+            missing or ``None``; see :meth:`get`.
         """
         return self.get(
             result_type=_RESULT_TYPE_POCKET,
@@ -728,7 +732,9 @@ class Results:
 
         Returns:
             Dictionary with ``data`` (all matching records across pages) and
-            ``meta`` from the final response.
+            ``meta`` from the final response. When the search does not answer
+            with a page of records, the body comes back as it came and ``data``
+            may be missing or ``None``; see :meth:`get`.
         """
         filter_dict = _build_result_filter(
             protein_id=protein_id,
@@ -787,7 +793,9 @@ class Results:
 
         Returns:
             Dictionary with ``data`` (all matching records across pages) and
-            ``meta`` from the final response.
+            ``meta`` from the final response. When the search does not answer
+            with a page of records, the body comes back as it came and ``data``
+            may be missing or ``None``; see :meth:`get`.
         """
         return self.get(
             result_type=_RESULT_TYPE_ABFE_RESULT,

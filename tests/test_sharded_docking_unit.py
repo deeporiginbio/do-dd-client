@@ -1809,8 +1809,10 @@ def listing_of(platform: FakePlatform) -> pd.DataFrame:
     )
 
 
-def test_settle_duplicates_keeps_the_oldest_and_cancels_own_younger_quotes() -> None:
-    """Per name the oldest live execution proceeds; only this driver's younger quotes are cancelled."""
+def test_settle_duplicates_keeps_the_oldest_confirmed_twin_and_cancels_own_quotes() -> (
+    None
+):
+    """Per name the oldest confirmed execution proceeds; only this driver's other quotes are cancelled."""
     platform = FakePlatform()
     name = execution_name(RUN_ID, EXECUTION_STEP_DOCK, "r0-s0", {"p": 1})
     other = execution_name(RUN_ID, EXECUTION_STEP_DOCK, "r0-s1", {"p": 1})
@@ -1827,11 +1829,53 @@ def test_settle_duplicates_keeps_the_oldest_and_cancels_own_younger_quotes() -> 
         {own_quote["executionId"], own_running["executionId"]},
     )
 
-    assert keep == {name: oldest["executionId"], other: alone["executionId"]}
+    assert keep == {name: own_running["executionId"], other: alone["executionId"]}
     assert cancel == [own_quote["executionId"]], (
-        "a running twin and a foreign quote stay"
+        "a running twin and the foreign quotes stay"
     )
     assert foreign_quote["executionId"] not in cancel
+    assert oldest["executionId"] not in cancel, "the older quote is not ours"
+
+
+def test_settle_duplicates_keeps_the_oldest_quote_when_none_was_confirmed() -> None:
+    """With no twin confirmed the oldest quote proceeds and our younger ones are cancelled."""
+    platform = FakePlatform()
+    name = execution_name(RUN_ID, EXECUTION_STEP_DOCK, "r0-s0", {"p": 1})
+    first = platform.store(name, ["A"], created_at="2026-01-01T09:00:00.000Z")
+    second = platform.store(name, ["A"], created_at="2026-01-01T09:01:00.000Z")
+    third = platform.store(name, ["A"], created_at="2026-01-01T09:02:00.000Z")
+
+    keep, cancel = _settle_duplicates(
+        listing_of(platform), {second["executionId"], third["executionId"]}
+    )
+
+    assert keep == {name: first["executionId"]}
+    assert cancel == [second["executionId"], third["executionId"]]
+
+
+def test_settle_duplicates_cancels_an_older_quote_of_ours_beside_a_confirmed_twin() -> (
+    None
+):
+    """Our quote is older than a twin that is already paid for: it is cancelled, not confirmed."""
+    platform = FakePlatform()
+    name = execution_name(RUN_ID, EXECUTION_STEP_DOCK, "r0-s0", {"p": 1})
+    own_older = platform.store(name, ["A"], created_at="2026-01-01T09:00:00.000Z")
+    paid = platform.store(
+        name, ["A"], status="Running", created_at="2026-01-01T09:05:00.000Z"
+    )
+    paid_later = platform.store(
+        name, ["A"], status="Running", created_at="2026-01-01T09:06:00.000Z"
+    )
+
+    keep, cancel = _settle_duplicates(
+        listing_of(platform), {own_older["executionId"], paid_later["executionId"]}
+    )
+
+    assert keep == {name: paid["executionId"]}
+    assert cancel == [own_older["executionId"]]
+    assert paid_later["executionId"] not in cancel, (
+        "a confirmed twin is never cancelled"
+    )
 
 
 def test_settle_duplicates_ignores_failed_and_cancelled_executions() -> None:
@@ -1919,8 +1963,10 @@ def test_younger_duplicate_is_cancelled_before_confirm() -> None:
     assert outcome.committed_cost == pytest.approx(9.0)
 
 
-def test_younger_foreign_duplicate_is_left_running_and_reported() -> None:
-    """A younger twin that another driver has already confirmed is not touched; it is noted and counted in the cost."""
+def test_a_younger_twin_that_another_driver_confirmed_is_adopted_and_our_older_quote_is_cancelled() -> (
+    None
+):
+    """A twin that is already paid for proceeds, although it is younger: our quote is cancelled, never confirmed, and the shard is paid once."""
     platform = FakePlatform()
 
     def another_driver_confirmed_later() -> None:
@@ -1933,12 +1979,41 @@ def test_younger_foreign_duplicate_is_left_running_and_reported() -> None:
     assert twin.fired
 
     ours, twin = platform.exec_id("r0-s2", nth=0), platform.exec_id("r0-s2", nth=1)
-    assert platform.confirms_of(ours) == 1
+    assert platform.confirms_of(ours) == 0
     assert platform.confirms_of(twin) == 0
-    assert platform.statuses()[twin] == "Running", "it is not cancelled"
+    assert platform.statuses()[ours] == "Cancelled"
+    assert platform.statuses()[twin] == "Completed", "it is adopted and waited for"
     assert "duplicates:1" in outcome.stages[0].notes
+    assert statuses_of(outcome) == ["scored"] * 9
+    assert outcome.committed_cost == pytest.approx(9.0), "each shard is paid once"
+
+
+def test_a_younger_twin_that_both_drivers_confirmed_is_left_running_and_counted() -> (
+    None
+):
+    """When the older twin is confirmed too, it proceeds, and the younger one's money is spent and counted."""
+    platform = FakePlatform()
+
+    def another_driver_confirmed_both() -> None:
+        platform.clone(platform.exec_id("r0-s2"), created_at=EARLIER, status="Running")
+        platform.clone(platform.exec_id("r0-s2"), created_at=LATER, status="Running")
+
+    twin = platform.on_list(another_driver_confirmed_both, when=platform.quoted(3))
+
+    outcome = run_dock(platform, candidates_of(9))
+
+    assert twin.fired
+
+    paid_first, paid_second = (
+        platform.exec_id("r0-s2", nth=1),
+        platform.exec_id("r0-s2", nth=2),
+    )
+    assert platform.statuses()[platform.exec_id("r0-s2", nth=0)] == "Cancelled"
+    assert platform.statuses()[paid_first] == "Completed", "the older one is adopted"
+    assert platform.statuses()[paid_second] == "Running", "the younger is not touched"
+    assert "duplicates:2" in outcome.stages[0].notes
     assert outcome.committed_cost == pytest.approx(12.0), (
-        "the twin's money is spent too"
+        "both twins' money is spent, and our own quote was never confirmed"
     )
 
 
