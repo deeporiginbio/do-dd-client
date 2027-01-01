@@ -465,6 +465,143 @@ def test_lookup_order_is_stored_smiles_then_canonical() -> None:
     assert found["matched_on"].tolist() == ["smiles", "canonical_smiles"]
 
 
+def test_a_key_written_another_way_than_the_ligand_is_found_by_its_spelling() -> None:
+    """The canonical look-up asks for the spelling RDKit writes, not only for the key."""
+    fake = FakeEntities()
+    theirs = fake.add(ETHANOL)
+
+    found = find_ligands(
+        make_client(fake), [ETHANOL_OTHER_SPELLING], project_id=PROJECT
+    )
+
+    assert found["structure_key"].tolist() == [ETHANOL_OTHER_SPELLING]
+    assert found["matched_on"].tolist() == ["canonical_smiles"]
+    assert found["ligand_id"].tolist() == [theirs["id"]]
+    assert fake.searches[0]["filter_dict"]["props"] == [
+        {"column": "smiles", "op": "in", "value": [ETHANOL_OTHER_SPELLING]}
+    ]
+    assert fake.searches[1]["smiles_list"] == [ETHANOL_OTHER_SPELLING, ETHANOL]
+
+
+def test_a_key_with_an_enhanced_stereo_group_finds_the_ligand_without_it() -> None:
+    """The platform stores no extension, so the key is looked up without one too."""
+    plain = "C[C@H](N)CO"
+    fake = FakeEntities()
+    theirs = fake.add(plain)
+
+    found = find_ligands(make_client(fake), [plain + " |&1:1|"], project_id=PROJECT)
+
+    assert found["structure_key"].tolist() == [plain + " |&1:1|"]
+    assert found["matched_on"].tolist() == ["canonical_smiles"]
+    assert found["ligand_id"].tolist() == [theirs["id"]]
+
+
+def test_a_structure_written_another_way_is_adopted_and_not_merged_into() -> None:
+    """A candidate whose key is spelled another way than the project's ligand sends nothing."""
+    fake = FakeEntities()
+    fake.identity_of = {ETHANOL_OTHER_SPELLING: ETHANOL}
+    theirs = fake.add(ETHANOL, name="THEIR-LIGAND")
+    candidates = pd.DataFrame(
+        {
+            "candidate_id": ["abcdefgh-000000"],
+            "structure_key": [ETHANOL_OTHER_SPELLING],
+            "source": ["search:ecfp4"],
+        }
+    )
+
+    outcome = register(fake, candidates)
+
+    assert fake.creates == []
+    assert outcome.table["registration"].tolist() == [EXISTING]
+    assert outcome.table["ligand_id"].tolist() == [theirs["id"]]
+    assert outcome.n_overwritten == 0
+    assert (theirs["name"], theirs["version"]) == ("THEIR-LIGAND", 1)
+
+
+def test_a_structure_rdkit_cannot_read_is_looked_up_as_it_is() -> None:
+    """Nothing is lost for a key that has no spelling: it is asked for as written."""
+    fake = FakeEntities()
+    theirs = fake.add("stored as another text", canonical="X1")
+
+    found = find_ligands(make_client(fake), ["X1"], project_id=PROJECT)
+
+    assert found["ligand_id"].tolist() == [theirs["id"]]
+    assert fake.searches[1]["smiles_list"] == ["X1"]
+
+
+def test_keys_that_share_a_spelling_each_find_the_ligand() -> None:
+    """Two keys written differently for one structure both match its ligand."""
+    fake = FakeEntities()
+    theirs = fake.add(ETHANOL)
+
+    found = find_ligands(
+        make_client(fake), [ETHANOL_OTHER_SPELLING, "C(C)O"], project_id=PROJECT
+    )
+
+    assert found["structure_key"].tolist() == [ETHANOL_OTHER_SPELLING, "C(C)O"]
+    assert found["ligand_id"].tolist() == [theirs["id"]] * 2
+    assert fake.searches[1]["smiles_list"] == [
+        ETHANOL_OTHER_SPELLING,
+        ETHANOL,
+        "C(C)O",
+    ]
+
+
+@pytest.mark.parametrize("key_text_first", [True, False])
+def test_of_two_ligands_the_smaller_id_is_found_whichever_text_matched(
+    key_text_first: bool,
+) -> None:
+    """A ligand stored under the key's own text and one under its spelling: the smaller id wins."""
+    fake = FakeEntities()
+    by_key = "by_key"
+    by_spelling = "by_spelling"
+    first_text, second_text = (
+        (ETHANOL_OTHER_SPELLING, ETHANOL)
+        if key_text_first
+        else (ETHANOL, ETHANOL_OTHER_SPELLING)
+    )
+    first = fake.add(by_key if key_text_first else by_spelling, canonical=first_text)
+    fake.add(by_spelling if key_text_first else by_key, canonical=second_text)
+
+    found = find_ligands(
+        make_client(fake), [ETHANOL_OTHER_SPELLING], project_id=PROJECT
+    )
+
+    assert found["ligand_id"].tolist() == [first["id"]]
+
+
+def test_a_spelling_longer_than_the_platform_accepts_is_not_asked_for(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """RDKit writes this nitro group longer than the key does; the limit holds for the text."""
+    monkeypatch.setattr(ligand_registration, "LIGAND_LOOKUP_KEY_MAX_CHARS", 10)
+    fake = FakeEntities()
+    key = "CN(=O)=O"
+
+    find_ligands(make_client(fake), [key], project_id=PROJECT)
+
+    assert len("C[N+](=O)[O-]") > 10 >= len(key)
+    assert fake.searches[1]["smiles_list"] == [key]
+
+
+def test_the_look_up_batch_size_bounds_the_texts_asked_for_not_the_keys(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A key asked for under two texts takes two places in a request."""
+    monkeypatch.setattr(ligand_registration, "LIGAND_LOOKUP_BATCH_SIZE", 2)
+    fake = FakeEntities()
+
+    find_ligands(
+        make_client(fake), [ETHANOL_OTHER_SPELLING, "OCCC"], project_id=PROJECT
+    )
+
+    canonical_calls = [c["smiles_list"] for c in fake.searches if c["smiles_list"]]
+    assert canonical_calls == [
+        [ETHANOL_OTHER_SPELLING, ETHANOL],
+        ["OCCC", PROPANOL],
+    ]
+
+
 def test_rows_sent_carry_name_project_smiles_and_the_variant_tag() -> None:
     """The client stamps the tags; the row itself holds the identity of the ligand.
 

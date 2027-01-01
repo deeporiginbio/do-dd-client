@@ -235,6 +235,54 @@ def test_mock_existing_ligand_under_another_spelling_is_adopted_by_canonical_loo
     assert found["matched_on"].tolist() == ["canonical_smiles"]
 
 
+def test_mock_a_structure_written_another_way_is_found_and_not_merged_into() -> None:
+    """The project holds the canonical spelling and the key is another one: adopted, not merged."""
+    run_id, project = new_run_id(), new_project_id()
+    create_rows(run_client(new_run_id(), project), [ETHANOL], name="THEIR-LIGAND")
+    rc = run_client(run_id, project)
+    candidates = pd.DataFrame(
+        {
+            "candidate_id": ["abcdefgh-000000"],
+            "structure_key": [ETHANOL_OTHER_SPELLING],
+            "source": ["s"],
+        }
+    )
+
+    found = find_ligands(rc, [ETHANOL_OTHER_SPELLING], project_id=project)
+    outcome = register(rc, candidates, run_id)
+
+    assert found["matched_on"].tolist() == ["canonical_smiles"]
+    (ligand,) = project_ligands(rc)
+    assert (ligand["name"], ligand["version"]) == ("THEIR-LIGAND", 1)
+    assert outcome.table["registration"].tolist() == [EXISTING]
+    assert outcome.table["ligand_id"].tolist() == [ligand["id"]]
+    assert outcome.n_overwritten == 0
+
+
+def test_mock_a_key_with_an_enhanced_stereo_group_is_found_and_not_merged_into() -> (
+    None
+):
+    """The platform drops the group when it stores a structure, so the look-up does too."""
+    plain = "C[C@H](N)CO"
+    run_id, project = new_run_id(), new_project_id()
+    create_rows(run_client(new_run_id(), project), [plain], name="THEIR-LIGAND")
+    rc = run_client(run_id, project)
+    candidates = pd.DataFrame(
+        {
+            "candidate_id": ["abcdefgh-000000"],
+            "structure_key": [plain + " |&1:1|"],
+            "source": ["s"],
+        }
+    )
+
+    outcome = register(rc, candidates, run_id)
+
+    (ligand,) = project_ligands(rc)
+    assert (ligand["name"], ligand["version"]) == ("THEIR-LIGAND", 1)
+    assert outcome.table["registration"].tolist() == [EXISTING]
+    assert outcome.n_overwritten == 0
+
+
 def test_find_ligands_scopes_to_the_project() -> None:
     """Another project's ligands, and the mock's pre-loaded ones, are not found."""
     project_a, project_b = new_project_id(), new_project_id()

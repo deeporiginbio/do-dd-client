@@ -14,6 +14,11 @@ this module is written to survive, is:
 - It has no idempotency key, and a structure the project already has is not
   rejected: the existing ligand is merged into a new version whose name and tags
   are overwritten by the new row.
+- It identifies a structure by the text its chemistry cartridge writes when it
+  reads the structure and writes it again, so a structure written another way, or
+  with an extension such as an enhanced-stereo group, is the ligand the project
+  already has for it. The look-up therefore asks for a key as it is and for the
+  spelling RDKit writes for it.
 - A structure the project deleted is matched like a live one: the create brings
   the deleted ligand back, as a new version that is not deleted, under the new
   name and tags. The look-up never returns deleted ligands, so it cannot tell
@@ -49,9 +54,11 @@ stops, and the next call finds it as it is then.
 One exception: two candidates whose structures the platform treats as one
 molecule, although they are written differently, end up with one ligand: the
 one the project already had, or, when both are new, the second is merged into
-the ligand of the first. In the second case a later call may send the second
-candidate once more, because its own spelling matches neither the stored text
-nor the canonical form of the ligand. Such candidates are counted (``shared`` in
+the ligand of the first. In the second case a later call finds the ligand under
+the spelling RDKit writes for the second candidate's structure and sends nothing,
+as long as the platform stores the same spelling. When it stores another one, the
+second candidate's own spelling matches neither the stored text nor the canonical
+form of the ligand, and a later call may send it once more. Such candidates are counted (``shared`` in
 the stage notes) and logged, and the ``ligand_id`` column of the outcome is not
 unique when there are any.
 
@@ -96,6 +103,7 @@ from typing import TYPE_CHECKING, Any
 import httpx
 import numpy as np
 import pandas as pd
+from rdkit import Chem, rdBase
 
 from deeporigin.drug_discovery.candidate_pool import StageCount
 from deeporigin.exceptions import PlatformRestrictionError, RegistrationError
@@ -280,6 +288,44 @@ def _found_row(key: str, column: str, record: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _plain_spelling(key: str) -> str | None:
+    """Return the spelling RDKit writes for a structure, or ``None``.
+
+    The platform stores as the canonical form of a structure the text its
+    chemistry cartridge writes after reading it again, without any extension
+    such as an enhanced-stereo group. RDKit writes the same text for the same
+    structure, so it is the spelling a ligand of this structure is stored under
+    whatever way the key is written.
+
+    Args:
+        key: A structure.
+
+    Returns:
+        The spelling, or ``None`` when RDKit cannot read the structure.
+    """
+    with rdBase.BlockLogs():
+        mol = Chem.MolFromSmiles(key)
+        return None if mol is None else Chem.MolToSmiles(mol)
+
+
+def _spellings(key: str) -> list[str]:
+    """Return the texts a ligand of a structure can have as its canonical form.
+
+    The key itself, because an earlier registration or the platform may have
+    stored it as it is, and the spelling RDKit writes for it when that differs.
+    A text longer than the platform's look-up accepts is left out.
+
+    Args:
+        key: A structure key.
+
+    Returns:
+        The texts to ask the canonical column for, the key first.
+    """
+    spelling = _plain_spelling(key)
+    texts = [key] if spelling is None or spelling == key else [key, spelling]
+    return [text for text in texts if len(text) <= LIGAND_LOOKUP_KEY_MAX_CHARS]
+
+
 def _lookup_arguments(column: str, batch: list[str], project_id: str) -> dict[str, Any]:
     """Return the ``search_ligands`` arguments that look a batch up on one column.
 
@@ -332,36 +378,49 @@ def _answer_records(response: Any, project_id: str) -> list[Any]:
 
 
 def _keep_smallest_id(
-    found: dict[str, dict[str, Any]], record: Any, column: str, wanted: set[str]
+    found: dict[str, dict[str, Any]],
+    record: Any,
+    column: str,
+    owners: dict[str, list[str]],
 ) -> None:
-    """Keep ``record`` in ``found`` when it matches a wanted key and has the smallest id."""
+    """Keep ``record`` for every key that asked for its text, when its id is the smallest."""
     if not isinstance(record, dict):
         return
-    key, ligand_id = record.get(column), record.get(_ID)
-    if not isinstance(key, str) or key not in wanted or not ligand_id:
+    text, ligand_id = record.get(column), record.get(_ID)
+    if not isinstance(text, str) or not ligand_id:
         return
-    current = found.get(key)
-    if current is None or str(ligand_id) < str(current[_ID]):
-        found[key] = record
+    for key in owners.get(text, ()):
+        current = found.get(key)
+        if current is None or str(ligand_id) < str(current[_ID]):
+            found[key] = record
 
 
 def _lookup(
-    client: DeepOriginClient, keys: list[str], project_id: str, column: str
+    client: DeepOriginClient,
+    keys: list[str],
+    project_id: str,
+    column: str,
+    spelled: bool = False,
 ) -> list[dict[str, Any]]:
     """Look structures up on one column and return one row per key found.
 
-    When several ligands of the project match one key, the one with the
-    smallest id is taken, so the answer does not depend on the order the
-    platform returns them in.
+    With ``spelled``, each key is asked for under every text ``_spellings``
+    gives for it, and a record that carries any of them matches the key. When several
+    ligands of the project match one key, the one with the smallest id is
+    taken, so the answer does not depend on the order the platform returns
+    them in.
     """
+    owners: dict[str, list[str]] = {}
+    for key in keys:
+        for text in _spellings(key) if spelled else (key,):
+            owners.setdefault(text, []).append(key)
     found: dict[str, dict[str, Any]] = {}
-    for batch in _batches(keys, LIGAND_LOOKUP_BATCH_SIZE):
+    for batch in _batches(list(owners), LIGAND_LOOKUP_BATCH_SIZE):
         response = client.entities.search_ligands(
             **_lookup_arguments(column, batch, project_id)
         )
-        wanted = set(batch)
         for record in _answer_records(response, project_id):
-            _keep_smallest_id(found, record, column, wanted)
+            _keep_smallest_id(found, record, column, owners)
     return [_found_row(key, column, record) for key, record in found.items()]
 
 
@@ -396,7 +455,11 @@ def find_ligands(
     did not match go to the second: the stored ``smiles`` (the exact text an
     earlier registration sent, so a re-run finds its own ligands whatever the
     database's canonical spelling of them is), then ``canonical_smiles`` (a
-    ligand the project already had under another spelling). Deleted ligands are
+    ligand the project already had under another spelling), asked for under
+    the key itself and under the spelling RDKit writes for it, which is the
+    text the platform stores as the canonical form of a structure, so a key
+    that is written another way than the ligand's is found too. A structure
+    RDKit cannot read is asked for as it is. Deleted ligands are
     never returned, although a create of the same structure matches one and
     brings it back (see :func:`register_ligands`). The look-up is by structure
     only: a ligand of the structure under a variant tag is returned like any
@@ -444,7 +507,7 @@ def find_ligands(
         for key in keys
         if key not in matched and len(key) <= LIGAND_LOOKUP_KEY_MAX_CHARS
     ]
-    rows += _lookup(client, rest, project_id, _CANONICAL_SMILES)
+    rows += _lookup(client, rest, project_id, _CANONICAL_SMILES, spelled=True)
     return _found_frame(rows, keys)
 
 
