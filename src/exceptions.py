@@ -8,6 +8,8 @@ from deeporigin.utils.display import _supports_color
 __all__ = [
     "DeepOriginException",
     "PlatformRestrictionError",
+    "WorkflowError",
+    "StageError",
     "MethodDeprecatedError",
     "install_silent_error_handler",
 ]
@@ -130,6 +132,56 @@ class PlatformRestrictionError(DeepOriginException):
 
     def __str__(self) -> str:
         return self.user_message
+
+
+class WorkflowError(DeepOriginException):
+    """A multi-step workflow stopped before it finished.
+
+    Attributes:
+        stage: Name of the stage that stopped, or ``None`` if it is not known.
+        status: Snapshot of the workflow state when it stopped, or ``None``.
+            It is typed loosely because the status type belongs to the code
+            that raises the error.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        stage: str | None = None,
+        status: object | None = None,
+        fix: str | None = None,
+    ):
+        """Store the message, the stage that stopped and what to do about it.
+
+        Args:
+            message: What went wrong.
+            stage: Name of the stage that stopped.
+            status: Snapshot of the workflow state when it stopped.
+            fix: What the caller can do next.
+        """
+        super().__init__(
+            title="Workflow stopped",
+            message=message,
+            fix=fix,
+            level="warning",
+        )
+        self.stage = stage
+        self.status = status
+
+
+class StageError(WorkflowError):
+    """A stage could not finish.
+
+    Raised where one step of a run stops without a result to carry on with: an
+    empty pool, a rejection that is not specific to one row, an interrupt, a
+    timeout and similar stops. ``stage`` names the step and ``fix`` says what
+    the caller can do next.
+
+    What to do about it depends on the step, and the message says so. A step
+    that is a computation, such as assembling a pool, is simply called again
+    once its arguments or its sources are corrected; nothing was left behind.
+    """
 
 
 def _silent_error_handler(shell, etype, evalue, tb, tb_offset=None):
