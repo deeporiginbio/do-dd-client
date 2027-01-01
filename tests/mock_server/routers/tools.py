@@ -123,6 +123,53 @@ MOCK_LIGAND_SEARCH_CSV_COLUMNS = (
 Written out here rather than imported from the SDK, so a column the SDK renames
 or drops is caught by tests that compare the two."""
 
+MOCK_ENUMERATOR_AVAILABLE_PRODUCTS = 60
+"""Distinct products a mock enumeration can return once ``target_count`` is set.
+
+A request for more than this returns all of them and reports ``cap_hit`` false,
+as the served tool does when the library runs out of distinct products for a
+site: that is how a test gets a short result. A request for fewer returns that
+many, a seeded sample of them, and reports ``cap_hit`` true because the surplus
+was dropped. A request without ``target_count`` keeps the two fixed products the
+mock has always returned, so tests written before the input existed are
+unchanged.
+"""
+
+_MOCK_ENUMERATOR_FRAGMENTS: tuple[str, ...] = (
+    "C",
+    "CC",
+    "CCC",
+    "C(C)C",
+    "O",
+    "N",
+    "F",
+    "Cl",
+    "C#N",
+    "OC",
+    "NC",
+    "C(F)(F)F",
+    "C=O",
+    "C(=O)O",
+    "CO",
+    "S",
+)
+"""Small fragments the mock attaches to a parent; the first atom is the attachment."""
+
+_MOCK_ENUMERATOR_REACTION_FRAGMENTS: tuple[str, ...] = (
+    "c1ccccc1",
+    "c1ccncc1",
+    "c1ccc(F)cc1",
+    "c1ccc(C)cc1",
+    "c1ccoc1",
+    "c1ccsc1",
+    "c1cc[nH]c1",
+    "c1ccc(OC)cc1",
+)
+"""Partners a mock REACTION enumeration couples to the parent.
+
+Kept apart from the MMP fragments so that a capped REACTION run and a capped
+MMP run on one parent return different molecules, as the served tool does."""
+
 MOCK_POSE_REJECTED_NAME = "mock-pose-rejected"
 """SDF record name whose pose the mock leaves out of result-explorer.
 
@@ -942,6 +989,187 @@ def _synthesize_metabolism_outputs(
         }
     ]
     return sites, molecules
+
+
+def _mock_enumerator_attachments(mol: Any, fragments: tuple[str, ...]) -> list[Any]:
+    """Return every valid product of attaching one fragment to ``mol``.
+
+    Each fragment of ``fragments`` is bonded to each atom that still carries a
+    hydrogen, in atom order, and the result is kept only when RDKit can
+    sanitize it.
+
+    Args:
+        mol: A sanitized RDKit molecule.
+        fragments: SMILES of the fragments to attach, in a fixed order.
+
+    Returns:
+        The sanitized products, in a fixed order.
+    """
+    from rdkit import Chem
+
+    products: list[Any] = []
+    for atom in mol.GetAtoms():
+        if atom.GetTotalNumHs() == 0:
+            continue
+        for fragment in fragments:
+            combined = Chem.RWMol(Chem.CombineMols(mol, Chem.MolFromSmiles(fragment)))
+            combined.AddBond(atom.GetIdx(), mol.GetNumAtoms(), Chem.BondType.SINGLE)
+            try:
+                Chem.SanitizeMol(combined)
+            except ValueError:
+                continue
+            products.append(combined.GetMol())
+    return products
+
+
+def _mock_enumerator_pool(
+    parent_smiles: str,
+    size: int,
+    fragments: tuple[str, ...] = _MOCK_ENUMERATOR_FRAGMENTS,
+) -> list[str]:
+    """Return up to ``size`` distinct, valid, deterministic products of a parent.
+
+    Fragments are attached to the parent first, then to the products found so
+    far, until there are enough. Every product is a canonical SMILES that RDKit
+    parsed, and the parent itself is never returned. An unparsable parent is
+    replaced by methane so the mock still answers. RDKit's own log lines for the
+    attachments it rejects are silenced.
+
+    Args:
+        parent_smiles: SMILES of the parent ligand.
+        size: Number of products wanted.
+        fragments: SMILES of the fragments to attach; the MMP set by default.
+
+    Returns:
+        Distinct canonical SMILES; shorter than ``size`` only when the parent
+        cannot be extended.
+    """
+    from rdkit import Chem, rdBase
+
+    with rdBase.BlockLogs():
+        parent = Chem.MolFromSmiles(parent_smiles) or Chem.MolFromSmiles("C")
+        seen = {Chem.MolToSmiles(parent)}
+        pool: list[str] = []
+        current = [parent]
+        while current and len(pool) < size:
+            following = []
+            for mol in current:
+                for product in _mock_enumerator_attachments(mol, fragments):
+                    key = Chem.MolToSmiles(product)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    pool.append(key)
+                    following.append(product)
+                    if len(pool) == size:
+                        return pool
+            current = following
+        return pool
+
+
+def _mock_enumerator_descriptors(smiles: str) -> dict[str, Any]:
+    """Return the RDKit descriptor columns of one product, computed from its SMILES.
+
+    The served tool enriches every row from the molecule it wrote there, so the
+    mock does the same: a test that filters on a descriptor then filters real
+    chemistry. A product RDKit cannot parse gets empty values rather than a
+    number that does not describe it.
+
+    Args:
+        smiles: SMILES of the product in that row.
+
+    Returns:
+        A value per column of ``ENUMERATOR_RDKIT_DESCRIPTOR_COLUMNS``.
+    """
+    from rdkit import Chem
+    from rdkit.Chem import Crippen, Descriptors, rdMolDescriptors
+
+    mol = Chem.MolFromSmiles(smiles)
+    if mol is None:
+        return {
+            "molecular_weight": "",
+            "hbond_donor_count": "",
+            "hbond_acceptor_count": "",
+            "logp": "",
+            "tpsa": "",
+            "rotatable_bond_count": "",
+        }
+    return {
+        "molecular_weight": round(Descriptors.MolWt(mol), 3),
+        "hbond_donor_count": rdMolDescriptors.CalcNumHBD(mol),
+        "hbond_acceptor_count": rdMolDescriptors.CalcNumHBA(mol),
+        "logp": round(Crippen.MolLogP(mol), 3),
+        "tpsa": round(rdMolDescriptors.CalcTPSA(mol), 3),
+        "rotatable_bond_count": rdMolDescriptors.CalcNumRotatableBonds(mol),
+    }
+
+
+def _mock_enumerator_seed(inputs: dict[str, Any], execution_id: str) -> int:
+    """Resolve the sampling seed of one mock enumeration.
+
+    A seed the caller sent is used as it stands, 0 included. When none was sent
+    the tool derives one from the execution id, so two unseeded runs sample
+    differently; the mock derives it the same way.
+
+    Args:
+        inputs: The request ``inputs``.
+        execution_id: Id of the execution being built.
+
+    Returns:
+        The seed to hand to ``random.Random``.
+    """
+    seed = inputs.get("seed")
+    if seed is not None:
+        return int(seed)
+    digest = hashlib.sha256(execution_id.encode("utf-8")).hexdigest()
+    return int(digest[:8], 16)
+
+
+def _mock_enumerator_products(
+    job_type: str, inputs: dict[str, Any], smiles: str, execution_id: str
+) -> tuple[list[str], bool]:
+    """Choose the products a mock enumeration returns and whether it dropped any.
+
+    Without ``target_count`` the original two products are returned. With it,
+    every job type returns ``target_count`` of the up to
+    ``MOCK_ENUMERATOR_AVAILABLE_PRODUCTS`` reachable products of the parent
+    (for REACTION, coupled from a separate partner set), or all of them when
+    the parent has no more than that, as the served tool does. ``cap_hit`` is
+    true only when more products were reachable than were asked for and the
+    surplus was dropped; an exact fit and a run that used up the products both
+    report false. The products kept are a seeded sample, except that a
+    REACTION run on a single site keeps its partners in their own order
+    whatever the seed.
+
+    Args:
+        job_type: ``SCAFFOLD``, ``ANALOGUE`` or ``REACTION``.
+        inputs: The request ``inputs`` (``target_count`` and ``seed`` optional).
+        smiles: SMILES of the parent ligand.
+        execution_id: Id of the execution, used when no seed was sent.
+
+    Returns:
+        The product SMILES in row order, and the ``cap_hit`` flag.
+    """
+    target_count = inputs.get("target_count")
+    if target_count is None:
+        if job_type == "REACTION":
+            return ["c1ccc(-c2ccccc2)cc1", "c1ccc(-c2ccncc2)cc1"], False
+        return ["Cc1ccccc1", "CCc1ccccc1"], False
+
+    is_reaction = job_type == "REACTION"
+    fragments = (
+        _MOCK_ENUMERATOR_REACTION_FRAGMENTS
+        if is_reaction
+        else _MOCK_ENUMERATOR_FRAGMENTS
+    )
+    pool = _mock_enumerator_pool(smiles, MOCK_ENUMERATOR_AVAILABLE_PRODUCTS, fragments)
+    target = int(target_count)
+    if target >= len(pool):
+        return pool, False
+    if is_reaction and len(inputs.get("reaction_sites") or []) < 2:
+        return pool[:target], True
+    seed = _mock_enumerator_seed(inputs, execution_id)
+    return random.Random(seed).sample(pool, target), True
 
 
 def create_tools_router(
@@ -2726,8 +2954,12 @@ def create_tools_router(
         inputs: dict[str, Any],
         smiles: str,
         parent_ligand_id: str,
+        products: list[str],
     ) -> str:
-        """Build a descriptor-enriched enumerator ``results.csv`` for MMP / REACTION."""
+        """Build a descriptor-enriched enumerator ``results.csv`` for MMP / REACTION.
+
+        ``products`` are the product SMILES, one row each, numbered from 1.
+        """
         import csv
         import io
 
@@ -2743,11 +2975,6 @@ def create_tools_router(
         enumeration_mode = "REACTION" if is_reaction else "MMP"
         reaction_sites = inputs.get("reaction_sites") or []
         first_site = reaction_sites[0] if reaction_sites else {}
-        products = (
-            ["c1ccc(-c2ccccc2)cc1", "c1ccc(-c2ccncc2)cc1"]
-            if is_reaction
-            else ["Cc1ccccc1", "CCc1ccccc1"]
-        )
 
         rows: list[dict[str, Any]] = []
         for i, product in enumerate(products, start=1):
@@ -2767,15 +2994,7 @@ def create_tools_router(
                 row["replace_ix"] = json.dumps(inputs.get("replace_ix", []))
                 row["radius"] = inputs.get("radius", 1)
                 row["max_fragment_size"] = inputs.get("max_fragment_size", 10)
-            descriptor_values = {
-                "molecular_weight": round(92.14 + i, 3),
-                "hbond_donor_count": 0,
-                "hbond_acceptor_count": 0,
-                "logp": round(1.5 + i * 0.1, 3),
-                "tpsa": 0.0,
-                "rotatable_bond_count": i,
-            }
-            for key, value in descriptor_values.items():
+            for key, value in _mock_enumerator_descriptors(product).items():
                 row[key] = value
             rows.append(row)
 
@@ -2814,18 +3033,20 @@ def create_tools_router(
             }
             return execution
 
+        products, cap_hit = _mock_enumerator_products(job_type, inputs, smiles, eid)
         csv_text = _synthesize_enumerator_csv(
             job_type=job_type,
             inputs=inputs,
             smiles=smiles,
             parent_ligand_id=parent_ligand_id,
+            products=products,
         )
         csv_path = f"tool-runs/{eid}/results.csv"
         file_storage[csv_path] = csv_text.encode("utf-8")
 
         row: dict[str, Any] = {
             "parent_smiles": smiles,
-            "cap_hit": False,
+            "cap_hit": cap_hit,
             "csv_file_path": csv_path,
         }
         if parent_ligand_id:

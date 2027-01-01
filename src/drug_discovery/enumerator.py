@@ -51,7 +51,7 @@ import pandas as pd
 from deeporigin.drug_discovery.execution import Execution
 from deeporigin.drug_discovery.execution_mixins import SyncExecutableMixin
 from deeporigin.drug_discovery.structures.ligand import Ligand
-from deeporigin.exceptions import DeepOriginException
+from deeporigin.exceptions import DeepOriginException, PlatformRestrictionError
 from deeporigin.platform.client import DeepOriginClient
 from deeporigin.platform.constants import TOOL_KEYS_AND_VERSIONS, is_success_status
 from deeporigin.utils.constants import (
@@ -63,9 +63,22 @@ from deeporigin.utils.constants import (
     ENUMERATOR_MMP_JOB_TYPES,
     ENUMERATOR_RADIUS_MAX,
     ENUMERATOR_RADIUS_MIN,
+    ENUMERATOR_SAMPLING_INPUTS_MIN_VERSION,
+    ENUMERATOR_SEED_MAX,
+    ENUMERATOR_SEED_MIN,
+    ENUMERATOR_TARGET_COUNT_MAX,
+    ENUMERATOR_TARGET_COUNT_MIN,
 )
 
 _DEFAULT_MAX_FRAGMENT_SIZE = 10
+_AVAILABLE_REACTIONS = "AVAILABLE_REACTIONS"
+_TARGET_COUNT = "target_count"
+_SEED = "seed"
+_SAMPLING_RANGES: dict[str, tuple[int, int]] = {
+    _TARGET_COUNT: (ENUMERATOR_TARGET_COUNT_MIN, ENUMERATOR_TARGET_COUNT_MAX),
+    _SEED: (ENUMERATOR_SEED_MIN, ENUMERATOR_SEED_MAX),
+}
+"""Accepted ``(minimum, maximum)`` of each sampling input, keyed by input name."""
 
 
 def _normalize_replace_ix(replace_ix: int | list[int] | None) -> list[int] | None:
@@ -82,6 +95,73 @@ def _normalize_replace_ix(replace_ix: int | list[int] | None) -> list[int] | Non
     if isinstance(replace_ix, int):
         return [replace_ix]
     return list(replace_ix)
+
+
+def _restore_sampling_input(name: str, value: Any, execution_id: Any) -> int | None:
+    """Return a stored sampling input as a validated ``int``, keeping ``None`` as ``None``.
+
+    The constructor refuses a ``bool``, a non-integer and a value outside the
+    input's range; a stored record is held to the same rules, so a value the SDK
+    would not accept cannot return through rehydration and be sent again
+    verbatim. A value recorded as a string of digits is read as the number it
+    spells. The job-type rules are not applied here: a record may carry an input
+    the platform resolved for a mode that ignores it, and refusing to rehydrate
+    such an execution would help no one.
+
+    Args:
+        name: Tool input name (``target_count`` or ``seed``), used in messages.
+        value: The stored value, or ``None`` when the input was not recorded.
+        execution_id: Id of the execution being rehydrated, named in messages.
+
+    Returns:
+        The integer value, or ``None`` when ``value`` is ``None``.
+
+    Raises:
+        ValueError: If the stored value is not an integer, is a ``bool``, or lies
+            outside the range the input accepts.
+    """
+    if value is None:
+        return None
+    restored: Any = value
+    if isinstance(restored, str):
+        try:
+            restored = int(restored)
+        except ValueError:
+            restored = None
+    if isinstance(restored, bool) or not isinstance(restored, int):
+        raise ValueError(
+            f"Cannot rehydrate Enumerator: stored {name} {value!r} is not an "
+            f"integer (execution id {execution_id!r})."
+        )
+    minimum, maximum = _SAMPLING_RANGES[name]
+    if not (minimum <= restored <= maximum):
+        raise ValueError(
+            f"Cannot rehydrate Enumerator: stored {name} {value!r} is outside "
+            f"the accepted range {minimum} to {maximum} "
+            f"(execution id {execution_id!r})."
+        )
+    return restored
+
+
+def _check_int_range(name: str, value: int, *, minimum: int, maximum: int) -> None:
+    """Refuse an integer input that is a ``bool`` or outside a range.
+
+    ``bool`` is a subclass of ``int``, so a type check alone lets ``True``
+    through; it is refused here explicitly.
+
+    Args:
+        name: Argument name, used in the error message.
+        value: The value to check.
+        minimum: Smallest accepted value (inclusive).
+        maximum: Largest accepted value (inclusive).
+
+    Raises:
+        ValueError: If ``value`` is a ``bool`` or lies outside ``[minimum, maximum]``.
+    """
+    if isinstance(value, bool) or not (minimum <= value <= maximum):
+        raise ValueError(
+            f"{name} must be an integer between {minimum} and {maximum}, got {value!r}."
+        )
 
 
 class Enumerator(Execution, SyncExecutableMixin):
@@ -103,8 +183,14 @@ class Enumerator(Execution, SyncExecutableMixin):
         reaction_sites: Named-reaction sites for REACTION enumeration.
         radius: CReM environment radius (MMP modes).
         max_fragment_size: Maximum heavy atoms in the added/replacement fragment (MMP modes).
-        cap_hit: Whether the last run hit the platform enumeration cap (MMP/REACTION),
-            or ``None`` before a run or for ``AVAILABLE_REACTIONS``.
+        target_count: Number of products to return, or ``None`` to use the
+            tool's own default limit. A run returns that many whenever the tool
+            finds that many distinct products; a shorter result means it ran out.
+        seed: Sampling seed that makes the retained subset repeatable, or ``None``
+            to let the tool choose one per execution.
+        cap_hit: Whether the last run found more products than it returned and
+            dropped the surplus (MMP/REACTION), or ``None`` before a run or for
+            ``AVAILABLE_REACTIONS``.
     """
 
     tool_key: str = TOOL_KEYS_AND_VERSIONS["enumerator"]["tool_key"]
@@ -119,6 +205,8 @@ class Enumerator(Execution, SyncExecutableMixin):
         reaction_sites: list[dict[str, Any]] | None = None,
         radius: int = ENUMERATOR_RADIUS_MIN,
         max_fragment_size: int = _DEFAULT_MAX_FRAGMENT_SIZE,
+        target_count: int | None = None,
+        seed: int | None = None,
         tool_version: str = TOOL_KEYS_AND_VERSIONS["enumerator"]["tool_version"],
         client: DeepOriginClient | None = None,
     ) -> None:
@@ -137,13 +225,34 @@ class Enumerator(Execution, SyncExecutableMixin):
             radius: CReM environment radius for MMP modes (1-5). Defaults to 1.
             max_fragment_size: Maximum heavy atoms in the added/replacement fragment
                 for MMP modes (1-15). Defaults to 10.
+            target_count: Number of products to return (1-10,000). A run returns
+                that many whenever the tool finds that many distinct products;
+                a shorter result means it ran out of distinct products within its
+                search, which says nothing about other parents or settings. When
+                more products are available than are returned, the surplus is
+                dropped and the retained subset is an arbitrary sample. Not sent
+                when ``None``, in which case the tool applies its own default
+                limit. Not used by ``AVAILABLE_REACTIONS``.
+            seed: Seed (0-4,294,967,295) for the sampling that picks the retained
+                products, so the same inputs, seed, tool version and fragment
+                library return the same set. It changes nothing in a ``REACTION``
+                run where only one site contributed products. For ``SCAFFOLD``
+                and ``ANALOGUE`` a run that came back short is not promised to
+                be the same for every seed, because the seed also governs which
+                candidates the tool draws. Not sent when ``None``, in which case
+                the tool chooses a seed per execution. Not used by
+                ``AVAILABLE_REACTIONS``.
             tool_version: Platform tool version to run. Settable so callers can pin
                 or upgrade independently of the SDK release.
             client: Optional API client. Uses the default if not provided.
 
         Raises:
             ValueError: If ``job_type`` is unknown, required mode inputs are missing
-                or malformed, or numeric bounds are exceeded.
+                or malformed, numeric bounds are exceeded, a ``bool`` is passed for
+                ``target_count`` or ``seed``, or either is set for
+                ``AVAILABLE_REACTIONS``.
+            beartype.roar.BeartypeCallHintParamViolation: If an argument has the
+                wrong type, for example a float or a string for ``target_count``.
         """
         super().__init__(client=client)
         self.tool_version = tool_version
@@ -153,6 +262,8 @@ class Enumerator(Execution, SyncExecutableMixin):
         self._reaction_sites = reaction_sites
         self._radius = radius
         self._max_fragment_size = max_fragment_size
+        self._target_count = target_count
+        self._seed = seed
         self._cap_hit: bool | None = None
         self._validate()
 
@@ -169,6 +280,7 @@ class Enumerator(Execution, SyncExecutableMixin):
             )
         if not self._ligand.smiles:
             raise ValueError("Enumerator requires a ligand with a SMILES string.")
+        self._validate_sampling()
 
         if self._job_type in ENUMERATOR_MMP_JOB_TYPES:
             self._validate_mmp()
@@ -180,6 +292,34 @@ class Enumerator(Execution, SyncExecutableMixin):
                     "AVAILABLE_REACTIONS takes only a ligand; "
                     "replace_ix and reaction_sites are not allowed."
                 )
+
+    def _sampling_inputs(self) -> dict[str, int]:
+        """Return the sampling inputs that are set, keyed by tool input name.
+
+        Returns:
+            A mapping holding ``target_count`` and ``seed`` when they are not
+            ``None``; empty when neither is set.
+        """
+        candidates = {_TARGET_COUNT: self._target_count, _SEED: self._seed}
+        return {name: value for name, value in candidates.items() if value is not None}
+
+    def _validate_sampling(self) -> None:
+        """Validate ``target_count`` and ``seed`` for the selected ``job_type``.
+
+        Raises:
+            ValueError: If either is set for ``AVAILABLE_REACTIONS``, is a ``bool``,
+                or is outside its accepted range.
+        """
+        requested = self._sampling_inputs()
+        if self._job_type == _AVAILABLE_REACTIONS:
+            if requested:
+                raise ValueError(
+                    f"{next(iter(requested))} is not used by {_AVAILABLE_REACTIONS}."
+                )
+            return
+        for name, value in requested.items():
+            minimum, maximum = _SAMPLING_RANGES[name]
+            _check_int_range(name, value, minimum=minimum, maximum=maximum)
 
     def _validate_mmp(self) -> None:
         """Validate ``replace_ix`` and numeric bounds for MMP modes (SCAFFOLD / ANALOGUE).
@@ -275,10 +415,30 @@ class Enumerator(Execution, SyncExecutableMixin):
         return self._max_fragment_size
 
     @property
-    def cap_hit(self) -> bool | None:
-        """Whether the last MMP/REACTION run hit the platform enumeration cap.
+    def target_count(self) -> int | None:
+        """Number of products asked for, or ``None`` when not set (read-only).
 
-        ``None`` before :meth:`run`, or for ``AVAILABLE_REACTIONS`` (which has no cap).
+        A run returns that many whenever the tool finds that many distinct
+        products; a shorter result means it ran out of them.
+        """
+        return self._target_count
+
+    @property
+    def seed(self) -> int | None:
+        """Sampling seed for the retained products, or ``None`` when not set (read-only)."""
+        return self._seed
+
+    @property
+    def cap_hit(self) -> bool | None:
+        """Whether the last MMP/REACTION run dropped products it had found.
+
+        ``True`` when the tool found more products than ``target_count`` and
+        dropped the surplus, so the products returned are an arbitrary sample.
+        ``False`` when it returned everything it found, which includes an exact
+        fit and a shorter result that ran out of products, so ``False`` does not
+        mean the parent was enumerated exhaustively. ``None`` before
+        :meth:`run`, or for ``AVAILABLE_REACTIONS`` (which returns every site it
+        finds).
         """
         return self._cap_hit
 
@@ -304,7 +464,10 @@ class Enumerator(Execution, SyncExecutableMixin):
 
         The enumerator input schema forbids unknown properties, so ``sync`` is
         sent as a top-level body field (like molprops / system-prep) rather than
-        inside ``inputs``.
+        inside ``inputs``. ``target_count`` and ``seed`` are added to ``inputs``
+        only when set, so a default call is unchanged and still works against a
+        tool version that does not accept them. ``name`` is a top-level field,
+        sent only when set.
 
         Args:
             approve_amount: Spend cap forwarded as ``approveAmount`` when set.
@@ -334,6 +497,8 @@ class Enumerator(Execution, SyncExecutableMixin):
                 }
                 for site in (self._reaction_sites or [])
             ]
+        if self._job_type != _AVAILABLE_REACTIONS:
+            inputs.update(self._sampling_inputs())
 
         payload: dict[str, Any] = {
             "inputs": inputs,
@@ -341,9 +506,79 @@ class Enumerator(Execution, SyncExecutableMixin):
             "metadata": {},
             "sync": sync,
         }
+        if self.name is not None:
+            payload["name"] = self.name
         if approve_amount is not None:
             payload["approveAmount"] = approve_amount
         return payload
+
+    def _submit(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Create the execution, explaining a rejection the tool version can cause.
+
+        The default tool version is a bare major, which the platform resolves to
+        the newest registered release of that major. ``target_count`` and
+        ``seed`` are therefore accepted by the SDK but refused by an environment
+        where only an older release is registered, with a message that names no
+        version. A caller that pinned a full version is told that the release it
+        names has to be that new, because nothing resolves it to a newer one. A
+        request the platform refuses is refused with a status of 400
+        for other reasons as well, and its message does not always say which
+        input it is about, so the explanation is given as what to do if the
+        message is about those inputs, and the platform's own words come first.
+
+        Args:
+            payload: Body for ``executions.create``.
+
+        Returns:
+            The created execution payload.
+
+        Raises:
+            PlatformRestrictionError: If the platform refuses the request under
+                its licensing or billing rules.
+            DeepOriginException: Whatever the create raised, with the
+                prerequisite spelled out when the request carried ``target_count``
+                or ``seed`` and was refused as a bad request.
+        """
+        try:
+            return self._create_execution(data=payload)
+        except PlatformRestrictionError:
+            raise
+        except DeepOriginException as error:
+            sampling = self._sampling_inputs()
+            if error.http_status != 400 or not sampling:
+                raise
+            asked = " and ".join(f"{name}={value}" for name, value in sampling.items())
+            if "." in self.tool_version:
+                version_note = (
+                    f"tool_version={self.tool_version!r} was pinned by the "
+                    "caller, so the release it names has to be that new."
+                )
+                newer = (
+                    f"pin enumerator {ENUMERATOR_SAMPLING_INPUTS_MIN_VERSION} or newer"
+                )
+            else:
+                version_note = (
+                    f"tool_version={self.tool_version!r} resolves to the newest "
+                    "registered release of that major version, so an "
+                    "environment still on an older one refuses them."
+                )
+                newer = "ask for the newer tool version to be registered"
+            raise DeepOriginException(
+                title="Enumerator rejected the request",
+                message=(
+                    f"{error.user_message} This enumeration sets {asked}, and "
+                    f"those inputs need enumerator "
+                    f"{ENUMERATOR_SAMPLING_INPUTS_MIN_VERSION} or newer to be "
+                    f"registered. {version_note}"
+                ),
+                fix=(
+                    "If the message above is about target_count or seed, leave "
+                    f"them out, or {newer}. If it is about something else, "
+                    "correct that input first."
+                ),
+                http_status=error.http_status,
+                response_data=error.response_data,
+            ) from error
 
     @beartype
     def run(self) -> pd.DataFrame:
@@ -361,9 +596,11 @@ class Enumerator(Execution, SyncExecutableMixin):
 
         Raises:
             DeepOriginException: If the execution did not complete successfully or
-                no results could be parsed.
+                no results could be parsed, or the platform refused the request
+                (when it carried ``target_count`` or ``seed``, the message says
+                which tool release accepts them).
         """
-        dto = self._create_execution(data=self._make_payload(sync=True))
+        dto = self._submit(self._make_payload(sync=True))
         self.update_from_dto(dto)
 
         if not is_success_status(self.status):
@@ -404,7 +641,7 @@ class Enumerator(Execution, SyncExecutableMixin):
         if not isinstance(job_outputs, dict):
             job_outputs = {}
 
-        if self._job_type == "AVAILABLE_REACTIONS":
+        if self._job_type == _AVAILABLE_REACTIONS:
             return self._available_reactions_dataframe(job_outputs)
         return self._enumeration_results_dataframe(job_outputs)
 
@@ -465,7 +702,12 @@ class Enumerator(Execution, SyncExecutableMixin):
         """Construct an ``Enumerator`` from a tools execution DTO.
 
         Rehydrates the parent ligand and mode-specific inputs from ``userInputs``
-        (falling back to ``inputs`` for older payloads).
+        (falling back to ``inputs`` for older payloads). ``target_count`` and
+        ``seed`` are restored when the execution recorded them and stay ``None``
+        otherwise; the execution ``name`` is restored by the base class. The
+        record holds the inputs as the platform resolved them, so a run that set
+        neither can come back carrying the tool's own default ``target_count``,
+        which :meth:`run` then sends explicitly.
 
         Args:
             dto: Execution payload (same shape as ``client.executions.get``).
@@ -475,8 +717,9 @@ class Enumerator(Execution, SyncExecutableMixin):
             An ``Enumerator`` with ``id``, pricing fields, and domain inputs set.
 
         Raises:
-            ValueError: If the stored inputs are missing a ligand SMILES or carry
-                a missing/unknown ``job_type``.
+            ValueError: If the stored inputs are missing a ligand SMILES, carry a
+                missing/unknown ``job_type``, or record a ``target_count`` or
+                ``seed`` that is not an integer within its accepted range.
         """
         instance = super().from_dto(dto, client=client)
         inputs: dict[str, Any] = dto.get("userInputs") or dto.get("inputs") or {}
@@ -506,5 +749,9 @@ class Enumerator(Execution, SyncExecutableMixin):
         instance._max_fragment_size = int(
             inputs.get("max_fragment_size", _DEFAULT_MAX_FRAGMENT_SIZE)
         )
+        instance._target_count = _restore_sampling_input(
+            _TARGET_COUNT, inputs.get(_TARGET_COUNT), instance.id
+        )
+        instance._seed = _restore_sampling_input(_SEED, inputs.get(_SEED), instance.id)
         instance._cap_hit = None
         return instance
