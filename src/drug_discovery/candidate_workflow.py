@@ -2437,6 +2437,42 @@ class CandidateWorkflow:
         """
         return self._dropped.copy()
 
+    # -- the run's connection ----------------------------------------------------
+
+    def close(self) -> None:
+        """Release the connection this workflow keeps for its run.
+
+        Every workflow builds a client of its own for its run id, so that each
+        execution it creates carries the run id, and the client registry keeps
+        that client, with its connection pool, until it is closed. A process that
+        builds many workflows should close the ones it has finished with, or use
+        the workflow in a ``with`` block. The tables the workflow holds stay
+        readable. A call that needs the platform after ``close()`` fails, so
+        build a new workflow with the same run id to go on with the run.
+
+        Another workflow built with the same run id, in the same process, shares
+        this client: close a workflow only when no other one of its run is in
+        use.
+        """
+        self._client.close()
+
+    def __enter__(self) -> "CandidateWorkflow":
+        """Return the workflow, for use in a ``with`` block that closes it.
+
+        Returns:
+            This workflow.
+        """
+        return self
+
+    def __exit__(self, *args: Any) -> None:
+        """Close the workflow's connection when the ``with`` block ends.
+
+        Args:
+            *args: The exception that ended the block, if any, which is not
+                handled here.
+        """
+        self.close()
+
     # -- planning ----------------------------------------------------------------
 
     def plan(

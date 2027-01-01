@@ -388,6 +388,36 @@ def test_a_missing_table_value_is_refused_with_a_value_error_naming_the_argument
         make_workflow(**{name: pd.NA})
 
 
+def test_close_releases_the_run_client_from_the_registry() -> None:
+    """A workflow's client stays in the registry until it is closed, and closing removes it."""
+    workflow = make_workflow()
+    client = workflow._client
+
+    assert any(c is client for c in DeepOriginClient._instances.values())
+
+    workflow.close()
+
+    assert not any(c is client for c in DeepOriginClient._instances.values())
+    workflow.close()  # a second close is harmless
+    assert workflow.candidates.empty, "what the workflow holds stays readable"
+
+
+def test_a_workflow_closes_its_client_at_the_end_of_a_with_block() -> None:
+    """The context manager returns the workflow and closes it on the way out, also after an error."""
+    with make_workflow() as workflow:
+        client = workflow._client
+        assert isinstance(workflow, CandidateWorkflow)
+
+    assert not any(c is client for c in DeepOriginClient._instances.values())
+
+    with pytest.raises(RuntimeError, match="boom"):
+        with make_workflow() as failing:
+            failing_client = failing._client
+            raise RuntimeError("boom")
+
+    assert not any(c is failing_client for c in DeepOriginClient._instances.values())
+
+
 def test_run_id_is_required() -> None:
     """A workflow cannot be built without a run id."""
     kwargs: dict[str, Any] = {
