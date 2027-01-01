@@ -13,6 +13,7 @@ from deeporigin.platform.results import (
     _build_result_type_filter,
     _filter_dict_has_result_type,
     _has_another_offset_page,
+    _next_cursor,
     _normalize_result_type,
     _resolve_request_page_size,
     _sort_uses_jsonb_fields,
@@ -293,6 +294,42 @@ def test_an_offset_page_run_ends_where_the_body_or_the_page_size_says(
         _has_another_offset_page(response, page_count=page_count, page_size=3)
         is expected
     )
+
+
+@pytest.mark.parametrize(
+    ("response", "expected"),
+    [
+        pytest.param(
+            {"meta": {"nextCursor": "page-2"}}, "page-2", id="a cursor is followed"
+        ),
+        pytest.param({"meta": {}}, None, id="a body that names none ends the run"),
+        pytest.param({}, None, id="no meta"),
+        pytest.param({"meta": None}, None, id="meta that is null"),
+        pytest.param({"meta": ["nextCursor"]}, None, id="meta that is a list"),
+        pytest.param({"meta": "nextCursor"}, None, id="meta that is a string"),
+        pytest.param({"meta": {"nextCursor": None}}, None, id="a cursor that is null"),
+        pytest.param({"meta": {"nextCursor": ""}}, None, id="a cursor that is empty"),
+    ],
+)
+def test_a_cursor_page_run_ends_where_the_body_names_no_next_page(
+    response: dict, expected: str | None
+) -> None:
+    """A cursor in the metadata is followed; a body without a usable one ends the run rather than failing on it."""
+    assert _next_cursor(response) == expected
+
+
+@pytest.mark.parametrize("meta", [None, ["nextCursor"], "nextCursor"])
+def test_get_with_a_canonical_sort_returns_a_page_whose_meta_is_not_a_mapping(
+    meta: object,
+) -> None:
+    """The cursor path keeps the records of a page with odd metadata and stops, as the offset path does."""
+    fake_client = _RecordingResultsClient([{"data": [{"id": "1"}], "meta": meta}])
+    results = Results(fake_client)  # type: ignore[arg-type]
+
+    response = results.get(limit=None, page_size=10, select=["id"])
+
+    assert response["data"] == [{"id": "1"}]
+    assert len(fake_client.post_json_bodies) == 1
 
 
 def test_get_jsonb_sort_stops_on_a_page_that_is_not_full() -> None:

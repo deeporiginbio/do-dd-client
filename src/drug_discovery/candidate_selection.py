@@ -1159,10 +1159,12 @@ def filter_by_properties(
 
     Raises:
         KeyError: If a filter names a column the frame does not have.
-        TypeError: If a filtered column is not numeric.
+        TypeError: If a filtered column is not numeric, or ``max_failures`` is a
+            bool.
         ValueError: If ``max_failures`` is negative, ``reason_column`` is already
             a column, or ``on_missing`` is ``"error"`` and a value is missing.
     """
+    _refuse_bool("max_failures", max_failures)
     max_failures = int(max_failures)
     if max_failures < 0:
         raise ValueError(f"max_failures must not be negative, got {max_failures}.")
