@@ -26,6 +26,7 @@ from functools import partial
 import logging
 import re
 import reprlib
+import threading
 import time
 from typing import Any
 import warnings
@@ -1625,9 +1626,16 @@ def _fixed_order(frame: pd.DataFrame) -> pd.DataFrame:
     return frame.loc[order].reset_index(drop=True)
 
 
+# The filters of the warnings module belong to the whole process, and a context
+# manager that changes them puts back what its own thread saw when it entered, so
+# two threads whose regions overlap and end in another order than they began can
+# leave a filter behind for good. One thread at a time enters the regions below.
+_QUIET_HELPERS = threading.RLock()
+
+
 def _collapse_duplicates(frame: pd.DataFrame, *, ledger: _Ledger) -> pd.DataFrame:
     """Key rows on their normalised structure, list the unusable ones and merge the rest."""
-    with warnings.catch_warnings():
+    with _QUIET_HELPERS, warnings.catch_warnings():
         warnings.simplefilter("ignore", UserWarning)
         keyed = deduplicate(
             frame,
@@ -1895,7 +1903,7 @@ def _cut_to_budget(
 ) -> pd.DataFrame:
     """Choose the rows to keep within the budget; the rest are removed as below budget."""
     pool = frame.drop(columns=[_MOL])
-    with warnings.catch_warnings():
+    with _QUIET_HELPERS, warnings.catch_warnings():
         warnings.simplefilter("ignore", UserWarning)
         chosen = select_batch(
             pool,

@@ -1134,6 +1134,39 @@ _COPIED_CLIENT_SETTINGS = (
 )
 
 
+def _reported(failed: list[BaseException]) -> BaseException:
+    """Choose the error that a wait reports when several workers failed in it.
+
+    A platform restriction goes first, because it names a limit that the caller
+    has to change and that another call would meet again. An error that only
+    says the workers were stopped goes last. Among the rest the worker that was
+    submitted first reports. The errors that are not reported are logged, so
+    that none of them goes unseen.
+
+    Args:
+        failed: The errors of the workers that failed, in the order the workers
+            were submitted.
+
+    Returns:
+        The error to raise.
+    """
+    chosen = min(
+        failed,
+        key=lambda error: (
+            not isinstance(error, PlatformRestrictionError),
+            isinstance(error, _Stopped),
+        ),
+    )
+    for error in failed:
+        if error is not chosen and not isinstance(error, _Stopped):
+            logger.warning(
+                "another worker failed in the same wait: %s: %s",
+                type(error).__name__,
+                error,
+            )
+    return chosen
+
+
 def _build_run_client(
     base: DeepOriginClient, *, run_id: str, project_id: str
 ) -> DeepOriginClient:
@@ -1144,7 +1177,7 @@ def _build_run_client(
     application and session, and it ignores the other arguments when it already
     exists, so the timeout and the retry settings of the caller's client are
     assigned after it is built, not passed. The project is not part of the key,
-    so it is checked.
+    so it is checked first, and a client of another project is left as it is.
 
     Args:
         base: The caller's client.
@@ -1173,15 +1206,15 @@ def _build_run_client(
         _session=run_id,
         _visibility=base._visibility,
     )
-    run_client._client.timeout = base._client.timeout
-    for name in _COPIED_CLIENT_SETTINGS:
-        setattr(run_client, name, getattr(base, name))
     if run_client.project_id != project_id:
         raise RunMismatchError(
             "this run id is already in use for another project in this session: "
             f"it is bound to project {run_client.project_id!r}, not {project_id!r}.",
             fix="Use a new run id for a run in another project.",
         )
+    run_client._client.timeout = base._client.timeout
+    for name in _COPIED_CLIENT_SETTINGS:
+        setattr(run_client, name, getattr(base, name))
     return run_client
 
 
@@ -2463,10 +2496,10 @@ class CandidateWorkflow:
             ) from error
         base = _checked_settings("client", client, DeepOriginClient)
         self._project_id = _checked_project(project_id, base)
+        self._check_tool_inputs(base)
         self._client = _build_run_client(
             base, run_id=self._run_id, project_id=self._project_id
         )
-        self._check_tool_inputs()
         self._guard = _TokenGuard(
             self._client,
             margin_seconds=self._limits.token_margin_seconds,
@@ -2488,18 +2521,23 @@ class CandidateWorkflow:
 
     # -- construction checks -----------------------------------------------------
 
-    def _check_tool_inputs(self) -> None:
+    def _check_tool_inputs(self, client: DeepOriginClient) -> None:
         """Check the search and enumeration settings with throwaway tool objects.
 
         The tool classes check their own inputs, so the same checks apply here,
         and a bad setting fails at construction, before anything is created. Every
         site is checked, because the job type decides how many atoms a site may
-        have.
+        have. The objects are built with the caller's client, before the run's own
+        client exists, so that a refusal leaves no client behind for a workflow
+        that is never returned.
+
+        Args:
+            client: The caller's client.
 
         Raises:
             ValueError: If a setting is not accepted by its tool class.
         """
-        factory = self._factory()
+        factory = self._factory(client)
         try:
             for mode in factory.search_modes():
                 factory.make_search(mode)
@@ -2512,14 +2550,17 @@ class CandidateWorkflow:
                 f"must be a Ligand): {error}"
             ) from error
 
-    def _factory(self) -> _StepFactory:
+    def _factory(self, client: DeepOriginClient | None = None) -> _StepFactory:
         """Make the step factory of this run.
+
+        Args:
+            client: The client the steps use. Defaults to the run's client.
 
         Returns:
             The factory.
         """
         return _StepFactory(
-            client=self._client,
+            client=self._client if client is None else client,
             run_id=self._run_id,
             project_id=self._project_id,
             hit=self._reference_ligand,
@@ -2986,8 +3027,9 @@ class CandidateWorkflow:
         interrupt, and the call stops with a message that names the run id. A
         request that is already in flight is not cancelled: a worker that is
         inside the request that creates an enumeration stays there until the
-        platform answers or the request limit is reached, and the process waits
-        for it when it exits.
+        platform answers or the request limit is reached, and for up to as long
+        again when the answer is lost and the execution has to be found again.
+        The process waits for it when it exits.
 
         Returns:
             The outcomes of the searches and of the enumerations.
@@ -3041,11 +3083,15 @@ class CandidateWorkflow:
         """Wait for the workers in short slices, so that an interrupt is seen within one.
 
         Args:
-            pending: The futures of the workers.
+            pending: The futures of the workers, in the order they were submitted.
 
         Raises:
-            Exception: The first exception a worker raised.
+            Exception: The exception a worker raised. When both workers failed
+                in the same wait, a platform restriction if there is one, and
+                otherwise the exception of the worker that was submitted first;
+                the other one is logged.
         """
+        order = {future: number for number, future in enumerate(pending)}
         remaining = set(pending)
         while remaining:
             done, remaining = futures.wait(
@@ -3053,8 +3099,13 @@ class CandidateWorkflow:
                 timeout=_COLLECT_SLICE_SECONDS,
                 return_when=futures.FIRST_EXCEPTION,
             )
-            for future in done:
-                future.result()
+            failed = [
+                error
+                for future in sorted(done, key=order.__getitem__)
+                if (error := future.exception()) is not None
+            ]
+            if failed:
+                raise _reported(failed)
 
     def _search_stage(
         self, runner: _StepRunner, factory: _StepFactory
