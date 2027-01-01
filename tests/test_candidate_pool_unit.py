@@ -2683,6 +2683,58 @@ def test_stage_count_rejects_inconsistent_counts() -> None:
     assert coerced.notes == ("x",)
 
 
+_TIME_SPANS = [
+    np.timedelta64(5, "s"),
+    np.timedelta64(5, "ns"),
+    np.timedelta64(5, "D"),
+]
+
+
+@pytest.mark.parametrize("span", _TIME_SPANS, ids=lambda value: str(value.dtype))
+@pytest.mark.parametrize("argument", ["budget", "seed"])
+def test_a_numpy_time_span_is_not_a_budget_or_a_seed(argument: str, span) -> None:
+    """A numpy time span is a numpy integer: in nanoseconds it used to be read as a bare count, and in the other units it reached int() and failed with an error that named nothing."""
+    sources = {"enumeration": _enum(["CCO", "CCC"])}
+
+    with pytest.raises(
+        ValueError, match=rf"^{argument} must be a whole number, got (np|numpy)\."
+    ):
+        _run(sources, **{argument: span})
+
+
+@pytest.mark.parametrize("span", _TIME_SPANS, ids=lambda value: str(value.dtype))
+def test_a_numpy_time_span_is_not_a_count_of_a_stage(span) -> None:
+    with pytest.raises(ValueError, match="whole number"):
+        StageCount("dock", span, 1, 0, 0, 0, {})  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    "odd",
+    [*_TIME_SPANS, np.complex128(1 + 2j), np.complex64(1 + 2j)],
+    ids=lambda value: str(value.dtype),
+)
+def test_a_time_span_or_a_complex_number_is_not_a_share(odd) -> None:
+    """Both are numpy numbers, so the check for a number let them through."""
+    sources = {"enumeration": _enum(["CCO", "CCC"])}
+
+    with pytest.raises(ValueError, match="^shares must be numbers"):
+        _run(sources, shares={"score": odd})
+
+
+def test_a_stage_count_can_be_hashed_and_equal_counts_hash_alike() -> None:
+    """The counts hold their reasons in a mapping that refuses a write, and a mapping cannot be hashed unless it says how."""
+    first = CANDIDATE_REASON_NO_POSE
+    one = StageCount("dock", 3, 1, 1, 1, 0, {first: 2})
+    two = StageCount("dock", 3, 1, 1, 1, 0, {first: 2})
+    other = StageCount("dock", 3, 2, 1, 0, 0, {first: 1})
+
+    assert one == two
+    assert hash(one) == hash(two)
+    assert len({one, two}) == 1
+    assert len({one, other}) == 2
+    assert len({one: "a", two: "b"}) == 1
+
+
 def test_stage_count_refuses_a_stage_or_a_reason_outside_the_vocabulary() -> None:
     """A stage or a reason code that is not one of the documented words is refused.
 

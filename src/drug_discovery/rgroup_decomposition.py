@@ -639,12 +639,10 @@ def derive_core_from_mcs(
 ) -> str:
     """Derive a core from the maximum common substructure of a set of structures.
 
-    Not implemented. A core derived from the structures being decomposed makes
-    the decomposition depend on the very set it describes, and the intended
-    policy for that case (which structures contribute, how ties and
-    partial matches are handled) has not been decided. This function exists so
-    that the boundary is in place; until the policy is decided, pass the core
-    to `decompose_rgroups` explicitly.
+    Not supported. A core derived from the structures being decomposed would
+    make the decomposition depend on the very set it describes, so the core has
+    to be given: pass it to `decompose_rgroups` as `core` and leave
+    `core_source` at its default, `"given"`.
 
     Args:
         structures: DataFrame of structures.
@@ -655,8 +653,9 @@ def derive_core_from_mcs(
     """
     raise NotImplementedError(
         "Deriving a core from the maximum common substructure of a set of "
-        "structures is not implemented. Supply the core explicitly via the "
-        "`core` argument of decompose_rgroups()."
+        "structures is not implemented. Supply the core explicitly: pass it as "
+        "the `core` argument of decompose_rgroups() and leave its `core_source` "
+        'at "given", which is the default.'
     )
 
 
@@ -854,8 +853,10 @@ def decompose_rgroups(
             case (`c1ccccc1[*:1]`); a Kekule core such as `C1=CC=CC=C1[*:1]`
             matches no aromatic structure. Use `"smiles"` for a core written
             that way.
-        core_source: `"given"` uses `core`. `"mcs"` is reserved for deriving
-            the core from the set and is not implemented.
+        core_source: `"given"` uses `core`. `"mcs"` would derive the core from
+            the set; it is not supported, and a call that asks for it is refused
+            whether or not a `core` is passed with it, so leave this at
+            `"given"`.
         only_match_at_rgroups: If True, only substituents at the attachment
             points of the core are allowed; a structure with a substituent
             elsewhere on the core does not match. If False,

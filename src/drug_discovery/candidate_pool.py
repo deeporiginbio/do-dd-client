@@ -294,6 +294,15 @@ class _ReasonCounts(dict[str, int]):
         """Return how to rebuild the mapping, so copying and pickling work."""
         return (type(self), (dict(self),))
 
+    def __hash__(self) -> int:  # type: ignore[override]
+        """Hash what equality compares, the reasons with their counts, in any order.
+
+        Returns:
+            The hash, so that a stage count, which holds these reasons, can be
+            hashed like the other results and settings.
+        """
+        return hash(frozenset(self.items()))
+
 
 @dataclass(frozen=True)
 class StageCount:
@@ -390,9 +399,12 @@ def _as_count(value: object, name: str) -> int:
     """Return ``value`` as an ``int``, or raise if it is not a count.
 
     Raises:
-        ValueError: If ``value`` is a boolean, not a whole number, or negative.
+        ValueError: If ``value`` is a boolean, a numpy time span, not a whole
+            number, or negative.
     """
-    if isinstance(value, bool) or not isinstance(value, int | np.integer):
+    if isinstance(value, bool | np.timedelta64) or not isinstance(
+        value, int | np.integer
+    ):
         raise ValueError(f"{name} must be a whole number, got {value!r}.")
     if value < 0:
         raise ValueError(f"{name} must not be negative, got {value}.")
@@ -1323,7 +1335,9 @@ def _checked_budget(budget: object) -> int:
     Raises:
         ValueError: If it is not a whole number of at least 1.
     """
-    if isinstance(budget, bool) or not isinstance(budget, int | np.integer):
+    if isinstance(budget, bool | np.timedelta64) or not isinstance(
+        budget, int | np.integer
+    ):
         raise ValueError(f"budget must be a whole number, got {budget!r}.")
     if budget < 1:
         raise ValueError(f"budget must be at least 1, got {budget}.")
@@ -1336,7 +1350,9 @@ def _checked_seed(seed: object) -> int:
     Raises:
         ValueError: If it is not a whole number from 0 to ``CANDIDATE_MAX_SEED``.
     """
-    if isinstance(seed, bool) or not isinstance(seed, int | np.integer):
+    if isinstance(seed, bool | np.timedelta64) or not isinstance(
+        seed, int | np.integer
+    ):
         raise ValueError(f"seed must be a whole number, got {seed!r}.")
     if not 0 <= seed <= CANDIDATE_MAX_SEED:
         raise ValueError(f"seed must be from 0 to {CANDIDATE_MAX_SEED}{_GOT}{seed}.")
@@ -1366,7 +1382,8 @@ def checked_shares(budget: int, shares: Mapping[str, float] | None) -> None:
             f"{list(CANDIDATE_SELECTION_STRATEGIES)}."
         )
     if any(
-        isinstance(v, bool) or not isinstance(v, int | float | np.number)
+        isinstance(v, bool | np.timedelta64 | complex | np.complexfloating)
+        or not isinstance(v, int | float | np.number)
         for v in shares.values()
     ):
         raise ValueError(f"shares must be numbers, got {dict(shares)}.")
