@@ -571,7 +571,7 @@ ranked together, so one library can fill it. A search that covers only
 :data:`LIGAND_SEARCH_CAPPED_LIMIT_MAX` instead.
 
 This is the ceiling the tool's input schema accepts, not a promise about how
-long such a search takes. A limit in the tens of thousands takes proportionally
+long such a search takes. A limit in the tens of thousands may take much
 longer to run and can outlast
 :data:`LIGAND_SEARCH_RUN_TIMEOUT_SECONDS`; submit one asynchronously and wait
 for it instead of relying on the default blocking timeout."""

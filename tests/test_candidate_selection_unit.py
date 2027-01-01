@@ -2473,15 +2473,30 @@ def test_an_infinite_duplicate_count_is_rejected(rows: list[str]) -> None:
 
 
 @pytest.mark.parametrize(
-    "call",
+    ("call", "named"),
     [
-        lambda pool: allocate_budget(True, {"score": 1.0}),
-        lambda pool: allocate_budget(10, {"score": True, "diversity": False}),
-        lambda pool: pick_diverse(pool, True),
-        lambda pool: pick_diverse(pool, 1, seed=True),
-        lambda pool: select_batch(pool, True),
-        lambda pool: select_batch(pool, 2, seed=False),
-        lambda pool: select_batch(pool, 2, shares={"score": True}),
+        (lambda pool: allocate_budget(True, {"score": 1.0}), "total"),
+        (
+            lambda pool: allocate_budget(10, {"score": True, "diversity": False}),
+            "share 'score'",
+        ),
+        (lambda pool: pick_diverse(pool, True), "count"),
+        (lambda pool: pick_diverse(pool, 1, seed=True), "seed"),
+        (lambda pool: select_batch(pool, True), "budget"),
+        (lambda pool: select_batch(pool, 2, seed=False), "seed"),
+        (lambda pool: select_batch(pool, 2, shares={"score": True}), "share 'score'"),
+        (
+            lambda pool: filter_by_properties(
+                pool, [], on_missing="keep", max_failures=True
+            ),
+            "max_failures",
+        ),
+        (
+            lambda pool: filter_by_properties(
+                pool, [], on_missing="keep", max_failures=False
+            ),
+            "max_failures",
+        ),
     ],
     ids=[
         "total",
@@ -2491,13 +2506,17 @@ def test_an_infinite_duplicate_count_is_rejected(rows: list[str]) -> None:
         "budget",
         "batch-seed",
         "batch-share",
+        "filter-max-failures-true",
+        "filter-max-failures-false",
     ],
 )
-def test_a_bool_is_not_read_as_a_number_by_the_public_helpers(call) -> None:
-    """True would be a budget of 1 and a share of 1, and False a seed of 0: a policy nobody asked for, so it is refused."""
+def test_a_bool_is_not_read_as_a_number_by_the_public_helpers(call, named) -> None:
+    """True would be a budget of 1 and a share of 1, and False a seed of 0: a policy nobody asked for, so it is refused and the argument is named."""
     pool = _pool(["CCO", "CCN", "CCC"])
 
-    with pytest.raises(TypeError, match="A bool is not accepted"):
+    with pytest.raises(
+        TypeError, match=rf"^{named} must be a number, got bool.*A bool is not accepted"
+    ):
         call(pool)
 
 
@@ -2511,6 +2530,11 @@ def test_a_number_that_is_not_a_bool_is_still_accepted() -> None:
     }
     assert len(pick_diverse(pool, np.int64(2), seed=np.int64(0))) == 2
     assert len(select_batch(pool, 2, seed=0)) == 2
+    assert len(filter_by_properties(pool, [], on_missing="keep", max_failures=0)) == 3
+    assert (
+        len(filter_by_properties(pool, [], on_missing="keep", max_failures=np.int64(1)))
+        == 3
+    )
 
 
 @pytest.mark.parametrize(
