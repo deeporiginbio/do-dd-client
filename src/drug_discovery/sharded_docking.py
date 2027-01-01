@@ -4236,12 +4236,15 @@ def _interrupted(run_id: str) -> StageError:
     return StageError(
         "Docking was interrupted. Executions that were already confirmed keep "
         f"running on the platform and are billed. Quotes that were not confirmed "
-        f"stay quoted and cost nothing. Run id: {run_id}.",
+        "stay quoted and cost nothing, except that a confirmation that was being "
+        "sent when the call stopped may have been accepted, and then its "
+        f"execution runs and is billed. Run id: {run_id}.",
         stage=_DOCK_STAGE,
         fix=(
             f"Call again with the same run id ({run_id}): finished and running "
-            "executions are adopted, quotes are confirmed, and only missing work "
-            "is created."
+            "executions are adopted, including one whose confirmation was "
+            "accepted as the call stopped, quotes are confirmed, and only missing "
+            "work is created."
         ),
     )
 

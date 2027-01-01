@@ -3699,6 +3699,20 @@ def test_an_error_that_only_says_the_driver_was_stopped_is_not_the_one_reported(
         assert "another worker failed" not in log
 
 
+def test_the_interrupt_message_says_a_confirmation_in_flight_may_have_been_accepted() -> (
+    None
+):
+    """The call stops on the caller's thread, which is the one that sends a confirmation, so one may have been accepted without the answer being read."""
+    error = sharded_docking._interrupted(RUN_ID)
+
+    assert (
+        "stay quoted and cost nothing, except that a confirmation" in error.user_message
+    )
+    assert "may have been accepted" in error.user_message
+    assert "and then its execution runs and is billed" in error.user_message
+    assert "including one whose confirmation was accepted" in error.footer
+
+
 def test_keyboard_interrupt_returns_without_waiting_and_names_the_run_id(
     interruptible: None,
 ) -> None:
