@@ -1021,6 +1021,35 @@ def test_the_states_of_a_row_that_are_not_paid_for_are_told_apart(
         assert run_identity._proceeding_rank(series) == rank
 
 
+@pytest.mark.parametrize(
+    ("row", "never_quoted"),
+    [
+        ({"status": "Failed", "quote": None, "status_reason": REJECTION}, True),
+        ({"status": "Failed", "status_reason": REJECTION}, True),
+        ({"status": "Failed", "quote": 4.0, "status_reason": REJECTION}, False),
+        ({"status": "Running", "quote": None, "status_reason": REJECTION}, False),
+        (
+            {"status": "Failed", "quote": None, "status_reason": UNFINISHED_CONFIRM},
+            False,
+        ),
+        ({"status": "Failed", "quote": None}, False),
+    ],
+    ids=[
+        "failed-without-a-quote",
+        "failed-without-the-quote-column",
+        "failed-with-a-quote",
+        "running",
+        "failed-for-another-reason",
+        "failed-without-a-reason",
+    ],
+)
+def test_the_reason_of_a_rejection_alone_does_not_make_a_row_free(
+    row: dict, never_quoted: bool
+) -> None:
+    """A row that carries the reason of a rejection is never quoted only when it is failed and has no quote."""
+    assert run_identity._never_quoted(pd.Series(row)) is never_quoted
+
+
 _TWIN_STATES: dict[str, dict[str, Any]] = {
     "confirmed": {"status": RUNNING, "quote": 5.0, "billing": {"id": "tx-1"}},
     "confirming": {"status": "Created", "quote": 5.0, "billing": {"id": "tx-2"}},
