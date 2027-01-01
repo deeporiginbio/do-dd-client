@@ -89,6 +89,7 @@ from deeporigin.utils.constants import (
     CANDIDATE_TABLE_DTYPES,
     DOCKING_COST_TOLERANCE,
     DOCKING_SUPPORTED_ELEMENTS,
+    ENUMERATOR_SAMPLING_INPUTS_MIN_VERSION,
     LIGAND_NAME_MAX_CHARS,
     LIGAND_SEARCH_CAPPED_LIMIT_MAX,
     LIGAND_TAG_PARENT,
@@ -2262,6 +2263,60 @@ def test_an_enumeration_is_created_with_a_spending_cap_of_zero_on_the_wire(
 
     assert len(sent) == 1
     assert sent[0]["approveAmount"] == 0
+
+
+def refusing_enumerations(
+    monkeypatch: pytest.MonkeyPatch, refusal: DeepOriginException
+) -> None:
+    """Make every create of an enumeration raise ``refusal``, as the platform's answer would."""
+
+    def refuse(self: Any, *, data: dict[str, Any]) -> dict[str, Any]:
+        raise refusal
+
+    monkeypatch.setattr(Enumerator, "_create_execution", refuse)
+
+
+def test_a_refused_enumeration_that_sets_the_count_names_the_release_that_accepts_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The refusal reaches the caller of the step with the platform's words first and the release that accepts the count and the seed named."""
+    refusal = DeepOriginException(
+        title="Bad request", message="Input validation failed", http_status=400
+    )
+    refusing_enumerations(monkeypatch, refusal)
+    client = base_client()
+    client.project_id = PROJECT
+    step = factory_of(
+        client, enumeration=EnumerationSettings(target_count=500, seed=7)
+    ).enumeration_step("s1", (0, 1, 2, 3))
+
+    with pytest.raises(DeepOriginException) as caught:
+        step.create()
+
+    message = str(caught.value)
+    assert message.index("Input validation failed") < message.index(
+        "target_count=500 and seed=7"
+    )
+    assert ENUMERATOR_SAMPLING_INPUTS_MIN_VERSION in message
+    assert caught.value.__cause__ is refusal
+
+
+def test_a_refused_enumeration_that_sets_neither_is_raised_as_it_is(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With the defaults nothing new is sent, so a refusal cannot be about it and is not explained as if it were."""
+    refusal = DeepOriginException(
+        title="Bad request", message="Input validation failed", http_status=400
+    )
+    refusing_enumerations(monkeypatch, refusal)
+    client = base_client()
+    client.project_id = PROJECT
+    step = factory_of(client).enumeration_step("s1", (0, 1, 2, 3))
+
+    with pytest.raises(DeepOriginException) as caught:
+        step.create()
+
+    assert caught.value is refusal
 
 
 def test_the_docstrings_say_a_search_and_an_enumeration_are_both_created_with_a_cap_of_zero() -> (
