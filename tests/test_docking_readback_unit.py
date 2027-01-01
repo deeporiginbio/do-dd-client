@@ -19,6 +19,8 @@ import pandas as pd
 import pytest
 
 from deeporigin.drug_discovery import sharded_docking
+from deeporigin.drug_discovery.docking import Docking
+from deeporigin.drug_discovery.docking_common import load_poses_from_result_explorer
 from deeporigin.drug_discovery.run_identity import (
     EXECUTION_STEP_DOCK,
     EXECUTION_STEP_ENUM,
@@ -33,6 +35,7 @@ from deeporigin.drug_discovery.sharded_docking import (
     plan_shards,
     read_scores,
 )
+from deeporigin.drug_discovery.structures.ligand import Ligand, LigandSet
 from deeporigin.exceptions import (
     DeepOriginException,
     PlatformRestrictionError,
@@ -2155,3 +2158,72 @@ def test_an_integer_setting_at_the_edge_of_its_range_is_accepted(
 
     for name, value in kwargs.items():
         assert getattr(settings, name) == value
+
+
+# -- a result search that does not answer with a page -------------------------------
+
+NOT_A_PAGE = [
+    pytest.param({"error": "backend unavailable"}, id="error-envelope"),
+    pytest.param({"data": None, "meta": {}}, id="data-null"),
+    pytest.param({"data": "oops"}, id="data-not-a-list"),
+    pytest.param(None, id="no-body"),
+]
+
+
+def _client_answering(answer: Any) -> SimpleNamespace:
+    """Build a client whose result search answers ``answer`` to a pose search."""
+    return SimpleNamespace(results=SimpleNamespace(get_poses=lambda **_: answer))
+
+
+def _ligand(ligand_id: str) -> Ligand:
+    """Build a ligand that has the id ``ligand_id``."""
+    ligand = Ligand.from_smiles("C")
+    ligand.id = ligand_id
+    return ligand
+
+
+@pytest.mark.parametrize("answer", NOT_A_PAGE)
+def test_the_undocked_ligands_are_not_guessed_from_an_answer_that_is_not_a_page(
+    answer: Any,
+) -> None:
+    """Without a list of rows every ligand would look undocked, so the read says it could not be made."""
+    docking = SimpleNamespace(
+        client=_client_answering(answer),
+        id="exec-1",
+        ligands=[_ligand("L1"), _ligand("L2")],
+    )
+
+    with pytest.raises(DeepOriginException) as caught:
+        Docking.get_undocked_ligands(docking)
+
+    assert "exec-1" in str(caught.value)
+    assert "did not answer with a list of rows" in str(caught.value)
+
+
+def test_the_undocked_ligands_are_the_ones_without_a_row() -> None:
+    """A list of rows, even an empty one, is an answer: the ligands it holds no row for did not dock."""
+    ligands = [_ligand("L1"), _ligand("L2"), _ligand("L3")]
+    rows = [{"data": {"ligand_id": "L1"}}, {"data": {"ligand_id": "L3"}}]
+    docking = SimpleNamespace(
+        client=_client_answering({"data": rows}), id="exec-1", ligands=ligands
+    )
+
+    undocked = Docking.get_undocked_ligands(docking)
+
+    assert isinstance(undocked, LigandSet)
+    assert [ligand.id for ligand in undocked] == ["L2"]
+    docking.client = _client_answering({"data": []})
+    assert [ligand.id for ligand in Docking.get_undocked_ligands(docking)] == [
+        "L1",
+        "L2",
+        "L3",
+    ]
+
+
+@pytest.mark.parametrize("answer", NOT_A_PAGE[:3])
+def test_the_poses_of_an_answer_that_is_not_a_page_are_reported_as_no_rows(
+    answer: Any,
+) -> None:
+    """A body with no list of rows is the same as no rows for the loader: its own error, not a TypeError."""
+    with pytest.raises(ValueError, match="No pose results found"):
+        load_poses_from_result_explorer("exec-1", client=_client_answering(answer))

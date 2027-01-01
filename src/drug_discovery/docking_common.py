@@ -792,7 +792,7 @@ def load_poses_from_result_explorer(
         get_poses_kwargs["best_pose"] = best_pose
 
     response = client.results.get_poses(**get_poses_kwargs)
-    raw_records = [rec for rec in response.get("data", []) if isinstance(rec, dict)]
+    raw_records = [rec for rec in response.get("data") or [] if isinstance(rec, dict)]
     records = raw_records
     if scored_only:
         records = [
