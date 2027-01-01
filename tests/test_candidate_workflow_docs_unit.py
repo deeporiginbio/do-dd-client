@@ -980,15 +980,35 @@ def test_the_page_says_a_merge_into_a_ligand_the_run_did_not_make_stops_the_call
 
 
 def test_the_page_says_which_twin_proceeds_when_two_executions_share_a_name():
-    """The page says the oldest confirmed twin proceeds and that twins both callers confirmed are paid twice."""
+    """The page says the oldest confirmed twin proceeds, then the oldest quote, and that twins both callers confirmed are paid twice."""
     text = _unwrapped_page()
 
     assert (
         "The workflow settles duplicates it can see, keeping the oldest one whose "
-        "quote was confirmed, or the oldest when none was, and cancelling its own "
-        "other quotes, but two callers working on one run id at the same moment "
+        "quote was confirmed, or the oldest quote when none was, and cancelling its "
+        "own other quotes, but two callers working on one run id at the same moment "
         "cannot be made fully safe: a twin that both of them confirmed is paid for "
-        "twice. Keep one."
+        "twice. An execution the platform has not quoted yet is kept only when "
+        "nothing else can go on. Keep one."
+    ) in text
+
+
+def test_the_page_says_what_becomes_of_an_execution_the_platform_has_not_quoted_yet():
+    """The wait the page names is the one the driver makes, and the way out it gives is the one the error gives."""
+    text = _unwrapped_page()
+
+    assert sharded_docking._QUOTE_WAIT_SECONDS == 15 * 60
+    assert (
+        "**An execution the platform has not quoted yet.** A create whose answer "
+        "was lost can leave an execution that is stored as created, with no quote. "
+        "The next call waits for it, for up to 15 minutes, and then reads it as the "
+        "answer to a create:"
+    ) in text
+    assert (
+        "If it is never quoted, the call stops with a `StageError` that names it, "
+        "and nothing was confirmed: cancel it with `client.executions.cancel` and "
+        "the id in the message, then call again with the same run id, which makes a "
+        "new execution for the shard, or start over with a new run id."
     ) in text
 
 

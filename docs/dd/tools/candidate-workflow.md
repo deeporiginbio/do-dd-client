@@ -466,9 +466,11 @@ and not sent: it stays `unresolved`, and its detail says why.
 
 **One live call per run id.** The platform does not keep execution names
 unique. The workflow settles duplicates it can see, keeping the oldest one
-whose quote was confirmed, or the oldest when none was, and cancelling its own
-other quotes, but two callers working on one run id at the same moment cannot be
-made fully safe: a twin that both of them confirmed is paid for twice. Keep one.
+whose quote was confirmed, or the oldest quote when none was, and cancelling its
+own other quotes, but two callers working on one run id at the same moment cannot
+be made fully safe: a twin that both of them confirmed is paid for twice. An
+execution the platform has not quoted yet is kept only when nothing else can go
+on. Keep one.
 
 **A docking execution that failed.** A failed execution can still hold poses
 for some of its ligands, so the run never reads "failed" as "no results". It
@@ -486,6 +488,16 @@ completed and which leaves not one ligand of the run with a score is not
 followed by another either: the results may be unreadable rather than missing,
 so look at them before docking again. The candidates end the same way, and their
 detail says so.
+
+**An execution the platform has not quoted yet.** A create whose answer was
+lost can leave an execution that is stored as created, with no quote. The next
+call waits for it, for up to 15 minutes, and then reads it as the answer to a
+create: it is quoted and confirmed like any other, or the tool rejected it and
+it is handled as described next. If it is never quoted, the call stops with a
+`StageError` that names it, and nothing was confirmed: cancel it with
+`client.executions.cancel` and the id in the message, then call again with the
+same run id, which makes a new execution for the shard, or start over with a new
+run id.
 
 **A ligand the docking tool refuses.** The tool checks every ligand when a
 docking execution is created and rejects the whole execution for one it cannot
