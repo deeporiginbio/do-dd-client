@@ -1530,7 +1530,7 @@ def pick_diverse(
         ValueError: If ``count`` is negative, ``seed`` is outside 0 to 2**31 - 1,
             ``radius`` is negative or ``n_bits`` is below 1.
         TypeError: If ``score_column`` has values but none of them is numeric, or
-            ``count`` or ``seed`` is a ``bool``.
+            ``count``, ``seed``, ``radius`` or ``n_bits`` is a ``bool``.
 
     Warns:
         UserWarning: If some ``score_column`` values are not numeric, or no row
@@ -1538,6 +1538,8 @@ def pick_diverse(
     """
     _refuse_bool("count", count)
     _refuse_bool("seed", seed)
+    _refuse_bool("radius", radius)
+    _refuse_bool("n_bits", n_bits)
     count = int(count)
     seed = int(seed)
     _require_columns(df, [smiles_column] + ([score_column] if score_column else []))
