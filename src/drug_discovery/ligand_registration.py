@@ -46,10 +46,11 @@ The look-up is what keeps a registration from overwriting a ligand somebody else
 made, so it is not trusted blindly. An answer that is not a list of ligands stops
 the registration. Before the first write, a ligand the project already has is
 looked up in the same way, and a look-up that cannot find it stops the
-registration too. A create that merged into a ligand this call had not met stops
-the call after its chunk, unless merges were allowed. A ligand the project had
-deleted is such a ligand: the create has already brought it back when the call
-stops, and the next call finds it as it is then.
+registration too. A create that merged into a ligand the run had not made stops
+the call after its chunk, unless merges were allowed, even when a candidate of
+the call had already adopted that ligand. A ligand the project had deleted is
+such a ligand: the create has already brought it back when the call stops, and
+the next call finds it as it is then.
 
 One exception: two candidates whose structures the platform treats as one
 molecule, although they are written differently, end up with one ligand: the
@@ -585,7 +586,8 @@ class _Registrar:
         """Rows of the chunks that were not sent, kept up to date as they go out."""
         self.n_unconfirmed = 0
         self.lookup_proven = False
-        self._ligand_ids: set[str] = set()
+        self._made_ids: set[str] = set()
+        self._foreign_ids: set[str] = set()
         self.n_chunks = 0
         self.n_fallbacks = 0
         self.n_timeouts = 0
@@ -597,21 +599,26 @@ class _Registrar:
     def _bind(self, candidate_id: str, ligand_id: str, registration: str) -> None:
         """Record the ligand a candidate resolved to (the first binding wins)."""
         self.bound.setdefault(candidate_id, (str(ligand_id), registration))
-        self._ligand_ids.add(str(ligand_id))
+        if registration == CANDIDATE_REGISTRATION_CREATED:
+            self._made_ids.add(str(ligand_id))
 
     def _note_merge(self, ligand_id: Any) -> None:
         """Count a create that merged into an existing ligand.
 
-        A merge into a ligand that an earlier candidate of this call is already
-        bound to is a candidate that shares its molecule with that one; it is
-        counted as overwritten, as every merge is, but it is not a ligand the
-        call had not met.
+        A merge into a ligand that an earlier candidate of this call made is a
+        candidate that shares its molecule with that one; it is counted as
+        overwritten, as every merge is, but it is not a merge into somebody
+        else's ligand. A ligand that an earlier candidate only adopted is not
+        the run's: the project had it, and the merge replaces its name and tags.
+        Each such ligand is counted once, however many creates merged into it.
 
         Args:
             ligand_id: The ligand that was merged into.
         """
         self.n_overwritten += 1
-        if str(ligand_id) not in self._ligand_ids:
+        ligand = str(ligand_id)
+        if ligand not in self._made_ids and ligand not in self._foreign_ids:
+            self._foreign_ids.add(ligand)
             self.n_foreign_merges += 1
 
     def _bind_echo(self, row: dict[str, Any], record: dict[str, Any]) -> bool:
@@ -1020,7 +1027,7 @@ class _Registrar:
             rows: The rows to create.
             chunk_size: Rows per request.
             stop_on_merge: Whether to send no further chunk once a chunk has
-                merged into a ligand this call had not met. The chunk number is
+                merged into a ligand the run had not made. The chunk number is
                 then kept in ``merge_stopped_after``. Chunks are then single
                 rows (:data:`~deeporigin.utils.constants.LIGAND_REGISTRATION_FIRST_CHUNK_ROWS`)
                 until one of them has shown that the look-up sees what was
@@ -1470,7 +1477,7 @@ def register_ligands(
     list of ligands stops the call, and so does a look-up that cannot find a
     ligand the project is known to have, which is asked for once before the
     first write unless an adoption look-up has already found one. A chunk whose
-    create merged into a ligand that this call had not met, whose name and tags
+    create merged into a ligand that the run had not made, whose name and tags
     were therefore overwritten, is the last chunk sent unless ``allow_merges``
     is true: the call then raises, carrying the partial outcome. When the project
     looked empty and merges are not allowed, chunks are single rows

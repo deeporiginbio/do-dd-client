@@ -1464,7 +1464,7 @@ def test_a_rolled_back_batch_of_two_spellings_shares_a_ligand_whatever_lands_fir
     The two rows go out concurrently after the 409, so which of them inserts and
     which merges is decided by the platform, not by the order of the rows. The
     merge is into a ligand this very call made, so it is never a merge into a
-    ligand the call had not met.
+    ligand the run had not made.
     """
     fake, candidates = two_spellings_of_one_new_molecule()
     land_last(fake, held)
@@ -1481,7 +1481,7 @@ def test_a_rolled_back_batch_of_two_spellings_shares_a_ligand_whatever_lands_fir
 def test_a_merge_onto_a_ligand_of_the_same_batch_does_not_hide_a_foreign_merge() -> (
     None
 ):
-    """A ligand the call had not met is still a foreign merge in the same fallback."""
+    """A ligand the run had not made is still a foreign merge in the same fallback."""
     fake, candidates = two_spellings_of_one_new_molecule()
     candidates = pd.concat(
         [
@@ -3359,6 +3359,79 @@ def test_a_first_row_whose_structure_the_look_up_now_finds_as_existing_proves_th
     assert [len(call) for call in fake.creates] == [1, 3]
     assert keeps_its_name_and_tags(theirs)
     assert outcome.table["registration"].tolist() == [EXISTING] + [CREATED] * 3
+
+
+def project_ligand_one_candidate_adopts_and_another_merges_into(
+    *, siblings: int = 1
+) -> tuple[FakeEntities, pd.DataFrame, dict[str, Any]]:
+    """Return a fake, candidates and a project ligand, for the merge into an adopted ligand.
+
+    The first candidate is written as the project's ligand is and adopts it. The
+    others are written another way; the platform treats them as the same
+    molecule, and the look-up by spelling misses them, so their create merges
+    into the ligand.
+    """
+    others = [ETHANOL_OTHER_SPELLING, "C(C)O", "OC(C)"][:siblings]
+    fake = FakeEntities()
+    fake.identity_of = {ETHANOL: "ethanol", **{other: "ethanol" for other in others}}
+    fake.canonical_of = {ETHANOL: "the platform's own spelling"}
+    fake.fault = lambda rows: Fault(http_error(409)) if len(rows) > 1 else None
+    theirs = fake.add(ETHANOL, name="THEIR-LIGAND")
+    candidates = pd.DataFrame(
+        {
+            "candidate_id": [f"abcdefgh-{i:06d}" for i in range(len(others) + 1)],
+            "structure_key": [ETHANOL, *others],
+            "source": ["search:ecfp4"] * (len(others) + 1),
+        }
+    )
+    return fake, candidates, theirs
+
+
+def test_a_merge_into_a_ligand_the_call_adopted_for_another_candidate_stops_the_call() -> (
+    None
+):
+    """A ligand of the project that one candidate adopted is still the project's.
+
+    Another candidate's create merges into it and replaces its name and tags,
+    which is the overwrite the stop is there for.
+    """
+    fake, candidates, theirs = (
+        project_ligand_one_candidate_adopts_and_another_merges_into()
+    )
+
+    with pytest.raises(RegistrationError, match="merged into by a create") as caught:
+        register(fake, candidates)
+
+    assert (theirs["name"], theirs["version"]) == ("abcdefgh-000001", 2)
+    assert "1 existing ligand(s)" in str(caught.value)
+    assert caught.value.outcome.n_overwritten == 1
+
+
+def test_two_merges_into_one_ligand_of_the_project_count_it_once() -> None:
+    """The message counts ligands that were overwritten, not the requests that did it."""
+    fake, candidates, theirs = (
+        project_ligand_one_candidate_adopts_and_another_merges_into(siblings=2)
+    )
+
+    with pytest.raises(RegistrationError, match="merged into by a create") as caught:
+        register(fake, candidates, max_workers=2)
+
+    assert theirs["version"] == 3
+    assert "1 existing ligand(s)" in str(caught.value)
+    assert caught.value.outcome.n_overwritten == 2
+
+
+def test_allowing_merges_goes_on_after_a_merge_into_an_adopted_ligand() -> None:
+    """With merges allowed the call ends, and the merge is counted as any other."""
+    fake, candidates, theirs = (
+        project_ligand_one_candidate_adopts_and_another_merges_into()
+    )
+
+    outcome = register(fake, candidates, allow_merges=True)
+
+    assert outcome.table["ligand_id"].nunique() == 1
+    assert outcome.table["registration"].tolist() == [EXISTING, EXISTING]
+    assert outcome.n_overwritten == 1
 
 
 def test_a_merge_into_a_ligand_the_same_batch_made_is_not_a_foreign_merge() -> None:
