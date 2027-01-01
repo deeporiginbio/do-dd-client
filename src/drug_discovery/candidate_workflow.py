@@ -35,7 +35,7 @@ the approval rules of the organization, outside the cost limit.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent import futures
 import copy
 from dataclasses import dataclass
@@ -332,71 +332,49 @@ def _finite_number(name: str, value: Any, *, positive: bool = False) -> float:
     return number
 
 
-class _ModeNumbers(Mapping[str, float]):
-    """A read-only mapping of mode to number that can be copied, pickled and hashed.
+class _ModeNumbers(dict[str, float]):
+    """Mode to number, refusing every write but otherwise a plain dictionary.
 
     A :class:`types.MappingProxyType` is read-only too, but neither it nor a
-    settings object that holds one can be copied or pickled.
+    settings object that holds one can be copied, pickled or walked by
+    :func:`dataclasses.asdict`. This mapping refuses every write and keeps all
+    of those, and it can be hashed, so the settings that hold it can be too.
     """
 
-    __slots__ = ("_pairs",)
+    __slots__ = ()
 
-    def __init__(self, numbers: Mapping[str, float]) -> None:
-        """Keep the numbers in the order they are given.
-
-        Args:
-            numbers: Mode to number.
-        """
-        self._pairs = tuple(numbers.items())
-
-    def __getitem__(self, mode: str) -> float:
-        """Return the number of a mode.
-
-        Args:
-            mode: The mode.
-
-        Returns:
-            Its number.
+    def _refuse(self, *args: object, **kwargs: object) -> None:
+        """Refuse a write.
 
         Raises:
-            KeyError: If the mode has none.
+            TypeError: Always, because the numbers are read-only.
         """
-        for key, number in self._pairs:
-            if key == mode:
-                return number
-        raise KeyError(mode)
+        raise TypeError("the numbers of a mode mapping are read-only.")
 
-    def __iter__(self) -> Iterator[str]:
-        """Iterate over the modes, in the order they were given.
+    __setitem__ = _refuse
+    __delitem__ = _refuse
+    __ior__ = _refuse
+    clear = _refuse
+    pop = _refuse
+    popitem = _refuse
+    setdefault = _refuse
+    update = _refuse
+
+    def __reduce__(self) -> tuple[type[_ModeNumbers], tuple[dict[str, float]]]:
+        """Return how to rebuild the mapping, so copying and pickling work.
 
         Returns:
-            An iterator of modes.
+            The class and its argument.
         """
-        return (key for key, _ in self._pairs)
+        return (type(self), (dict(self),))
 
-    def __len__(self) -> int:
-        """Return how many modes have a number.
-
-        Returns:
-            The count.
-        """
-        return len(self._pairs)
-
-    def __hash__(self) -> int:
+    def __hash__(self) -> int:  # type: ignore[override]
         """Hash what equality compares, the modes with their numbers, in any order.
 
         Returns:
             The hash.
         """
-        return hash(frozenset(self._pairs))
-
-    def __repr__(self) -> str:
-        """Show the mapping as a dict.
-
-        Returns:
-            The text.
-        """
-        return repr(dict(self._pairs))
+        return hash(frozenset(self.items()))
 
 
 def _mode_numbers(
@@ -2622,12 +2600,7 @@ class CandidateWorkflow:
                 warnings.append(text)
                 logger.warning("%s", text)
         for library in silent:
-            text = (
-                f"the search of {library} came back with no rows at all: nothing "
-                "in it is similar enough at the threshold of this run (a lower "
-                "threshold finds more). Searching it again with another "
-                "threshold needs a new run id"
-            )
+            text = _no_rows_warning(library)
             warnings.append(text)
             logger.warning("%s", text)
         if "onepot" in self._search.libraries:
@@ -2724,7 +2697,8 @@ class CandidateWorkflow:
                 if (error := future.exception()) is not None
             ]
             if failed:
-                raise _reported(failed)
+                # Re-raises the error that a worker raised, whatever its class.
+                raise _reported(failed)  # NOSONAR
 
     def _search_stage(
         self, runner: _StepRunner, factory: _StepFactory
@@ -3388,15 +3362,49 @@ def _enumeration_warning(outcome: _StepOutcome, asked_for: int | None) -> str | 
     return None
 
 
+def _no_rows_warning(library: str) -> str:
+    """Say what a library that returned no row at all may mean, by how it is searched.
+
+    A library that scores by fingerprint is searched with the cutoff of the
+    run, so nothing in it may have reached that cutoff, and it shares its
+    search with the other libraries of the kind, which may have answered while
+    the tool could not search this one. A catalogue library runs its own
+    similarity search, takes no cutoff and is searched apart, so the cutoff is
+    not the reason it returned nothing.
+
+    Args:
+        library: The library.
+
+    Returns:
+        The warning.
+    """
+    if library in LIGAND_SEARCH_CAPPED_LIBRARIES:
+        return (
+            f"the search of {library} came back with no rows at all: it found "
+            "nothing for this structure. It searches by its own method, so the "
+            "threshold of this run is not sent to it and a lower threshold would "
+            "not change that"
+        )
+    return (
+        f"the search of {library} came back with no rows at all: either nothing "
+        "in it is similar enough at the threshold of this run (a lower "
+        "threshold finds more), or the tool could not search it while the other "
+        "libraries answered, which the log of the search execution shows. "
+        "Searching it again with another threshold needs a new run id"
+    )
+
+
 def _libraries_without_rows(
     outcomes: Sequence[_StepOutcome], requested: Sequence[str]
 ) -> tuple[str, ...]:
     """Name the libraries that were searched and returned no row at all.
 
-    The tool fails a search when every library of it fails, and each search the
-    workflow makes covers one library, so a library that is named here did not
-    fail: nothing in it reached the threshold. Nothing else compares what came
-    back with what was asked for.
+    The tool fails a search when every library of it fails. A library that no
+    row names was therefore searched and returned nothing, or was one of several
+    in a search and was left out while the others answered. The catalogue
+    library is searched on its own, so when it is named here it was searched and
+    returned nothing. Nothing else compares what came back with what was asked
+    for.
 
     Args:
         outcomes: The outcomes of the searches.
