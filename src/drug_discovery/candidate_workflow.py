@@ -2649,6 +2649,14 @@ class CandidateWorkflow:
                 "Protein, built from a file or read back from the platform. "
                 "Nothing was done."
             )
+        self._require_usable_pocket()
+
+    def _require_usable_pocket(self) -> None:
+        """Check that the pocket gives a docking box, as the docking tool is given it.
+
+        Raises:
+            ValueError: If the pocket gives no usable docking box.
+        """
         try:
             resolve_docking_box_geometry(self._pocket, use_inferred_obb=False)
         except (AttributeError, TypeError, ValueError) as error:
@@ -2660,10 +2668,13 @@ class CandidateWorkflow:
     def _require_probe_inputs_on_platform(self) -> None:
         """Check that the price probe has nothing to upload or register.
 
+        The probe builds the docking inputs of a single ligand, so it needs the
+        pocket to give a box just as a run does.
+
         Raises:
             ValueError: If the hit has no id or no file on the platform, the
-                protein has no id, or the reference pose has no file on the
-                platform.
+                protein has no id, the reference pose has no file on the
+                platform, or the pocket gives no usable docking box.
         """
         if not getattr(self._reference_ligand, "id", None):
             raise ValueError(
@@ -2690,6 +2701,7 @@ class CandidateWorkflow:
                 "(reference_pose.remote_path is not set): a plan uploads and "
                 "registers nothing. Sync the pose first, or give unit_price."
             )
+        self._require_usable_pocket()
 
     def _free_state(self) -> _FreeState:
         """Return the free steps' results, running them the first time.
@@ -3325,7 +3337,7 @@ class CandidateWorkflow:
                 "Call again with the settings of the first call. If they are "
                 "unchanged, the look-up is the reason: raise "
                 "RunLimits(max_unresolved_fraction=...) above "
-                f"{missing / len(candidates):.2f} and set "
+                f"{math.ceil(missing * 100 / len(candidates)) / 100:.2f} and set "
                 "RunLimits(allow_ligand_merges=True), and call again with the "
                 "same run id. That registers them again and pays for no docking "
                 "that the run already holds. Registering them again merges each "

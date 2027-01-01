@@ -62,7 +62,10 @@ from deeporigin.drug_discovery.candidate_workflow import (
     _TokenGuard,
 )
 from deeporigin.drug_discovery.enumerator import Enumerator
-from deeporigin.drug_discovery.ligand_registration import RegistrationOutcome
+from deeporigin.drug_discovery.ligand_registration import (
+    RegistrationOutcome,
+    too_many_unresolved,
+)
 from deeporigin.drug_discovery.ligand_search import LigandSearch
 from deeporigin.drug_discovery.run_identity import (
     EXECUTION_STEP_DOCK,
@@ -4056,6 +4059,37 @@ def test_plan_probe_refuses_inputs_that_are_not_on_the_platform_before_any_reque
         workflow.plan(probe_price=True)
 
     assert calls == []
+
+
+def test_plan_probe_refuses_a_pocket_that_gives_no_docking_box_as_run_does(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The probe builds the docking inputs of one ligand, so an unusable pocket is refused before anything is created, not met as a bare AttributeError."""
+    hit = hit_ligand()
+    hit.id = "hit-ligand-1"
+    hit.remote_path = "ligands/hit.sdf"
+    calls = scripted_steps(monkeypatch, [], [])
+    monkeypatch.setattr(
+        candidate_workflow,
+        "sync_inputs",
+        lambda *args: pytest.fail("nothing may be uploaded or registered by a plan"),
+    )
+    workflow = make_workflow(
+        reference_ligand=hit,
+        protein=SimpleNamespace(id="protein-1"),
+        reference_pose=SimpleNamespace(remote_path="poses/hit.sdf"),
+        pocket=SimpleNamespace(name="p1"),
+    )
+
+    with pytest.raises(
+        ValueError, match="pocket gives no usable docking box"
+    ) as raised:
+        workflow.plan(probe_price=True)
+
+    assert "Nothing was done" in str(raised.value)
+    assert calls == []
+    with pytest.raises(ValueError, match="pocket gives no usable docking box"):
+        workflow._require_dockable_inputs()
 
 
 def test_plan_probe_refuses_a_hit_that_has_no_structure_file(
@@ -8696,6 +8730,31 @@ def test_a_failed_chunk_does_not_stop_the_chunks_after_it() -> None:
 
     assert sent == 50
     assert len(platform.entities.requests) == 3
+
+
+def test_the_advice_on_the_unresolved_share_names_a_value_the_check_accepts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Three of nine is 0.3333: the advice says above 0.34, because a limit of 0.33 would still be refused."""
+    workflow = make_workflow(limits=RunLimits(max_unresolved_fraction=0.1))
+    key = candidate_workflow.CANDIDATE_STRUCTURE_KEY_COLUMN
+    structures = [f"C{'C' * i}O" for i in range(9)]
+    candidates = pd.DataFrame({key: structures})
+    rows = pd.DataFrame({candidate_workflow._COL_STEP: [EXECUTION_STEP_DOCK]})
+    monkeypatch.setattr(
+        candidate_workflow,
+        "find_ligands",
+        lambda client, keys, *, project_id: pd.DataFrame({key: structures[3:]}),
+    )
+
+    with pytest.raises(RunMismatchError, match="3 of 9 have no ligand") as raised:
+        workflow._require_same_pool(candidates, rows)
+
+    advice = raised.value.footer
+    assert "max_unresolved_fraction=...) above 0.34 and" in advice
+    assert "above 0.33 " not in advice
+    assert too_many_unresolved(3, 9, 0.33) is True, "the rounded-down value is refused"
+    assert too_many_unresolved(3, 9, 0.34) is False
 
 
 def test_the_pool_check_counts_candidates_not_distinct_structures(
