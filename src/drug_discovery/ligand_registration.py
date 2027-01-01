@@ -14,6 +14,14 @@ this module is written to survive, is:
 - It has no idempotency key, and a structure the project already has is not
   rejected: the existing ligand is merged into a new version whose name and tags
   are overwritten by the new row.
+- A structure the project deleted is matched like a live one: the create brings
+  the deleted ligand back, as a new version that is not deleted, under the new
+  name and tags. The look-up never returns deleted ligands, so it cannot tell
+  beforehand.
+- It tells ligands of one structure apart by a variant tag, and the rows this
+  module sends carry an empty one. The look-up does not look at the tag: a live
+  ligand of the structure under a variant tag is found and used as it is,
+  although a create would have made a ligand of its own.
 - A request that times out may or may not have landed.
 
 That model was read from the endpoint's schema, not measured on a live
@@ -34,7 +42,9 @@ made, so it is not trusted blindly. An answer that is not a list of ligands stop
 the registration. Before the first write, a ligand the project already has is
 looked up in the same way, and a look-up that cannot find it stops the
 registration too. A create that merged into a ligand this call had not met stops
-the call after its chunk, unless merges were allowed.
+the call after its chunk, unless merges were allowed. A ligand the project had
+deleted is such a ligand: the create has already brought it back when the call
+stops, and the next call finds it as it is then.
 
 One exception: two candidates whose structures the platform treats as one
 molecule, although they are written differently, end up with one ligand: the
@@ -99,6 +109,7 @@ from deeporigin.utils.constants import (
     CANDIDATE_REGISTRATION_UNRESOLVED,
     CANDIDATE_STRUCTURE_KEY_COLUMN,
     LIGAND_LOOKUP_BATCH_SIZE,
+    LIGAND_LOOKUP_KEY_MAX_CHARS,
     LIGAND_REGISTRATION_FIRST_CHUNK_ROWS,
     LIGAND_REGISTRATION_MAX_CHUNK_SIZE,
     LIGAND_REGISTRATION_MAX_SPLIT_DEPTH,
@@ -402,8 +413,14 @@ def find_ligands(
     earlier registration sent, so a re-run finds its own ligands whatever the
     database's canonical spelling of them is), then ``canonical_smiles`` (a
     ligand the project already had under another spelling). Deleted ligands are
-    never returned. When the project has several ligands for one key, the one
-    with the smallest id is returned.
+    never returned, although a create of the same structure matches one and
+    brings it back (see :func:`register_ligands`). The look-up is by structure
+    only: a ligand of the structure under a variant tag is returned like any
+    other, although a create would not have merged into it. A key longer than
+    :data:`~deeporigin.utils.constants.LIGAND_LOOKUP_KEY_MAX_CHARS` characters
+    is looked up on the stored text only, because the platform refuses it, and
+    the whole request, in the canonical look-up. When the project has several
+    ligands for one key, the one with the smallest id is returned.
 
     Args:
         client: Client to search with.
@@ -439,7 +456,11 @@ def find_ligands(
     keys = list(dict.fromkeys(structure_keys))
     rows = _lookup(client, keys, project_id, _SMILES)
     matched = {row[CANDIDATE_STRUCTURE_KEY_COLUMN] for row in rows}
-    rest = [key for key in keys if key not in matched]
+    rest = [
+        key
+        for key in keys
+        if key not in matched and len(key) <= LIGAND_LOOKUP_KEY_MAX_CHARS
+    ]
     rows += _lookup(client, rest, project_id, _CANONICAL_SMILES)
     return _found_frame(rows, keys)
 
@@ -525,6 +546,7 @@ class _Registrar:
         self.n_fallbacks = 0
         self.n_timeouts = 0
         self.n_adopted = 0
+        self.too_long: set[str] = set()
 
     # binding
 
@@ -1130,7 +1152,13 @@ def _outcome(candidates: pd.DataFrame, registrar: _Registrar) -> RegistrationOut
             "stage": _STAGE,
             "reason": CANDIDATE_REASON_REGISTRATION_UNRESOLVED,
             _DETAIL: [
-                f"candidate {candidate_id}: no platform ligand matched"
+                f"candidate {candidate_id}: "
+                + (
+                    f"its structure is longer than the {LIGAND_LOOKUP_KEY_MAX_CHARS:,} "
+                    "characters the platform's look-up accepts, so it was not sent"
+                    if candidate_id in registrar.too_long
+                    else "no platform ligand matched"
+                )
                 for candidate_id in unresolved[_CANDIDATE_ID]
             ],
         },
@@ -1284,7 +1312,11 @@ def _merge_error(
             "finds them and uses them as they are; one whose look-up still "
             "misses them under the structure text that was sent merges into "
             "them again and stops in the same place, so that cause has to be "
-            "found, or merges accepted with allow_merges=True."
+            "found, or merges accepted with allow_merges=True. A ligand that "
+            "was deleted from the project is a different case: a create matches "
+            "it and brings it back under the new name and tags, which a "
+            "look-up that never returns deleted ligands could not see, and the "
+            "next call finds it as it is now."
         ),
     )
 
@@ -1369,7 +1401,11 @@ def register_ligands(
     """Give every candidate a platform ligand id, safely and resumably.
 
     The project's existing ligands are looked up first (see
-    :func:`find_ligands`) and are never sent again. The rest are created in
+    :func:`find_ligands`) and are never sent again. A candidate whose structure
+    key is longer than
+    :data:`~deeporigin.utils.constants.LIGAND_LOOKUP_KEY_MAX_CHARS` characters is
+    not sent, because the platform refuses it in the look-up: it stays
+    unresolved and is listed in ``dropped`` with that reason. The rest are created in
     sequential chunks, in ``candidate_id`` order, as rows holding the structure
     (``structure_key``), the candidate id as the name, the project and the empty
     variant name tag that every write path of the SDK sends, which is part of
@@ -1476,6 +1512,23 @@ def register_ligands(
         return _outcome(candidates, registrar)
 
     ordered = candidates.sort_values(_CANDIDATE_ID, kind="stable")
+    pairs = list(
+        zip(
+            ordered[CANDIDATE_STRUCTURE_KEY_COLUMN], ordered[_CANDIDATE_ID], strict=True
+        )
+    )
+    registrar.too_long = {
+        candidate_id
+        for key, candidate_id in pairs
+        if len(key) > LIGAND_LOOKUP_KEY_MAX_CHARS
+    }
+    if registrar.too_long:
+        logger.warning(
+            "%d candidate(s) have a structure longer than %d characters, which "
+            "the platform's look-up refuses: they are not sent and stay unresolved",
+            len(registrar.too_long),
+            LIGAND_LOOKUP_KEY_MAX_CHARS,
+        )
     rows = [
         {
             _SMILES: key,
@@ -1483,9 +1536,8 @@ def register_ligands(
             _PROJECT_ID: project_id,
             _VARIANT_NAME_TAG: "",
         }
-        for key, candidate_id in zip(
-            ordered[CANDIDATE_STRUCTURE_KEY_COLUMN], ordered[_CANDIDATE_ID], strict=True
-        )
+        for key, candidate_id in pairs
+        if candidate_id not in registrar.too_long
     ]
     to_create = registrar.adopt(rows)
     if ligand_headroom is not None and len(to_create) > ligand_headroom:
