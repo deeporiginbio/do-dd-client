@@ -2734,6 +2734,10 @@ class CandidateWorkflow:
         """Carry out the enumerations, one execution per site.
 
         Sites run one after the other unless ``max_parallel_sites`` is above 1.
+        Sites that run together are waited for like the two stages are: the
+        first error is raised without waiting for the sites that are still
+        running, a platform restriction is raised ahead of another error, and the
+        errors that are not raised are logged.
 
         Args:
             runner: The step runner.
@@ -2741,6 +2745,9 @@ class CandidateWorkflow:
 
         Returns:
             One outcome per site, in site order; none when enumeration is off.
+
+        Raises:
+            Exception: The error of a site, chosen as described above.
         """
         if not self._enumeration.enabled:
             return []
@@ -2753,6 +2760,7 @@ class CandidateWorkflow:
         pool = futures.ThreadPoolExecutor(max_workers=workers)
         try:
             pending = [pool.submit(runner.run, [step]) for step in steps]
+            self._collect(pending)
             return [future.result()[0] for future in pending]
         finally:
             pool.shutdown(wait=False, cancel_futures=True)
