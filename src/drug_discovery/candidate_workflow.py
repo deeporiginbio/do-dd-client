@@ -962,7 +962,7 @@ def _build_run_client(
     application and session, and it ignores the other arguments when it already
     exists, so the timeout and the retry settings of the caller's client are
     assigned after it is built, not passed. The project is not part of the key,
-    so it is checked.
+    so it is checked first, and a client of another project is left as it is.
 
     Args:
         base: The caller's client.
@@ -991,15 +991,15 @@ def _build_run_client(
         _session=run_id,
         _visibility=base._visibility,
     )
-    run_client._client.timeout = base._client.timeout
-    for name in _COPIED_CLIENT_SETTINGS:
-        setattr(run_client, name, getattr(base, name))
     if run_client.project_id != project_id:
         raise RunMismatchError(
             "this run id is already in use for another project in this session: "
             f"it is bound to project {run_client.project_id!r}, not {project_id!r}.",
             fix="Use a new run id for a run in another project.",
         )
+    run_client._client.timeout = base._client.timeout
+    for name in _COPIED_CLIENT_SETTINGS:
+        setattr(run_client, name, getattr(base, name))
     return run_client
 
 

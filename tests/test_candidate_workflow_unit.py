@@ -617,6 +617,23 @@ def test_run_id_bound_to_another_project_is_refused() -> None:
         make_workflow(client=base, project_id=OTHER_PROJECT)
 
 
+def test_a_run_id_bound_to_another_project_is_refused_before_the_settings_of_its_client_change() -> (
+    None
+):
+    """The refusal leaves the client of the first workflow as it was: no tag, retry or timeout of the refused caller is copied onto it."""
+    base = base_client()
+    base.billing_tag = "centre-a"
+    first = make_workflow(client=base, project_id=PROJECT)._client
+    base.billing_tag = "centre-b"
+    base.max_retries = 9
+
+    with pytest.raises(RunMismatchError, match="another project"):
+        make_workflow(client=base, project_id=OTHER_PROJECT)
+
+    assert first.billing_tag == "centre-a"
+    assert first.max_retries != 9
+
+
 def test_bad_core_or_hit_without_substituents_fails_at_construction() -> None:
     """A core the hit does not contain, or one that leaves nothing to vary, stops construction."""
     with pytest.raises(ValueError):
