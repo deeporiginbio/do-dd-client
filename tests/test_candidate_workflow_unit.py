@@ -4706,6 +4706,11 @@ def test_status_notes_what_the_totals_do_not_show() -> None:
     notes = status_of([enum, twin, dict(twin, executionId="twin-2")]).notes
 
     assert any("more than one live execution" in note for note in notes)
+    assert any(
+        "the oldest one that was confirmed is the one that counts, or the oldest "
+        "when none was" in note
+        for note in notes
+    )
     assert any("cannot be cancelled" in note for note in notes)
     listing_note = next(note for note in notes if "no docking execution" in note)
     assert listing_note.startswith("the listing shows no docking execution")

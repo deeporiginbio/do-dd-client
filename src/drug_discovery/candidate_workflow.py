@@ -1955,7 +1955,8 @@ def _execution_notes(rows: pd.DataFrame) -> list[str]:
     if repeated:
         notes.append(
             f"{repeated} execution name(s) are used by more than one live execution: "
-            "the oldest is the one that counts"
+            "the oldest one that was confirmed is the one that counts, or the "
+            "oldest when none was"
         )
     running = rows[
         (rows[_COL_STEP] == EXECUTION_STEP_ENUM)
