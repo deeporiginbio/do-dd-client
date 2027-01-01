@@ -3200,10 +3200,14 @@ class CandidateWorkflow:
                 "Call again with the settings of the first call. If they are "
                 "unchanged, the look-up is the reason: raise "
                 "RunLimits(max_unresolved_fraction=...) above "
-                f"{missing / len(candidates):.2f} and call again with the same "
-                "run id, which registers them again and pays for no docking that "
-                "the run already holds. A new run id pays for the whole pool "
-                "again."
+                f"{missing / len(candidates):.2f} and set "
+                "RunLimits(allow_ligand_merges=True), and call again with the "
+                "same run id. That registers them again and pays for no docking "
+                "that the run already holds. Registering them again merges each "
+                "one into the ligand the run already has for the candidate that "
+                "shares its molecule, which overwrites that ligand's name and "
+                "tags, and without allow_ligand_merges the call stops after the "
+                "first such merge. A new run id pays for the whole pool again."
             ),
         )
 
@@ -3354,6 +3358,11 @@ class CandidateWorkflow:
         except RegistrationError as error:
             if isinstance(error.outcome, RegistrationOutcome):
                 self._keep_registration(error.outcome)
+            if error.footer:
+                # The registration names its own argument; a run sets it in its limits.
+                error.footer = error.footer.replace(
+                    "allow_merges=True", "RunLimits(allow_ligand_merges=True)"
+                )
             raise
         registered = self._keep_registration(outcome)
         if registered.empty:

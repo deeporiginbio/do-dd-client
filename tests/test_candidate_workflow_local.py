@@ -1381,8 +1381,11 @@ def test_a_resume_refused_because_candidates_share_a_ligand_names_the_way_out_on
 
     assert "one molecule" in str(raised.value)
     assert "max_unresolved_fraction" in raised.value.footer
+    assert "RunLimits(allow_ligand_merges=True)" in raised.value.footer
     assert len(docking_rows(run)) == executions, "nothing was created"
 
+    # Raising the share alone registers them again, and each create merges into
+    # the ligand the run already made, which stops the call before any docking.
     third = docking_workflow(
         run,
         base,
@@ -1390,11 +1393,27 @@ def test_a_resume_refused_because_candidates_share_a_ligand_names_the_way_out_on
         unregistered_pocket,
         limits=dataclasses.replace(_RUN_LIMITS, max_unresolved_fraction=1.0),
     )
-    final = third.run(max_cost=CAP)
+    with pytest.raises(RegistrationError, match="merged into by a create") as stopped:
+        third.run(max_cost=CAP)
+
+    assert "RunLimits(allow_ligand_merges=True)" in stopped.value.footer
+    assert "allow_merges=True" not in stopped.value.footer
+    assert len(docking_rows(run)) == executions, "the stop came before any docking"
+
+    fourth = docking_workflow(
+        run,
+        base,
+        registered_protein,
+        unregistered_pocket,
+        limits=dataclasses.replace(
+            _RUN_LIMITS, max_unresolved_fraction=1.0, allow_ligand_merges=True
+        ),
+    )
+    final = fourth.run(max_cost=CAP)
 
     assert len(final) == FINAL_SIZE
     assert len(docking_rows(run)) == executions, "the resume docked nothing again"
-    assert third.status().committed_cost == pytest.approx(spent)
+    assert fourth.status().committed_cost == pytest.approx(spent)
 
 
 def ingest_only_the_first_shard(
