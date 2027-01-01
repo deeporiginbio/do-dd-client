@@ -3423,6 +3423,19 @@ def project_ligand_one_candidate_adopts_and_another_merges_into(
     return fake, candidates, theirs
 
 
+def test_the_description_says_the_stop_is_for_a_ligand_the_run_did_not_make() -> None:
+    """The module and the function say which merge stops the call, and that an adopted ligand is one."""
+    overview = " ".join(ligand_registration.__doc__.split())
+    function = " ".join(ligand_registration.register_ligands.__doc__.split())
+
+    assert (
+        "A create that merged into a ligand the run had not made stops the call "
+        "after its chunk, unless merges were allowed, even when a candidate of the "
+        "call had already adopted that ligand."
+    ) in overview
+    assert "a ligand that the run had not made, whose name and tags" in function
+
+
 def test_a_merge_into_a_ligand_the_call_adopted_for_another_candidate_stops_the_call() -> (
     None
 ):
