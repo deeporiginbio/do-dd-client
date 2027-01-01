@@ -68,9 +68,12 @@ outcome is not unique when there are any.
 **Who owns a ligand.** A ligand is owned by the run, and its candidate is marked
 ``created``, when the run made it: a create call of this run answered with
 ``version == 1``, or a look-up found it carrying the run's session and either
-``version == 1`` or the run's name tag
-(:data:`~deeporigin.utils.constants.LIGAND_TAG_RUN_NAME`, written when a ligand
-is annotated, which adds a version). Everything else is ``existing``. In
+``version == 1`` or one of the tags an annotation writes
+(:data:`~deeporigin.utils.constants.LIGAND_TAG_RUN_NAME` or
+:data:`~deeporigin.utils.constants.LIGAND_TAG_PARENT`, written when a ligand is
+annotated, which adds a version; the parent tag is kept when a later call takes
+the annotation back, so the run keeps the ligand). Everything else is
+``existing``. In
 particular a ligand the project already had under another spelling, which a
 create call merged into (so its name and tags now carry this run's session), is
 ``existing``: it was not made by the run and must not be renamed or re-tagged
@@ -98,7 +101,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import logging
 import time
 from typing import TYPE_CHECKING, Any
@@ -123,6 +126,7 @@ from deeporigin.utils.constants import (
     LIGAND_REGISTRATION_MAX_SPLIT_DEPTH,
     LIGAND_REGISTRATION_PROBE_ROWS,
     LIGAND_REGISTRATION_UNRESOLVED_TOLERATED,
+    LIGAND_TAG_PARENT,
     LIGAND_TAG_RUN_NAME,
 )
 
@@ -227,12 +231,18 @@ class RegistrationOutcome:
             for the registration stage. Unresolved rows count as failed.
         n_overwritten: Existing ligands that a create call merged into, whose
             name and tags it overwrote. They are ``existing`` in ``table``.
+        owned_names: The name the look-up found on the platform for each
+            candidate whose ligand the run owns, by candidate id. A candidate
+            whose ligand this call created, or whose ligand the run does not
+            own, is not in it. A caller that writes names of its own can tell
+            from it what a ligand is called before it writes.
     """
 
     table: pd.DataFrame
     dropped: pd.DataFrame
     stages: tuple[StageCount, ...]
     n_overwritten: int
+    owned_names: Mapping[str, str] = field(default_factory=dict)
 
 
 # -- looking ligands up ---------------------------------------------------------
@@ -268,14 +278,20 @@ def _is_first_version(version: Any) -> bool:
 
 
 def _tag_facts(record: dict[str, Any]) -> tuple[Any, bool]:
-    """Return the session tag (``NaN`` when absent) and the annotation marker."""
+    """Return the session tag (``NaN`` when absent) and the annotation marker.
+
+    A run writes the parent tag together with the run name tag and keeps it when
+    it takes an annotation back, so either of them marks a ligand the run
+    annotated.
+    """
     tags = record.get(_TAGS)
     if not isinstance(tags, dict):
         return np.nan, False
     session = tags.get(_SESSION)
-    return (np.nan if session is None else session), (
-        tags.get(LIGAND_TAG_RUN_NAME) is not None
+    annotated = any(
+        tags.get(key) is not None for key in (LIGAND_TAG_RUN_NAME, LIGAND_TAG_PARENT)
     )
+    return (np.nan if session is None else session), annotated
 
 
 def _found_row(key: str, column: str, record: dict[str, Any]) -> dict[str, Any]:
@@ -486,7 +502,8 @@ def find_ligands(
         (``smiles`` or ``canonical_smiles``), ``ligand_id``, ``canonical_smiles``,
         ``name``, ``version`` (``Int64``), ``session`` (the ``session`` tag, or
         ``NaN`` when the ligand has none) and ``annotated`` (``bool``; the tags
-        carry the run name tag, so the ligand was annotated by a run).
+        carry the run name tag or the parent tag, so the ligand was annotated by
+        a run).
 
     Raises:
         ValueError: If ``project_id`` is not a non-empty string, if
@@ -645,6 +662,8 @@ class _Registrar:
         self.lookup_proven = False
         self._made_ids: set[str] = set()
         self._foreign_ids: set[str] = set()
+        self.owned_names: dict[str, str] = {}
+        """The platform name a look-up found for each candidate the run owns."""
         self.n_chunks = 0
         self.n_fallbacks = 0
         self.n_timeouts = 0
@@ -729,14 +748,18 @@ class _Registrar:
             found: One row of :func:`find_ligands`, as a dict.
             sent: Whether this run sent the candidate's row just before the
                 look-up. A found ligand that carries this run's session at a
-                version above 1 and no run name tag was then merged into by that
-                very request, and counts as overwritten.
+                version above 1 and neither the run name tag nor the parent tag
+                was then merged into by that very request, and counts as
+                overwritten.
         """
         version = found[_VERSION]
         same_run = found[_SESSION] == self.run_id
         owned = same_run and (_is_first_version(version) or bool(found[_ANNOTATED]))
         if owned:
             registration = CANDIDATE_REGISTRATION_CREATED
+            name = found[_NAME]
+            if isinstance(name, str) and name:
+                self.owned_names[candidate_id] = name
         else:
             registration = CANDIDATE_REGISTRATION_EXISTING
             if sent and same_run and not pd.isna(version) and version > 1:
@@ -1337,6 +1360,7 @@ def _outcome(candidates: pd.DataFrame, registrar: _Registrar) -> RegistrationOut
         dropped=dropped.reset_index(drop=True),
         stages=(_stage_count(len(table), len(unresolved), notes),),
         n_overwritten=registrar.n_overwritten,
+        owned_names=dict(registrar.owned_names),
     )
 
 

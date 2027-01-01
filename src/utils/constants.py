@@ -809,7 +809,7 @@ CANDIDATE_REASON_UPDATE_FAILED = "update_failed"
 """Reason: updating the platform record of the ligand failed."""
 
 CANDIDATE_REASON_ANNOTATE_SKIPPED_EXISTING = "annotate_skipped_existing"
-"""Reason: the ligand existed before the run, so it was not annotated."""
+"""Reason: the ligand is not one the run created (it existed before the run, or a create merged into it), so it was not annotated."""
 
 CANDIDATE_REASONS: tuple[str, ...] = (
     CANDIDATE_REASON_DUPLICATE,
@@ -1158,15 +1158,26 @@ LIGAND_TAG_RUN_NAME = "cw_run_name"
 """Ligand tag key that holds the run's name for the ligand.
 
 Writing it is part of annotating a ligand the run owns, so a ligand that carries
-it was annotated by the run whose session it also carries. Registration reads it
-to tell such a ligand from one an earlier write of the same run merely touched.
+it is in the final batch of the run whose session it also carries. A later call
+of the same run that ends with another final batch takes it off the ligands that
+left; the parent tag stays, and registration reads either of them to tell a
+ligand the run annotated from one an earlier write of the same run merely
+touched.
 """
 
 LIGAND_TAG_PARENT = "cw_parent"
-"""Ligand tag key that holds the identifier of the ligand or structure a candidate was derived from."""
+"""Ligand tag key that holds the identifier of the ligand or structure a candidate was derived from.
+
+It is written when the ligand is annotated and is kept when the annotation is
+taken back, so it also marks a ligand the run owns.
+"""
 
 LIGAND_TAG_RANK = "cw_rank"
-"""Ligand tag key that holds the rank a candidate reached in the run."""
+"""Ligand tag key that holds the rank a candidate reached in the run.
+
+Only the ligands of the current final batch carry it: a later call of the same
+run takes it off the ligands that left the batch.
+"""
 
 LIGAND_REGISTRATION_MAX_CHUNK_SIZE = 1000
 """Largest number of ligands one registration request may carry."""
@@ -1204,6 +1215,12 @@ LIGAND_LOOKUP_KEY_MAX_CHARS = 1000
 
 The platform refuses a longer one for the whole request, so a structure above it
 is not looked up on its canonical form and is not sent for registration.
+"""
+
+LIGAND_NAME_MAX_CHARS = 256
+"""Longest name the platform accepts for a ligand.
+
+The platform refuses an update that sets a longer name, for the whole request.
 """
 
 LIGAND_REGISTRATION_MAX_SPLIT_DEPTH = 3

@@ -319,9 +319,11 @@ class ApprovalError(WorkflowError):
     below, because no cap was being applied.
 
     Attributes:
-        quoted: The total of the quotes that were refused, or ``None`` when it
-            is not known (an estimate stopped before any quote, or a step that
-            was never meant to be quoted at all).
+        quoted: What was held against the cap: the total of the quotes that were
+            refused, or the estimate of a stop that came before anything was
+            quoted. The message says which of the two it is, and a stop on an
+            estimate says so in those words. ``None`` when neither is known, as
+            for a step that was never meant to be quoted at all.
         committed: What the run had already committed when it stopped.
         cap: The spending cap that applied, or ``None`` when there was none.
         outcome: The partial result when the stop came after some work had been
@@ -344,7 +346,10 @@ class ApprovalError(WorkflowError):
 
         Args:
             message: What went wrong.
-            quoted: The total of the refused quotes, or ``None`` if unknown.
+            quoted: What was held against the cap: the total of the refused
+                quotes, or the estimate when the stop came before anything was
+                quoted. ``None`` when neither is known, as for a step that was
+                never meant to be quoted.
             committed: What the run had already committed.
             cap: The spending cap, or ``None`` when there was none.
             outcome: The partial result, if there is one.

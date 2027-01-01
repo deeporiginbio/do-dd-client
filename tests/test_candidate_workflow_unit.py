@@ -37,10 +37,15 @@ import pytest
 
 from deeporigin.drug_discovery import Ligand, candidate_workflow
 from deeporigin.drug_discovery.candidate_pool import (
+    StageCount,
     assemble_candidates,
     attachment_sites,
     enumeration_to_candidates,
     search_hits_to_candidates,
+)
+from deeporigin.drug_discovery.candidate_selection import (
+    allocate_budget,
+    normalize_structure,
 )
 from deeporigin.drug_discovery.candidate_workflow import (
     CandidateWorkflow,
@@ -48,9 +53,15 @@ from deeporigin.drug_discovery.candidate_workflow import (
     RunLimits,
     SearchSettings,
     WorkflowStatus,
+    _empty_candidates,
     _FreeState,
     _FreeStep,
+    _is_annotation_name,
+    _Price,
+    _rank_table,
+    _ranked_view,
     _Read,
+    _send_updates,
     _StepFactory,
     _StepOutcome,
     _StepRunner,
@@ -58,6 +69,10 @@ from deeporigin.drug_discovery.candidate_workflow import (
     _TokenGuard,
 )
 from deeporigin.drug_discovery.enumerator import Enumerator
+from deeporigin.drug_discovery.ligand_registration import (
+    RegistrationOutcome,
+    too_many_unresolved,
+)
 from deeporigin.drug_discovery.ligand_search import LigandSearch
 from deeporigin.drug_discovery.run_identity import (
     EXECUTION_STEP_DOCK,
@@ -66,11 +81,12 @@ from deeporigin.drug_discovery.run_identity import (
     execution_name,
     parse_execution_name,
 )
-from deeporigin.drug_discovery.sharded_docking import DockingSettings
+from deeporigin.drug_discovery.sharded_docking import DockingSettings, DockOutcome
 from deeporigin.exceptions import (
     ApprovalError,
     DeepOriginException,
     PlatformRestrictionError,
+    RegistrationError,
     RunMismatchError,
     StageError,
     TokenExpiryError,
@@ -78,8 +94,17 @@ from deeporigin.exceptions import (
 from deeporigin.platform import DeepOriginClient
 from deeporigin.utils.constants import (
     CANDIDATE_BUDGET_MAX,
+    CANDIDATE_DEFAULT_BUDGET_SHARES,
+    CANDIDATE_DOCK_TABLE_DTYPES,
+    CANDIDATE_TABLE_DTYPES,
+    DOCKING_COST_TOLERANCE,
     DOCKING_SUPPORTED_ELEMENTS,
+    ENUMERATOR_SAMPLING_INPUTS_MIN_VERSION,
+    LIGAND_NAME_MAX_CHARS,
     LIGAND_SEARCH_CAPPED_LIMIT_MAX,
+    LIGAND_TAG_PARENT,
+    LIGAND_TAG_RANK,
+    LIGAND_TAG_RUN_NAME,
 )
 from tests.test_run_identity_unit import (
     CANCELLED,
@@ -124,8 +149,22 @@ def base_client(**kwargs: Any) -> DeepOriginClient:
 
 
 def hit_ligand(smiles: str = HIT) -> Ligand:
-    """Return a ligand without a platform id."""
-    return Ligand.from_smiles(smiles)
+    """Return a ligand without a platform id, with a structure file a run can dock."""
+    ligand = Ligand.from_smiles(smiles)
+    ligand.remote_path = "ligands/hit.sdf"
+    return ligand
+
+
+def fake_pocket() -> SimpleNamespace:
+    """Return a pocket that has the geometry a docking box is made from."""
+    return SimpleNamespace(
+        volume=1000.0,
+        box=None,
+        box_size_x=20.0,
+        box_size_y=20.0,
+        box_size_z=20.0,
+        get_center=lambda: np.array([1.0, 2.0, 3.0]),
+    )
 
 
 def make_workflow(**overrides: Any) -> CandidateWorkflow:
@@ -136,9 +175,9 @@ def make_workflow(**overrides: Any) -> CandidateWorkflow:
     """
     kwargs: dict[str, Any] = {
         "protein": SimpleNamespace(id="protein-1"),
-        "pocket": SimpleNamespace(),
+        "pocket": fake_pocket(),
         "reference_ligand": hit_ligand(),
-        "reference_pose": SimpleNamespace(),
+        "reference_pose": SimpleNamespace(remote_path="poses/hit.sdf"),
         "core": CORE,
         "core_format": "smiles",
         "budget": 20,
@@ -344,6 +383,52 @@ def interruptible() -> Iterator[None]:
 # -- construction ----------------------------------------------------------------
 
 
+@pytest.mark.parametrize(
+    ("name", "message"),
+    [
+        ("core_format", "core_format must be one of"),
+        ("fixed_core_scope", "fixed_core_scope must be one of"),
+        ("project_id", "project_id must be a string or None"),
+    ],
+)
+def test_a_missing_table_value_is_refused_with_a_value_error_naming_the_argument(
+    name: str, message: str
+) -> None:
+    """Passing the pandas NA for a text argument raises the documented error, not a TypeError about its truth value."""
+    with pytest.raises(ValueError, match=message):
+        make_workflow(**{name: pd.NA})
+
+
+def test_close_releases_the_run_client_from_the_registry() -> None:
+    """A workflow's client stays in the registry until it is closed, and closing removes it."""
+    workflow = make_workflow()
+    client = workflow._client
+
+    assert any(c is client for c in DeepOriginClient._instances.values())
+
+    workflow.close()
+
+    assert not any(c is client for c in DeepOriginClient._instances.values())
+    workflow.close()  # a second close is harmless
+    assert workflow.candidates.empty, "what the workflow holds stays readable"
+
+
+def test_a_workflow_closes_its_client_at_the_end_of_a_with_block() -> None:
+    """The context manager returns the workflow and closes it on the way out, also after an error."""
+    with make_workflow() as workflow:
+        client = workflow._client
+        assert isinstance(workflow, CandidateWorkflow)
+
+    assert not any(c is client for c in DeepOriginClient._instances.values())
+
+    with pytest.raises(RuntimeError, match="boom"):
+        with make_workflow() as failing:
+            failing_client = failing._client
+            raise RuntimeError("boom")
+
+    assert not any(c is failing_client for c in DeepOriginClient._instances.values())
+
+
 def test_run_id_is_required() -> None:
     """A workflow cannot be built without a run id."""
     kwargs: dict[str, Any] = {
@@ -449,6 +534,31 @@ def test_default_label_final_size_and_properties() -> None:
     assert make_workflow(run_name="my run").run_name == "my run"
 
 
+@pytest.mark.parametrize(("budget", "expected"), [(99, 99), (100, 100), (101, 100)])
+def test_the_default_final_size_is_one_hundred_or_the_budget_when_smaller(
+    budget: int, expected: int
+) -> None:
+    """The default size of the final batch is pinned at its edge: the page names it."""
+    assert make_workflow(budget=budget)._final_size == expected
+
+
+def test_without_shares_the_budget_is_split_by_the_default_shares() -> None:
+    """No shares given means the default split of 50, 30 and 20 percent: pinned, because the page names it."""
+    workflow = make_workflow(budget=10)
+
+    assert workflow._shares is None
+    assert dict(CANDIDATE_DEFAULT_BUDGET_SHARES) == {
+        "score": 0.5,
+        "diversity": 0.3,
+        "coverage": 0.2,
+    }
+    assert allocate_budget(10, CANDIDATE_DEFAULT_BUDGET_SHARES) == {
+        "score": 5,
+        "diversity": 3,
+        "coverage": 2,
+    }
+
+
 def test_nothing_is_staged_before_a_stage_has_run() -> None:
     """Before any stage the candidate table is empty with the table's columns, and nothing is dropped."""
     workflow = make_workflow()
@@ -461,6 +571,26 @@ def test_nothing_is_staged_before_a_stage_has_run() -> None:
     copy = workflow.candidates
     copy["extra"] = 1
     assert "extra" not in workflow.candidates.columns
+
+
+def test_the_columns_of_the_candidate_table_only_grow(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A column the table has before a stage is still there after it: no column of a fresh table disappears."""
+    setup = rig(monkeypatch, n=3)
+    fresh = list(setup.workflow.candidates.columns)
+    assert fresh == list(CANDIDATE_TABLE_DTYPES)
+
+    setup.workflow.plan()
+    planned = list(setup.workflow.candidates.columns)
+    setup.workflow.run(max_cost=100.0)
+    ran = list(setup.workflow.candidates.columns)
+
+    assert planned == fresh
+    assert ran[: len(planned)] == planned
+    assert {"ligand_id", "registration", "rank", "final"} <= set(ran)
+    assert set(_empty_candidates().columns) == set(ran)
+    assert list(setup.workflow.ranked().columns) == list(_empty_candidates().columns)
 
 
 def test_run_client_carries_session_and_project_not_the_base_clients() -> None:
@@ -1033,6 +1163,34 @@ def test_numpy_whole_numbers_are_made_plain_ints() -> None:
     assert type(enumeration.target_count) is int
     assert type(enumeration.seed) is int
     make_workflow(search=search, enumeration=enumeration)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        np.complex128(1 + 0j),
+        np.timedelta64(1, "s"),
+        np.datetime64("2020-01-01"),
+        1 + 0j,
+    ],
+    ids=["numpy complex", "numpy time delta", "numpy date", "python complex"],
+)
+def test_a_setting_that_is_not_a_real_number_is_refused_with_a_value_error(
+    value: Any,
+) -> None:
+    """A complex number would lose its imaginary part as a float and a time delta is not a count, so neither is taken for a number."""
+    builds: list[Callable[[], Any]] = [
+        lambda: SearchSettings(timeout_seconds=value),
+        lambda: SearchSettings(threshold=value),
+        lambda: SearchSettings(threshold={"ECFP4": 0.4, "MCS": value}),
+        lambda: SearchSettings(limit=value),
+        lambda: EnumerationSettings(seed=value),
+        lambda: RunLimits(poll_interval_seconds=value),
+    ]
+
+    for build in builds:
+        with pytest.raises(ValueError, match="must be a"):
+            build()
 
 
 @pytest.mark.parametrize(
@@ -2582,6 +2740,60 @@ def test_an_enumeration_is_created_with_a_spending_cap_of_zero_on_the_wire(
     assert sent[0]["approveAmount"] == 0
 
 
+def refusing_enumerations(
+    monkeypatch: pytest.MonkeyPatch, refusal: DeepOriginException
+) -> None:
+    """Make every create of an enumeration raise ``refusal``, as the platform's answer would."""
+
+    def refuse(self: Any, *, data: dict[str, Any]) -> dict[str, Any]:
+        raise refusal
+
+    monkeypatch.setattr(Enumerator, "_create_execution", refuse)
+
+
+def test_a_refused_enumeration_that_sets_the_count_names_the_release_that_accepts_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The refusal reaches the caller of the step with the platform's words first and the release that accepts the count and the seed named."""
+    refusal = DeepOriginException(
+        title="Bad request", message="Input validation failed", http_status=400
+    )
+    refusing_enumerations(monkeypatch, refusal)
+    client = base_client()
+    client.project_id = PROJECT
+    step = factory_of(
+        client, enumeration=EnumerationSettings(target_count=500, seed=7)
+    ).enumeration_step("s1", (0, 1, 2, 3))
+
+    with pytest.raises(DeepOriginException) as caught:
+        step.create()
+
+    message = str(caught.value)
+    assert message.index("Input validation failed") < message.index(
+        "target_count=500 and seed=7"
+    )
+    assert ENUMERATOR_SAMPLING_INPUTS_MIN_VERSION in message
+    assert caught.value.__cause__ is refusal
+
+
+def test_a_refused_enumeration_that_sets_neither_is_raised_as_it_is(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With the defaults nothing new is sent, so a refusal cannot be about it and is not explained as if it were."""
+    refusal = DeepOriginException(
+        title="Bad request", message="Input validation failed", http_status=400
+    )
+    refusing_enumerations(monkeypatch, refusal)
+    client = base_client()
+    client.project_id = PROJECT
+    step = factory_of(client).enumeration_step("s1", (0, 1, 2, 3))
+
+    with pytest.raises(DeepOriginException) as caught:
+        step.create()
+
+    assert caught.value is refusal
+
+
 def test_the_docstrings_say_a_search_and_an_enumeration_are_both_created_with_a_cap_of_zero() -> (
     None
 ):
@@ -3724,6 +3936,40 @@ def test_a_prescreen_drop_is_listed_with_the_structure_as_it_was_written(
     assert as_written not in plan.candidates["smiles"].tolist()
 
 
+@pytest.mark.parametrize("stage", ["register", "dock"])
+def test_a_drop_of_the_registration_or_the_docking_is_listed_with_the_structure_as_it_was_written(
+    monkeypatch: pytest.MonkeyPatch, stage: str
+) -> None:
+    """A step that reads the normalised structure lists its rows under what the source wrote, as the screen does."""
+    as_written = "Oc1ccc(NC(=O)CCC)cc1"
+    structures = [pool("O", 3)[0], as_written, pool("O", 3)[2]]
+    registration = ScriptedRegistration()
+    docking = ScriptedDocking()
+    setup = rig(
+        monkeypatch,
+        structures=structures,
+        fake_registration=registration,
+        fake_docking=docking,
+    )
+    table = setup.workflow.plan().candidates
+    position = table.index[table["smiles"] == as_written].tolist()[0]
+    key = table.loc[position, "structure_key"]
+    assert key != as_written
+    if stage == "register":
+        registration.unresolved = {position}
+    else:
+        docking.specs = [{} for _ in range(position)] + [
+            {"status": "failed", "reason": "no_pose"}
+        ]
+
+    setup.workflow.run(max_cost=100.0)
+
+    dropped = setup.workflow.dropped
+    assert dropped.loc[dropped["stage"] == stage, "smiles"].tolist() == [as_written]
+    assert key not in dropped["smiles"].tolist()
+    assert_nothing_is_lost(setup.workflow)
+
+
 def test_the_dropped_table_is_one_list_numbered_from_zero_whichever_step_listed_the_rows(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -4112,7 +4358,9 @@ def test_plan_counts_the_shards_the_docking_would_make(
     assert plan.n_shards == 3
 
 
-@pytest.mark.parametrize("price", [0, -1.0, float("nan"), float("inf"), True, "2"])
+@pytest.mark.parametrize(
+    "price", [0, -1.0, float("nan"), float("inf"), True, "2", 10**400]
+)
 def test_plan_refuses_a_unit_price_that_cannot_be_a_price(price: Any) -> None:
     """A price is a finite number above zero, checked before any step runs."""
     workflow = make_workflow()
@@ -4129,6 +4377,91 @@ def test_plan_rejects_both_price_sources(monkeypatch: pytest.MonkeyPatch) -> Non
         make_workflow().plan(unit_price=1.0, probe_price=True)
 
     assert calls == []
+
+
+@pytest.mark.parametrize(
+    ("inputs", "named"),
+    [
+        ({"reference_ligand": Ligand.from_smiles(HIT)}, "reference_ligand"),
+        ({"reference_pose": SimpleNamespace()}, "reference_pose"),
+        ({"reference_pose": SimpleNamespace(remote_path=None)}, "reference_pose"),
+        ({"protein": None}, "protein"),
+        ({"protein": "brd4.pdb"}, "protein"),
+        ({"protein": SimpleNamespace(id=None)}, "protein"),
+        ({"pocket": None}, "pocket"),
+        ({"pocket": "pocket-1"}, "pocket"),
+        ({"pocket": SimpleNamespace()}, "pocket"),
+        (
+            {
+                "pocket": SimpleNamespace(
+                    volume=None,
+                    box=None,
+                    box_size_x=None,
+                    box_size_y=None,
+                    box_size_z=None,
+                    get_center=lambda: np.array([0.0, 0.0, 0.0]),
+                )
+            },
+            "pocket",
+        ),
+    ],
+)
+def test_run_refuses_an_input_the_docking_tool_has_no_file_for_before_anything(
+    monkeypatch: pytest.MonkeyPatch, inputs: dict[str, Any], named: str
+) -> None:
+    """A run that could never dock creates no ligand and no execution: the check is the first thing it does."""
+    setup = rig(monkeypatch, n=3, **inputs)
+
+    with pytest.raises(ValueError, match=named) as raised:
+        setup.workflow.run(max_cost=100.0)
+
+    assert "Nothing was done" in str(raised.value)
+    assert setup.free_calls == []
+    assert setup.registration.calls == [] and setup.docking.calls == []
+    assert setup.platform.entities.requests == []
+
+
+def test_run_accepts_a_protein_that_is_not_registered_yet(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A protein without an id is registered by the docking step, so the run goes on."""
+    protein = SimpleNamespace(id=None, sync=lambda **kwargs: None)
+    setup = rig(monkeypatch, n=3, protein=protein)
+
+    setup.workflow.run(max_cost=100.0)
+
+    assert len(setup.docking.calls) == 1
+
+
+def test_the_pocket_is_checked_the_way_the_docking_step_reads_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The check resolves the box with the lab-frame sizes, as the docking step does."""
+    seen: list[tuple[Any, bool]] = []
+
+    def record(pocket: Any, *, use_inferred_obb: bool = True) -> tuple[list, list]:
+        seen.append((pocket, use_inferred_obb))
+        return [0.0, 0.0, 0.0], [20.0, 20.0, 20.0]
+
+    monkeypatch.setattr(candidate_workflow, "resolve_docking_box_geometry", record)
+    setup = rig(monkeypatch, n=3)
+
+    setup.workflow.run(max_cost=100.0)
+
+    assert seen[0] == (setup.workflow._pocket, False)
+
+
+def test_run_accepts_an_input_whose_file_is_still_local(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A structure with a local file is uploaded by the docking step, so the run goes on."""
+    local = Ligand.from_smiles(HIT)
+    local.local_path = "/somewhere/hit.sdf"
+    setup = rig(monkeypatch, n=3, reference_ligand=local)
+
+    setup.workflow.run(max_cost=100.0)
+
+    assert len(setup.docking.calls) == 1
 
 
 def test_plan_probe_requires_a_registered_hit(
@@ -4177,12 +4510,44 @@ def test_plan_probe_refuses_inputs_that_are_not_on_the_platform_before_any_reque
     assert calls == []
 
 
+def test_plan_probe_refuses_a_pocket_that_gives_no_docking_box_as_run_does(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The probe builds the docking inputs of one ligand, so an unusable pocket is refused before anything is created, not met as a bare AttributeError."""
+    hit = hit_ligand()
+    hit.id = "hit-ligand-1"
+    hit.remote_path = "ligands/hit.sdf"
+    calls = scripted_steps(monkeypatch, [], [])
+    monkeypatch.setattr(
+        candidate_workflow,
+        "sync_inputs",
+        lambda *args: pytest.fail("nothing may be uploaded or registered by a plan"),
+    )
+    workflow = make_workflow(
+        reference_ligand=hit,
+        protein=SimpleNamespace(id="protein-1"),
+        reference_pose=SimpleNamespace(remote_path="poses/hit.sdf"),
+        pocket=SimpleNamespace(name="p1"),
+    )
+
+    with pytest.raises(
+        ValueError, match="pocket gives no usable docking box"
+    ) as raised:
+        workflow.plan(probe_price=True)
+
+    assert "Nothing was done" in str(raised.value)
+    assert calls == []
+    with pytest.raises(ValueError, match="pocket gives no usable docking box"):
+        workflow._require_dockable_inputs()
+
+
 def test_plan_probe_refuses_a_hit_that_has_no_structure_file(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A hit registered from a SMILES string alone has no file for the docking tool, and the refusal comes before the free steps, not after them."""
     hit = hit_ligand()
     hit.id = "hit-ligand-1"
+    hit.remote_path = None
     calls = scripted_steps(monkeypatch, [], [])
     monkeypatch.setattr(
         candidate_workflow,
@@ -5145,6 +5510,62 @@ def test_status_notes_a_free_step_the_platform_left_parked_as_a_quote() -> None:
     assert any("cancel()" in note for note in status.notes)
 
 
+UNFINISHED_CONFIRM = {
+    "code": "CancelledStaleClaim",
+    "message": "Cancelled a Created execution whose confirm claim went stale.",
+    "detail": {"billingTransactionRecorded": False},
+}
+"""The status reason of an execution the platform cancelled because its confirmation never finished."""
+
+
+def test_status_counts_and_notes_a_docking_execution_cancelled_after_an_unfinished_confirm() -> (
+    None
+):
+    """The quote counts as committed, and the note names the execution so the charge can be looked for in billing."""
+    status = status_of(
+        [
+            dock_dto(
+                COMPLETED, quote=3.0, index="r0-s0", started="2026-01-01T10:05:00.000Z"
+            ),
+            dock_dto(
+                CANCELLED,
+                quote=7.0,
+                index="r0-s1",
+                started=None,
+                reason=UNFINISHED_CONFIRM,
+                execution_id="exec-stale-1",
+            ),
+        ]
+    )
+
+    assert status.committed_cost == pytest.approx(10.0)
+    (note,) = [n for n in status.notes if "confirmation that never finished" in n]
+    assert note.startswith("1 docking execution(s) were cancelled")
+    assert "exec-stale-1" in note
+    assert "cannot say whether the organization was charged" in note
+    assert "raise max_cost" in note
+
+
+def test_status_says_nothing_about_a_cancelled_quote_with_no_such_reason() -> None:
+    """A quote cancelled before it ran is free and is not remarked on, and a free step with the reason is not a docking execution."""
+    free_step = make_dto(
+        run_id=RUN_ID,
+        step=EXECUTION_STEP_SEARCH,
+        index="ecfp4",
+        status=CANCELLED,
+        reason=UNFINISHED_CONFIRM,
+        session=RUN_ID,
+        project=PROJECT,
+    )
+
+    status = status_of(
+        [dock_dto(CANCELLED, quote=7.0, index="r0-s1", started=None), free_step]
+    )
+
+    assert status.committed_cost == 0.0
+    assert not any("confirmation that never finished" in n for n in status.notes)
+
+
 def test_status_says_nothing_about_a_free_step_that_ran() -> None:
     """The note is about a parked quote only: a step that completed is not remarked on."""
     done = make_dto(
@@ -5890,8 +6311,9 @@ def test_find_runs_defaults_to_the_clients_project_and_needs_one(
     monkeypatch.setattr(
         candidate_workflow,
         "list_runs",
-        lambda client, *, project_id, created_after=None: seen.append(project_id)
-        or pd.DataFrame(),
+        lambda client, *, project_id, created_after=None: (
+            seen.append(project_id) or pd.DataFrame()
+        ),
     )
     client = base_client()
     with pytest.raises(ValueError, match="project id is required"):
@@ -5910,3 +6332,3303 @@ def test_a_step_that_has_no_result_has_no_rows() -> None:
     rows = candidate_workflow._rows_of(outcome)
 
     assert rows.empty
+
+
+# -- running: fakes ---------------------------------------------------------------
+
+LIGAND_PREFIX = "lig-"
+TOOL_VERSION = "3.6.32"
+OTHER_TOOL_VERSION = "3.6.31"
+CREATED_LABEL = "created"
+EXISTING_LABEL = "existing"
+UNRESOLVED_LABEL = "unresolved"
+
+
+class FakeEntities:
+    """The ligand update endpoint of a fake platform: records every request."""
+
+    def __init__(self) -> None:
+        """Start with no request and no scripted error."""
+        self.requests: list[dict[str, Any]] = []
+        self.errors: list[BaseException] = []
+        self.answer: Callable[[list[dict[str, Any]]], Any] | None = None
+
+    @property
+    def updates(self) -> list[dict[str, Any]]:
+        """Return every update entry that was sent, in order."""
+        return [entry for request in self.requests for entry in request["updates"]]
+
+    @property
+    def state(self) -> dict[str, dict[str, Any]]:
+        """Return what each ligand carries after every update: the last write wins."""
+        state: dict[str, dict[str, Any]] = {}
+        for entry in self.updates:
+            state.setdefault(entry["id"], {}).update(entry["set"])
+        return state
+
+    def batch_update(
+        self,
+        entity: str,
+        *,
+        updates: list[dict[str, Any]],
+        returning: list[str] | None = None,
+    ) -> Any:
+        """Record the request, fail as scripted, or answer with the ids it was given."""
+        self.requests.append(
+            {"entity": entity, "updates": updates, "returning": returning}
+        )
+        if self.errors:
+            raise self.errors.pop(0)
+        if self.answer is not None:
+            return self.answer(updates)
+        return {
+            "data": [{"id": entry["id"]} for entry in updates],
+            "meta": {"affected": len(updates)},
+        }
+
+
+class RunPlatform(FakePlatform):
+    """A fake platform that also has the run client's provenance and a ligand update endpoint."""
+
+    def __init__(self, rows: list[dict[str, Any]] | None = None) -> None:
+        """Build the endpoints over ``rows``."""
+        super().__init__(rows)
+        self._app = "test-app"
+        self._session = RUN_ID
+        self.entities = FakeEntities()
+
+
+class ScriptedRegistration:
+    """Stands in for ``register_ligands``: it binds ids by position and records its calls."""
+
+    def __init__(
+        self,
+        *,
+        existing: Sequence[int] = (),
+        unresolved: Sequence[int] = (),
+        shared: dict[int, int] | None = None,
+        error: BaseException | None = None,
+        error_with_outcome: str | None = None,
+        on_call: Callable[[], None] | None = None,
+        platform: Any = None,
+    ) -> None:
+        """Say which positions are existing ligands, unresolved, or share another one's ligand."""
+        self.existing = set(existing)
+        self.unresolved = set(unresolved)
+        self.shared = dict(shared or {})
+        self.error = error
+        self.error_with_outcome = error_with_outcome
+        self.on_call = on_call
+        self.platform = platform
+        self.calls: list[dict[str, Any]] = []
+
+    def owned_names(
+        self, table: pd.DataFrame, ids: Sequence[str | None]
+    ) -> dict[str, str]:
+        """Return the name each owned ligand carries on the platform, as a look-up would read it.
+
+        The fake platform keeps what the earlier calls wrote, so a candidate
+        whose ligand an earlier call renamed is reported under that name.
+        """
+        if self.platform is None:
+            return {}
+        written = self.platform.entities.state
+        names: dict[str, str] = {}
+        for position, (candidate_id, ligand_id) in enumerate(
+            zip(table["candidate_id"], ids, strict=True)
+        ):
+            name = written.get(str(ligand_id), {}).get("name")
+            if position not in self.existing and isinstance(name, str):
+                names[str(candidate_id)] = name
+        return names
+
+    def outcome(self, candidates: pd.DataFrame) -> RegistrationOutcome:
+        """Build the registration of ``candidates`` as scripted."""
+        table = candidates.reset_index(drop=True)
+        ids: list[str | None] = []
+        labels: list[str] = []
+        for position in range(len(table)):
+            if position in self.unresolved:
+                ids.append(None)
+                labels.append(UNRESOLVED_LABEL)
+                continue
+            ids.append(f"{LIGAND_PREFIX}{self.shared.get(position, position):03d}")
+            labels.append(
+                EXISTING_LABEL if position in self.existing else CREATED_LABEL
+            )
+        table["ligand_id"] = pd.Series(ids, index=table.index, dtype=object)
+        table["registration"] = pd.Series(labels, index=table.index, dtype=object)
+        lost = table[table["registration"] == UNRESOLVED_LABEL]
+        dropped = pd.DataFrame(
+            {
+                "smiles": lost["structure_key"],
+                "source": lost["source"],
+                "stage": "register",
+                "reason": "registration_unresolved",
+                "detail": "no platform ligand matched",
+            },
+            dtype=object,
+        )
+        stage = StageCount(
+            "register",
+            len(table),
+            len(table) - len(lost),
+            0,
+            len(lost),
+            0,
+            {"registration_unresolved": len(lost)} if len(lost) else {},
+            (f"created:{labels.count(CREATED_LABEL)}",),
+        )
+        return RegistrationOutcome(
+            table, dropped, (stage,), 0, self.owned_names(table, ids)
+        )
+
+    def __call__(
+        self, client: Any, candidates: pd.DataFrame, **kwargs: Any
+    ) -> RegistrationOutcome:
+        """Record the call, then fail or answer as scripted."""
+        self.calls.append({"client": client, "candidates": candidates.copy(), **kwargs})
+        if self.on_call is not None:
+            self.on_call()
+        if self.error is not None:
+            raise self.error
+        outcome = self.outcome(candidates)
+        if self.error_with_outcome is not None:
+            raise RegistrationError(
+                self.error_with_outcome,
+                registered=len(outcome.table) - len(outcome.dropped),
+                unresolved=len(outcome.dropped),
+                outcome=outcome,
+            )
+        return outcome
+
+
+def dock_table(
+    candidates: pd.DataFrame, specs: Sequence[dict[str, Any]] = ()
+) -> pd.DataFrame:
+    """Add the docking columns to ``candidates``, row by row as ``specs`` say.
+
+    A spec may set ``status``, ``reason``, ``score``, ``energy``, ``constrained``
+    and ``version``; what it leaves out is a constrained, scored pose of the
+    current tool version whose score rises with the row's position.
+    """
+    table = candidates.reset_index(drop=True)
+    values: dict[str, list[Any]] = {name: [] for name in CANDIDATE_DOCK_TABLE_DTYPES}
+    for position in range(len(table)):
+        spec: dict[str, Any] = {
+            "status": "scored",
+            "reason": None,
+            "score": 10.0 + position,
+            "energy": -5.0,
+            "constrained": True,
+            "version": TOOL_VERSION,
+        }
+        if position < len(specs):
+            spec.update(specs[position])
+        scored = spec["status"] == "scored"
+        values["dock_status"].append(spec["status"])
+        values["dock_reason"].append(spec["reason"])
+        values["pose_score"].append(spec["score"] if scored else np.nan)
+        values["binding_energy"].append(spec["energy"] if scored else np.nan)
+        values["pose_id"].append(f"pose-{position}" if scored else None)
+        values["dock_constrained"].append(spec["constrained"] if scored else None)
+        values["dock_execution_id"].append("exec-dock" if scored else None)
+        values["dock_tool_version"].append(spec["version"] if scored else None)
+        values["dock_round"].append(0 if scored else None)
+    for name, dtype in CANDIDATE_DOCK_TABLE_DTYPES.items():
+        table[name] = pd.Series(values[name], index=table.index, dtype=dtype)
+    return table
+
+
+def dropped_frame(rows: pd.DataFrame) -> pd.DataFrame:
+    """Build the dropped rows of a docking, as the real one lists them.
+
+    Every candidate that has a ligand and ended without a score is listed, with
+    the structure under the key the docking stage reads and a detail that names
+    the candidate.
+    """
+    return pd.DataFrame(
+        {
+            "smiles": rows["structure_key"],
+            "source": rows["source"],
+            "stage": "dock",
+            "reason": rows["dock_reason"],
+            "detail": [
+                f"{candidate}: {reason}"
+                for candidate, reason in zip(
+                    rows["candidate_id"], rows["dock_reason"], strict=True
+                )
+            ],
+        },
+        columns=["smiles", "source", "stage", "reason", "detail"],
+    ).astype(object)
+
+
+class ScriptedDocking:
+    """Stands in for ``dock_in_shards``: it scores rows by position and records its calls."""
+
+    def __init__(
+        self,
+        specs: Sequence[dict[str, Any]] = (),
+        *,
+        error: BaseException | None = None,
+        approval_error: bool = False,
+    ) -> None:
+        """Give the spec of each row, an error to raise, or ask for an approval error with a partial result."""
+        self.specs = list(specs)
+        self.error = error
+        self.approval_error = approval_error
+        self.calls: list[dict[str, Any]] = []
+
+    def outcome(self, candidates: pd.DataFrame) -> DockOutcome:
+        """Build the docking of ``candidates`` as scripted."""
+        table = dock_table(candidates, self.specs)
+        status = table["dock_status"]
+        failed = int((status == "failed").sum())
+        capped = int((status == "skipped").sum())
+        pending = int((status == "pending").sum())
+        scored = int((status == "scored").sum())
+        reasons = {
+            reason: number
+            for reason, number in (
+                ("no_pose", failed),
+                ("cost_cap", capped),
+                ("ingestion_pending", pending),
+            )
+            if number
+        }
+        free = int(
+            (
+                (status == "scored") & table["dock_constrained"].eq(False).fillna(False)
+            ).sum()
+        )
+        stage = StageCount(
+            "dock",
+            len(table),
+            scored,
+            0,
+            failed,
+            capped + pending,
+            reasons,
+            (f"free_docked:{free}",),
+        )
+        return DockOutcome(
+            table=table,
+            dropped=dropped_frame(table[status != "scored"]),
+            stages=(stage,),
+            committed_cost=1.5,
+            executions=pd.DataFrame(),
+            has_gaps=bool(failed or capped),
+            free_docked=free,
+        )
+
+    def __call__(self, client: Any, **kwargs: Any) -> DockOutcome:
+        """Record the call, then fail or answer as scripted."""
+        self.calls.append({"client": client, **kwargs})
+        if self.error is not None:
+            raise self.error
+        outcome = self.outcome(kwargs["candidates"])
+        if self.approval_error:
+            raise ApprovalError(
+                "the quotes are above the cap",
+                quoted=99.0,
+                committed=0.0,
+                cap=kwargs["max_cost"],
+                outcome=outcome,
+            )
+        return outcome
+
+
+class ScriptedLookup:
+    """Stands in for ``find_ligands``: it finds every structure but the last ``missing``."""
+
+    def __init__(self, *, missing: int = 0) -> None:
+        """Say how many of the structures asked for are not found."""
+        self.missing = missing
+        self.calls: list[list[str]] = []
+
+    def __call__(
+        self, client: Any, structure_keys: Sequence[str], *, project_id: str
+    ) -> pd.DataFrame:
+        """Record the keys and answer with the ones that are found."""
+        self.calls.append(list(structure_keys))
+        kept = list(structure_keys)[: len(structure_keys) - self.missing]
+        return pd.DataFrame({"structure_key": kept})
+
+
+def rig(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    n: int = 6,
+    structures: list[str] | None = None,
+    fake_registration: ScriptedRegistration | None = None,
+    fake_docking: ScriptedDocking | None = None,
+    rows: list[dict[str, Any]] | None = None,
+    missing: int = 0,
+    platform: RunPlatform | None = None,
+    **overrides: Any,
+) -> SimpleNamespace:
+    """Build a workflow whose free steps, registration and docking are scripted.
+
+    The workflow assembles ``n`` real candidates, or the ``structures`` given
+    instead, spelled as they are; its client is a fake platform
+    that lists ``rows`` and records every ligand update. The look-up that a
+    resumed run makes finds every candidate but the last ``missing`` ones.
+    Passing the ``platform`` of an earlier rig makes a second call of the same
+    run on a new instance, which finds what the first call wrote.
+    """
+    workflow = make_workflow(**overrides)
+    free_calls = scripted_steps(
+        monkeypatch,
+        [
+            outcome_of(
+                search_step("MCS"), pool("O", n) if structures is None else structures
+            )
+        ],
+        [],
+    )
+    registration = fake_registration or ScriptedRegistration()
+    docking = fake_docking or ScriptedDocking()
+    monkeypatch.setattr(candidate_workflow, "register_ligands", registration)
+    monkeypatch.setattr(candidate_workflow, "dock_in_shards", docking)
+    lookups = ScriptedLookup(missing=missing)
+    monkeypatch.setattr(candidate_workflow, "find_ligands", lookups)
+    workflow._client = platform if platform is not None else RunPlatform(rows)
+    registration.platform = workflow._client
+    return SimpleNamespace(
+        workflow=workflow,
+        registration=registration,
+        docking=docking,
+        free_calls=free_calls,
+        lookups=lookups,
+        platform=workflow._client,
+    )
+
+
+def docking_row() -> dict[str, Any]:
+    """Return an execution of the run's docking step, as a resume finds it."""
+    return make_dto(
+        run_id=RUN_ID,
+        step=EXECUTION_STEP_DOCK,
+        index="r0-s0",
+        status=COMPLETED,
+        quote=1.0,
+        session=RUN_ID,
+        project=PROJECT,
+    )
+
+
+def assert_nothing_is_lost(workflow: CandidateWorkflow) -> None:
+    """Check every stage's counts, and that no candidate left the table without a listed reason.
+
+    Each stage's rows in equal its rows out plus what it dropped, failed or
+    skipped. What leaves the table after the assembly (the screen and the
+    registration) is listed, never also in the table.
+    """
+    stages = {stage.stage: stage for stage in workflow._stages}
+    for stage in stages.values():
+        removed = stage.n_dropped + stage.n_failed + stage.n_skipped
+        assert stage.n_in == stage.n_out + removed, stage
+        assert sum(stage.reasons.values()) == removed, stage
+    dropped = workflow.dropped
+    later = dropped[dropped["stage"].isin(["prescreen", "register"])]
+    table = workflow.candidates
+    assert len(table) + len(later) == stages["assemble"].n_out
+    assert set(later["smiles"]).isdisjoint(table["structure_key"])
+
+
+# -- running: limits and arguments ------------------------------------------------
+
+
+def test_run_limits_defaults_for_the_run_fields() -> None:
+    """The run-time limits default to the values the documentation promises."""
+    limits = RunLimits()
+
+    assert limits.max_unresolved_fraction == 0.02
+    assert limits.ligand_headroom is None
+    assert limits.registration_chunk_size == 500
+    assert limits.cancel_quoted_on_stop is True
+    assert limits.allow_mixed_tool_versions is False
+    assert limits.allow_ligand_merges is False
+    assert limits.on_ingestion_timeout == "stop"
+    assert limits.free_docked == "list_apart"
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("max_unresolved_fraction", -0.1),
+        ("max_unresolved_fraction", 1.5),
+        ("max_unresolved_fraction", float("nan")),
+        ("max_unresolved_fraction", True),
+        ("max_unresolved_fraction", "0.1"),
+        ("ligand_headroom", -1),
+        ("ligand_headroom", 2.5),
+        ("ligand_headroom", True),
+        ("registration_chunk_size", 0),
+        ("registration_chunk_size", 1001),
+        ("registration_chunk_size", True),
+        ("cancel_quoted_on_stop", 1),
+        ("cancel_quoted_on_stop", None),
+        ("allow_mixed_tool_versions", "yes"),
+        ("allow_ligand_merges", 1),
+        ("on_ingestion_timeout", "wait"),
+        ("on_ingestion_timeout", None),
+        ("free_docked", "ignore"),
+        ("free_docked", True),
+    ],
+)
+def test_run_limits_refuse_bad_run_fields(name: str, value: Any) -> None:
+    """Every run-time limit names itself in the error when it is out of range or of the wrong kind."""
+    with pytest.raises(ValueError, match=name):
+        RunLimits(**{name: value})
+
+
+def test_run_limits_accept_the_edges_and_plain_numbers() -> None:
+    """The edges of the ranges are accepted, and a NumPy integer becomes a plain one."""
+    limits = RunLimits(
+        max_unresolved_fraction=1,
+        ligand_headroom=np.int64(0),
+        registration_chunk_size=1000,
+        on_ingestion_timeout="read_partial",
+        free_docked="rank",
+    )
+
+    assert limits.max_unresolved_fraction == 1.0
+    assert limits.ligand_headroom == 0 and type(limits.ligand_headroom) is int
+    assert RunLimits(registration_chunk_size=1).registration_chunk_size == 1
+    assert RunLimits(max_unresolved_fraction=0).max_unresolved_fraction == 0.0
+
+
+def test_run_requires_max_cost_keyword(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The cap has no default and cannot be given by position: nothing starts without one."""
+    setup = rig(monkeypatch)
+
+    with pytest.raises(TypeError, match="max_cost"):
+        setup.workflow.run()
+    with pytest.raises(TypeError):
+        setup.workflow.run(5.0)
+
+    assert setup.free_calls == []
+    assert setup.registration.calls == []
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [0, 0.0, -1, -0.5, float("nan"), float("inf"), True, False, "5", None, 10**400],
+)
+def test_run_rejects_invalid_max_cost(
+    monkeypatch: pytest.MonkeyPatch, bad: Any
+) -> None:
+    """A cap that is not a finite number above zero is refused before anything happens."""
+    setup = rig(monkeypatch)
+
+    with pytest.raises(ValueError, match="max_cost"):
+        setup.workflow.run(max_cost=bad)
+
+    assert setup.free_calls == []
+    assert setup.platform.executions.calls == []
+    assert setup.registration.calls == [] and setup.docking.calls == []
+    assert setup.workflow.status().max_cost is None
+
+
+@pytest.mark.parametrize(
+    "bad", [0, -1.0, float("nan"), float("inf"), True, "1", 10**400]
+)
+def test_run_rejects_invalid_unit_price(
+    monkeypatch: pytest.MonkeyPatch, bad: Any
+) -> None:
+    """A price that is not a finite number above zero is refused before anything happens."""
+    setup = rig(monkeypatch)
+
+    with pytest.raises(ValueError, match="unit_price"):
+        setup.workflow.run(max_cost=10.0, unit_price=bad)
+
+    assert setup.free_calls == [] and setup.registration.calls == []
+
+
+def test_run_checks_the_token_before_anything_else(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A token that will not last for a run stops it before the free steps, the listing and the registration."""
+    setup = rig(monkeypatch, limits=RunLimits(min_token_seconds_at_start=7200.0))
+    setup.workflow._guard = guard_for(unsigned_token(time.time() + 3_600), start=7200.0)
+
+    with pytest.raises(TokenExpiryError):
+        setup.workflow.run(max_cost=10.0)
+
+    assert setup.free_calls == []
+    assert setup.platform.executions.calls == []
+    assert setup.registration.calls == [] and setup.docking.calls == []
+
+
+def test_run_checks_the_token_before_registering_and_passes_the_check_to_docking(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The first write is guarded again, and docking gets the guard's check as its token check."""
+    setup = rig(monkeypatch)
+    guard = setup.workflow._guard
+    checks: list[float] = []
+    original = guard.check
+    monkeypatch.setattr(
+        guard,
+        "check",
+        lambda required=0.0: (checks.append(required), original(required)),
+    )
+
+    setup.workflow.run(max_cost=100.0)
+
+    assert checks[0] == guard.min_start_seconds
+    assert 0.0 in checks[1:], "the registration is guarded"
+    assert setup.docking.calls[0]["token_check"] == guard.check
+
+
+# -- running: the estimate check before registering -------------------------------
+
+
+def test_run_refuses_before_registering_when_the_estimate_exceeds_the_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An estimate above the cap raises before any ligand is registered, and says it is an estimate."""
+    setup = rig(monkeypatch, n=6)
+
+    with pytest.raises(ApprovalError) as raised:
+        setup.workflow.run(max_cost=5.0, unit_price=1.0)
+
+    error = raised.value
+    assert (error.quoted, error.committed, error.cap) == (pytest.approx(6.0), 0.0, 5.0)
+    text = str(error).lower()
+    assert "estimate" in text and "caller unit price" in text
+    assert "6 ligand" in text and PROJECT in str(error)
+    assert "nothing was registered" in text
+    assert "raise max_cost" in error.footer.lower() and "budget" in error.footer
+    assert setup.registration.calls == []
+    assert setup.docking.calls == []
+    assert setup.platform.entities.requests == []
+    assert setup.workflow.status().max_cost == 5.0
+    assert len(setup.workflow.candidates) == 6, "the free steps' result stays readable"
+
+
+def test_run_proceeds_when_the_estimate_equals_the_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The estimate is a gate on strictly more than the cap."""
+    setup = rig(monkeypatch, n=6)
+
+    setup.workflow.run(max_cost=6.0, unit_price=1.0)
+
+    assert len(setup.registration.calls) == 1
+
+
+def test_run_proceeds_when_the_estimate_is_the_cap_up_to_float_noise(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Twelve candidates at 0.2 are 2.4000000000000004 as a float sum: the gate of the docking step lets that through, so does the estimate."""
+    assert 0.2 * 12 > 2.4, "the float product is a hair over the cap"
+    setup = rig(monkeypatch, n=12)
+
+    setup.workflow.run(max_cost=2.4, unit_price=0.2)
+
+    assert len(setup.registration.calls) == 1
+
+
+def test_an_estimate_clearly_above_the_cap_is_still_refused_by_the_tolerance_margin(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The tolerance is rounding noise only: a cent over the cap is refused."""
+    setup = rig(monkeypatch, n=12)
+
+    with pytest.raises(ApprovalError, match="estimate"):
+        setup.workflow.run(max_cost=2.39, unit_price=0.2)
+
+    assert setup.registration.calls == []
+
+
+@pytest.mark.parametrize(
+    ("extra", "refused"),
+    [
+        (0.0, False),
+        (DOCKING_COST_TOLERANCE, False),
+        (3 * DOCKING_COST_TOLERANCE, True),
+    ],
+    ids=["at the cap", "at the tolerance", "past the tolerance"],
+)
+def test_the_estimate_gate_stops_at_the_tolerance_over_the_cap_and_not_before(
+    monkeypatch: pytest.MonkeyPatch, extra: float, refused: bool
+) -> None:
+    """An estimate exactly the tolerance over the cap passes; a little more is refused, before any registration."""
+    setup = rig(monkeypatch, n=1)
+
+    if refused:
+        with pytest.raises(ApprovalError, match="estimate"):
+            setup.workflow.run(max_cost=1.0, unit_price=1.0 + extra)
+        assert setup.registration.calls == []
+    else:
+        setup.workflow.run(max_cost=1.0, unit_price=1.0 + extra)
+        assert len(setup.registration.calls) == 1
+
+
+def test_the_amount_an_approval_stop_carries_is_the_one_held_against_the_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stop on an estimate carries the estimate and says so; one on quotes carries the quotes."""
+    setup = rig(monkeypatch, n=6)
+
+    with pytest.raises(ApprovalError) as estimate:
+        setup.workflow.run(max_cost=5.0, unit_price=1.0)
+
+    assert estimate.value.quoted == pytest.approx(6.0)
+    assert "estimate" in str(estimate.value)
+    assert (estimate.value.committed, estimate.value.cap) == (0.0, 5.0)
+
+    quoted = rig(monkeypatch, n=6, fake_docking=ScriptedDocking(approval_error=True))
+    with pytest.raises(ApprovalError) as refused:
+        quoted.workflow.run(max_cost=5.0)
+
+    assert refused.value.quoted == pytest.approx(99.0)
+    assert "estimate" not in str(refused.value)
+
+
+def test_the_advice_after_an_estimate_stop_says_what_a_run_id_allows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Raising the cap or lowering the budget is allowed before any docking; once docking has begun the pool needs a new run id."""
+    setup = rig(monkeypatch, n=6)
+
+    with pytest.raises(ApprovalError) as raised:
+        setup.workflow.run(max_cost=5.0, unit_price=1.0)
+
+    footer = raised.value.footer
+    assert "same run id" in footer and "new run id" in footer
+    assert "nothing has been docked" in footer
+
+
+@pytest.mark.parametrize(
+    ("price", "advised"),
+    [(1.234562, "7.40738"), (0.5, "3"), (1.0, "6")],
+)
+def test_the_cap_advised_after_an_estimate_stop_is_not_below_the_estimate(
+    monkeypatch: pytest.MonkeyPatch, price: float, advised: str
+) -> None:
+    """The amount is rounded up where it is cut to six digits, so a cap set to it is not refused again."""
+    setup = rig(monkeypatch, n=6)
+
+    with pytest.raises(ApprovalError) as raised:
+        setup.workflow.run(max_cost=0.1, unit_price=price)
+
+    text = raised.value.footer.split("at least ")[1].split(" and call again")[0]
+    assert text == advised
+    again = rig(monkeypatch, n=6)
+    again.workflow.run(max_cost=float(text), unit_price=price)
+    assert len(again.registration.calls) == 1
+
+
+def test_run_uses_the_price_an_earlier_plan_read_and_a_given_price_wins(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Without a unit price the plan's price is the basis, with its label; a price given to run replaces it."""
+    setup = rig(monkeypatch, n=6)
+    setup.workflow.plan(unit_price=1.0)
+
+    with pytest.raises(ApprovalError, match="caller unit price") as raised:
+        setup.workflow.run(max_cost=5.0)
+    assert raised.value.quoted == pytest.approx(6.0)
+    assert setup.registration.calls == []
+
+    setup.workflow._price = _Price(2.0, "probe quote")
+    with pytest.raises(ApprovalError, match="probe quote") as probed:
+        setup.workflow.run(max_cost=5.0)
+    assert probed.value.quoted == pytest.approx(12.0)
+
+    setup.workflow.run(max_cost=5.0, unit_price=0.5)
+
+    assert len(setup.registration.calls) == 1
+    assert setup.free_calls == [1], "the plan's free steps are used, not repeated"
+
+
+def test_run_warns_before_registering_without_an_estimate(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """With no price the log says how many ligands, in which project and under which cap, before the first write."""
+    seen: list[list[str]] = []
+    registration = ScriptedRegistration(
+        on_call=lambda: seen.append(
+            [
+                record.getMessage()
+                for record in caplog.records
+                if record.levelno == logging.WARNING
+            ]
+        )
+    )
+    setup = rig(monkeypatch, n=6, fake_registration=registration)
+
+    with caplog.at_level(logging.WARNING, logger=candidate_workflow.logger.name):
+        setup.workflow.run(max_cost=7.5)
+
+    (before_the_first_write,) = seen
+    (message,) = [text for text in before_the_first_write if "no price" in text]
+    assert "6 ligand(s) will be registered" in message
+    assert f"project {PROJECT}" in message
+    assert "7.5" in message
+
+
+def test_estimate_check_is_skipped_on_resume_when_docking_executions_exist(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A run that already has a docking execution has registered: no refusal, and no warning that it will."""
+    setup = rig(monkeypatch, n=6, rows=[docking_row()])
+
+    with caplog.at_level(logging.WARNING, logger=candidate_workflow.logger.name):
+        setup.workflow.run(max_cost=5.0, unit_price=1000.0)
+        setup.workflow.run(max_cost=5.0)
+
+    assert len(setup.registration.calls) == 2
+    assert not [r for r in caplog.records if "no price" in r.getMessage()]
+
+
+def test_a_pool_that_a_docked_run_does_not_hold_is_refused_before_any_registration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With docking executions on the platform, candidates that have no ligand mean the pool changed: nothing is registered."""
+    setup = rig(monkeypatch, n=6, rows=[docking_row()], missing=4)
+
+    with pytest.raises(RunMismatchError) as raised:
+        setup.workflow.run(max_cost=100.0)
+
+    text = str(raised.value)
+    assert "4 of 6" in text and PROJECT in text
+    assert RUN_ID in text
+    for name in ("budget, now 20", "shares", "exclude", "property filters"):
+        assert name in text, name
+    assert "seed" not in text, "the seed does not change the pool of this workflow"
+    assert "one molecule" in text, "the look-up is named as the other cause"
+    assert raised.value.step == EXECUTION_STEP_DOCK
+    assert "max_unresolved_fraction" in raised.value.footer
+    assert "new run id" in raised.value.footer
+    assert setup.registration.calls == []
+    assert setup.docking.calls == []
+    assert len(setup.lookups.calls) == 1, "one look-up, nothing written"
+    assert len(setup.workflow.candidates) == 6, "the free steps' result stays readable"
+
+
+def test_a_resume_refused_by_the_look_up_can_go_on_with_a_higher_tolerance(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The way out the message names costs nothing: the same call with the tolerance raised registers and docks."""
+    refused = rig(monkeypatch, n=6, rows=[docking_row()], missing=4)
+    with pytest.raises(RunMismatchError) as raised:
+        refused.workflow.run(max_cost=100.0)
+    assert "0.6" in raised.value.footer, "the fraction the call needs is named"
+
+    allowed = rig(
+        monkeypatch,
+        n=6,
+        rows=[docking_row()],
+        missing=4,
+        limits=RunLimits(max_unresolved_fraction=1.0),
+    )
+    allowed.workflow.run(max_cost=100.0)
+
+    assert len(allowed.registration.calls) == 1
+    assert len(allowed.docking.calls) == 1
+    assert allowed.lookups.calls == [], (
+        "a check that can never refuse makes no look-up of its own"
+    )
+
+
+def test_a_first_docking_layout_without_every_candidate_is_warned_about(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A candidate that has no ligand yet is not in the layout the run is resumed against."""
+    setup = rig(
+        monkeypatch, n=6, fake_registration=ScriptedRegistration(unresolved=[5])
+    )
+
+    with caplog.at_level(logging.WARNING, logger=candidate_workflow.logger.name):
+        setup.workflow.run(max_cost=100.0)
+
+    warned = [
+        r.getMessage() for r in caplog.records if "docking layout" in r.getMessage()
+    ]
+    assert len(warned) == 1 and "1 of 6" in warned[0] and RUN_ID in warned[0]
+    assert "cannot add them to it" in warned[0] and "new run id" in warned[0]
+    assert "exclude=" not in warned[0], (
+        "excluding the structures does not keep the layout: the exclusions are "
+        "applied before the pool is cut to the budget"
+    )
+    assert len(setup.docking.calls[0]["candidates"]) == 5
+
+
+def test_a_first_docking_layout_with_every_candidate_registered_is_not_warned_about(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The warning is for candidates that are left out; with none left out there is nothing to say."""
+    setup = rig(monkeypatch, n=6)
+
+    with caplog.at_level(logging.WARNING, logger=candidate_workflow.logger.name):
+        setup.workflow.run(max_cost=100.0)
+
+    assert not [r for r in caplog.records if "docking layout" in r.getMessage()]
+    assert len(setup.docking.calls[0]["candidates"]) == 6
+
+
+def test_excluding_a_candidate_does_not_keep_the_rest_of_a_pool_cut_to_the_budget() -> (
+    None
+):
+    """Exclusions come before the budget cut, so the next candidate takes the excluded one's place."""
+    pool = direct_assembly(budget=8)
+    keys = list(pool.candidates["structure_key"])
+    assert len(keys) == 8, "the budget cut leaves candidates out of this pool"
+    left_out = keys[-1]
+
+    again = direct_assembly(budget=8, exclude=[left_out])
+
+    now = set(again.candidates["structure_key"])
+    kept = set(keys) - {left_out}
+    assert left_out not in now
+    assert now != kept and len(now - kept) == 1, (
+        "a candidate below the budget takes the excluded one's place, so the "
+        "docking layout is not the one the run holds"
+    )
+
+
+def test_a_resume_of_a_docked_run_does_not_warn_about_the_layout(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The warning is about the call that makes the layout, not about one that adopts it."""
+    setup = rig(
+        monkeypatch,
+        n=6,
+        rows=[docking_row()],
+        fake_registration=ScriptedRegistration(unresolved=[5]),
+    )
+
+    with caplog.at_level(logging.WARNING, logger=candidate_workflow.logger.name):
+        setup.workflow.run(max_cost=100.0)
+
+    assert not [r for r in caplog.records if "docking layout" in r.getMessage()]
+
+
+def test_a_docked_run_whose_candidates_all_have_ligands_registers_as_before(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The same pool on a resume passes the check and goes on to the registration, which finds the ligands."""
+    setup = rig(monkeypatch, n=6, rows=[docking_row()], missing=0)
+
+    setup.workflow.run(max_cost=100.0)
+
+    assert len(setup.registration.calls) == 1
+    assert len(setup.lookups.calls) == 1
+
+
+def test_a_docked_run_tolerates_the_unresolved_candidates_the_registration_tolerates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A structure that could never be matched does not stop a resume: two of them are within the rule."""
+    setup = rig(monkeypatch, n=6, rows=[docking_row()], missing=2)
+
+    setup.workflow.run(max_cost=100.0)
+
+    assert len(setup.registration.calls) == 1
+
+
+def test_a_run_that_has_not_docked_makes_no_look_up_before_registering(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Free steps alone do not fix a pool: a changed setting is accepted and nothing is looked up twice."""
+    setup = rig(monkeypatch, n=6, missing=6)
+
+    setup.workflow.run(max_cost=100.0)
+
+    assert setup.lookups.calls == []
+    assert len(setup.registration.calls) == 1
+
+
+def test_a_listing_without_a_docking_execution_does_not_skip_the_check(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Free-step executions alone are not a resume: the check still applies."""
+    free_step = make_dto(
+        run_id=RUN_ID,
+        step=EXECUTION_STEP_SEARCH,
+        index="mcs",
+        session=RUN_ID,
+        project=PROJECT,
+    )
+    setup = rig(monkeypatch, n=6, rows=[free_step])
+
+    with pytest.raises(ApprovalError):
+        setup.workflow.run(max_cost=5.0, unit_price=1.0)
+
+    assert setup.registration.calls == []
+
+
+def test_free_steps_missing_from_the_listing_stop_the_run_before_registering(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A listing that cannot see an execution the run used stops it before any ligand is written or anything is quoted."""
+    setup = rig(monkeypatch, n=6, rows=[])
+    outcome = replace(
+        outcome_of(search_step("MCS"), pool("O", 6)), execution_id="exec-hidden"
+    )
+    scripted_steps(monkeypatch, [outcome], [])
+
+    with pytest.raises(StageError, match="exec-hidden") as raised:
+        setup.workflow.run(max_cost=100.0)
+
+    assert RUN_ID in str(raised.value)
+    assert setup.registration.calls == []
+    assert setup.docking.calls == []
+    assert setup.platform.entities.requests == []
+
+
+def test_listing_that_shows_the_free_steps_lets_the_run_go_on(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The run reads the listing for the free steps and again before docking, and passes when every execution is in it."""
+    listed = make_dto(
+        run_id=RUN_ID,
+        step=EXECUTION_STEP_SEARCH,
+        index="mcs",
+        session=RUN_ID,
+        project=PROJECT,
+        execution_id="exec-seen",
+    )
+    setup = rig(monkeypatch, n=6, rows=[listed])
+    outcome = replace(
+        outcome_of(search_step("MCS"), pool("O", 6)), execution_id="exec-seen"
+    )
+    scripted_steps(monkeypatch, [outcome], [])
+
+    setup.workflow.run(max_cost=100.0)
+
+    assert len(setup.registration.calls) == 1
+    assert setup.platform.executions.kinds() == ["list", "list"]
+
+
+def test_a_listing_that_loses_an_execution_while_registering_stops_before_docking(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Spending already counted from the listing must still be in it when docking starts.
+
+    The first listing shows a docking execution of an earlier call; the one read
+    after registration does not. Docking would count nothing against the cap.
+    """
+    setup = rig(monkeypatch, rows=[docking_row()])
+    shows_everything = setup.platform.executions.list
+    reads = {"n": 0}
+
+    def goes_blind(**kwargs: Any) -> dict[str, Any]:
+        reads["n"] += 1
+        if reads["n"] == 1:
+            return shows_everything(**kwargs)
+        return {"data": [], "count": 0}
+
+    setup.platform.executions.list = goes_blind
+
+    with pytest.raises(StageError, match="no longer shows 1 execution") as raised:
+        setup.workflow.run(max_cost=100.0)
+
+    assert raised.value.stage == "dock"
+    assert "no docking was started" in str(raised.value)
+    assert len(setup.registration.calls) == 1
+    assert setup.docking.calls == []
+
+
+@pytest.mark.parametrize(
+    ("lost", "named"),
+    [
+        (5, "exec-lost-0, exec-lost-1, exec-lost-2, exec-lost-3, exec-lost-4."),
+        (
+            6,
+            "exec-lost-0, exec-lost-1, exec-lost-2, exec-lost-3, exec-lost-4 and more.",
+        ),
+        (
+            9,
+            "exec-lost-0, exec-lost-1, exec-lost-2, exec-lost-3, exec-lost-4 and more.",
+        ),
+    ],
+)
+def test_the_stop_for_a_listing_that_lost_executions_names_five_and_says_when_there_are_more(
+    monkeypatch: pytest.MonkeyPatch, lost: int, named: str
+) -> None:
+    """The message lists at most five of the lost executions, in order, and says so when it left some out."""
+    rows = [
+        make_dto(
+            run_id=RUN_ID,
+            step=EXECUTION_STEP_DOCK,
+            index=f"r0-s{number}",
+            status=COMPLETED,
+            quote=1.0,
+            session=RUN_ID,
+            project=PROJECT,
+            execution_id=f"exec-lost-{number}",
+        )
+        for number in range(lost)
+    ]
+    setup = rig(monkeypatch, rows=rows)
+    shows_everything = setup.platform.executions.list
+    reads = {"n": 0}
+
+    def goes_blind(**kwargs: Any) -> dict[str, Any]:
+        reads["n"] += 1
+        if reads["n"] == 1:
+            return shows_everything(**kwargs)
+        return {"data": [], "count": 0}
+
+    setup.platform.executions.list = goes_blind
+
+    with pytest.raises(StageError) as raised:
+        setup.workflow.run(max_cost=100.0)
+
+    message = str(raised.value)
+    assert f"no longer shows {lost} execution(s)" in message
+    assert f"registered: {named} A run" in message
+
+
+def test_the_ledger_docking_starts_from_is_the_listing_read_after_registering(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Docking gets a ledger derived from the listing read just before it, not the earlier one."""
+    setup = rig(monkeypatch, rows=[docking_row()])
+
+    setup.workflow.run(max_cost=100.0)
+
+    (call,) = setup.docking.calls
+    assert call["ledger"].committed == pytest.approx(1.0)
+    assert setup.platform.executions.kinds() == ["list", "list"]
+
+
+# -- running: registration and docking arguments ----------------------------------
+
+
+def test_run_passes_only_the_prescreened_rows_to_registration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The structure the docking tool would reject is screened out before registering and never sent."""
+    setup = rig(monkeypatch, n=0)
+    scripted_steps(
+        monkeypatch,
+        [outcome_of(search_step("MCS"), pool("O", 5) + [BORON])],
+        [],
+    )
+
+    setup.workflow.run(max_cost=100.0)
+
+    (call,) = setup.registration.calls
+    sent = call["candidates"]
+    assert len(sent) == 5
+    assert BORON not in set(sent["smiles"]) | set(sent["structure_key"])
+    assert call["client"] is setup.workflow._client
+    assert (
+        sent["candidate_id"].tolist()
+        == setup.workflow.plan().candidates["candidate_id"].tolist()
+    )
+    rejected = setup.workflow.dropped
+    assert rejected["stage"].tolist() == ["prescreen"]
+    assert rejected["reason"].tolist() == ["dock_preflight_rejected"]
+
+
+def test_run_hands_the_limits_and_the_run_to_registration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Registration gets the project, the run id and the chunk, headroom and unresolved limits the caller set."""
+    limits = RunLimits(
+        registration_chunk_size=7, ligand_headroom=50, max_unresolved_fraction=0.1
+    )
+    setup = rig(monkeypatch, limits=limits)
+
+    setup.workflow.run(max_cost=100.0)
+
+    (call,) = setup.registration.calls
+    assert {key: call[key] for key in call if key not in {"client", "candidates"}} == {
+        "project_id": PROJECT,
+        "run_id": RUN_ID,
+        "chunk_size": 7,
+        "ligand_headroom": 50,
+        "max_unresolved_fraction": 0.1,
+        "allow_merges": False,
+    }
+    defaults = rig(monkeypatch)
+    defaults.workflow.run(max_cost=100.0)
+    sent = defaults.registration.calls[0]
+    assert (sent["chunk_size"], sent["ligand_headroom"]) == (500, None)
+    assert sent["max_unresolved_fraction"] == 0.02
+    assert sent["allow_merges"] is False
+
+
+def test_run_hands_the_merge_switch_to_registration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A caller who accepts merges into existing ligands says so once, and registration is told."""
+    setup = rig(monkeypatch, limits=RunLimits(allow_ligand_merges=True))
+
+    setup.workflow.run(max_cost=100.0)
+
+    assert setup.registration.calls[0]["allow_merges"] is True
+
+
+def test_unresolved_rows_never_reach_docking(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Candidates without a ligand are listed as dropped and are not in the table docking gets."""
+    setup = rig(monkeypatch, fake_registration=ScriptedRegistration(unresolved=[1, 4]))
+
+    final = setup.workflow.run(max_cost=100.0)
+
+    (call,) = setup.docking.calls
+    docked = call["candidates"]
+    assert len(docked) == 4
+    assert docked["ligand_id"].notna().all()
+    assert docked["registration"].isin([CREATED_LABEL, EXISTING_LABEL]).all()
+    assert (setup.workflow.candidates["registration"] != UNRESOLVED_LABEL).all()
+    dropped = setup.workflow.dropped
+    assert dropped["stage"].tolist() == ["register", "register"]
+    assert dropped["reason"].tolist() == ["registration_unresolved"] * 2
+    assert len(final) == 4
+    register = next(s for s in setup.workflow._stages if s.stage == "register")
+    assert (register.n_in, register.n_out, register.n_failed) == (6, 4, 2)
+    assert_nothing_is_lost(setup.workflow)
+
+
+def test_run_hands_the_run_and_its_limits_to_docking(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Docking is called with keywords: the run's inputs, the cap, the guard, a ledger on the cap and the limits."""
+    limits = RunLimits(
+        cancel_quoted_on_stop=False,
+        on_ingestion_timeout="read_partial",
+        poll_interval_seconds=0.25,
+        ingestion_timeout_seconds=99.0,
+    )
+    docking_settings = DockingSettings(shard_size=4, max_gap_rounds=1)
+    setup = rig(monkeypatch, limits=limits, docking=docking_settings)
+    workflow = setup.workflow
+
+    workflow.run(max_cost=12.5)
+
+    (call,) = setup.docking.calls
+    assert call["client"] is workflow._client
+    assert call["protein"] is workflow._protein and call["pocket"] is workflow._pocket
+    assert call["reference_ligand"] is workflow._reference_ligand
+    assert call["reference_pose"] is workflow._reference_pose
+    assert (call["run_id"], call["project_id"]) == (RUN_ID, PROJECT)
+    assert call["max_cost"] == 12.5
+    assert call["settings"] is docking_settings
+    assert call["ledger"].cap == 12.5
+    assert call["cancel_quoted_on_stop"] is False
+    assert call["on_ingestion_timeout"] == "read_partial"
+    assert (call["poll_interval"], call["ingestion_timeout"]) == (0.25, 99.0)
+    assert call["candidates"]["ligand_id"].tolist() == [
+        f"{LIGAND_PREFIX}{i:03d}" for i in range(6)
+    ]
+
+
+def test_the_ledger_starts_from_what_the_run_has_committed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The ledger handed to docking is derived from the run's executions, a total over the run's life."""
+    setup = rig(monkeypatch, rows=[docking_row()])
+
+    setup.workflow.run(max_cost=12.5)
+
+    ledger = setup.docking.calls[0]["ledger"]
+    assert ledger.committed == pytest.approx(1.0)
+    assert ledger.remaining == pytest.approx(11.5)
+
+
+def test_run_keeps_the_stage_counts_of_one_call_when_called_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A second call on the same instance starts from the free steps again: stages are not stacked."""
+    setup = rig(monkeypatch)
+
+    first = setup.workflow.run(max_cost=100.0)
+    names = [stage.stage for stage in setup.workflow._stages]
+    second = setup.workflow.run(max_cost=100.0)
+
+    assert names == [
+        "decompose",
+        "search",
+        "enumerate",
+        "assemble",
+        "prescreen",
+        "register",
+        "dock",
+        "rank",
+        "annotate",
+    ]
+    assert [stage.stage for stage in setup.workflow._stages] == names
+    assert first["candidate_id"].tolist() == second["candidate_id"].tolist()
+    assert setup.free_calls == [1]
+    assert len(setup.registration.calls) == len(setup.docking.calls) == 2
+
+
+# -- running: state after a stage that raises -------------------------------------
+
+
+def test_registration_error_keeps_the_matched_candidates_and_the_unresolved(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Too many unresolved candidates stop the run before docking; what was matched stays readable."""
+    registration = ScriptedRegistration(
+        unresolved=[0, 1], error_with_outcome="too many candidates have no ligand"
+    )
+    setup = rig(monkeypatch, fake_registration=registration)
+
+    with pytest.raises(RegistrationError, match="too many"):
+        setup.workflow.run(max_cost=100.0)
+
+    assert setup.docking.calls == []
+    assert len(setup.workflow.candidates) == 4
+    assert setup.workflow.candidates["ligand_id"].notna().all()
+    assert setup.workflow.dropped["reason"].tolist() == ["registration_unresolved"] * 2
+    assert [stage.stage for stage in setup.workflow._stages][-1] == "register"
+    assert setup.workflow.ranked().empty
+
+
+def test_registration_stopped_before_the_first_write_keeps_the_free_steps(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A headroom refusal carries no outcome: the candidates stay as the free steps left them."""
+    error = RegistrationError("no room in the project", remaining=6)
+    setup = rig(monkeypatch, fake_registration=ScriptedRegistration(error=error))
+
+    with pytest.raises(RegistrationError, match="no room"):
+        setup.workflow.run(max_cost=100.0)
+
+    assert len(setup.workflow.candidates) == 6
+    assert "ligand_id" not in setup.workflow.candidates.columns or (
+        setup.workflow.candidates["ligand_id"].isna().all()
+    )
+    assert [stage.stage for stage in setup.workflow._stages][-1] == "prescreen"
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        httpx.ConnectError("the network is down"),
+        DeepOriginException(message="the platform failed", http_status=503),
+    ],
+)
+def test_an_error_of_the_platform_or_the_network_in_registration_says_how_to_go_on(
+    monkeypatch: pytest.MonkeyPatch, error: BaseException
+) -> None:
+    """The run stops with the run id and the way on, and nothing is docked."""
+    setup = rig(monkeypatch, fake_registration=ScriptedRegistration(error=error))
+
+    with pytest.raises(StageError) as raised:
+        setup.workflow.run(max_cost=100.0)
+
+    message, fix = raised.value.user_message, raised.value.footer
+    assert message.startswith("Registration stopped (")
+    assert str(error) in message
+    assert "stay in the project and are found again" in message
+    assert f"Run id: {RUN_ID}" in message
+    assert f"same run id ({RUN_ID})" in fix
+    assert raised.value.stage == "register"
+    assert setup.docking.calls == []
+    assert raised.value.__cause__ is error
+
+
+def test_errors_the_registration_words_itself_are_not_reworded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A refusal by the platform's rules and the run's own stage errors keep their words."""
+    restriction = PlatformRestrictionError(
+        "the account is over its limit", action="raise the limit"
+    )
+    setup = rig(monkeypatch, fake_registration=ScriptedRegistration(error=restriction))
+
+    with pytest.raises(PlatformRestrictionError) as raised:
+        setup.workflow.run(max_cost=100.0)
+
+    assert raised.value is restriction
+
+    own = StageError("the look-up answered with something unusual", stage="register")
+    setup = rig(monkeypatch, fake_registration=ScriptedRegistration(error=own))
+
+    with pytest.raises(StageError) as stopped:
+        setup.workflow.run(max_cost=100.0)
+
+    assert stopped.value is own
+
+
+def test_nothing_registered_stops_the_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    """When no candidate has a ligand there is nothing to dock, and the error says so."""
+    registration = ScriptedRegistration(unresolved=range(6))
+    setup = rig(monkeypatch, fake_registration=registration)
+
+    with pytest.raises(StageError, match="None of the 6 candidates"):
+        setup.workflow.run(max_cost=100.0)
+
+    assert setup.docking.calls == []
+    assert len(setup.workflow.dropped) == 6
+
+
+def test_approval_error_from_docking_keeps_the_partial_table(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When the quotes are above the cap the error is raised unchanged and the table keeps the docking columns."""
+    setup = rig(monkeypatch, fake_docking=ScriptedDocking(approval_error=True))
+
+    with pytest.raises(ApprovalError, match="above the cap") as raised:
+        setup.workflow.run(max_cost=3.0)
+
+    assert raised.value.cap == 3.0
+    table = setup.workflow.candidates
+    assert "dock_status" in table.columns and len(table) == 6
+    assert [stage.stage for stage in setup.workflow._stages][-1] == "dock"
+    assert setup.workflow.ranked().empty
+    assert setup.platform.entities.requests == [], "nothing was annotated"
+    assert setup.workflow.status().max_cost == 3.0
+
+
+def test_docking_stage_error_is_not_wrapped_and_keeps_the_registered_candidates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A docking stop (ingestion timeout, a rejection not about ligands) reaches the caller as it is."""
+    error = StageError("results are not stored yet", stage="dock")
+    setup = rig(monkeypatch, fake_docking=ScriptedDocking(error=error))
+
+    with pytest.raises(StageError) as raised:
+        setup.workflow.run(max_cost=100.0)
+
+    assert raised.value is error
+    assert len(setup.workflow.candidates) == 6
+    assert setup.workflow.candidates["ligand_id"].notna().all()
+    assert "dock_status" not in setup.workflow.candidates.columns
+
+
+def test_keyboard_interrupt_during_docking_names_the_run_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The stop the docking step makes of an interrupt carries the run id and a resume hint, and the workflow adds nothing."""
+    interrupted = StageError(
+        f"Docking was interrupted. Run id: {RUN_ID}.",
+        stage="dock",
+        fix=f"Call again with the same run id ({RUN_ID}).",
+    )
+    setup = rig(monkeypatch, fake_docking=ScriptedDocking(error=interrupted))
+
+    with pytest.raises(StageError) as raised:
+        setup.workflow.run(max_cost=100.0)
+
+    assert RUN_ID in str(raised.value) and RUN_ID in raised.value.footer
+    assert len(setup.workflow.candidates) == 6
+    assert setup.platform.entities.requests == []
+
+
+def test_a_raw_keyboard_interrupt_is_not_caught_by_the_workflow(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The workflow does not swallow or wrap an interrupt that reaches it: the docking step owns that."""
+    setup = rig(monkeypatch, fake_docking=ScriptedDocking(error=KeyboardInterrupt()))
+
+    with pytest.raises(KeyboardInterrupt):
+        setup.workflow.run(max_cost=100.0)
+
+    assert setup.platform.entities.requests == []
+
+
+@pytest.mark.parametrize(
+    ("stage", "words"),
+    [
+        ("register", "registering the candidates"),
+        ("rank", "ranking the candidates"),
+        ("annotate", "annotating the ligands"),
+    ],
+)
+def test_an_interrupt_in_a_step_after_the_free_steps_names_the_run_id(
+    monkeypatch: pytest.MonkeyPatch, stage: str, words: str
+) -> None:
+    """Registration, ranking and annotation stop on an interrupt the way the free steps and docking do: a StageError that names the run id."""
+    setup = rig(monkeypatch, n=6)
+    if stage == "register":
+        setup.registration.error = KeyboardInterrupt()
+    elif stage == "rank":
+
+        def interrupted(*args: Any, **kwargs: Any) -> Any:
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(candidate_workflow, "_rank_table", interrupted)
+    else:
+
+        def interrupted_update(*args: Any, **kwargs: Any) -> Any:
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(candidate_workflow, "_send_updates", interrupted_update)
+
+    with pytest.raises(StageError) as raised:
+        setup.workflow.run(max_cost=100.0)
+
+    assert raised.value.stage == stage
+    assert words in str(raised.value) and RUN_ID in str(raised.value)
+    assert "same run id" in raised.value.footer
+    assert raised.value.__cause__ is None, "the interrupt itself is not chained"
+
+
+def test_a_step_that_needs_the_candidate_table_says_so_when_there_is_none() -> None:
+    """Ranking, annotating or returning a batch before the free steps ran is a clear error, not a failed assertion."""
+    workflow = make_workflow()
+
+    for step in (workflow._rank, workflow._annotate, workflow._final_batch):
+        with pytest.raises(StageError, match="no candidate table"):
+            step()
+
+
+# -- ranking ----------------------------------------------------------------------
+
+
+def ranking_input(specs: Sequence[dict[str, Any]], **extra: Any) -> pd.DataFrame:
+    """Return a table of docked candidates ``c-0``, ``c-1``... with one ligand each."""
+    n = len(specs)
+    frame = pd.DataFrame(
+        {
+            "candidate_id": [f"c-{i}" for i in range(n)],
+            "ligand_id": [f"{LIGAND_PREFIX}{i:03d}" for i in range(n)],
+            "registration": [CREATED_LABEL] * n,
+            **extra,
+        }
+    )
+    return dock_table(frame, specs)
+
+
+def ranked_ids(table: pd.DataFrame) -> list[str]:
+    """Return the candidate ids that have a rank, best first."""
+    ranked = table[table["rank"].notna()].sort_values("rank")
+    assert ranked["rank"].tolist() == list(range(1, len(ranked) + 1))
+    return ranked["candidate_id"].tolist()
+
+
+def rank(
+    table: pd.DataFrame,
+    *,
+    final_size: int = 100,
+    free_docked: str = "list_apart",
+    allow_mixed: bool = False,
+) -> tuple[pd.DataFrame, StageCount]:
+    """Rank a table with the workflow's defaults unless told otherwise."""
+    return _rank_table(
+        table, final_size=final_size, free_docked=free_docked, allow_mixed=allow_mixed
+    )
+
+
+def test_ranking_orders_by_pose_score_then_binding_energy_then_id() -> None:
+    """Equal scores are broken by the lower binding energy (a missing one last), then by candidate id."""
+    table = ranking_input(
+        [
+            {"score": 9.0, "energy": -3.0},
+            {"score": 9.0, "energy": -7.0},
+            {"score": 9.0, "energy": np.nan},
+            {"score": 9.0, "energy": -3.0},
+            {"score": 12.0, "energy": 0.0},
+        ]
+    )
+
+    ranked, _ = rank(table)
+
+    assert ranked_ids(ranked) == ["c-4", "c-1", "c-0", "c-3", "c-2"]
+
+
+def test_ranking_treats_higher_pose_score_as_better() -> None:
+    """The best candidate has the highest pose score, a score of 0.0 is a score, and a negative one ranks last."""
+    table = ranking_input(
+        [{"score": 0.0}, {"score": -2.0}, {"score": 5.0}, {"score": 1.5}]
+    )
+
+    ranked, stage = rank(table)
+
+    assert ranked_ids(ranked) == ["c-2", "c-3", "c-0", "c-1"]
+    assert ranked.loc[ranked["candidate_id"] == "c-0", "rank"].item() == 3
+    assert (stage.n_in, stage.n_out) == (4, 4)
+
+
+def test_a_scored_candidate_with_no_pose_score_is_neither_counted_nor_ranked() -> None:
+    """A status of scored is not enough: the pose score must be a number, and 0.0 is one."""
+    table = ranking_input([{"score": 4.0}, {"score": np.nan}, {"score": 0.0}])
+
+    mask = candidate_workflow._scored_mask(table)
+    ranked, stage = rank(table)
+
+    assert mask.tolist() == [True, False, True]
+    assert ranked_ids(ranked) == ["c-0", "c-2"]
+    assert ranked["rank"].isna().tolist() == [False, True, False]
+    assert "ranked:2" in stage.notes
+
+
+def test_ranking_uses_the_pose_score_alone() -> None:
+    """Similarity, binding energy and any other column that points the other way do not enter the order."""
+    table = ranking_input(
+        [
+            {"score": 1.0, "energy": -9.0},
+            {"score": 2.0, "energy": -5.0},
+            {"score": 3.0, "energy": -1.0},
+        ],
+        similarity=[0.9, 0.5, 0.1],
+        source_score=[100.0, 50.0, 1.0],
+    )
+
+    ranked, _ = rank(table)
+
+    assert ranked_ids(ranked) == ["c-2", "c-1", "c-0"]
+
+
+def test_ranking_marks_the_final_batch_and_keeps_the_row_order() -> None:
+    """``final`` is rank <= final_size, as a nullable boolean; the table keeps its order and gains the two columns."""
+    table = ranking_input([{"score": 3.0}, {"score": 1.0}, {"score": 2.0}])
+
+    ranked, stage = rank(table, final_size=2)
+
+    assert ranked["candidate_id"].tolist() == ["c-0", "c-1", "c-2"]
+    assert ranked["rank"].tolist() == [1, 3, 2]
+    assert str(ranked["rank"].dtype) == "Int64"
+    assert ranked["final"].tolist() == [True, False, True]
+    assert str(ranked["final"].dtype) == "boolean"
+    assert "final:2" in stage.notes and "ranked:3" in stage.notes
+
+
+def test_a_candidate_that_was_not_scored_is_not_ranked() -> None:
+    """Failed, skipped and pending candidates get no rank and are not in the final batch."""
+    table = ranking_input(
+        [
+            {"score": 4.0},
+            {"status": "failed", "reason": "no_pose"},
+            {"status": "skipped", "reason": "cost_cap"},
+            {"status": "pending", "reason": "ingestion_pending"},
+            {"score": 6.0},
+        ]
+    )
+
+    ranked, stage = rank(table)
+
+    assert ranked_ids(ranked) == ["c-4", "c-0"]
+    unranked = ranked[ranked["rank"].isna()]
+    assert unranked["candidate_id"].tolist() == ["c-1", "c-2", "c-3"]
+    assert not unranked["final"].any()
+    assert (stage.n_in, stage.n_out) == (2, 2)
+
+
+def test_a_table_with_no_scored_candidate_ranks_nothing_and_does_not_raise() -> None:
+    """With nothing scored the ranking is empty (the run logs it); this is not the all-free-docked case."""
+    table = ranking_input([{"status": "failed", "reason": "no_pose"}] * 2)
+
+    ranked, stage = rank(table)
+
+    assert ranked["rank"].isna().all() and not ranked["final"].any()
+    assert (stage.n_in, stage.n_out) == (0, 0)
+
+
+def test_candidates_that_share_a_ligand_are_ranked_once() -> None:
+    """Two candidates with one ligand are one result: the first by order is ranked, the other has no rank and no place in the final batch."""
+    table = ranking_input([{"score": 7.0}, {"score": 7.0}, {"score": 5.0}])
+    table.loc[1, "ligand_id"] = table.loc[0, "ligand_id"]
+
+    ranked, stage = rank(table)
+
+    assert ranked_ids(ranked) == ["c-0", "c-2"]
+    assert ranked.loc[1, "rank"] is pd.NA and not ranked.loc[1, "final"]
+    assert "shared_ligand:1" in stage.notes
+
+
+def test_mixed_tool_versions_refuse_to_rank() -> None:
+    """Scores of two tool versions are not comparable: the error lists the versions and how many scores each has."""
+    table = ranking_input(
+        [
+            {"version": OTHER_TOOL_VERSION},
+            {"version": TOOL_VERSION},
+            {"version": TOOL_VERSION},
+        ]
+    )
+
+    with pytest.raises(StageError) as raised:
+        rank(table)
+
+    text = str(raised.value)
+    assert f"{OTHER_TOOL_VERSION}: 1" in text and f"{TOOL_VERSION}: 2" in text
+    footer = raised.value.footer
+    assert footer.startswith("Set limits.allow_mixed_tool_versions=True")
+    assert "new run id with docking.tool_version set" in footer
+    assert "paid for again" in footer
+    assert raised.value.stage == "rank"
+
+
+def test_mixed_tool_versions_allowed_with_flag() -> None:
+    """With the switch on, the scores are ranked together and the stage notes that they were mixed."""
+    table = ranking_input(
+        [
+            {"version": OTHER_TOOL_VERSION, "score": 5.0},
+            {"version": TOOL_VERSION, "score": 6.0},
+        ]
+    )
+
+    ranked, stage = rank(table, allow_mixed=True)
+
+    assert ranked_ids(ranked) == ["c-1", "c-0"]
+    assert "mixed_tool_versions:2" in stage.notes
+
+
+def test_one_version_and_unknown_versions_are_not_mixed() -> None:
+    """Candidates with no recorded version, and the version of a candidate that was not scored, do not count as another version."""
+    table = ranking_input(
+        [
+            {"version": TOOL_VERSION},
+            {"version": None},
+            {"status": "failed", "reason": "no_pose"},
+        ]
+    )
+    table.loc[2, "dock_tool_version"] = "9.9.9"
+
+    ranked, stage = rank(table)
+
+    assert ranked_ids(ranked) == ["c-1", "c-0"]
+    assert not any(note.startswith("mixed") for note in stage.notes)
+
+
+def test_free_docked_rows_are_counted_and_listed_apart() -> None:
+    """A candidate docked without the constraint keeps its score and status but has no rank and is not final."""
+    table = ranking_input(
+        [
+            {"score": 9.0},
+            {"score": 99.0, "constrained": False},
+            {"score": 8.0},
+        ]
+    )
+
+    ranked, stage = rank(table, final_size=3)
+
+    assert ranked_ids(ranked) == ["c-0", "c-2"]
+    apart = ranked.loc[1]
+    assert apart["dock_status"] == "scored" and apart["pose_score"] == 99.0
+    assert apart["rank"] is pd.NA and not apart["final"]
+    assert not apart["dock_constrained"]
+    assert "listed_apart:1" in stage.notes
+    assert (stage.n_in, stage.n_out) == (3, 3), "a scored row stays a scored row"
+
+
+def test_free_docked_rows_rank_with_the_option() -> None:
+    """With ``free_docked='rank'`` the free-docked candidate is ranked on its score like the others."""
+    table = ranking_input(
+        [{"score": 9.0}, {"score": 99.0, "constrained": False}, {"score": 8.0}]
+    )
+
+    ranked, stage = rank(table, free_docked="rank")
+
+    assert ranked_ids(ranked) == ["c-1", "c-0", "c-2"]
+    assert not any(note.startswith("listed_apart") for note in stage.notes)
+
+
+def test_all_free_docked_stops_with_stage_error() -> None:
+    """When every scored candidate is free-docked the run stops with an explanation, not an empty batch."""
+    table = ranking_input([{"constrained": False}] * 3)
+
+    with pytest.raises(StageError) as raised:
+        rank(table)
+
+    text = str(raised.value)
+    assert "All 3 scored candidates" in text and "without the constraint" in text
+    assert "free_docked='rank'" in raised.value.footer
+    assert raised.value.stage == "rank"
+    assert ranked_ids(rank(table, free_docked="rank")[0]) == ["c-2", "c-1", "c-0"]
+
+
+def test_missing_constrained_flag_is_unknown_and_ranked() -> None:
+    """A pose row that does not say whether the constraint applied is ranked: unknown is not free-docked."""
+    table = ranking_input(
+        [{"score": 1.0, "constrained": None}, {"score": 2.0, "constrained": None}]
+    )
+
+    ranked, stage = rank(table)
+
+    assert ranked_ids(ranked) == ["c-1", "c-0"]
+    assert not any(note.startswith("listed_apart") for note in stage.notes)
+
+
+def test_a_table_without_the_constrained_column_ranks_everything() -> None:
+    """The flag may be absent from a table: nothing is treated as free-docked then."""
+    table = ranking_input([{"score": 1.0}, {"score": 2.0}]).drop(
+        columns=["dock_constrained"]
+    )
+
+    ranked, _ = rank(table)
+
+    assert ranked_ids(ranked) == ["c-1", "c-0"]
+
+
+def test_a_table_without_the_tool_version_column_ranks_everything() -> None:
+    """A table that does not record the tool version cannot be mixed, so it is ranked."""
+    table = ranking_input([{"score": 1.0}, {"score": 2.0}]).drop(
+        columns=["dock_tool_version"]
+    )
+
+    ranked, stage = rank(table)
+
+    assert ranked_ids(ranked) == ["c-1", "c-0"]
+    assert not any(note.startswith("mixed") for note in stage.notes)
+
+
+def test_ranked_view_lists_the_ranked_then_the_listed_apart() -> None:
+    """The view is the ranked candidates best first, then the free-docked ones that were left out, best score first."""
+    table = ranking_input(
+        [
+            {"score": 5.0},
+            {"score": 50.0, "constrained": False},
+            {"score": 7.0},
+            {"score": 60.0, "constrained": False},
+            {"status": "failed", "reason": "no_pose"},
+        ]
+    )
+    ranked, _ = rank(table, final_size=1)
+
+    view = _ranked_view(ranked)
+
+    assert view["candidate_id"].tolist() == ["c-2", "c-0", "c-3", "c-1"]
+    assert view["rank"].tolist()[:2] == [1, 2]
+    assert view["final"].tolist() == [True, False, False, False]
+
+
+def test_a_ligand_shared_by_free_docked_candidates_is_ranked_once_and_not_listed_apart() -> (
+    None
+):
+    """With ``free_docked='rank'`` the candidate that shares a ranked ligand is neither listed apart nor counted as such."""
+    table = ranking_input(
+        [
+            {"score": 9.0, "constrained": False},
+            {"score": 9.0, "constrained": False},
+            {"score": 5.0},
+        ]
+    )
+    table.loc[1, "ligand_id"] = table.loc[0, "ligand_id"]
+
+    ranked, stage = rank(table, free_docked="rank")
+    view = _ranked_view(ranked)
+
+    assert ranked_ids(ranked) == ["c-0", "c-2"]
+    assert view["candidate_id"].tolist() == ["c-0", "c-2"]
+    assert "shared_ligand:1" in stage.notes
+    assert not any(note.startswith("listed_apart") for note in stage.notes)
+
+
+def test_free_docked_candidates_that_share_a_ligand_are_listed_apart_once() -> None:
+    """By default the free-docked candidates of one ligand are one entry after the ranked ones, the best of them."""
+    table = ranking_input(
+        [
+            {"score": 9.0, "constrained": False},
+            {"score": 8.0, "constrained": False},
+            {"score": 5.0},
+        ]
+    )
+    table.loc[1, "ligand_id"] = table.loc[0, "ligand_id"]
+
+    ranked, _ = rank(table)
+    view = _ranked_view(ranked)
+
+    assert ranked_ids(ranked) == ["c-2"]
+    assert view["candidate_id"].tolist() == ["c-2", "c-0"]
+
+
+def test_ranked_view_of_nothing_is_empty_with_the_columns() -> None:
+    """A table with no ranked or free-docked row gives an empty frame with the same columns."""
+    table = ranking_input([{"status": "failed", "reason": "no_pose"}])
+    ranked, _ = rank(table)
+
+    view = _ranked_view(ranked)
+
+    assert view.empty and list(view.columns) == list(ranked.columns)
+
+
+# -- running: ranking and the final batch -----------------------------------------
+
+
+def test_run_returns_the_final_batch_best_first(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The returned table is the final batch, best pose score first, with every column of the table."""
+    setup = rig(monkeypatch, final_size=3)
+
+    final = setup.workflow.run(max_cost=100.0)
+
+    assert final["final"].all() and len(final) == 3
+    assert final["rank"].tolist() == [1, 2, 3]
+    assert final["pose_score"].tolist() == [15.0, 14.0, 13.0]
+    for column in (
+        "candidate_id",
+        "structure_key",
+        "ligand_id",
+        "registration",
+        "dock_status",
+        "pose_score",
+        "binding_energy",
+        "dock_constrained",
+        "dock_execution_id",
+        "dock_tool_version",
+        "dock_round",
+        "rank",
+        "final",
+    ):
+        assert column in final.columns
+    assert set(_empty_candidates().columns) <= set(final.columns)
+    final["pose_score"] = 0.0
+    assert setup.workflow.candidates["pose_score"].max() == 15.0, "a copy is returned"
+    assert_nothing_is_lost(setup.workflow)
+
+
+def test_run_ranks_on_the_pose_score_alone_end_to_end(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The order of the returned batch follows the score the docking gave, not the order the candidates were docked in."""
+    scores = [3.0, 9.0, 1.0, 7.0, 5.0, 8.0]
+    setup = rig(
+        monkeypatch, fake_docking=ScriptedDocking([{"score": s} for s in scores])
+    )
+
+    final = setup.workflow.run(max_cost=100.0)
+
+    assert final["pose_score"].tolist() == sorted(scores, reverse=True)
+    table = setup.workflow.candidates
+    by_score = table.sort_values("pose_score", ascending=False)["candidate_id"]
+    assert final["candidate_id"].tolist() == by_score.tolist()
+    assert final["candidate_id"].tolist() != table["candidate_id"].tolist()
+
+
+def test_ranked_returns_scored_candidates_best_first_and_empty_before_docking(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Before docking has finished there is nothing ranked; after a run every scored candidate is, best first."""
+    specs = [
+        {"score": 5.0},
+        {"score": 50.0, "constrained": False},
+        {"status": "failed", "reason": "no_pose"},
+        {"score": 7.0},
+    ]
+    setup = rig(monkeypatch, n=4, final_size=1, fake_docking=ScriptedDocking(specs))
+    before = setup.workflow.ranked()
+    assert before.empty
+    assert list(before.columns) == list(_empty_candidates().columns)
+    assert {str(t) for t in before.dtypes} == {
+        str(t) for t in _empty_candidates().dtypes
+    }
+    setup.workflow.plan()
+    assert setup.workflow.ranked().empty, "a plan has docked nothing"
+
+    final = setup.workflow.run(max_cost=100.0)
+    view = setup.workflow.ranked()
+
+    assert len(final) == 1
+    assert view["pose_score"].tolist() == [7.0, 5.0, 50.0]
+    assert view["rank"].tolist()[:2] == [1, 2]
+    assert view["final"].tolist() == [True, False, False]
+    view["rank"] = 99
+    assert setup.workflow.ranked()["rank"].tolist()[0] == 1, "a copy is returned"
+
+
+def test_ranked_is_empty_when_ranking_was_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """After a run that stopped at the ranking, nothing counts as ranked; the scores stay in the table."""
+    specs = [{"version": OTHER_TOOL_VERSION}] + [{}] * 5
+    setup = rig(monkeypatch, fake_docking=ScriptedDocking(specs))
+
+    with pytest.raises(StageError, match="more than one version"):
+        setup.workflow.run(max_cost=100.0)
+
+    assert setup.workflow.ranked().empty
+    assert setup.workflow.candidates["pose_score"].notna().all()
+    assert setup.platform.entities.requests == [], (
+        "nothing is annotated after a refusal"
+    )
+
+
+def test_mixed_tool_versions_refuse_a_run_unless_allowed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The run raises on scores of two versions, and with the switch it ranks and annotates them."""
+    specs = [{"version": OTHER_TOOL_VERSION}] + [{}] * 5
+    strict = rig(monkeypatch, fake_docking=ScriptedDocking(specs))
+    with pytest.raises(StageError, match="more than one version"):
+        strict.workflow.run(max_cost=100.0)
+
+    lax = rig(
+        monkeypatch,
+        fake_docking=ScriptedDocking(specs),
+        limits=RunLimits(allow_mixed_tool_versions=True),
+    )
+    final = lax.workflow.run(max_cost=100.0)
+
+    assert len(final) == 6
+
+
+def test_free_docked_rows_are_counted_and_listed_apart_in_a_run(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The run reports free-docked candidates: scored, counted, not ranked, not final, and a warning says how many."""
+    specs = [{"score": 90.0, "constrained": False}, {"score": 50.0}] + [{}] * 4
+    setup = rig(monkeypatch, fake_docking=ScriptedDocking(specs))
+
+    with caplog.at_level(logging.WARNING, logger=candidate_workflow.logger.name):
+        final = setup.workflow.run(max_cost=100.0)
+
+    assert 90.0 not in final["pose_score"].tolist() and len(final) == 5
+    row = setup.workflow.candidates.query("pose_score == 90.0").iloc[0]
+    assert row["dock_status"] == "scored" and pd.isna(row["rank"]) and not row["final"]
+    assert setup.workflow.status().free_docked == 1
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert any(
+        "1 scored candidate(s)" in text and "listed apart" in text for text in warnings
+    )
+    assert 90.0 in setup.workflow.ranked()["pose_score"].tolist()
+    assert setup.workflow.ranked()["pose_score"].tolist()[-1] == 90.0
+
+
+def test_free_docked_rows_rank_with_the_option_in_a_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With ``free_docked='rank'`` the free-docked candidate takes its place and is in the final batch."""
+    specs = [{"score": 90.0, "constrained": False}] + [{}] * 5
+    setup = rig(
+        monkeypatch,
+        fake_docking=ScriptedDocking(specs),
+        limits=RunLimits(free_docked="rank"),
+    )
+
+    final = setup.workflow.run(max_cost=100.0)
+
+    assert final["pose_score"].tolist()[0] == 90.0
+    assert setup.workflow.status().free_docked == 1, "it is still counted"
+
+
+@pytest.mark.parametrize(
+    ("specs", "limits", "warned"),
+    [
+        ([{"score": 90.0, "constrained": False}] + [{}] * 5, RunLimits(), True),
+        (
+            [{"score": 90.0, "constrained": False}] + [{}] * 5,
+            RunLimits(free_docked="rank"),
+            False,
+        ),
+        ([{}] * 6, RunLimits(), False),
+    ],
+    ids=["listed apart", "ranked by the option", "none docked free"],
+)
+def test_the_warning_about_candidates_docked_without_the_constraint_says_what_it_does_not_hide(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    specs: list[dict[str, Any]],
+    limits: RunLimits,
+    warned: bool,
+) -> None:
+    """The warning is for candidates that are listed apart: not when they are ranked, and not when there are none."""
+    setup = rig(monkeypatch, fake_docking=ScriptedDocking(specs), limits=limits)
+
+    with caplog.at_level(logging.WARNING, logger=candidate_workflow.logger.name):
+        setup.workflow.run(max_cost=100.0)
+
+    said = [
+        r.getMessage()
+        for r in caplog.records
+        if "docked without the constraint" in r.getMessage()
+    ]
+    if warned:
+        assert len(said) == 1 and said[0].startswith("1 scored candidate(s)")
+    else:
+        assert said == []
+
+
+def test_the_ranked_view_is_numbered_from_zero_and_is_empty_when_nothing_is_ranked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The ranked candidates and the ones listed apart come back as one list from zero; with none, an empty table."""
+    specs = [{"score": 90.0, "constrained": False}, {"score": 50.0}] + [{}] * 4
+    scored = rig(monkeypatch, fake_docking=ScriptedDocking(specs))
+    scored.workflow.run(max_cost=100.0)
+
+    view = scored.workflow.ranked()
+
+    assert len(view) == 6 and view.index.tolist() == list(range(6))
+    assert view["pose_score"].tolist()[-1] == 90.0, "the free-docked one comes last"
+
+    failed = [{"status": "failed", "reason": "no_pose"}] * 6
+    nothing = rig(monkeypatch, fake_docking=ScriptedDocking(failed))
+    nothing.workflow.run(max_cost=100.0)
+
+    assert nothing.workflow.ranked().empty
+
+
+def test_all_free_docked_run_stops_with_an_explanation_and_annotates_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A run in which the constraint applied to no ligand does not return an empty batch silently."""
+    setup = rig(monkeypatch, fake_docking=ScriptedDocking([{"constrained": False}] * 6))
+
+    with pytest.raises(StageError, match="without the constraint"):
+        setup.workflow.run(max_cost=100.0)
+
+    assert setup.platform.entities.requests == []
+    assert setup.workflow.status().free_docked == 6
+    assert setup.workflow.candidates["pose_score"].notna().all()
+
+
+def test_missing_constrained_flag_is_unknown_and_ranked_in_a_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When no pose row says whether the constraint applied, everything is ranked and nothing is counted as free-docked."""
+    setup = rig(monkeypatch, fake_docking=ScriptedDocking([{"constrained": None}] * 6))
+
+    final = setup.workflow.run(max_cost=100.0)
+
+    assert len(final) == 6
+    assert setup.workflow.status().free_docked == 0
+
+
+def test_a_run_with_no_score_returns_an_empty_batch_and_says_so(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """When docking scored nothing the batch is empty with the columns, a warning explains, and nothing is annotated."""
+    specs = [{"status": "failed", "reason": "no_pose"}] * 6
+    setup = rig(monkeypatch, fake_docking=ScriptedDocking(specs))
+
+    with caplog.at_level(logging.WARNING, logger=candidate_workflow.logger.name):
+        final = setup.workflow.run(max_cost=100.0)
+
+    assert final.empty and "rank" in final.columns and "final" in final.columns
+    assert any(
+        "no candidate has a docking score" in r.getMessage() for r in caplog.records
+    )
+    assert setup.platform.entities.requests == []
+    assert setup.workflow.status().has_gaps is True
+    annotate = next(s for s in setup.workflow._stages if s.stage == "annotate")
+    assert (annotate.n_in, annotate.n_out) == (0, 0)
+
+
+def test_ingestion_pending_rows_are_not_gaps_and_not_ranked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A candidate whose result cannot be read yet is pending: not a gap, not ranked, not annotated."""
+    specs = [{}, {}, {"status": "pending", "reason": "ingestion_pending"}] + [{}] * 3
+    setup = rig(monkeypatch, fake_docking=ScriptedDocking(specs))
+
+    final = setup.workflow.run(max_cost=100.0)
+
+    assert setup.workflow.status().has_gaps is False
+    assert len(final) == 5
+    pending = setup.workflow.candidates.query("dock_status == 'pending'")
+    assert len(pending) == 1 and pending["rank"].isna().all()
+    assert pending["ligand_id"].iloc[0] not in {
+        entry["id"] for entry in setup.platform.entities.updates
+    }
+
+
+def test_a_run_that_leaves_candidates_pending_says_so(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A final batch smaller than final_size because results are not readable yet is not silent."""
+    specs = [{"status": "pending", "reason": "ingestion_pending"}] * 5
+    setup = rig(monkeypatch, n=6, final_size=3, fake_docking=ScriptedDocking(specs))
+
+    with caplog.at_level(logging.WARNING, logger=candidate_workflow.logger.name):
+        final = setup.workflow.run(max_cost=100.0)
+
+    assert len(final) == 1, "only the one readable candidate is ranked"
+    assert setup.workflow.status().has_gaps is False
+    said = [
+        r.getMessage() for r in caplog.records if "no readable result" in r.getMessage()
+    ]
+    assert len(said) == 1 and "5 candidate(s)" in said[0] and RUN_ID in said[0]
+    pending = setup.workflow.dropped.query("reason == 'ingestion_pending'")
+    assert len(pending) == 5, "they are listed with the reason as well"
+
+
+def test_a_run_without_pending_candidates_says_nothing_about_them(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The remark is about the state it describes, not about every run."""
+    setup = rig(monkeypatch, n=3)
+
+    with caplog.at_level(logging.WARNING, logger=candidate_workflow.logger.name):
+        setup.workflow.run(max_cost=100.0)
+
+    assert not [r for r in caplog.records if "no readable result" in r.getMessage()]
+
+
+def test_has_gaps_reflects_failed_and_skipped_rows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failed or skipped candidate is a gap; the status after the run says so without reading any result."""
+    monkeypatch.setattr(
+        candidate_workflow,
+        "read_scores",
+        lambda *args, **kwargs: pytest.fail("the status read the results again"),
+    )
+    for specs, expected in (
+        ([{"status": "failed", "reason": "no_pose"}], True),
+        ([{"status": "skipped", "reason": "cost_cap"}], True),
+        ([{"status": "pending", "reason": "ingestion_pending"}], False),
+        ([{}], False),
+    ):
+        setup = rig(monkeypatch, fake_docking=ScriptedDocking(specs))
+        assert setup.workflow.status().has_gaps is None, "unknown before a run"
+
+        setup.workflow.run(max_cost=100.0)
+        status = setup.workflow.status()
+
+        assert status.has_gaps is expected, specs
+        assert status.free_docked == 0
+        assert status.max_cost == 100.0
+        assert setup.platform.executions.kinds().count("get") == 0
+
+
+def test_status_after_a_stopped_run_reports_what_the_run_found(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When the run stops on the cap the partial docking result is what the status reports."""
+    specs = [{"status": "skipped", "reason": "cost_cap"}] * 2 + [{}] * 4
+    setup = rig(monkeypatch, fake_docking=ScriptedDocking(specs, approval_error=True))
+
+    with pytest.raises(ApprovalError):
+        setup.workflow.run(max_cost=3.0)
+
+    status = setup.workflow.status()
+    assert status.has_gaps is True and status.free_docked == 0
+    assert status.max_cost == 3.0
+    assert [stage.stage for stage in status.stages][-1] == "dock"
+
+
+def test_a_second_call_forgets_the_gaps_of_the_first(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A call that stops before docking does not report the gaps of the call before it."""
+    setup = rig(
+        monkeypatch,
+        fake_docking=ScriptedDocking([{"status": "failed", "reason": "no_pose"}] * 6),
+    )
+    setup.workflow.run(max_cost=100.0)
+    assert setup.workflow.status().has_gaps is True
+
+    setup.registration.error = RegistrationError("no room", remaining=6)
+    with pytest.raises(RegistrationError):
+        setup.workflow.run(max_cost=100.0)
+
+    assert setup.workflow.status().has_gaps is None
+
+
+def test_the_deep_status_keeps_one_docking_stage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A deep status after a run replaces the docking count with the one it re-derives."""
+    setup = rig(monkeypatch)
+    setup.workflow.run(max_cost=100.0)
+    rows = [
+        make_dto(
+            run_id=RUN_ID,
+            step=EXECUTION_STEP_DOCK,
+            index="r0-s0",
+            session=RUN_ID,
+            project=PROJECT,
+            status=COMPLETED,
+            quote=1.0,
+        )
+    ]
+    setup.platform.executions.rows = rows
+    scores = pd.DataFrame(
+        {
+            "ligand_id": [f"{LIGAND_PREFIX}{i:03d}" for i in range(4)],
+            "constrained": True,
+        }
+    )
+    monkeypatch.setattr(candidate_workflow, "read_scores", lambda *a, **k: scores)
+
+    status = setup.workflow.status(deep=True)
+
+    assert [stage.stage for stage in status.stages].count("dock") == 1
+    dock = next(stage for stage in status.stages if stage.stage == "dock")
+    assert (dock.n_in, dock.n_out, dock.n_failed) == (6, 4, 2)
+    assert status.has_gaps is True
+
+
+def test_the_deep_status_keeps_the_stages_in_the_order_of_the_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The docking stage read from the results takes the place of the one the run recorded, with its notes."""
+    setup = rig(monkeypatch)
+    setup.workflow.run(max_cost=100.0)
+    shallow = setup.workflow.status()
+    recorded = next(stage for stage in shallow.stages if stage.stage == "dock")
+    setup.platform.executions.rows = [
+        make_dto(
+            run_id=RUN_ID,
+            step=EXECUTION_STEP_DOCK,
+            index="r0-s0",
+            session=RUN_ID,
+            project=PROJECT,
+            status=COMPLETED,
+            quote=1.0,
+        )
+    ]
+    scores = pd.DataFrame(
+        {
+            "ligand_id": [f"{LIGAND_PREFIX}{i:03d}" for i in range(4)],
+            "constrained": True,
+        }
+    )
+    monkeypatch.setattr(candidate_workflow, "read_scores", lambda *a, **k: scores)
+
+    status = setup.workflow.status(deep=True)
+
+    assert [stage.stage for stage in status.stages] == [
+        stage.stage for stage in shallow.stages
+    ]
+    assert [stage.stage for stage in status.stages][-1] == "annotate"
+    dock = next(stage for stage in status.stages if stage.stage == "dock")
+    assert dock.notes == recorded.notes and dock.notes
+    assert (dock.n_in, dock.n_out, dock.n_failed) == (6, 4, 2), "the counts are read"
+
+
+def test_the_deep_status_adds_a_docking_stage_the_instance_does_not_have(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An instance that registered but never recorded a docking stage gets the read one."""
+    setup = rig(monkeypatch)
+    setup.workflow.run(max_cost=100.0)
+    setup.workflow._stages = tuple(
+        stage for stage in setup.workflow._stages if stage.stage != "dock"
+    )
+    setup.platform.executions.rows = [dock_dto(COMPLETED, quote=1.0)]
+    scores = pd.DataFrame(
+        {
+            "ligand_id": [f"{LIGAND_PREFIX}{i:03d}" for i in range(6)],
+            "constrained": True,
+        }
+    )
+    monkeypatch.setattr(candidate_workflow, "read_scores", lambda *a, **k: scores)
+
+    status = setup.workflow.status(deep=True)
+
+    assert [stage.stage for stage in status.stages][-1] == "dock"
+    assert next(s for s in status.stages if s.stage == "dock").notes == ()
+
+
+def test_the_deep_status_keeps_what_the_run_found_when_it_cannot_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """While executions are still running the deep read is not final: the run's own findings are kept."""
+    setup = rig(monkeypatch)
+    setup.workflow.run(max_cost=100.0)
+    running = make_dto(
+        run_id=RUN_ID,
+        step=EXECUTION_STEP_DOCK,
+        index="r0-s0",
+        session=RUN_ID,
+        project=PROJECT,
+        status=RUNNING,
+    )
+    setup.platform.executions.rows = [running]
+
+    status = setup.workflow.status(deep=True)
+
+    assert status.has_gaps is False and status.free_docked == 0
+    assert any("not final" in note for note in status.notes)
+
+
+def test_a_candidate_that_ends_without_a_score_is_listed_with_its_detail(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The docking stage's own listing reaches the dropped candidates: it is the only place with the detail."""
+    docking = ScriptedDocking(
+        [{"status": "failed", "reason": "dock_preflight_rejected"}]
+    )
+    setup = rig(monkeypatch, n=3, fake_docking=docking)
+
+    setup.workflow.run(max_cost=100.0)
+
+    dropped = setup.workflow.dropped
+    dock_rows = dropped[dropped["stage"] == "dock"]
+    assert len(dock_rows) == 1
+    assert dock_rows["reason"].tolist() == ["dock_preflight_rejected"]
+    assert dock_rows["detail"].str.contains("dock_preflight_rejected").all()
+    table = setup.workflow.candidates
+    assert dock_rows["smiles"].isin(table["smiles"]).all(), (
+        "the structure is spelled as its source wrote it"
+    )
+    kept = table[table["dock_status"] == "failed"]
+    assert len(kept) == 1, "the candidate stays in the table too"
+    assert_nothing_is_lost(setup.workflow)
+
+
+def test_a_second_call_lists_the_candidates_that_failed_once_each(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The listing of a call is the state of that call, not of every call before it."""
+    setup = rig(monkeypatch, n=3, fake_docking=ScriptedDocking([{"status": "failed"}]))
+    setup.workflow.run(max_cost=100.0)
+
+    setup.workflow.run(max_cost=100.0)
+
+    dropped = setup.workflow.dropped
+    assert len(dropped[dropped["stage"] == "dock"]) == 1
+
+
+# -- running: annotation ----------------------------------------------------------
+
+
+def test_annotation_sends_run_name_parent_rank_and_provenance_tags(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Each final ligand the run owns gets a name from its rank, and tags for the run, the hit, the rank and the provenance."""
+    hit = hit_ligand()
+    hit.id = "hit-ligand-1"
+    setup = rig(monkeypatch, n=3, run_name="my-run", reference_ligand=hit)
+
+    final = setup.workflow.run(max_cost=100.0)
+
+    (request,) = setup.platform.entities.requests
+    assert request["entity"] == "ligands" and request["returning"] == ["id"]
+    assert len(request["updates"]) == 3
+    by_rank = {int(row["rank"]): row["ligand_id"] for _, row in final.iterrows()}
+    for entry in request["updates"]:
+        tags = entry["set"]["tags"]
+        rank_ = tags[LIGAND_TAG_RANK]
+        assert entry["id"] == by_rank[rank_]
+        assert set(entry) == {"id", "set"} and set(entry["set"]) == {"name", "tags"}
+        assert entry["set"]["name"] == f"my-run-{rank_:04d}"
+        assert tags == {
+            LIGAND_TAG_RUN_NAME: "my-run",
+            LIGAND_TAG_PARENT: "hit-ligand-1",
+            LIGAND_TAG_RANK: rank_,
+            "app": "test-app",
+            "session": RUN_ID,
+        }
+    annotate = next(s for s in setup.workflow._stages if s.stage == "annotate")
+    assert (annotate.n_in, annotate.n_out, annotate.n_failed, annotate.n_skipped) == (
+        3,
+        3,
+        0,
+        0,
+    )
+    assert_nothing_is_lost(setup.workflow)
+
+
+def test_annotation_names_the_hit_by_its_structure_when_it_has_no_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A hit that is not registered is named by its normalised structure in the parent tag."""
+    setup = rig(monkeypatch, n=2)
+
+    setup.workflow.run(max_cost=100.0)
+
+    parents = {
+        entry["set"]["tags"][LIGAND_TAG_PARENT]
+        for entry in setup.platform.entities.updates
+    }
+    assert parents == {normalize_structure(HIT)}
+
+
+def test_annotation_default_run_name_is_the_label_of_the_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Without a run name the ligands are named ``run-<first 8 characters of the run id>-<rank>``."""
+    setup = rig(monkeypatch, n=2)
+
+    setup.workflow.run(max_cost=100.0)
+
+    names = sorted(entry["set"]["name"] for entry in setup.platform.entities.updates)
+    assert names == [f"run-{RUN_ID[:8]}-0001", f"run-{RUN_ID[:8]}-0002"]
+
+
+def test_annotation_never_touches_existing_ligands(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A ligand the project already had keeps its name and tags whatever its rank: no payload entry exists for it."""
+    registration = ScriptedRegistration(existing=[4, 5])
+    setup = rig(monkeypatch, fake_registration=registration)
+
+    with caplog.at_level(logging.INFO, logger=candidate_workflow.logger.name):
+        final = setup.workflow.run(max_cost=100.0)
+
+    existing_ids = {f"{LIGAND_PREFIX}004", f"{LIGAND_PREFIX}005"}
+    sent = setup.platform.entities.updates
+    assert len(sent) == 4
+    assert {entry["id"] for entry in sent}.isdisjoint(existing_ids)
+    assert all(entry["id"] not in existing_ids for entry in sent)
+    assert all("name" in entry["set"] for entry in sent)
+    top = final.iloc[:2]
+    assert set(top["ligand_id"]) == existing_ids, "they are ranked 1 and 2"
+    assert top["rank"].tolist() == [1, 2] and top["final"].all()
+    assert top["registration"].tolist() == [EXISTING_LABEL] * 2
+    annotate = next(s for s in setup.workflow._stages if s.stage == "annotate")
+    assert (annotate.n_in, annotate.n_out, annotate.n_skipped) == (6, 4, 2)
+    assert annotate.reasons == {"annotate_skipped_existing": 2}
+    said = next(
+        r.getMessage() for r in caplog.records if "not annotated" in r.getMessage()
+    )
+    assert "2 candidate(s) of the final batch are not annotated" in said
+    assert "they existed before it, or a create merged into them" in said
+    assert "are left as they are" in said
+    assert "they keep their name and tags" not in said
+
+
+def test_a_ligand_that_a_created_twin_sits_on_is_annotated_for_the_candidate_in_the_batch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A ligand is the run's own when any candidate bound to it is created, whichever of them is ranked."""
+    registration = ScriptedRegistration(existing=[5], shared={5: 4})
+    setup = rig(monkeypatch, fake_registration=registration)
+
+    final = setup.workflow.run(max_cost=100.0)
+
+    shared = f"{LIGAND_PREFIX}004"
+    row = final[final["ligand_id"] == shared].iloc[0]
+    assert row["registration"] == EXISTING_LABEL, "the ranked twin reports existing"
+    assert shared in {entry["id"] for entry in setup.platform.entities.updates}
+    annotate = next(s for s in setup.workflow._stages if s.stage == "annotate")
+    assert annotate.n_skipped == 0 and annotate.reasons == {}
+    assert len(setup.platform.entities.updates) == len(final)
+
+
+def test_a_ligand_that_every_twin_reports_as_existing_is_not_written_and_is_counted_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two candidates on one ligand that neither of them made: the ligand is left alone, and it is one skipped candidate."""
+    registration = ScriptedRegistration(existing=[4, 5], shared={5: 4})
+    setup = rig(monkeypatch, fake_registration=registration)
+
+    final = setup.workflow.run(max_cost=100.0)
+
+    shared = f"{LIGAND_PREFIX}004"
+    assert shared in set(final["ligand_id"])
+    assert shared not in {entry["id"] for entry in setup.platform.entities.updates}
+    annotate = next(s for s in setup.workflow._stages if s.stage == "annotate")
+    assert (annotate.n_in, annotate.n_out, annotate.n_skipped) == (5, 4, 1)
+    assert annotate.reasons == {"annotate_skipped_existing": 1}
+
+
+def test_a_shared_ligand_whose_ranked_twin_reports_existing_gets_its_new_rank_on_a_later_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The name and the rank tag of a ligand of the run follow its rank, also when the twin that is ranked is not the one that made it."""
+    first = rig(
+        monkeypatch,
+        n=4,
+        fake_registration=ScriptedRegistration(shared={1: 0}, existing=[1]),
+        fake_docking=ScriptedDocking(
+            [{"score": 10.0}, {"score": 10.0}, {"score": 9.0}, {"score": 8.0}]
+        ),
+        final_size=2,
+        run_name="my-run",
+    )
+    first.workflow.run(max_cost=100.0)
+    shared = f"{LIGAND_PREFIX}000"
+    assert labelled(first)[shared] == {"name": "my-run-0001", "rank": 1}
+    second = rig(
+        monkeypatch,
+        n=4,
+        platform=first.platform,
+        fake_registration=ScriptedRegistration(shared={1: 0}, existing=[0]),
+        fake_docking=ScriptedDocking(
+            [{"score": 9.5}, {"score": 9.5}, {"score": 10.0}, {"score": 8.0}]
+        ),
+        final_size=2,
+        run_name="my-run",
+    )
+
+    final = second.workflow.run(max_cost=100.0)
+
+    row = final[final["ligand_id"] == shared].iloc[0]
+    assert row["registration"] == EXISTING_LABEL and row["rank"] == 2
+    assert labelled(second)[shared] == {"name": "my-run-0002", "rank": 2}
+
+
+def test_the_run_docstring_says_what_is_known_about_the_cap_the_dead_attempts_and_the_ownership() -> (
+    None
+):
+    """The public text of the call says what it may rely on, and no more."""
+    text = " ".join((CandidateWorkflow.run.__doc__ or "").split())
+
+    assert (
+        "cancelled before it ran and not because its confirmation never finished"
+        in text
+    )
+    assert "nothing more is confirmed" in text
+    assert (
+        "nothing of that round was, and what earlier rounds and earlier calls committed stands"
+        in text
+    )
+    assert (
+        "A ligand is the run's own when a candidate bound to it is ``created``" in text
+    )
+    assert "unless an earlier call annotated it" in text
+    assert "Nothing was confirmed." not in text
+
+
+def test_annotation_sends_nothing_when_every_ligand_already_existed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A final batch of ligands the project had sends no request at all."""
+    setup = rig(monkeypatch, fake_registration=ScriptedRegistration(existing=range(6)))
+
+    final = setup.workflow.run(max_cost=100.0)
+
+    assert setup.platform.entities.requests == []
+    assert len(final) == 6
+    annotate = next(s for s in setup.workflow._stages if s.stage == "annotate")
+    assert (annotate.n_in, annotate.n_out, annotate.n_skipped) == (6, 0, 6)
+
+
+def test_candidates_outside_the_final_batch_are_not_annotated(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only the final batch is renamed: ranked candidates below the cut keep the registration's name."""
+    setup = rig(monkeypatch, final_size=2)
+
+    setup.workflow.run(max_cost=100.0)
+
+    sent = {entry["id"] for entry in setup.platform.entities.updates}
+    assert sent == {f"{LIGAND_PREFIX}005", f"{LIGAND_PREFIX}004"}
+
+
+def test_the_final_batch_is_numbered_from_zero_and_has_the_columns_of_the_candidates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The batch is the rows with ``final`` true, best first, on a fresh index and with no stray column."""
+    setup = rig(monkeypatch, final_size=3)
+
+    final = setup.workflow.run(max_cost=100.0)
+
+    assert len(final) == 3
+    assert final.index.tolist() == [0, 1, 2]
+    assert list(final.columns) == list(setup.workflow.candidates.columns)
+    assert final["rank"].tolist() == [1, 2, 3]
+    assert final["final"].all()
+
+
+def test_a_ligand_shared_by_two_candidates_is_annotated_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two candidates that the platform treats as one molecule are ranked once and renamed once."""
+    registration = ScriptedRegistration(shared={5: 4})
+    setup = rig(monkeypatch, fake_registration=registration)
+
+    final = setup.workflow.run(max_cost=100.0)
+
+    ids = [entry["id"] for entry in setup.platform.entities.updates]
+    assert len(ids) == len(set(ids)) == 5
+    assert final["ligand_id"].is_unique and len(final) == 5
+
+
+@pytest.mark.parametrize(
+    ("shared", "said"),
+    [({}, None), ({5: 4}, 1), ({5: 4, 3: 2}, 2)],
+    ids=["none", "one pair", "two pairs"],
+)
+def test_candidates_that_share_a_ligand_are_warned_about_with_their_number(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    shared: dict[int, int],
+    said: int | None,
+) -> None:
+    """Each candidate beyond the first on a ligand is counted, once, and nothing is said when no ligand is shared."""
+    setup = rig(monkeypatch, fake_registration=ScriptedRegistration(shared=shared))
+
+    with caplog.at_level(logging.WARNING, logger=candidate_workflow.logger.name):
+        setup.workflow.run(max_cost=100.0)
+
+    warned = [
+        r.getMessage() for r in caplog.records if "share a ligand" in r.getMessage()
+    ]
+    if said is None:
+        assert warned == []
+    else:
+        assert len(warned) == 1
+        assert warned[0].startswith(f"{said} candidate(s) share a ligand")
+        assert "docked, ranked and annotated once" in warned[0]
+
+
+def test_overwritten_ligand_stays_existing_after_resume(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A ligand a registration merged into stays existing when the run is called again on a new instance: it is never written to."""
+    merged = f"{LIGAND_PREFIX}002"
+    first = rig(monkeypatch, fake_registration=ScriptedRegistration(existing=[2]))
+    first.workflow.run(max_cost=100.0)
+    second = rig(monkeypatch, fake_registration=ScriptedRegistration(existing=[2]))
+    second.workflow.run(max_cost=100.0)
+
+    for setup in (first, second):
+        assert merged not in {entry["id"] for entry in setup.platform.entities.updates}
+        assert len(setup.platform.entities.updates) == 5
+        row = setup.workflow.candidates.query("ligand_id == @merged").iloc[0]
+        assert row["registration"] == EXISTING_LABEL and not pd.isna(row["rank"])
+
+
+def test_created_ligand_stays_owned_after_annotation_and_resume(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The write carries the run-name marker and the session, so the ligand is owned again on a resume, and a resume writes the same values."""
+    first = rig(monkeypatch, n=3, run_name="my-run")
+    first.workflow.run(max_cost=100.0)
+    second = rig(monkeypatch, n=3, run_name="my-run")
+    second.workflow.run(max_cost=100.0)
+
+    written = first.platform.entities.updates
+    assert written
+    for entry in written:
+        tags = entry["set"]["tags"]
+        assert tags[LIGAND_TAG_RUN_NAME] == "my-run"
+        assert tags["session"] == RUN_ID
+    assert second.platform.entities.updates == written
+
+
+def labelled(setup: SimpleNamespace) -> dict[str, dict[str, Any]]:
+    """Return the ligands that carry the run's name tag, with their name and rank."""
+    return {
+        ligand_id: {
+            "name": fields["name"],
+            "rank": fields["tags"].get(LIGAND_TAG_RANK),
+        }
+        for ligand_id, fields in setup.platform.entities.state.items()
+        if fields["tags"].get(LIGAND_TAG_RUN_NAME) is not None
+    }
+
+
+def test_a_smaller_final_batch_takes_the_name_and_the_rank_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A later call of the same run with a smaller final batch unnames the ligands that left it."""
+    first = rig(monkeypatch, n=6, final_size=4, run_name="my-run")
+    first.workflow.run(max_cost=100.0)
+    assert len(labelled(first)) == 4
+
+    second = rig(
+        monkeypatch, n=6, final_size=2, run_name="my-run", platform=first.platform
+    )
+    final = second.workflow.run(max_cost=100.0)
+
+    now = labelled(second)
+    assert set(now) == set(final["ligand_id"]), "only the final batch stays labelled"
+    assert sorted(entry["name"] for entry in now.values()) == [
+        "my-run-0001",
+        "my-run-0002",
+    ]
+    names = [fields["name"] for fields in second.platform.entities.state.values()]
+    assert len(names) == len(set(names)), "no two ligands carry the same name"
+    left = second.workflow.candidates.query("ligand_id not in @now and rank <= 4")
+    for _, row in left.iterrows():
+        written = second.platform.entities.state[row["ligand_id"]]
+        assert written["name"] == row["candidate_id"], "the neutral name is restored"
+        assert LIGAND_TAG_RANK not in written["tags"]
+        assert written["tags"][LIGAND_TAG_PARENT] == normalize_structure(HIT), (
+            "the parent tag stays, so the run still owns the ligand"
+        )
+    annotate = next(s for s in second.workflow._stages if s.stage == "annotate")
+    assert "retracted:2" in annotate.notes
+    assert (annotate.n_in, annotate.n_out) == (2, 2), "the counts are the final batch"
+
+
+def test_a_changed_run_name_leaves_the_old_names_on_the_ligands_that_left_the_batch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The take-back goes by the run name of the call, so a new name does not reach what an earlier name gave."""
+    first = rig(monkeypatch, n=6, final_size=4, run_name="alpha")
+    first.workflow.run(max_cost=100.0)
+
+    second = rig(
+        monkeypatch, n=6, final_size=2, run_name="beta", platform=first.platform
+    )
+    final = second.workflow.run(max_cost=100.0)
+
+    by_name = {
+        entry["name"]: ligand_id for ligand_id, entry in labelled(second).items()
+    }
+    assert sorted(by_name) == ["alpha-0003", "alpha-0004", "beta-0001", "beta-0002"]
+    assert {by_name["beta-0001"], by_name["beta-0002"]} == set(final["ligand_id"]), (
+        "the final batch is named under the new run name"
+    )
+    annotate = next(s for s in second.workflow._stages if s.stage == "annotate")
+    assert not [note for note in annotate.notes if note.startswith("retract")], (
+        "nothing is taken back: the old names are not this call's"
+    )
+
+
+def run_the_same_run_twice_with_twins(
+    monkeypatch: pytest.MonkeyPatch, later_scores: Sequence[float]
+) -> tuple[SimpleNamespace, SimpleNamespace, int]:
+    """Call one run twice when two of its candidates share one ligand.
+
+    The first call ranks the shared ligand best, and the twin that did not make
+    it is an existing ligand. The second call is a new instance that finds the
+    ligand by the name the first call wrote, which binds both twins as owned, as
+    the look-up of a resumed run does. It is returned before it runs, with how
+    many requests the first call sent.
+    """
+    first = rig(
+        monkeypatch,
+        n=4,
+        fake_registration=ScriptedRegistration(shared={1: 0}, existing=[1]),
+        fake_docking=ScriptedDocking(
+            [{"score": 10.0}, {"score": 10.0}, {"score": 9.0}, {"score": 8.0}]
+        ),
+        final_size=2,
+        run_name="my-run",
+    )
+    first.workflow.run(max_cost=100.0)
+    second = rig(
+        monkeypatch,
+        n=4,
+        platform=first.platform,
+        fake_registration=ScriptedRegistration(shared={1: 0}),
+        fake_docking=ScriptedDocking([{"score": score} for score in later_scores]),
+        final_size=2,
+        run_name="my-run",
+    )
+    return first, second, len(first.platform.entities.requests)
+
+
+def test_a_twin_of_a_ranked_ligand_does_not_take_the_annotation_back_on_a_later_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two candidates share a ligand that stays in the final batch: the one that is not ranked leaves it alone, so the batch's own write is the only one."""
+    first, second, sent = run_the_same_run_twice_with_twins(
+        monkeypatch, [10.0, 10.0, 9.0, 8.0]
+    )
+
+    final = second.workflow.run(max_cost=100.0)
+
+    shared = f"{LIGAND_PREFIX}000"
+    writes = [
+        entry
+        for request in first.platform.entities.requests[sent:]
+        for entry in request["updates"]
+        if entry["id"] == shared
+    ]
+    assert [entry["set"]["name"] for entry in writes] == ["my-run-0001"]
+    assert shared in set(final["ligand_id"])
+    assert labelled(second)[shared] == {"name": "my-run-0001", "rank": 1}
+    annotate = next(s for s in second.workflow._stages if s.stage == "annotate")
+    assert not any(note.startswith("retract") for note in annotate.notes)
+
+
+def test_two_twins_that_both_left_the_final_batch_take_their_shared_ligand_back_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The ligand of two candidates is unnamed by one write, not by one for each of them."""
+    first, second, sent = run_the_same_run_twice_with_twins(
+        monkeypatch, [1.0, 1.0, 9.0, 8.0]
+    )
+
+    final = second.workflow.run(max_cost=100.0)
+
+    shared = f"{LIGAND_PREFIX}000"
+    assert shared not in set(final["ligand_id"])
+    writes = [
+        entry
+        for request in first.platform.entities.requests[sent:]
+        for entry in request["updates"]
+        if entry["id"] == shared
+    ]
+    twins = second.workflow.candidates.query("ligand_id == @shared")
+    assert len(twins) == 2
+    assert len(writes) == 1
+    assert writes[0]["set"]["name"] in set(twins["candidate_id"])
+    assert LIGAND_TAG_RUN_NAME not in writes[0]["set"]["tags"]
+    annotate = next(s for s in second.workflow._stages if s.stage == "annotate")
+    assert "retracted:1" in annotate.notes
+
+
+def test_a_candidate_that_scores_best_on_a_later_call_does_not_leave_a_twin(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A candidate the cap skipped, docked and ranked first by a later call, takes the name of the one it displaced."""
+    skipped = ScriptedDocking([{"status": "skipped", "reason": "cost_cap"}])
+    first = rig(monkeypatch, n=3, final_size=1, fake_docking=skipped, run_name="my-run")
+    first.workflow.run(max_cost=100.0)
+    assert [entry["name"] for entry in labelled(first).values()] == ["my-run-0001"]
+
+    best = ScriptedDocking([{"score": 99.0}])
+    second = rig(
+        monkeypatch,
+        n=3,
+        final_size=1,
+        fake_docking=best,
+        run_name="my-run",
+        platform=first.platform,
+    )
+    final = second.workflow.run(max_cost=100.0)
+
+    now = labelled(second)
+    assert set(now) == set(final["ligand_id"])
+    assert [entry["name"] for entry in now.values()] == ["my-run-0001"]
+    names = [fields["name"] for fields in second.platform.entities.state.values()]
+    assert len(names) == len(set(names)), "no two ligands carry the same name"
+
+
+def test_a_final_batch_that_only_changes_order_takes_nothing_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The ligands of the final batch are renamed by their new rank and none is unnamed."""
+    first = rig(monkeypatch, n=3, final_size=2, run_name="my-run")
+    first.workflow.run(max_cost=100.0)
+    turned = ScriptedDocking([{"score": 97.0}, {"score": 99.0}, {"score": 98.0}])
+    second = rig(
+        monkeypatch,
+        n=3,
+        final_size=2,
+        fake_docking=turned,
+        run_name="my-run",
+        platform=first.platform,
+    )
+
+    final = second.workflow.run(max_cost=100.0)
+
+    now = labelled(second)
+    assert set(now) == set(final["ligand_id"])
+    assert sorted(entry["name"] for entry in now.values()) == [
+        "my-run-0001",
+        "my-run-0002",
+    ]
+    assert all("name" in entry["set"] for entry in second.platform.entities.updates)
+    annotate = next(s for s in second.workflow._stages if s.stage == "annotate")
+    assert not any(note.startswith("retracted") for note in annotate.notes)
+
+
+def test_calling_again_with_the_same_final_batch_writes_the_same_thing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A repeat of the same call sends the same annotation and takes nothing back."""
+    first = rig(monkeypatch, n=4, final_size=2, run_name="my-run")
+    first.workflow.run(max_cost=100.0)
+    written = list(first.platform.entities.updates)
+    second = rig(
+        monkeypatch, n=4, final_size=2, run_name="my-run", platform=first.platform
+    )
+
+    second.workflow.run(max_cost=100.0)
+
+    assert second.platform.entities.updates == written * 2
+    annotate = next(s for s in second.workflow._stages if s.stage == "annotate")
+    assert not any(note.startswith("retracted") for note in annotate.notes)
+
+
+def test_a_ligand_a_run_never_annotated_is_not_written_to_when_the_batch_shrinks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only the ligands that carry a name this run wrote are taken back; the others are left alone."""
+    first = rig(monkeypatch, n=6, final_size=2, run_name="my-run")
+    first.workflow.run(max_cost=100.0)
+    second = rig(
+        monkeypatch, n=6, final_size=1, run_name="my-run", platform=first.platform
+    )
+
+    second.workflow.run(max_cost=100.0)
+
+    touched = {entry["id"] for entry in second.platform.entities.updates}
+    assert touched == {f"{LIGAND_PREFIX}005", f"{LIGAND_PREFIX}004"}, (
+        "the four candidates that were never in a final batch are not written to"
+    )
+
+
+@pytest.mark.parametrize(
+    ("name", "recognised"),
+    [
+        ("my-run-0001", True),
+        ("my-run-9999", True),
+        ("my-run-10000", True),
+        ("my-run-123456", True),
+        ("cand-000012", False),
+        ("ym-nur-0001", False),
+        ("my-run-001", False),
+        ("my-run-123", False),
+        ("my-run-0001x", False),
+        ("my-run-abcd", False),
+        ("my-run-\u0662\u0662\u0662\u0662", False),
+        ("my-run-", False),
+        ("my-run-00001", False),
+        ("my-run-000007", False),
+        (None, False),
+    ],
+)
+def test_an_annotated_name_is_recognised_at_every_width_of_the_rank(
+    name: Any, recognised: bool
+) -> None:
+    """The name the annotation writes is read back whatever the rank, and no other name is."""
+    assert _is_annotation_name(name, "my-run") is recognised
+
+
+def test_the_neutral_name_of_a_candidate_is_not_read_as_an_annotated_name() -> None:
+    """A run labelled with the prefix of its own candidate ids does not read those ids as its annotation."""
+    run_id = "abcd1234-5678-90ab-cdef-1234567890ab"
+    candidate_id = f"{run_id[:8]}-000007"
+
+    assert _is_annotation_name(candidate_id, run_id[:8]) is False
+
+
+@pytest.mark.parametrize("final_size", [1, 100, 9999, 10000, CANDIDATE_BUDGET_MAX])
+def test_the_longest_run_name_that_is_accepted_still_fits_in_a_ligand_name(
+    final_size: int,
+) -> None:
+    """The room the constructor leaves is what the name of the last rank needs, and no more."""
+    digits = max(4, len(str(final_size)))
+    label = "r" * (LIGAND_NAME_MAX_CHARS - 1 - digits)
+    workflow = make_workflow(
+        run_name=label, budget=CANDIDATE_BUDGET_MAX, final_size=final_size
+    )
+    row = pd.Series({"ligand_id": "lig-1", "rank": final_size})
+
+    update = candidate_workflow._annotation_update(
+        workflow._client, row, run_name=workflow.run_name, parent=HIT
+    )
+
+    assert len(update["set"]["name"]) == LIGAND_NAME_MAX_CHARS
+    with pytest.raises(ValueError, match="run_name has .* characters") as caught:
+        make_workflow(
+            run_name=label + "r", budget=CANDIDATE_BUDGET_MAX, final_size=final_size
+        )
+    assert f"the {len(label)} that fit" in str(caught.value)
+    assert str(LIGAND_NAME_MAX_CHARS) in str(caught.value)
+
+
+def test_a_run_name_is_measured_in_the_units_the_platform_measures_a_name_in() -> None:
+    """A character outside the basic plane counts as two, so a name that fits character by character can still be too long."""
+    astral = "\U0001d49c"
+    room = LIGAND_NAME_MAX_CHARS - 1 - 4
+    fits = astral * (room // 2)
+
+    assert candidate_workflow._checked_run_name(fits, RUN_ID, 1) == fits
+    too_long = astral * (room // 2 + 1)
+    assert len(too_long) < room
+    with pytest.raises(ValueError, match="as the platform counts them") as caught:
+        candidate_workflow._checked_run_name(too_long, RUN_ID, 1)
+    assert f"run_name has {2 * len(too_long)} characters" in str(caught.value)
+    assert f"the {room} that fit" in str(caught.value)
+    lone = "\ud800"
+    assert candidate_workflow._checked_run_name(lone, RUN_ID, 1) == lone
+
+
+def test_a_rank_above_four_digits_is_written_and_read_back() -> None:
+    """The writer and the reader of an annotated name agree past rank 9999."""
+    row = pd.Series({"ligand_id": "lig-1", "rank": 10000})
+
+    update = candidate_workflow._annotation_update(
+        RunPlatform(), row, run_name="my-run", parent=HIT
+    )
+
+    assert update["set"]["name"] == "my-run-10000"
+    assert _is_annotation_name(update["set"]["name"], "my-run")
+
+
+def test_only_owned_ligands_that_left_the_batch_and_carry_this_name_are_taken_back() -> (
+    None
+):
+    """A ligand of the project, one of another run and one still final are left alone."""
+    workflow = make_workflow(run_name="my-run")
+    workflow._owned_names = {
+        "c-existing": "my-run-0002",
+        "c-created": "my-run-0003",
+        "c-high": "my-run-10000",
+        "c-other": "ym-nur-0004",
+        "c-final": "my-run-0001",
+    }
+    table = pd.DataFrame(
+        {
+            "candidate_id": ["c-existing", "c-created", "c-high", "c-other", "c-final"],
+            "ligand_id": ["lig-1", "lig-2", "lig-3", "lig-4", "lig-5"],
+            "registration": [
+                EXISTING_LABEL,
+                CREATED_LABEL,
+                CREATED_LABEL,
+                CREATED_LABEL,
+                CREATED_LABEL,
+            ],
+            "final": [False, False, False, False, True],
+        }
+    )
+
+    stale = workflow._stale_annotated(table)
+
+    assert stale["candidate_id"].tolist() == ["c-created", "c-high"]
+
+
+def test_a_ligand_renamed_by_hand_to_another_run_s_name_is_not_taken_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only the prefix of this run marks a name as one the run wrote, not its shape."""
+    first = rig(monkeypatch, n=6, final_size=4, run_name="my-run")
+    first.workflow.run(max_cost=100.0)
+    renamed = f"{LIGAND_PREFIX}003"
+    first.platform.entities.requests.append(
+        {
+            "entity": "ligands",
+            "updates": [{"id": renamed, "set": {"name": "ym-nur-0002"}}],
+            "returning": None,
+        }
+    )
+    sent_before = len(first.platform.entities.requests)
+    second = rig(
+        monkeypatch, n=6, final_size=2, run_name="my-run", platform=first.platform
+    )
+
+    second.workflow.run(max_cost=100.0)
+
+    touched = {
+        entry["id"]
+        for request in second.platform.entities.requests[sent_before:]
+        for entry in request["updates"]
+    }
+    assert renamed not in touched, "a name of another prefix is left alone"
+    assert f"{LIGAND_PREFIX}002" in touched, "the one this run named is taken back"
+
+
+def test_a_chunk_of_updates_that_fails_is_tried_twice_and_each_attempt_is_numbered(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The log says which of the two attempts failed, so a reader can tell a retry that worked from one that did not."""
+    setup = rig(monkeypatch, n=6, final_size=2)
+    setup.platform.entities.errors = [
+        DeepOriginException(message="gateway timeout", http_status=504),
+        DeepOriginException(message="gateway timeout", http_status=504),
+    ]
+
+    with caplog.at_level(logging.WARNING, logger=candidate_workflow.logger.name):
+        setup.workflow.run(max_cost=100.0)
+
+    attempts = [
+        record.getMessage()
+        for record in caplog.records
+        if "ligand(s) failed (attempt" in record.getMessage()
+    ]
+    assert len(attempts) == 2
+    assert "attempt 1 of 2" in attempts[0] and "attempt 2 of 2" in attempts[1]
+
+
+def test_a_retraction_the_platform_refuses_is_counted_and_the_batch_is_still_written(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A retraction that fails twice is counted and warned about; the final batch is annotated regardless."""
+    first = rig(monkeypatch, n=6, final_size=4, run_name="my-run")
+    first.workflow.run(max_cost=100.0)
+    second = rig(
+        monkeypatch, n=6, final_size=2, run_name="my-run", platform=first.platform
+    )
+    second.platform.entities.errors = [
+        DeepOriginException(message="gateway timeout", http_status=504),
+        DeepOriginException(message="gateway timeout", http_status=504),
+    ]
+
+    with caplog.at_level(logging.WARNING, logger=candidate_workflow.logger.name):
+        final = second.workflow.run(max_cost=100.0)
+
+    annotate = next(s for s in second.workflow._stages if s.stage == "annotate")
+    assert "retracted:0" in annotate.notes
+    assert "retraction_failed:2" in annotate.notes
+    assert any(
+        "still carry the name and rank an earlier call gave them" in record.getMessage()
+        for record in caplog.records
+    )
+    assert len(final) == 2 and (annotate.n_out, annotate.n_failed) == (2, 0)
+    written = {
+        entry["id"]
+        for entry in second.platform.entities.updates
+        if "name" in entry["set"]
+    }
+    assert set(final["ligand_id"]) <= written, "the final batch is annotated regardless"
+
+
+def test_annotation_failure_is_counted_not_raised(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A request that fails twice is counted as update_failed and logged; the batch is returned regardless."""
+    setup = rig(monkeypatch, n=3)
+    setup.platform.entities.errors = [
+        DeepOriginException(message="gateway timeout", http_status=504),
+        DeepOriginException(message="gateway timeout", http_status=504),
+    ]
+
+    with caplog.at_level(logging.WARNING, logger=candidate_workflow.logger.name):
+        final = setup.workflow.run(max_cost=100.0)
+
+    assert len(final) == 3 and final["rank"].tolist() == [1, 2, 3]
+    assert len(setup.platform.entities.requests) == 2, "tried once more, not again"
+    annotate = next(s for s in setup.workflow._stages if s.stage == "annotate")
+    assert (annotate.n_in, annotate.n_out, annotate.n_failed) == (3, 0, 3)
+    assert annotate.reasons == {"update_failed": 3}
+    messages = [r.getMessage() for r in caplog.records]
+    assert any(
+        "3 ligand(s) of the final batch could not be renamed" in m for m in messages
+    )
+    assert_nothing_is_lost(setup.workflow)
+
+
+def test_annotation_retries_a_failed_chunk_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One failure and then success is a success, and the same chunk is sent again."""
+    setup = rig(monkeypatch, n=3)
+    setup.platform.entities.errors = [httpx.ReadTimeout("slow")]
+
+    setup.workflow.run(max_cost=100.0)
+
+    first, second = setup.platform.entities.requests
+    assert first["updates"] == second["updates"]
+    annotate = next(s for s in setup.workflow._stages if s.stage == "annotate")
+    assert (annotate.n_out, annotate.n_failed) == (3, 0)
+
+
+def test_annotation_counts_what_the_platform_did_not_confirm(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When the answer names the ligands it updated, the ones it left out count as failed."""
+    setup = rig(monkeypatch, n=3)
+    setup.platform.entities.answer = lambda updates: {
+        "data": [{"id": updates[0]["id"]}]
+    }
+
+    setup.workflow.run(max_cost=100.0)
+
+    annotate = next(s for s in setup.workflow._stages if s.stage == "annotate")
+    assert (annotate.n_in, annotate.n_out, annotate.n_failed) == (3, 1, 2)
+
+
+def test_annotation_trusts_an_answer_that_names_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An answer without a list of updated rows is a success for the whole chunk."""
+    setup = rig(monkeypatch, n=3)
+    setup.platform.entities.answer = lambda updates: {"meta": {"affected": 3}}
+
+    setup.workflow.run(max_cost=100.0)
+
+    annotate = next(s for s in setup.workflow._stages if s.stage == "annotate")
+    assert (annotate.n_out, annotate.n_failed) == (3, 0)
+
+
+def test_a_platform_restriction_at_annotation_is_raised_and_keeps_the_ranking(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The one error annotation does not swallow: the ranking stays on the instance."""
+    setup = rig(monkeypatch, n=3)
+    refusal = PlatformRestrictionError("not allowed", action="upgrade")
+    setup.platform.entities.errors = [refusal]
+
+    with pytest.raises(PlatformRestrictionError) as raised:
+        setup.workflow.run(max_cost=100.0)
+
+    assert raised.value is refusal
+    assert len(setup.platform.entities.requests) == 1, "a refusal is not retried"
+    assert setup.workflow.candidates["rank"].notna().all()
+    assert len(setup.workflow.ranked()) == 3
+
+
+def test_updates_are_sent_in_sequential_chunks_of_200() -> None:
+    """A long final batch goes in requests of at most 200 ligands, one after the other."""
+    platform = RunPlatform()
+    updates = [{"id": f"id-{i}", "set": {"name": f"n-{i}"}} for i in range(450)]
+
+    sent = _send_updates(platform, updates)
+
+    assert sent == 450
+    assert [len(request["updates"]) for request in platform.entities.requests] == [
+        200,
+        200,
+        50,
+    ]
+    assert [entry["id"] for entry in platform.entities.updates] == [
+        f"id-{i}" for i in range(450)
+    ]
+
+
+def test_a_failed_chunk_does_not_stop_the_chunks_after_it() -> None:
+    """The chunks that fail twice are counted as failed and the rest are still sent."""
+    platform = RunPlatform()
+    platform.entities.errors = [
+        DeepOriginException(message="down"),
+        DeepOriginException(message="down"),
+    ]
+    updates = [{"id": f"id-{i}", "set": {"name": f"n-{i}"}} for i in range(250)]
+
+    sent = _send_updates(platform, updates)
+
+    assert sent == 50
+    assert len(platform.entities.requests) == 3
+
+
+def test_the_advice_on_the_unresolved_share_names_a_value_the_check_accepts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Three of nine is 0.3333: the advice says at least 0.34, because a limit of 0.33 would still be refused."""
+    workflow = make_workflow(limits=RunLimits(max_unresolved_fraction=0.1))
+    key = candidate_workflow.CANDIDATE_STRUCTURE_KEY_COLUMN
+    structures = [f"C{'C' * i}O" for i in range(9)]
+    candidates = pd.DataFrame({key: structures})
+    rows = pd.DataFrame({candidate_workflow._COL_STEP: [EXECUTION_STEP_DOCK]})
+    monkeypatch.setattr(
+        candidate_workflow,
+        "find_ligands",
+        lambda client, keys, *, project_id: pd.DataFrame({key: structures[3:]}),
+    )
+
+    with pytest.raises(RunMismatchError, match="3 of 9 have no ligand") as raised:
+        workflow._require_same_pool(candidates, rows)
+
+    advice = raised.value.footer
+    assert "max_unresolved_fraction=...) to at least 0.34 and" in advice
+    assert "to at least 0.33 " not in advice
+    assert too_many_unresolved(3, 9, 0.33) is True, "the rounded-down value is refused"
+    assert too_many_unresolved(3, 9, 0.34) is False
+
+
+def test_the_share_the_advice_names_is_accepted_by_the_limit_and_clears_the_check() -> (
+    None
+):
+    """Whatever number of candidates is missing out of whatever total, following the advice is not refused again."""
+    for total in range(1, 121):
+        for missing in range(1, total + 1):
+            advised = float(candidate_workflow._advised_share(missing, total))
+
+            accepted = RunLimits(max_unresolved_fraction=advised)
+
+            assert accepted.max_unresolved_fraction == advised, (missing, total)
+            assert too_many_unresolved(missing, total, advised) is False, (
+                missing,
+                total,
+                advised,
+            )
+
+
+def test_the_advice_on_the_unresolved_share_can_be_followed_when_every_candidate_is_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When nearly all candidates have no ligand the advised share is 1.00, a value the limit accepts and that lets the run go on."""
+    workflow = make_workflow(limits=RunLimits(max_unresolved_fraction=0.1))
+    key = candidate_workflow.CANDIDATE_STRUCTURE_KEY_COLUMN
+    structures = [f"C{'C' * i}O" for i in range(200)]
+    candidates = pd.DataFrame({key: structures})
+    rows = pd.DataFrame({candidate_workflow._COL_STEP: [EXECUTION_STEP_DOCK]})
+    monkeypatch.setattr(
+        candidate_workflow,
+        "find_ligands",
+        lambda client, keys, *, project_id: pd.DataFrame({key: []}),
+    )
+
+    with pytest.raises(RunMismatchError, match="200 of 200 have no ligand") as raised:
+        workflow._require_same_pool(candidates, rows)
+
+    assert "max_unresolved_fraction=...) to at least 1.00 and" in raised.value.footer
+    assert RunLimits(max_unresolved_fraction=1.0).max_unresolved_fraction == 1.0
+    assert too_many_unresolved(200, 200, 1.0) is False
+
+
+def test_the_pool_check_counts_candidates_not_distinct_structures(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Candidates that share a structure with no ligand count once each: the fraction is of all of them."""
+    workflow = make_workflow(limits=RunLimits(max_unresolved_fraction=0.1))
+    structures = ["CCO"] * 3 + ["CCC", "CCCC", "CCCCC", "CCCCCC", "CCCCCCC"]
+    key = candidate_workflow.CANDIDATE_STRUCTURE_KEY_COLUMN
+    candidates = pd.DataFrame({key: structures})
+    rows = pd.DataFrame({candidate_workflow._COL_STEP: [EXECUTION_STEP_DOCK]})
+    monkeypatch.setattr(
+        candidate_workflow,
+        "find_ligands",
+        lambda client, keys, *, project_id: pd.DataFrame({key: structures[3:]}),
+    )
+
+    with pytest.raises(RunMismatchError, match="3 of 8 have no ligand"):
+        workflow._require_same_pool(candidates, rows)
