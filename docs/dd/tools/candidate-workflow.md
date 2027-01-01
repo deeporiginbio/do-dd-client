@@ -144,8 +144,11 @@ platform.
   the quotes of the docking executions are.
 - **The workflow has no undo step for registration.** It creates a project
   ligand for every candidate and never removes one. A ligand can be deleted by
-  hand (for example with `client.entities.delete`), one at a time. Check the
-  estimate and your project's ligand limit first (see [Limits](#limits)).
+  hand (for example with `client.entities.delete`), one at a time, but deleting
+  is not a clean undo: registering the same structure again brings the deleted
+  ligand back, as a new version that is not deleted, under the new name and
+  tags (see the look-up under [If something stops](#if-something-stops)). Check
+  the estimate and your project's ligand limit first (see [Limits](#limits)).
 
 ## Plan first
 
@@ -389,7 +392,18 @@ did not know about, registration stops after the chunk that did it (unless
 merges are allowed), with the partial result, so one chunk is the most that can
 be affected. Find out why the look-up missed the structure before calling again:
 the merged ligand is found and used as it is.
+A ligand that was deleted from the project is such a ligand: the look-up never
+returns a deleted ligand, but a create of the same structure matches it and
+brings it back, as a new version that is not deleted, under the new name and
+tags. The call stops as for any merge, and the next call finds the ligand as it
+is now.
 Set `RunLimits.allow_ligand_merges` to accept merges and go on.
+
+The look-up is by structure only: a ligand of the same structure that carries a
+variant tag is found and used as it is (`existing`), although a create would
+have made a ligand of its own. A candidate whose structure has more than
+1,000 characters, the most the platform's look-up accepts, is not looked up
+and not sent: it stays `unresolved`, and its detail says why.
 
 **One live call per run id.** The platform does not keep execution names
 unique. The workflow settles duplicates it can see, keeping the oldest and
@@ -407,7 +421,11 @@ all is docked again once at half the size, though never in shards of fewer than
 it was; if that fails the same way the run stops with a `StageError` that names
 the executions. After a round that skipped ligands because of the cap no further
 gap round runs, and the candidates without a score end `failed` with the reason
-`no_pose`. They stay in `workflow.candidates`.
+`no_pose`. They stay in `workflow.candidates`. A round whose executions all
+completed and which leaves not one ligand of the run with a score is not
+followed by another either: the results may be unreadable rather than missing,
+so look at them before docking again. The candidates end the same way, and their
+detail says so.
 
 **A ligand the docking tool refuses.** The tool checks every ligand when a
 docking execution is created and rejects the whole execution for one it cannot
@@ -749,7 +767,9 @@ first, confirm within a cap, read back by ligand), `read_scores` and
 - **Ligand registration creates project ligands for every candidate**, up to
   `budget`. The SDK cannot read how many more ligands your project may take.
   Check that yourself and set `RunLimits.ligand_headroom`: a run that would
-  create more new ligands stops before the first one is written.
+  create more new ligands stops before the first one is written. A structure of
+  more than 1,000 characters is not registered: the platform's look-up refuses
+  it, so the candidate stays `unresolved`.
 - **`budget` is an upper bound.** The local screen runs after the cut and can
   remove a few candidates, which leaves a hole in the budget instead of being
   replaced; the stage counts show it.

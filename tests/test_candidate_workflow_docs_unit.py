@@ -12,7 +12,11 @@ import re
 import pandas as pd
 import pytest
 
-from deeporigin.drug_discovery import candidate_workflow
+from deeporigin.drug_discovery import (
+    candidate_workflow,
+    ligand_registration,
+    sharded_docking,
+)
 from deeporigin.drug_discovery.candidate_pool import (
     assemble_candidates,
     attachment_sites,
@@ -38,6 +42,7 @@ from deeporigin.utils.constants import (
     CANDIDATE_REASONS,
     CANDIDATE_TABLE_DTYPES,
     DOCKING_REJECTED_TOLERATED,
+    LIGAND_LOOKUP_KEY_MAX_CHARS,
     LIGAND_REGISTRATION_FIRST_CHUNK_ROWS,
     LIGAND_REGISTRATION_PROBE_ROWS,
     LIGAND_REGISTRATION_UNRESOLVED_TOLERATED,
@@ -720,3 +725,63 @@ def test_the_page_says_how_a_core_is_matched_against_the_standardised_candidates
         "same way (a sulfoxide as `S=O` in both, or as `[S+][O-]` in both)"
     ) in text
     assert attachment_sites(hit, "[*:1]S(=O)C(c1ccccc1)c1ccccc1", core_format="smiles")
+
+
+def test_the_page_says_a_deleted_ligand_comes_back_when_its_structure_is_registered_again():
+    """Deleting a ligand by hand is no clean undo, and the page says what registering it again does."""
+    text = _unwrapped_page()
+
+    assert (
+        "deleting is not a clean undo: registering the same structure again brings "
+        "the deleted ligand back, as a new version that is not deleted, under the "
+        "new name and tags"
+    ) in text
+    assert (
+        "A ligand that was deleted from the project is such a ligand: the look-up "
+        "never returns a deleted ligand, but a create of the same structure matches "
+        "it and brings it back, as a new version that is not deleted, under the new "
+        "name and tags. The call stops as for any merge, and the next call finds the "
+        "ligand as it is now."
+    ) in text
+    overview = " ".join(ligand_registration.__doc__.split())
+    assert (
+        "the create brings the deleted ligand back, as a new version that is not "
+        "deleted, under the new name and tags"
+    ) in overview
+
+
+def test_the_page_says_which_structures_registration_does_not_send_and_how_it_matches_variants():
+    """The length limit of the platform's look-up and the look-up by structure only are on the page."""
+    text = _unwrapped_page()
+    limit = f"{LIGAND_LOOKUP_KEY_MAX_CHARS:,}"
+
+    assert (
+        f"A candidate whose structure has more than {limit} characters, the most "
+        "the platform's look-up accepts, is not looked up and not sent: it stays "
+        "`unresolved`, and its detail says why."
+    ) in text
+    assert (
+        f"A structure of more than {limit} characters is not registered: the "
+        "platform's look-up refuses it, so the candidate stays `unresolved`."
+    ) in text
+    assert (
+        "The look-up is by structure only: a ligand of the same structure that "
+        "carries a variant tag is found and used as it is (`existing`), although a "
+        "create would have made a ligand of its own."
+    ) in text
+    assert "under a variant tag is found and used as it is" in " ".join(
+        ligand_registration.__doc__.split()
+    )
+
+
+def test_the_page_says_a_round_that_scored_nothing_is_not_docked_again():
+    """Every execution completed and no ligand of the run has a score: the page says the rounds stop."""
+    text = _unwrapped_page()
+
+    assert (
+        "A round whose executions all completed and which leaves not one ligand of "
+        "the run with a score is not followed by another either: the results may be "
+        "unreadable rather than missing, so look at them before docking again. The "
+        "candidates end the same way, and their detail says so."
+    ) in text
+    assert "unreadable rather than missing" in sharded_docking._DETAIL_NONE_READ
