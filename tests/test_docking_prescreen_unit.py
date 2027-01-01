@@ -5,6 +5,10 @@ Nothing here touches the platform: the screen reads structure text with RDKit.
 
 from __future__ import annotations
 
+import dataclasses
+from fractions import Fraction
+import json
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -463,6 +467,21 @@ def test_docking_settings_isolation_fields_validate() -> None:
     for bad in (1, 0, "yes", None):
         with pytest.raises(ValueError, match="prescreen"):
             DockingSettings(prescreen=bad)
+
+
+@pytest.mark.parametrize(
+    "given",
+    [np.float32(0.05), np.float64(0.5), 1, Fraction(1, 20)],
+    ids=["numpy float32", "numpy float64", "int", "fraction"],
+)
+def test_the_rejected_fraction_is_stored_as_a_plain_float(given: object) -> None:
+    """Like the other number fields, so that the settings are saved as JSON as they are."""
+    settings = DockingSettings(max_rejected_fraction=given)
+
+    assert type(settings.max_rejected_fraction) is float
+    assert settings.max_rejected_fraction == float(given)
+    saved = json.loads(json.dumps(dataclasses.asdict(settings)))
+    assert saved["max_rejected_fraction"] == float(given)
 
 
 def test_docking_settings_allowed_elements_default_and_validation() -> None:

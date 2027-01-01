@@ -1141,6 +1141,7 @@ def test_a_position_could_be_a_part_of_a_split_shard_only_below_its_own_path() -
 
     assert first_half.could_be_a_part("r0-s1-01") is True
     assert first_half.could_be_a_part("r0-s1-1") is False
+    assert first_half.could_be_a_part("r0-s1-0") is False, "its own position"
 
 
 @pytest.mark.parametrize(
@@ -1951,6 +1952,77 @@ def test_settle_duplicates_cancels_an_older_quote_of_ours_beside_a_confirmed_twi
     assert paid_later["executionId"] not in cancel, (
         "a confirmed twin is never cancelled"
     )
+
+
+def test_settle_duplicates_prefers_a_quote_to_an_execution_not_quoted_yet() -> None:
+    """An execution with no quote cannot be confirmed: it does not take the place of a quote that can, however old."""
+    platform = FakePlatform()
+    name = execution_name(RUN_ID, EXECUTION_STEP_DOCK, "r0-s0", {"p": 1})
+    unquoted = platform.store(name, ["A"], status="Created", created_at=EARLIER)
+    unquoted["quotationResult"] = None
+    own_quote = platform.store(name, ["A"], created_at=LATER)
+
+    keep, cancel = _settle_duplicates(listing_of(platform), {own_quote["executionId"]})
+
+    assert keep == {name: own_quote["executionId"]}
+    assert cancel == [], "the execution still being checked is not ours to cancel"
+
+
+def test_settle_duplicates_reads_a_created_execution_with_a_quote_as_paid_for() -> None:
+    """``Created`` with a quote is where a confirmation passes through: it is paid for, so it proceeds."""
+    platform = FakePlatform()
+    name = execution_name(RUN_ID, EXECUTION_STEP_DOCK, "r0-s0", {"p": 1})
+    claimed = platform.store(name, ["A"], status="Created", created_at=LATER)
+    own_quote = platform.store(name, ["A"], created_at=EARLIER)
+
+    keep, cancel = _settle_duplicates(listing_of(platform), {own_quote["executionId"]})
+
+    assert keep == {name: claimed["executionId"]}
+    assert cancel == [own_quote["executionId"]]
+
+
+def test_settle_duplicates_keeps_the_oldest_of_several_executions_not_quoted_yet() -> (
+    None
+):
+    """With nothing but executions still being checked the oldest proceeds, and none of them is cancelled."""
+    platform = FakePlatform()
+    name = execution_name(RUN_ID, EXECUTION_STEP_DOCK, "r0-s0", {"p": 1})
+    first = platform.store(name, ["A"], status="Created", created_at=EARLIER)
+    first["quotationResult"] = None
+    second = platform.store(name, ["A"], status="Created", created_at=LATER)
+    second["quotationResult"] = None
+
+    keep, cancel = _settle_duplicates(listing_of(platform), {second["executionId"]})
+
+    assert keep == {name: first["executionId"]}
+    assert cancel == []
+
+
+def test_a_twin_the_platform_has_not_quoted_yet_does_not_replace_our_quote() -> None:
+    """Another call's create lands but is not quoted yet: this call still confirms its own quote and docks."""
+    platform = FakePlatform()
+
+    def add_unquoted_twin() -> None:
+        ours = next(iter(platform.dtos))
+        twin = platform.clone(ours, status="Created")
+        twin["quotationResult"] = None
+
+    platform.on_list(add_unquoted_twin, when=platform.quoted(1), nth=1)
+
+    outcome = run_dock(
+        platform,
+        candidates_of(4),
+        settings=DockingSettings(shard_size=4, max_gap_rounds=0),
+    )
+
+    assert statuses_of(outcome) == ["scored"] * 4
+    assert [c.execution_id for c in platform.calls if c.kind == "confirm"] == [
+        platform.exec_id("r0-s0", nth=0)
+    ]
+    assert [c.kind for c in platform.calls if c.kind == "cancel"] == [], (
+        "neither our quote nor the twin is cancelled"
+    )
+    assert outcome.committed_cost == pytest.approx(4.0)
 
 
 def test_settle_duplicates_ignores_failed_and_cancelled_executions() -> None:
@@ -3919,6 +3991,26 @@ def test_an_unquoted_execution_the_tool_rejects_while_the_call_waits_for_it_is_i
     )
 
 
+def test_the_listing_of_the_call_reaches_the_read_of_an_execution_found_after_its_wait(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """What the wait finds is read with the listing, so the halves an earlier call made can be adopted."""
+    seen: list[int] = []
+    read = sharded_docking._Driver._read_created
+
+    def spy(self: Any, shard: Any, rows: Any) -> Any:
+        seen.append(len(rows))
+        return read(self, shard, rows)
+
+    monkeypatch.setattr(sharded_docking._Driver, "_read_created", spy)
+    platform = FakePlatform(rejections={"L003": UNSUPPORTED_ELEMENT})
+    platform.create_script[:] = ["landed_504_checking"]
+
+    run_dock(platform, candidates_of(8), settings=ISOLATING)
+
+    assert any(seen), "the wait hands over the listing it found the execution in"
+
+
 def test_a_create_that_landed_as_a_rejection_is_isolated_too() -> None:
     """A create that raised an error but landed as a rejection is found by listing and isolated like any other."""
     platform = FakePlatform(rejections={"L003": UNSUPPORTED_ELEMENT})
@@ -4930,6 +5022,34 @@ def test_a_create_whose_answer_was_lost_while_the_platform_still_checked_it_is_w
     assert len(reads) >= platform.checking_reads + 1, "it was read until it was quoted"
 
 
+def test_an_execution_of_the_same_ligands_at_another_position_that_is_not_quoted_yet_is_waited_for(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A shard whose ligands an earlier call made into an execution elsewhere does not take it for a running one."""
+    platform = FakePlatform(checking_reads=10**9)
+    platform.create_script[:] = ["ok", "landed_504_checking"]
+    settings = DockingSettings(shard_size=4, max_gap_rounds=0)
+    candidates = candidates_of(8)
+    monkeypatch.setattr(sharded_docking, "_QUOTE_WAIT_SECONDS", 0.05)
+    with pytest.raises(StageError):
+        run_dock(platform, candidates, settings=settings)
+    left = platform.of("create")[1]
+    assert platform.dtos[left.execution_id]["status"] == "Created"
+    platform.dtos[left.execution_id]["_checks"] = 3  # the checks end at the third read
+    monkeypatch.setattr(sharded_docking, "_QUOTE_WAIT_SECONDS", 900.0)
+    made = len(platform.of("create"))
+    alone = candidates[candidates["ligand_id"].isin(left.ligands)].reset_index(
+        drop=True
+    )
+
+    outcome = run_dock(platform, alone, settings=settings)
+
+    assert len(platform.of("create")) == made, "the execution that exists is used"
+    assert platform.confirms_of(left.execution_id) == 1
+    assert statuses_of(outcome) == ["scored"] * 4
+    assert outcome.committed_cost == pytest.approx(4.0)
+
+
 def test_a_create_that_the_platform_rejects_while_the_call_waits_for_it_is_read_as_a_failed_quote() -> (
     None
 ):
@@ -4960,6 +5080,9 @@ def test_an_execution_that_is_never_quoted_stops_the_call_with_nothing_confirmed
     assert "has not been quoted after 0.05 seconds" in message
     assert "Nothing was confirmed by this call" in message
     assert "Call again with the same run id" in info.value.footer
+    assert "client.executions.cancel" in info.value.footer
+    assert platform.of("create")[0].execution_id in message, "the id to cancel"
+    assert info.value.stage == "dock"
     assert platform.of("confirm") == []
 
 
