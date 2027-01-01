@@ -14,6 +14,11 @@ this module is written to survive, is:
 - It has no idempotency key, and a structure the project already has is not
   rejected: the existing ligand is merged into a new version whose name and tags
   are overwritten by the new row.
+- It identifies a structure by the text its chemistry cartridge writes when it
+  reads the structure and writes it again, so a structure written another way, or
+  with an extension such as an enhanced-stereo group, is the ligand the project
+  already has for it. The look-up therefore asks for a key as it is and for the
+  spelling RDKit writes for it.
 - A structure the project deleted is matched like a live one: the create brings
   the deleted ligand back, as a new version that is not deleted, under the new
   name and tags. The look-up never returns deleted ligands, so it cannot tell
@@ -41,19 +46,24 @@ The look-up is what keeps a registration from overwriting a ligand somebody else
 made, so it is not trusted blindly. An answer that is not a list of ligands stops
 the registration. Before the first write, a ligand the project already has is
 looked up in the same way, and a look-up that cannot find it stops the
-registration too. A create that merged into a ligand this call had not met stops
-the call after its chunk, unless merges were allowed. A ligand the project had
-deleted is such a ligand: the create has already brought it back when the call
-stops, and the next call finds it as it is then.
+registration too. A create that merged into a ligand the run had not made stops
+the call after its chunk, unless merges were allowed, even when a candidate of
+the call had already adopted that ligand. A ligand the project had deleted is
+such a ligand: the create has already brought it back when the call stops, and
+the next call finds it as it is then.
 
 One exception: two candidates whose structures the platform treats as one
 molecule, although they are written differently, end up with one ligand: the
-one the project already had, or, when both are new, the second is merged into
-the ligand of the first. In the second case a later call may send the second
-candidate once more, because its own spelling matches neither the stored text
-nor the canonical form of the ligand. Such candidates are counted (``shared`` in
-the stage notes) and logged, and the ``ligand_id`` column of the outcome is not
-unique when there are any.
+one the project already had, or, when both are new, the ligand that the request
+handled first made, into which the other request is merged. The candidate with
+the lowest id is the one labelled ``created``, whichever request that was. In
+the second case a later call finds the ligand under the spelling RDKit writes
+for the candidate whose text was not stored, and sends nothing, as long as the
+platform stores the same spelling. When it stores another one, that candidate's
+own spelling matches neither the stored text nor the canonical form of the
+ligand, and a later call may send it once more. Such candidates are counted
+(``shared`` in the stage notes) and logged, and the ``ligand_id`` column of the
+outcome is not unique when there are any.
 
 **Who owns a ligand.** A ligand is owned by the run, and its candidate is marked
 ``created``, when the run made it: a create call of this run answered with
@@ -86,7 +96,7 @@ run owns, so the name is not a key to join on; use the ligand id.
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import logging
@@ -96,6 +106,7 @@ from typing import TYPE_CHECKING, Any
 import httpx
 import numpy as np
 import pandas as pd
+from rdkit import Chem, rdBase
 
 from deeporigin.drug_discovery.candidate_pool import StageCount
 from deeporigin.exceptions import PlatformRestrictionError, RegistrationError
@@ -207,6 +218,8 @@ class RegistrationOutcome:
             could be matched). Candidates whose structures the platform treats
             as one molecule share a ligand id, so ``ligand_id`` is not
             guaranteed to be unique; the stage notes count them (``shared``).
+            Of those that share a ligand the call made, the one with the lowest
+            candidate id is ``created`` and the others are ``existing``.
         dropped: The unresolved rows, with the columns ``smiles``, ``source``,
             ``stage``, ``reason`` and ``detail`` (all of ``object`` dtype).
             These rows must not be docked.
@@ -280,6 +293,44 @@ def _found_row(key: str, column: str, record: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _plain_spelling(key: str) -> str | None:
+    """Return the spelling RDKit writes for a structure, or ``None``.
+
+    The platform stores as the canonical form of a structure the text its
+    chemistry cartridge writes after reading it again, without any extension
+    such as an enhanced-stereo group. RDKit writes the same text for the same
+    structure, so it is the spelling a ligand of this structure is stored under
+    whatever way the key is written.
+
+    Args:
+        key: A structure.
+
+    Returns:
+        The spelling, or ``None`` when RDKit cannot read the structure.
+    """
+    with rdBase.BlockLogs():
+        mol = Chem.MolFromSmiles(key)
+        return None if mol is None else Chem.MolToSmiles(mol)
+
+
+def _spellings(key: str) -> list[str]:
+    """Return the texts a ligand of a structure can have as its canonical form.
+
+    The key itself, because an earlier registration or the platform may have
+    stored it as it is, and the spelling RDKit writes for it when that differs.
+    A text longer than the platform's look-up accepts is left out.
+
+    Args:
+        key: A structure key.
+
+    Returns:
+        The texts to ask the canonical column for, the key first.
+    """
+    spelling = _plain_spelling(key)
+    texts = [key] if spelling is None or spelling == key else [key, spelling]
+    return [text for text in texts if len(text) <= LIGAND_LOOKUP_KEY_MAX_CHARS]
+
+
 def _lookup_arguments(column: str, batch: list[str], project_id: str) -> dict[str, Any]:
     """Return the ``search_ligands`` arguments that look a batch up on one column.
 
@@ -332,36 +383,49 @@ def _answer_records(response: Any, project_id: str) -> list[Any]:
 
 
 def _keep_smallest_id(
-    found: dict[str, dict[str, Any]], record: Any, column: str, wanted: set[str]
+    found: dict[str, dict[str, Any]],
+    record: Any,
+    column: str,
+    owners: dict[str, list[str]],
 ) -> None:
-    """Keep ``record`` in ``found`` when it matches a wanted key and has the smallest id."""
+    """Keep ``record`` for every key that asked for its text, when its id is the smallest."""
     if not isinstance(record, dict):
         return
-    key, ligand_id = record.get(column), record.get(_ID)
-    if not isinstance(key, str) or key not in wanted or not ligand_id:
+    text, ligand_id = record.get(column), record.get(_ID)
+    if not isinstance(text, str) or not ligand_id:
         return
-    current = found.get(key)
-    if current is None or str(ligand_id) < str(current[_ID]):
-        found[key] = record
+    for key in owners.get(text, ()):
+        current = found.get(key)
+        if current is None or str(ligand_id) < str(current[_ID]):
+            found[key] = record
 
 
 def _lookup(
-    client: DeepOriginClient, keys: list[str], project_id: str, column: str
+    client: DeepOriginClient,
+    keys: list[str],
+    project_id: str,
+    column: str,
+    spelled: bool = False,
 ) -> list[dict[str, Any]]:
     """Look structures up on one column and return one row per key found.
 
-    When several ligands of the project match one key, the one with the
-    smallest id is taken, so the answer does not depend on the order the
-    platform returns them in.
+    With ``spelled``, each key is asked for under every text ``_spellings``
+    gives for it, and a record that carries any of them matches the key. When several
+    ligands of the project match one key, the one with the smallest id is
+    taken, so the answer does not depend on the order the platform returns
+    them in.
     """
+    owners: dict[str, list[str]] = {}
+    for key in keys:
+        for text in _spellings(key) if spelled else (key,):
+            owners.setdefault(text, []).append(key)
     found: dict[str, dict[str, Any]] = {}
-    for batch in _batches(keys, LIGAND_LOOKUP_BATCH_SIZE):
+    for batch in _batches(list(owners), LIGAND_LOOKUP_BATCH_SIZE):
         response = client.entities.search_ligands(
             **_lookup_arguments(column, batch, project_id)
         )
-        wanted = set(batch)
         for record in _answer_records(response, project_id):
-            _keep_smallest_id(found, record, column, wanted)
+            _keep_smallest_id(found, record, column, owners)
     return [_found_row(key, column, record) for key, record in found.items()]
 
 
@@ -396,7 +460,11 @@ def find_ligands(
     did not match go to the second: the stored ``smiles`` (the exact text an
     earlier registration sent, so a re-run finds its own ligands whatever the
     database's canonical spelling of them is), then ``canonical_smiles`` (a
-    ligand the project already had under another spelling). Deleted ligands are
+    ligand the project already had under another spelling), asked for under
+    the key itself and under the spelling RDKit writes for it, which is the
+    text the platform stores as the canonical form of a structure, so a key
+    that is written another way than the ligand's is found too. A structure
+    RDKit cannot read is asked for as it is. Deleted ligands are
     never returned, although a create of the same structure matches one and
     brings it back (see :func:`register_ligands`). The look-up is by structure
     only: a ligand of the structure under a variant tag is returned like any
@@ -444,7 +512,7 @@ def find_ligands(
         for key in keys
         if key not in matched and len(key) <= LIGAND_LOOKUP_KEY_MAX_CHARS
     ]
-    rows += _lookup(client, rest, project_id, _CANONICAL_SMILES)
+    rows += _lookup(client, rest, project_id, _CANONICAL_SMILES, spelled=True)
     return _found_frame(rows, keys)
 
 
@@ -522,7 +590,8 @@ class _Registrar:
         """Rows of the chunks that were not sent, kept up to date as they go out."""
         self.n_unconfirmed = 0
         self.lookup_proven = False
-        self._ligand_ids: set[str] = set()
+        self._made_ids: set[str] = set()
+        self._foreign_ids: set[str] = set()
         self.n_chunks = 0
         self.n_fallbacks = 0
         self.n_timeouts = 0
@@ -534,21 +603,26 @@ class _Registrar:
     def _bind(self, candidate_id: str, ligand_id: str, registration: str) -> None:
         """Record the ligand a candidate resolved to (the first binding wins)."""
         self.bound.setdefault(candidate_id, (str(ligand_id), registration))
-        self._ligand_ids.add(str(ligand_id))
+        if registration == CANDIDATE_REGISTRATION_CREATED:
+            self._made_ids.add(str(ligand_id))
 
     def _note_merge(self, ligand_id: Any) -> None:
         """Count a create that merged into an existing ligand.
 
-        A merge into a ligand that an earlier candidate of this call is already
-        bound to is a candidate that shares its molecule with that one; it is
-        counted as overwritten, as every merge is, but it is not a ligand the
-        call had not met.
+        A merge into a ligand that an earlier candidate of this call made is a
+        candidate that shares its molecule with that one; it is counted as
+        overwritten, as every merge is, but it is not a merge into somebody
+        else's ligand. A ligand that an earlier candidate only adopted is not
+        the run's: the project had it, and the merge replaces its name and tags.
+        Each such ligand is counted once, however many creates merged into it.
 
         Args:
             ligand_id: The ligand that was merged into.
         """
         self.n_overwritten += 1
-        if str(ligand_id) not in self._ligand_ids:
+        ligand = str(ligand_id)
+        if ligand not in self._made_ids and ligand not in self._foreign_ids:
+            self._foreign_ids.add(ligand)
             self.n_foreign_merges += 1
 
     def _bind_echo(self, row: dict[str, Any], record: dict[str, Any]) -> bool:
@@ -957,7 +1031,7 @@ class _Registrar:
             rows: The rows to create.
             chunk_size: Rows per request.
             stop_on_merge: Whether to send no further chunk once a chunk has
-                merged into a ligand this call had not met. The chunk number is
+                merged into a ligand the run had not made. The chunk number is
                 then kept in ``merge_stopped_after``. Chunks are then single
                 rows (:data:`~deeporigin.utils.constants.LIGAND_REGISTRATION_FIRST_CHUNK_ROWS`)
                 until one of them has shown that the look-up sees what was
@@ -1102,6 +1176,42 @@ def _stage_count(total: int, unresolved: int, notes: tuple[str, ...]) -> StageCo
     )
 
 
+def _labels(
+    candidate_ids: Sequence[str], bound: Mapping[str, tuple[str, str]]
+) -> dict[str, str]:
+    """Return the registration label of each bound candidate.
+
+    Candidates the platform treats as one molecule share a ligand. When such a
+    ligand is new, the request that the platform handled first made it and the
+    others merged into it, and the requests of a fallback go out at the same
+    time, so which candidate made the ligand is a matter of timing. The
+    candidate that ranks, the one with the lowest id, is the one labelled
+    ``created`` whatever the order was, so the ligand is written by the
+    candidate that stands for it. The labels are exchanged, so the counts of
+    ``created`` and ``existing`` stay as they were. A ligand that no candidate
+    made keeps its labels, and so does one the run already owned.
+
+    Args:
+        candidate_ids: The candidates of the call.
+        bound: For each bound candidate, its ligand id and label.
+
+    Returns:
+        The label of every bound candidate; an unbound one is not in it.
+    """
+    labels = {c: bound[c][1] for c in candidate_ids if c in bound}
+    by_ligand: dict[str, list[str]] = {}
+    for candidate in sorted(labels):
+        by_ligand.setdefault(bound[candidate][0], []).append(candidate)
+    for group in by_ligand.values():
+        first = group[0]
+        made = next(
+            (c for c in group if labels[c] == CANDIDATE_REGISTRATION_CREATED), None
+        )
+        if made is not None:  # nothing changes when the lowest id made it
+            labels[first], labels[made] = labels[made], labels[first]
+    return labels
+
+
 def _outcome(candidates: pd.DataFrame, registrar: _Registrar) -> RegistrationOutcome:
     """Turn the bindings of a finished registration into the outcome."""
     table = candidates.copy()
@@ -1111,13 +1221,9 @@ def _outcome(candidates: pd.DataFrame, registrar: _Registrar) -> RegistrationOut
         index=table.index,
         dtype=object,
     )
+    labels = _labels(ids.tolist(), registrar.bound)
     table[_REGISTRATION] = pd.Series(
-        [
-            registrar.bound[c][1]
-            if c in registrar.bound
-            else CANDIDATE_REGISTRATION_UNRESOLVED
-            for c in ids
-        ],
+        [labels.get(c, CANDIDATE_REGISTRATION_UNRESOLVED) for c in ids],
         index=table.index,
         dtype=object,
     )
@@ -1407,7 +1513,7 @@ def register_ligands(
     list of ligands stops the call, and so does a look-up that cannot find a
     ligand the project is known to have, which is asked for once before the
     first write unless an adoption look-up has already found one. A chunk whose
-    create merged into a ligand that this call had not met, whose name and tags
+    create merged into a ligand that the run had not made, whose name and tags
     were therefore overwritten, is the last chunk sent unless ``allow_merges``
     is true: the call then raises, carrying the partial outcome. When the project
     looked empty and merges are not allowed, chunks are single rows

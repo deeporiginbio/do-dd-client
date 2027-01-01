@@ -13,6 +13,7 @@ __all__ = [
     "RegistrationError",
     "RunMismatchError",
     "ApprovalError",
+    "RUN_MISMATCH_FIX",
     "MethodDeprecatedError",
     "install_silent_error_handler",
 ]
