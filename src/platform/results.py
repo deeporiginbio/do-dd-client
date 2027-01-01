@@ -534,7 +534,12 @@ class Results:
                 Canonical columns (``measured_at``, ``tool_key``, …) paginate
                 with cursors. JSONB tool-data fields (``pose_score``, …)
                 automatically use offset pagination because the backend rejects
-                cursor pagination combined with JSONB sort keys.
+                cursor pagination combined with JSONB sort keys. Offset pages
+                are requested one after another, so a record that is ingested
+                while the read runs can move the pages that follow: a record
+                may then be skipped or come back twice. Read the results of an
+                execution that has finished ingesting, or sort by a canonical
+                column.
 
         Returns:
             Dictionary with ``data`` (all records across pages) and ``meta``
