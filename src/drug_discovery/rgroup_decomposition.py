@@ -66,15 +66,18 @@ Conventions:
   attachment point, the configuration can also change which substituent is
   reported as R1 and which as R2 (against `[*:1][C@H](F)c1ccccc1`, the two
   enantiomers of `CC(F)c1ccccc1` swap R1 and R2).
-- A substituent that is fused or bridged to the core (for example the second
-  ring of naphthalene against a benzene core) is returned by RDKit as a
-  fragment with two attachment points, and it appears in each R column it is
+- A substituent that is fused or bridged to the core (for example the
+  five-membered ring of indole against a benzene core) is returned by RDKit as
+  a fragment with two attachment points, and it appears in each R column it is
   attached to. Such a cell may not be valid SMILES (aromatic atoms joined to
   the attachment point by `:` bonds), so the row is flagged with
   `rgroup_fused`; the status stays `"ok"`, because no part of the structure is
   missing, but a caller that parses the R-group cells or compares them between
   rows should look at the flag first. `rgroup_count` counts such a fragment
-  once, however many attachment points it occupies.
+  once, however many attachment points it occupies. The second ring of
+  naphthalene against a benzene core is fused in the same way, but the core
+  matches naphthalene in two places, so that row is `"ambiguous"` unless
+  `allow_multiple_matches=True` is given.
 - Two substituents on the same atom of the core, where the core does not
   label that atom (for example the two methyl groups of 1,1-dimethylcyclohexane
   against a cyclohexane core), are returned in one cell as fragments joined by

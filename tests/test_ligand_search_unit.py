@@ -1504,6 +1504,32 @@ def test_the_egress_warning_says_the_query_leaves_deep_origin() -> None:
     assert "Deep Origin" in text
 
 
+def test_the_egress_warning_points_at_the_line_that_submitted_the_search() -> None:
+    """The warning is attributed to the caller's own file, whichever way the search is submitted."""
+    client = _recording_client()
+
+    with pytest.warns(UserWarning, match="onepot") as caught:
+        _search(client, libraries=["onepot"], limit=100).run()
+        _search(client, libraries=["onepot"], limit=100).start()
+
+    # Other warnings can come in the same call, such as one from the token library.
+    egress = [w for w in caught if "outside Deep Origin" in str(w.message)]
+    assert [Path(warning.filename) for warning in egress] == [Path(__file__)] * 2
+
+
+def test_the_egress_warning_is_shown_once_for_each_line_that_submits_a_search() -> None:
+    """Under the default filter a warning is shown once per line it points at, so a second line shows it again."""
+    client = _recording_client()
+
+    with warnings.catch_warnings(record=True) as shown:
+        warnings.simplefilter("default")
+        for _ in range(3):
+            _search(client, libraries=["onepot"], limit=100).run()
+        _search(client, libraries=["onepot"], limit=100).run()
+
+    assert len([w for w in shown if "outside Deep Origin" in str(w.message)]) == 2
+
+
 def test_a_search_without_a_third_party_library_does_not_warn() -> None:
     """The default search stays silent."""
     client = _recording_client()
@@ -1869,6 +1895,32 @@ def test_a_rejected_large_limit_names_the_version_that_accepts_it() -> None:
     assert caught.value.http_status == 400
     assert caught.value.response_data == _PLATFORM_REJECTION_DATA
     assert caught.value.__cause__ is error
+
+
+def test_a_rejection_about_another_input_is_not_blamed_on_the_limit() -> None:
+    """The platform refuses a name that is too long with the same status, so the limit is named as a possibility, after the platform's own words."""
+    error = DeepOriginException(
+        title="Bad request",
+        message="name must be at most 255 characters",
+        http_status=400,
+        response_data={"message": "name must be at most 255 characters"},
+    )
+    client = _rejecting(error)
+    search = _search(client, limit=50_000)
+
+    with pytest.raises(DeepOriginException) as caught:
+        search.run()
+
+    message = str(caught.value)
+    assert message.index("name must be at most 255 characters") < message.index(
+        "limit=50000"
+    )
+    assert "which needs" not in message
+    assert caught.value.footer.startswith("If the message above is about limit")
+    assert "something else" in caught.value.footer
+    assert caught.value.response_data == {
+        "message": "name must be at most 255 characters"
+    }
 
 
 def test_start_names_the_version_that_accepts_a_large_limit_too() -> None:
