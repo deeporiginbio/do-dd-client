@@ -139,8 +139,7 @@ never confirms a search or an enumeration itself, and one that the platform
 parks as a quote is cancelled and refused. Both are created with an approve
 amount of 0, so a search or an enumeration that becomes priced is parked as a
 quote, instead of being confirmed by the platform under the approval rules of
-your organization, outside `max_cost`. That was not checked against a live
-platform.
+your organization, outside `max_cost`.
 
 - **Every docking execution is quoted first**, a single ligand included. A quote
   costs nothing and nothing runs until the call confirms it.
@@ -386,9 +385,12 @@ platform answers with an error, while docking waits for an execution it has
 confirmed or for its results to be ingested, the call stops with a `StageError`
 that names the run id. The execution keeps running and is billed for what it
 uses. Call `run()` again with the same run id: that execution is found, waited
-for and read, and nothing is paid for twice. Registration stops the same way
-when the platform fails while ligands are being registered: the ligands that
-were registered stay in the project and are found again, and nothing was docked.
+for and read, and nothing is paid for twice. The wait for a search or an
+enumeration is cut short in the same way; the step keeps running, and `plan()`
+or `run()` called again with the same run id waits for it. Registration stops
+the same way when the platform fails while ligands are being registered: the
+ligands that were registered stay in the project and are found again, and
+nothing was docked.
 
 **Closing a workflow.** A workflow keeps a connection of its own, named after
 its run id, until it is closed. A process that builds many workflows should
@@ -429,10 +431,10 @@ was not charged, raise `max_cost` and call again with the same run id.
 
 **A look-up that cannot be trusted.** Registration looks up each candidate's
 structure before it creates a ligand, because a create that finds an existing
-ligand is understood to merge into it and overwrite its name and tags (this was
-not checked on a live platform). An answer that is not a list of ligands stops
-the call with a `RegistrationError` before anything is written. Before the first
-create, one structure that the project is known to hold is looked up as a check,
+ligand is understood to merge into it and overwrite its name and tags. An answer
+that is not a list of ligands stops the call with a `RegistrationError` before
+anything is written. Before the first create, one structure that the project is
+known to hold is looked up as a check,
 unless an earlier look-up already found a ligand, the project holds none or
 there is nothing to create, and a look-up that does not find it stops the call
 the same way. When no ligand has been found yet and merges are not allowed
