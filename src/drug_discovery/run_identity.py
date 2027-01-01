@@ -106,6 +106,7 @@ _COUNT = "count"
 _EXECUTION_ID_FIELD = "executionId"
 _BILLING_FIELD = "billingTransaction"
 
+_CREATED = "Created"
 _QUOTED = "Quoted"
 _FAILED = "Failed"
 _CANCELLED = "Cancelled"
@@ -1028,6 +1029,71 @@ def _is_dead_attempt(row: Mapping[str, Any]) -> bool:
     return status in (_FAILED_QUOTATION, _INSUFFICIENT_FUNDS)
 
 
+def _never_quoted(row: pd.Series) -> bool:
+    """Return whether an execution was never quoted, so it can hide no spending.
+
+    Two kinds are: one the platform rejected when it was created, which is
+    stored as ``Failed`` before any quote exists, and one that is still
+    ``Created`` with no billing transaction shown, which is taken not to have
+    been quoted yet (a confirm that is in flight looks the same for a moment).
+    Both cost nothing, so a missing quote on them is no sign of hidden spending.
+
+    Args:
+        row: An execution row, with or without the ``status_reason`` and
+            ``confirmed`` columns.
+
+    Returns:
+        ``True`` when the execution has no quote to read because it never had one.
+    """
+    if _STATUS_REASON in row.index and is_create_rejection(row[_STATUS_REASON]):
+        return True
+    if row[_STATUS] != _CREATED:
+        return False
+    confirmed = row[_CONFIRMED] if _CONFIRMED in row.index else False
+    return not (bool(confirmed) and not bool(pd.isna(confirmed)))
+
+
+def _awaiting_quote(row: pd.Series) -> bool:
+    """Return whether the platform has not quoted an execution yet.
+
+    An execution is stored as ``Created`` before the tool's input checks run and
+    the quote is made, so a listing made right after a create whose answer was
+    lost can show one with no quote yet. An execution that was confirmed shows
+    ``Created`` too while its confirmation is carried out, but it has its quote.
+
+    Args:
+        row: An execution row of the run's listing, with the ``quote`` column
+            and, when it has them, the ``status_reason`` and ``confirmed`` columns.
+
+    Returns:
+        ``True`` for a ``Created`` execution with no quote and no billing
+        transaction: nothing was confirmed for it and it is not running.
+    """
+    return (
+        row[_STATUS] == _CREATED and bool(pd.isna(row[_QUOTE])) and _never_quoted(row)
+    )
+
+
+def _proceeding_rank(row: pd.Series) -> int:
+    """Rank an execution by how near it is to being paid for.
+
+    ``Created`` does not say whether anything was paid: a confirmed execution
+    shows it while its confirmation is carried out, and so does one that the
+    platform has not quoted yet.
+
+    Args:
+        row: An execution row of the run's listing.
+
+    Returns:
+        ``0`` for an execution whose quote was confirmed, ``1`` for one that is
+        only a quote, ``2`` for one the platform has not quoted yet, which has
+        nothing to confirm.
+    """
+    if row[_STATUS] == _QUOTED:
+        return 1
+    return 2 if _awaiting_quote(row) else 0
+
+
 def select_execution(
     rows: pd.DataFrame,
     *,
@@ -1042,11 +1108,15 @@ def select_execution(
 
     - Of the matches with this hash whose status is not ``Failed``,
       ``Cancelled``, ``FailedQuotation`` or ``InsufficientFunds``, the OLDEST
-      one whose quote was confirmed (its status is not ``Quoted``) is adopted,
-      and when none was confirmed, the OLDEST one. A quote that is only parked is
-      never preferred to a twin that is already paid for, whatever else the
-      position holds, so that a call that meets a twin another call confirmed
-      does not confirm its own older quote and pay for the position twice.
+      one whose quote was confirmed is adopted; when none was confirmed, the
+      OLDEST one that is a quote (``Quoted``); and when there is none of those
+      either, the OLDEST one the platform has not quoted yet (``Created`` with
+      no quote and no billing transaction), which has nothing to confirm and may
+      never be quoted. A quote that is only parked is never preferred to a twin
+      that is already paid for, whatever else the position holds, so that a call
+      that meets a twin another call confirmed does not confirm its own older
+      quote and pay for the position twice; and an execution that was not quoted
+      yet is never preferred to a quote that can be confirmed.
     - With ``adopt_failed`` and no such match, a ``Failed`` match is returned
       for reading back (never re-creating it), except one that is a create-time
       rejection, which holds no result. A ``Cancelled`` match is returned only
@@ -1095,8 +1165,8 @@ def select_execution(
     same = order_executions(matches[matches[_HASH_COLUMN] == hash])
     live = same[~same[_STATUS].isin(_NEVER_ADOPTED)]
     if not live.empty:
-        confirmed = live[~live[_STATUS].isin(_NOT_COMMITTED)]
-        return (confirmed if not confirmed.empty else live).iloc[0]
+        ranks = [_proceeding_rank(row) for _, row in live.iterrows()]
+        return live.iloc[ranks.index(min(ranks))]
     if adopt_failed:
         for _, row in same.iterrows():
             if _adoptable_failure(row):
