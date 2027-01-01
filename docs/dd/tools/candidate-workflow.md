@@ -481,7 +481,8 @@ whose quote was confirmed, or the oldest quote when none was, and cancelling its
 own other quotes, but two callers working on one run id at the same moment cannot
 be made fully safe: a twin that both of them confirmed is paid for twice. An
 execution the platform has not quoted yet is kept only when nothing else can go
-on. Keep one.
+on, and a call that finds several executions of one name goes on with them in
+that order too. Keep one.
 
 **A docking execution that failed.** A failed execution can still hold poses
 for some of its ligands, so the run never reads "failed" as "no results". It

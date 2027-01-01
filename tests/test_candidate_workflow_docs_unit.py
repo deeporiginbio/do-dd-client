@@ -1010,7 +1010,8 @@ def test_the_page_says_which_twin_proceeds_when_two_executions_share_a_name():
         "own other quotes, but two callers working on one run id at the same moment "
         "cannot be made fully safe: a twin that both of them confirmed is paid for "
         "twice. An execution the platform has not quoted yet is kept only when "
-        "nothing else can go on. Keep one."
+        "nothing else can go on, and a call that finds several executions of one "
+        "name goes on with them in that order too. Keep one."
     ) in text
 
 
