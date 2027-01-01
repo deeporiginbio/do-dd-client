@@ -2025,6 +2025,49 @@ def test_a_twin_the_platform_has_not_quoted_yet_does_not_replace_our_quote() -> 
     assert outcome.committed_cost == pytest.approx(4.0)
 
 
+# How near each kind of twin is to being paid for: a confirmed execution (shown
+# as created with its quote while the confirmation is carried out, running, or
+# completed) first, then a quote, then an execution the platform has not quoted yet.
+TWIN_RANK = {"claimed": 0, "running": 0, "completed": 0, "quote": 1, "unquoted": 2}
+
+
+def store_twin(platform: FakePlatform, name: str, kind: str, created_at: str) -> str:
+    """Store one execution of a kind of twin and return its id."""
+    if kind == "quote":
+        dto = platform.store(name, ["A"], created_at=created_at)
+    elif kind in ("claimed", "unquoted"):
+        dto = platform.store(name, ["A"], status="Created", created_at=created_at)
+        if kind == "unquoted":
+            dto["quotationResult"] = None
+    else:
+        dto = platform.store(
+            name, ["A"], status=kind.capitalize(), created_at=created_at
+        )
+    return dto["executionId"]
+
+
+@pytest.mark.parametrize(
+    ("older", "younger"),
+    [(older, younger) for older in TWIN_RANK for younger in TWIN_RANK],
+    ids=[f"{older}-then-{younger}" for older in TWIN_RANK for younger in TWIN_RANK],
+)
+def test_settle_duplicates_lets_the_twin_nearest_to_being_paid_for_proceed(
+    older: str, younger: str
+) -> None:
+    """Of two twins the one nearer to being paid for proceeds, the older when they are as near, and only a quote is cancelled."""
+    platform = FakePlatform()
+    name = execution_name(RUN_ID, EXECUTION_STEP_DOCK, "r0-s0", {"p": 1})
+    first = store_twin(platform, name, older, EARLIER)
+    second = store_twin(platform, name, younger, LATER)
+
+    keep, cancel = _settle_duplicates(listing_of(platform), {first, second})
+
+    winner = second if TWIN_RANK[younger] < TWIN_RANK[older] else first
+    loser, loser_kind = (first, older) if winner == second else (second, younger)
+    assert keep == {name: winner}
+    assert cancel == ([loser] if loser_kind == "quote" else [])
+
+
 def test_settle_duplicates_ignores_failed_and_cancelled_executions() -> None:
     """A failed or cancelled execution never holds a name: the live one proceeds, even if younger."""
     platform = FakePlatform()

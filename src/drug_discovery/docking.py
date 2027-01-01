@@ -622,6 +622,11 @@ class Docking(Execution, SyncExecutableMixin, AsyncExecutableMixin, NotebookWatc
 
         Returns:
             A ``LigandSet`` of failed ligands, or ``None`` if no failed ligands yet.
+
+        Raises:
+            DeepOriginException: If the result search does not answer with a
+                list of rows, so that the ligands that did not dock cannot be
+                told from the ones that did.
         """
 
         results = self.client.results.get_poses(
@@ -629,8 +634,18 @@ class Docking(Execution, SyncExecutableMixin, AsyncExecutableMixin, NotebookWatc
             best_pose=True,
             limit=None,  # important -- pass limit=None to get all results
         )
-        results = results["data"]
-        docked_ids = {result["data"]["ligand_id"] for result in results}
+        rows = results.get("data") if isinstance(results, dict) else None
+        if not isinstance(rows, list):
+            raise DeepOriginException(
+                title="Could not read the docked ligands",
+                message=(
+                    f"The result search for execution {self.id} did not answer "
+                    "with a list of rows, so the ligands that failed to dock "
+                    "cannot be told from the ones that docked."
+                ),
+                fix="Call it again. Nothing was changed.",
+            )
+        docked_ids = {result["data"]["ligand_id"] for result in rows}
         all_ids = {ligand.id for ligand in self.ligands}
         missing_ids = all_ids.difference(docked_ids)
         return LigandSet(
