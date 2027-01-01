@@ -4806,6 +4806,62 @@ def test_status_notes_a_free_step_the_platform_left_parked_as_a_quote() -> None:
     assert any("cancel()" in note for note in status.notes)
 
 
+UNFINISHED_CONFIRM = {
+    "code": "CancelledStaleClaim",
+    "message": "Cancelled a Created execution whose confirm claim went stale.",
+    "detail": {"billingTransactionRecorded": False},
+}
+"""The status reason of an execution the platform cancelled because its confirmation never finished."""
+
+
+def test_status_counts_and_notes_a_docking_execution_cancelled_after_an_unfinished_confirm() -> (
+    None
+):
+    """The quote counts as committed, and the note names the execution so the charge can be looked for in billing."""
+    status = status_of(
+        [
+            dock_dto(
+                COMPLETED, quote=3.0, index="r0-s0", started="2026-01-01T10:05:00.000Z"
+            ),
+            dock_dto(
+                CANCELLED,
+                quote=7.0,
+                index="r0-s1",
+                started=None,
+                reason=UNFINISHED_CONFIRM,
+                execution_id="exec-stale-1",
+            ),
+        ]
+    )
+
+    assert status.committed_cost == pytest.approx(10.0)
+    (note,) = [n for n in status.notes if "confirmation that never finished" in n]
+    assert note.startswith("1 docking execution(s) were cancelled")
+    assert "exec-stale-1" in note
+    assert "cannot say whether the organization was charged" in note
+    assert "raise max_cost" in note
+
+
+def test_status_says_nothing_about_a_cancelled_quote_with_no_such_reason() -> None:
+    """A quote cancelled before it ran is free and is not remarked on, and a free step with the reason is not a docking execution."""
+    free_step = make_dto(
+        run_id=RUN_ID,
+        step=EXECUTION_STEP_SEARCH,
+        index="ecfp4",
+        status=CANCELLED,
+        reason=UNFINISHED_CONFIRM,
+        session=RUN_ID,
+        project=PROJECT,
+    )
+
+    status = status_of(
+        [dock_dto(CANCELLED, quote=7.0, index="r0-s1", started=None), free_step]
+    )
+
+    assert status.committed_cost == 0.0
+    assert not any("confirmation that never finished" in n for n in status.notes)
+
+
 def test_status_says_nothing_about_a_free_step_that_ran() -> None:
     """The note is about a parked quote only: a step that completed is not remarked on."""
     done = make_dto(

@@ -91,6 +91,7 @@ from deeporigin.drug_discovery.run_identity import (
     EXECUTION_STEP_DOCK,
     EXECUTION_STEP_ENUM,
     EXECUTION_STEP_SEARCH,
+    cancelled_after_an_unfinished_confirm,
     execution_name,
     list_run_executions,
     list_runs,
@@ -923,7 +924,9 @@ class WorkflowStatus:
         ranking_basis: What candidates are ranked on.
         notes: Remarks: duplicate executions, executions that cannot be
             cancelled, a search or an enumeration the platform left parked as a
-            quote, an unknown token expiry.
+            quote, docking executions the platform cancelled after a
+            confirmation that never finished (they count as committed), an
+            unknown token expiry.
     """
 
     run_id: str
@@ -1962,8 +1965,11 @@ def _execution_notes(rows: pd.DataFrame) -> list[str]:
         Remarks about executions that share a name, about enumerations that are
         still running (they cannot be cancelled), about a search or an
         enumeration the platform left parked as a quote (the state of the run
-        does not show one, because this workflow never confirms it) and about a
-        run that has only made its free steps.
+        does not show one, because this workflow never confirms it), about
+        docking executions the platform cancelled after a confirmation that
+        never finished (they count as committed, because nothing shows that the
+        organization was not charged) and about a run that has only made its
+        free steps.
     """
     if rows.empty:
         return []
@@ -1993,6 +1999,19 @@ def _execution_notes(rows: pd.DataFrame) -> list[str]:
             f"{len(parked)} search or enumeration execution(s) are parked as "
             "quotes: this workflow confirms none of them, so they cost nothing "
             "where they are, and cancel() removes them"
+        )
+    unfinished = [
+        str(row[_COL_EXECUTION_ID])
+        for _, row in rows[rows[_COL_STEP] == EXECUTION_STEP_DOCK].iterrows()
+        if cancelled_after_an_unfinished_confirm(row)
+    ]
+    if unfinished:
+        notes.append(
+            f"{len(unfinished)} docking execution(s) were cancelled after a "
+            f"confirmation that never finished ({', '.join(unfinished)}): the "
+            "platform cannot say whether the organization was charged for them, "
+            "so each counts as committed until billing has been checked; raise "
+            "max_cost to go on if it was not charged"
         )
     if not (rows[_COL_STEP] == EXECUTION_STEP_DOCK).any():
         notes.append(
