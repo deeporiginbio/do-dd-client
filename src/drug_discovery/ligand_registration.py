@@ -572,6 +572,43 @@ def _error_kind(error: BaseException) -> str:
     return _OTHER
 
 
+def _choose_fatal(
+    failed: list[tuple[dict[str, Any], BaseException]],
+) -> BaseException | None:
+    """Choose the error to raise when several rows of one fallback failed for good.
+
+    A platform restriction goes first, because it names a limit that the caller
+    has to change and that another call would meet again. Among the rest the row
+    that comes first reports. The errors that are not raised are logged, one line
+    for each kind of error with the number of rows it hit, so that none of them
+    goes unseen.
+
+    Args:
+        failed: The rows with the error each of them failed with, in row order.
+
+    Returns:
+        The error to raise, or ``None`` when no row failed.
+    """
+    if not failed:
+        return None
+    chosen = min(failed, key=lambda pair: _error_kind(pair[1]) != _RESTRICTION)[1]
+    others: dict[tuple[str, str], list[str]] = {}
+    for row, error in failed:
+        if error is not chosen:
+            key = (type(error).__name__, str(error))
+            others.setdefault(key, []).append(str(row.get(_NAME)))
+    for (kind, message), names in others.items():
+        logger.warning(
+            "%d more row(s) failed while the rows were sent one at a time, the "
+            "first of them %s: %s: %s",
+            len(names),
+            names[0],
+            kind,
+            message,
+        )
+    return chosen
+
+
 # -- the registration itself ------------------------------------------------------
 
 
@@ -951,7 +988,8 @@ class _Registrar:
         request timed out, or whose connection broke, may have landed. Both are
         looked up afterwards, once
         for all of them, and bound. Any other error is raised after every row
-        has been tried.
+        has been tried: a platform restriction if a row met one, otherwise the
+        error of the first row that failed; the others are logged.
         """
         self.n_fallbacks += 1
         logger.warning(
@@ -979,12 +1017,13 @@ class _Registrar:
         Returns:
             The rows that may have landed (echoed without a usable record, or
             timed out), the rows whose structure now exists (conflict), and the
-            first error that cannot be recovered from, if there was one.
+            error to raise, if a row failed with one that cannot be recovered
+            from (see :func:`_choose_fatal`).
         """
         landed: list[dict[str, Any]] = []
         existing: list[dict[str, Any]] = []
         pairs: list[tuple[dict[str, Any], dict[str, Any]]] = []
-        fatal: BaseException | None = None
+        failed: list[tuple[dict[str, Any], BaseException]] = []
         for row, (response, error) in zip(rows, outcomes, strict=True):
             kind = None if error is None else _error_kind(error)
             if error is None:
@@ -998,9 +1037,9 @@ class _Registrar:
             elif kind == _TIMEOUT:
                 landed.append(row)
             else:
-                fatal = fatal or error
+                failed.append((row, error))
         landed += self._bind_echoes(pairs)
-        return landed, existing, fatal
+        return landed, existing, _choose_fatal(failed)
 
     def _log_chunk(
         self, number: int, chunk: list[dict[str, Any]], started: float, before: int
