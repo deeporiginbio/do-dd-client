@@ -11,6 +11,7 @@ from __future__ import annotations
 import _thread
 import base64
 from collections.abc import Callable, Iterator, Sequence
+from concurrent import futures
 import copy
 from dataclasses import FrozenInstanceError, fields, replace
 import inspect
@@ -536,6 +537,75 @@ def test_run_client_is_shared_per_run_id_and_takes_the_callers_current_settings(
     assert second.max_retries == 9
     assert second.record is True
     assert second._client.timeout == httpx.Timeout(41.0)
+
+
+def failed_future(error: BaseException) -> futures.Future:
+    """Return a future that has already failed with an error."""
+    future: futures.Future = futures.Future()
+    future.set_exception(error)
+    return future
+
+
+def collect_failed(
+    *errors: BaseException, caplog: pytest.LogCaptureFixture
+) -> tuple[BaseException, str]:
+    """Collect workers that all failed before the wait began, and return the error that is raised and the log."""
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger=candidate_workflow.logger.name):
+        with pytest.raises(BaseException) as raised:
+            CandidateWorkflow._collect([failed_future(error) for error in errors])
+    return raised.value, caplog.text
+
+
+@pytest.mark.parametrize("restriction_first", [True, False])
+def test_both_stages_failing_together_report_a_platform_restriction_first_and_log_the_other(
+    restriction_first: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A restriction names a limit the caller must change, so it is the error that is raised whichever stage had it, and the other error is logged."""
+    for _ in range(25):
+        restriction = PlatformRestrictionError(
+            "the account is over its limit", action="raise the limit"
+        )
+        other = StageError(
+            "the enumeration failed", stage="enumerate", fix="call again"
+        )
+        errors = (restriction, other) if restriction_first else (other, restriction)
+
+        raised, log = collect_failed(*errors, caplog=caplog)
+
+        assert raised is restriction
+        assert "the enumeration failed" in log
+
+
+def test_of_two_errors_of_one_kind_the_stage_submitted_first_reports_and_the_other_is_logged(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The error does not depend on the order in which a set happens to hold the finished workers."""
+    for _ in range(25):
+        first = StageError("the search failed", stage="search", fix="call again")
+        second = StageError(
+            "the enumeration failed", stage="enumerate", fix="call again"
+        )
+
+        raised, log = collect_failed(first, second, caplog=caplog)
+
+        assert raised is first
+        assert "the enumeration failed" in log
+
+
+def test_an_error_that_only_says_the_workers_were_stopped_is_not_the_one_reported(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A worker that saw the stop flag gives way to the worker whose error set it, and is not logged as a failure."""
+    for _ in range(25):
+        other = StageError(
+            "the enumeration failed", stage="enumerate", fix="call again"
+        )
+
+        raised, log = collect_failed(_Stopped(), other, caplog=caplog)
+
+        assert raised is other
+        assert "another worker failed" not in log
 
 
 def test_run_id_bound_to_another_project_is_refused() -> None:

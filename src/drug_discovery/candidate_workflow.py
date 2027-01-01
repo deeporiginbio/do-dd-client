@@ -919,6 +919,39 @@ _COPIED_CLIENT_SETTINGS = (
 )
 
 
+def _reported(failed: list[BaseException]) -> BaseException:
+    """Choose the error that a wait reports when several workers failed in it.
+
+    A platform restriction goes first, because it names a limit that the caller
+    has to change and that another call would meet again. An error that only
+    says the workers were stopped goes last. Among the rest the worker that was
+    submitted first reports. The errors that are not reported are logged, so
+    that none of them goes unseen.
+
+    Args:
+        failed: The errors of the workers that failed, in the order the workers
+            were submitted.
+
+    Returns:
+        The error to raise.
+    """
+    chosen = min(
+        failed,
+        key=lambda error: (
+            not isinstance(error, PlatformRestrictionError),
+            isinstance(error, _Stopped),
+        ),
+    )
+    for error in failed:
+        if error is not chosen and not isinstance(error, _Stopped):
+            logger.warning(
+                "another worker failed in the same wait: %s: %s",
+                type(error).__name__,
+                error,
+            )
+    return chosen
+
+
 def _build_run_client(
     base: DeepOriginClient, *, run_id: str, project_id: str
 ) -> DeepOriginClient:
@@ -2652,11 +2685,15 @@ class CandidateWorkflow:
         """Wait for the workers in short slices, so that an interrupt is seen within one.
 
         Args:
-            pending: The futures of the workers.
+            pending: The futures of the workers, in the order they were submitted.
 
         Raises:
-            Exception: The first exception a worker raised.
+            Exception: The exception a worker raised. When both workers failed
+                in the same wait, a platform restriction if there is one, and
+                otherwise the exception of the worker that was submitted first;
+                the other one is logged.
         """
+        order = {future: number for number, future in enumerate(pending)}
         remaining = set(pending)
         while remaining:
             done, remaining = futures.wait(
@@ -2664,8 +2701,13 @@ class CandidateWorkflow:
                 timeout=_COLLECT_SLICE_SECONDS,
                 return_when=futures.FIRST_EXCEPTION,
             )
-            for future in done:
-                future.result()
+            failed = [
+                error
+                for future in sorted(done, key=order.__getitem__)
+                if (error := future.exception()) is not None
+            ]
+            if failed:
+                raise _reported(failed)
 
     def _search_stage(
         self, runner: _StepRunner, factory: _StepFactory
