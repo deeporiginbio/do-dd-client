@@ -378,7 +378,10 @@ already registered stay in the project and are found again. Quotes that were
 parked are not cancelled, which costs nothing, and the next call adopts them.
 Call `run()` again with the same run id.
 Waits are made in slices of up to 60 seconds, so a plain script may need a
-moment to exit after Ctrl-C.
+moment to exit after Ctrl-C. A request that is already in flight is not
+cancelled: a new enumeration is created with one request, and a script that was
+interrupted while it ran waits for that request when it exits, for up to 600
+seconds.
 
 **A lost connection.** If the connection to the platform is lost, or the
 platform answers with an error, while docking waits for an execution it has
@@ -614,12 +617,14 @@ keyword-only and the defaults are shown.
 | `limit` | `1000` | Most hits one search returns, 1 to 100,000, and 1,000 for the search of a catalogue library, which is the most that library accepts. A larger limit is not refused: with `onepot` as the only library the workflow is built and that one search returns at most 1,000 hits |
 | `threshold` | `0.4` | Lowest similarity a hit may have, 0 to 1. One number holds for every mode; a mapping of mode to number gives each mode its own cutoff and must name every mode of `modes`. It is not sent to a catalogue library, which has no fingerprint score |
 | `tool_version` | `None` | Search tool version; `None` is the SDK's pin |
-| `timeout_seconds` | `3600.0` | How long to wait for one free step. It bounds every step the plan waits for, the enumerations included, because they have no wait of their own |
+| `timeout_seconds` | `3600.0` | How long to wait for one free step. It bounds the wait for a search and for an enumeration that is already running. A new enumeration is created with one request that returns when it is done, which this setting does not bound: the SDK's limit for creating a tool execution, 600 seconds, does |
 
 ### `EnumerationSettings`
 
-There is no wait of its own here: how long one enumeration is waited for is
-`SearchSettings.timeout_seconds`, which bounds every free step.
+There is no wait of its own here. A new enumeration is created with one request
+that returns when it is done, and the SDK's limit for creating a tool execution
+(600 seconds) bounds that request, not `SearchSettings.timeout_seconds`. An
+enumeration that is already running is waited for up to that setting.
 
 | Field | Default | What it does |
 | --- | --- | --- |

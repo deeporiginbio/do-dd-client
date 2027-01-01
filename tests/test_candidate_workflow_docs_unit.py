@@ -208,12 +208,26 @@ def test_a_limit_above_the_catalogue_bound_is_held_to_it_rather_than_refused():
     assert "at most 1,000 hits" in _third_party_section()
 
 
-def test_the_search_timeout_row_says_it_bounds_an_enumeration_too():
-    """The only wait of a free step is the search timeout, and the row says so."""
+def test_the_search_timeout_row_says_what_it_bounds_of_an_enumeration():
+    """The only wait of a free step is the search timeout: it does not bound the request that creates an enumeration, and the row says so."""
     names = {field.name for field in dataclasses.fields(EnumerationSettings)}
+    row = _table_row("SearchSettings", "timeout_seconds")
 
     assert "timeout_seconds" not in names, "an enumeration has no wait of its own"
-    assert "enumerations included" in _table_row("SearchSettings", "timeout_seconds")
+    assert "an enumeration that is already running" in row
+    assert "which this setting does not bound" in row
+    assert "600 seconds" in row
+    assert "enumerations included" not in row
+
+
+def test_the_page_says_an_interrupt_leaves_the_request_that_creates_an_enumeration_running():
+    """The Ctrl-C paragraph says that a request in flight is not cancelled, and how long a script may wait for it when it exits."""
+    text = _unwrapped_page()
+    paragraph = text.split("**Ctrl-C.**", 1)[1].split("**A lost connection.**", 1)[0]
+
+    assert "A request that is already in flight is not cancelled" in paragraph
+    assert "a new enumeration is created with one request" in paragraph
+    assert "for up to 600 seconds" in paragraph
 
 
 def test_the_mode_and_threshold_rows_say_what_a_catalogue_library_ignores():
