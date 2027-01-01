@@ -842,6 +842,8 @@ CANDIDATE_STAGES: tuple[str, ...] = (
 
 _TEXT_DTYPE = "object"
 _FLOAT_DTYPE = "float64"
+_NULLABLE_INT_DTYPE = "Int64"
+_BOOL_DTYPE = "boolean"
 
 # The structure column and the descriptor columns of the table carry the names
 # the tool results give them. They are spelled here rather than taken from the
@@ -863,18 +865,18 @@ CANDIDATE_TABLE_DTYPES = MappingProxyType(
         "site": _TEXT_DTYPE,
         "parent_smiles": _TEXT_DTYPE,
         "parent_ligand_id": _TEXT_DTYPE,
-        "source_row_id": "Int64",
+        "source_row_id": _NULLABLE_INT_DTYPE,
         "replace_ix": _TEXT_DTYPE,
         "similarity": _FLOAT_DTYPE,
         "source_score": _FLOAT_DTYPE,
-        "score_is_lower_bound": "boolean",
+        "score_is_lower_bound": _BOOL_DTYPE,
         "molecular_weight": _FLOAT_DTYPE,
         "logp": _FLOAT_DTYPE,
         "tpsa": _FLOAT_DTYPE,
         "hbond_donor_count": _FLOAT_DTYPE,
         "hbond_acceptor_count": _FLOAT_DTYPE,
         "rotatable_bond_count": _FLOAT_DTYPE,
-        "heavy_atoms": "Int64",
+        "heavy_atoms": _NULLABLE_INT_DTYPE,
         CANDIDATE_SELECTED_BY_COLUMN: _TEXT_DTYPE,
         "dock_order": "int64",
     }
@@ -890,6 +892,76 @@ source labels per row. ``float64`` columns use NaN for a missing value, and
 value can be missing until it is computed; ``heavy_atoms``, which assembling
 always fills, is a nullable integer. Columns added by later steps (platform
 ids, docking results, ranks) are not listed."""
+
+CANDIDATE_DOCK_STATUS_COLUMN = "dock_status"
+"""Column of the candidate table that says how docking ended for the candidate."""
+
+CANDIDATE_DOCK_REASON_COLUMN = "dock_reason"
+"""Column that holds the reason code of a candidate that was not scored."""
+
+CANDIDATE_POSE_SCORE_COLUMN = "pose_score"
+"""Column that holds the best pose score of a docked candidate (higher is better)."""
+
+CANDIDATE_BINDING_ENERGY_COLUMN = "binding_energy"
+"""Column that holds the binding energy of the chosen pose (lower is better)."""
+
+CANDIDATE_POSE_ID_COLUMN = "pose_id"
+"""Column that holds the result id of the chosen pose."""
+
+CANDIDATE_DOCK_CONSTRAINED_COLUMN = "dock_constrained"
+"""Column that says whether the chosen pose was docked with the constraint.
+
+``False`` means the tool docked the ligand without it; a missing value means the
+pose row did not say."""
+
+CANDIDATE_DOCK_EXECUTION_COLUMN = "dock_execution_id"
+"""Column that holds the execution that produced the chosen pose."""
+
+CANDIDATE_DOCK_TOOL_VERSION_COLUMN = "dock_tool_version"
+"""Column that holds the tool version recorded on the chosen pose."""
+
+CANDIDATE_DOCK_ROUND_COLUMN = "dock_round"
+"""Column that holds the round of the execution that produced the chosen pose.
+
+0 is the first pass; later rounds dock again the ligands that had no pose."""
+
+CANDIDATE_DOCK_STATUS_SCORED = "scored"
+"""Docking status: the candidate has a pose score."""
+
+CANDIDATE_DOCK_STATUS_FAILED = "failed"
+"""Docking status: the candidate was docked and no pose came back."""
+
+CANDIDATE_DOCK_STATUS_SKIPPED = "skipped"
+"""Docking status: the candidate was deliberately not docked.
+
+Either the spending cap left no room for its shard, or it has no ligand id of
+its own, so there was nothing to dock. ``dock_reason`` says which.
+"""
+
+CANDIDATE_DOCK_STATUS_PENDING = "pending"
+"""Docking status: the candidate has no result yet, or its result is not readable yet."""
+
+CANDIDATE_DOCK_TABLE_DTYPES = MappingProxyType(
+    {
+        CANDIDATE_DOCK_STATUS_COLUMN: _TEXT_DTYPE,
+        CANDIDATE_DOCK_REASON_COLUMN: _TEXT_DTYPE,
+        CANDIDATE_POSE_SCORE_COLUMN: _FLOAT_DTYPE,
+        CANDIDATE_BINDING_ENERGY_COLUMN: _FLOAT_DTYPE,
+        CANDIDATE_POSE_ID_COLUMN: _TEXT_DTYPE,
+        CANDIDATE_DOCK_CONSTRAINED_COLUMN: _BOOL_DTYPE,
+        CANDIDATE_DOCK_EXECUTION_COLUMN: _TEXT_DTYPE,
+        CANDIDATE_DOCK_TOOL_VERSION_COLUMN: _TEXT_DTYPE,
+        CANDIDATE_DOCK_ROUND_COLUMN: _NULLABLE_INT_DTYPE,
+    }
+)
+"""Columns that docking adds to a candidate table, with their pandas dtypes (read-only).
+
+The order is the column order: docking appends these columns to the table in
+the order they are written here, so moving one moves the column. ``object``
+columns hold text (``dock_status``, ``dock_reason``, ``pose_id``,
+``dock_execution_id`` and ``dock_tool_version``), with ``None`` for a missing
+value. ``float64`` columns use NaN for a missing value; ``boolean`` and
+``Int64`` are the nullable pandas types, whose missing value is ``<NA>``."""
 
 CANDIDATE_REGISTRATION_CREATED = "created"
 """Registration of a candidate: the run made the platform ligand, so it owns it."""

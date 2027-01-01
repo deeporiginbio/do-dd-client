@@ -247,6 +247,8 @@ def test_docking_settings_defaults_are_frozen_and_keyword_only() -> None:
         ({"shard_size": True}, "shard_size"),
         ({"shard_size": 10.0}, "shard_size"),
         ({"shard_size": "10"}, "shard_size"),
+        ({"shard_size": np.timedelta64(10, "ns")}, "shard_size"),
+        ({"shard_size": np.timedelta64(10, "s")}, "shard_size"),
         ({"max_parallel_shards": 0}, "max_parallel_shards"),
         ({"max_parallel_shards": True}, "max_parallel_shards"),
         ({"max_parallel_shards": 1.5}, "max_parallel_shards"),
@@ -257,6 +259,8 @@ def test_docking_settings_defaults_are_frozen_and_keyword_only() -> None:
         ({"shard_timeout_seconds": math.nan}, "shard_timeout_seconds"),
         ({"shard_timeout_seconds": math.inf}, "shard_timeout_seconds"),
         ({"shard_timeout_seconds": True}, "shard_timeout_seconds"),
+        ({"shard_timeout_seconds": np.timedelta64(30, "ns")}, "shard_timeout_seconds"),
+        ({"shard_timeout_seconds": np.timedelta64(30, "s")}, "shard_timeout_seconds"),
         ({"effort": True}, "effort"),
         ({"effort": 0}, "effort"),
         ({"effort": 6}, "effort"),
@@ -269,6 +273,8 @@ def test_docking_settings_defaults_are_frozen_and_keyword_only() -> None:
         ({"shard_timeout_seconds": 10**400}, "shard_timeout_seconds"),
         ({"constraint_energy": math.nan}, "constraint_energy"),
         ({"constraint_energy": "5"}, "constraint_energy"),
+        ({"constraint_energy": np.timedelta64(5, "ns")}, "constraint_energy"),
+        ({"constraint_energy": np.timedelta64(5, "D")}, "constraint_energy"),
         ({"tool_version": 3}, "tool_version"),
         ({"mcs_smarts": 1}, "mcs_smarts"),
         ({"mcs_smiles": 1}, "mcs_smiles"),
@@ -1328,10 +1334,14 @@ def test_ledger_ignores_rounding_noise_at_the_cap() -> None:
 
 def test_the_cost_tolerance_covers_the_float_sum_of_twelve_prices() -> None:
     """The shared tolerance is wider than the noise in a sum of decimal prices and far below any price."""
-    total = sum([0.2] * 12)
+    prices = [0.23] * 12
+    running = 0.0
+    for price in prices:
+        running += price
 
-    assert total != 2.4, "a float sum of decimal prices is not exact"
-    assert total - 2.4 <= DOCKING_COST_TOLERANCE
+    assert running != 2.76, "a float sum of decimal prices is not exact"
+    assert sum(prices) != 2.76, "and compensating the sum does not make it exact"
+    assert running - 2.76 <= DOCKING_COST_TOLERANCE
     assert DOCKING_COST_TOLERANCE < 1e-6
 
 
