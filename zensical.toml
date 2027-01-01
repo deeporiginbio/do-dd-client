@@ -55,6 +55,7 @@ nav = [
   ]},
   {"Reference" = [
     {"chemistry" = "dd/ref/chemistry.md"},
+    {"rgroup_decomposition" = "dd/ref/rgroup_decomposition.md"},
     {"plots" = "dd/ref/plots.md"},
     {"structures" = [
       {"Ligand" = "dd/ref/ligand.md"},
