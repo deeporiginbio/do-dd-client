@@ -365,6 +365,21 @@ def _plain_int(
     return number
 
 
+def _is_finite(value: Any) -> bool:
+    """Tell whether a number is finite; an integer too large for a float is not.
+
+    Args:
+        value: A number.
+
+    Returns:
+        ``True`` for a finite number.
+    """
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
 def _finite_number(name: str, value: Any, *, positive: bool = False) -> float:
     """Return a finite number as a ``float`` after a range check.
 
@@ -378,12 +393,13 @@ def _finite_number(name: str, value: Any, *, positive: bool = False) -> float:
         The value as a ``float``.
 
     Raises:
-        ValueError: If the value is not a finite number or is out of range.
+        ValueError: If the value is not a finite number or is out of range. An
+            integer too large for a float is not finite.
     """
     if (
         isinstance(value, bool)
         or not isinstance(value, int | float | np.number)
-        or not math.isfinite(value)
+        or not _is_finite(value)
     ):
         raise ValueError(f"{name} must be a finite number, got {value!r}")
     number = float(value)

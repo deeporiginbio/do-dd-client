@@ -3734,7 +3734,9 @@ def test_plan_counts_the_shards_the_docking_would_make(
     assert plan.n_shards == 3
 
 
-@pytest.mark.parametrize("price", [0, -1.0, float("nan"), float("inf"), True, "2"])
+@pytest.mark.parametrize(
+    "price", [0, -1.0, float("nan"), float("inf"), True, "2", 10**400]
+)
 def test_plan_refuses_a_unit_price_that_cannot_be_a_price(price: Any) -> None:
     """A price is a finite number above zero, checked before any step runs."""
     workflow = make_workflow()
@@ -5954,7 +5956,8 @@ def test_run_requires_max_cost_keyword(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.parametrize(
-    "bad", [0, 0.0, -1, -0.5, float("nan"), float("inf"), True, False, "5", None]
+    "bad",
+    [0, 0.0, -1, -0.5, float("nan"), float("inf"), True, False, "5", None, 10**400],
 )
 def test_run_rejects_invalid_max_cost(
     monkeypatch: pytest.MonkeyPatch, bad: Any
@@ -5971,7 +5974,9 @@ def test_run_rejects_invalid_max_cost(
     assert setup.workflow.status().max_cost is None
 
 
-@pytest.mark.parametrize("bad", [0, -1.0, float("nan"), float("inf"), True, "1"])
+@pytest.mark.parametrize(
+    "bad", [0, -1.0, float("nan"), float("inf"), True, "1", 10**400]
+)
 def test_run_rejects_invalid_unit_price(
     monkeypatch: pytest.MonkeyPatch, bad: Any
 ) -> None:
