@@ -517,3 +517,15 @@ def test_the_screen_takes_the_elements_of_the_settings() -> None:
     assert list(default.candidates["structure_key"]) == ["CCO"]
     assert list(widened.candidates["structure_key"]) == ["CC[Ge]C", "CCO"]
     assert narrowed.candidates.empty
+
+
+def test_screen_results_compare_by_identity_and_can_be_hashed() -> None:
+    """A result holds tables, so comparing or hashing one must not look inside them."""
+    first = screen_for_docking(frame_of(DRUG_LIKE))
+    second = screen_for_docking(frame_of(DRUG_LIKE))
+
+    assert first == first
+    assert first != second
+    assert second in [first, second]
+    assert len({first, second}) == 2
+    assert dataclasses.is_dataclass(first)

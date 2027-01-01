@@ -8128,3 +8128,35 @@ def test_the_text_of_the_module_states_the_adoption_rule_as_it_is_applied() -> N
     collect = " ".join(sharded_docking._Driver._collect.__doc__.split())
     assert "seen within one slice" in collect
     assert "seen at once" not in collect
+
+
+def test_a_lost_connection_in_the_read_of_a_just_created_quote_says_how_to_go_on() -> (
+    None
+):
+    """The read of the quote right after a create fails: the error names the run, and nothing was confirmed."""
+    platform = FakePlatform()
+    real = platform.executions.get
+    state = {"calls": 0}
+
+    def get(execution_id: str) -> dict[str, Any]:
+        state["calls"] += 1
+        if state["calls"] == 1:
+            raise httpx.ReadTimeout("the read timed out")
+        return real(execution_id)
+
+    platform.executions.get = get  # type: ignore[method-assign]
+
+    with pytest.raises(StageError) as info:
+        run_dock(platform, candidates_of(4))
+
+    message = info.value.user_message
+    assert message.startswith("The read of ")
+    assert " failed (the read timed out)" in message
+    assert platform.run_id in message
+    assert "same run id" in (info.value.footer or "")
+    assert len(platform.of("confirm")) == 0, "nothing was spent"
+
+    outcome = run_dock(platform, candidates_of(4))
+
+    assert len(platform.of("confirm")) == 1
+    assert statuses_of(outcome) == ["scored"] * 4

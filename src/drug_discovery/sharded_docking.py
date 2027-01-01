@@ -3532,9 +3532,15 @@ class _Driver:
             PlatformRestrictionError: If the answer carries a platform restriction.
             StageError: If the execution is not a quote: the tool's checks rejected
                 it for a reason that is not about single ligands, it could not be
-                quoted, or it is in a state that was never asked for.
+                quoted, or it is in a state that was never asked for; or the read
+                fails.
         """
-        dto = self._client.executions.get(shard.execution_id)
+        try:
+            dto = self._client.executions.get(shard.execution_id)
+        except (PlatformRestrictionError, WorkflowError):
+            raise
+        except (DeepOriginException, httpx.TransportError) as error:
+            raise self._read_failed(f"The read of {shard.label}", error) from error
         shard.status = _status_of(dto)
         shard.status_reason = dto.get(_DTO_STATUS_REASON)
         if shard.status == _QUOTED:
