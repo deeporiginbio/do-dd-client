@@ -28,10 +28,10 @@ The workflow confirms one kind of execution: the docking of the candidates that
 were chosen. It never confirms a library search or an enumeration, whatever the
 platform asks for one, and it never relies on what such a step is priced at
 today: a search or an enumeration the platform parks as a quote is cancelled
-and refused instead. A search is created with an approve amount of 0. An
-enumeration is created without one, so a price on the enumerator would not be
-checked against that cap: the platform's own approval rules would apply. That
-was not checked against a live platform.
+and refused instead. Both are created with an approve amount of 0, so one that
+becomes priced is parked as a quote and is not confirmed by the platform under
+the approval rules of the organization, outside the cost limit. That was not
+checked against a live platform.
 """
 
 from __future__ import annotations
@@ -1940,8 +1940,8 @@ class CandidateWorkflow:
 
     Docking the chosen candidates is the only work this workflow confirms. A
     search or an enumeration that the platform parks as a quote is cancelled and
-    refused, never confirmed here. An enumeration is created without an approve
-    amount (see the module docstring).
+    refused, never confirmed here. Both are created with an approve amount of 0
+    (see the module docstring).
     """
 
     def __init__(

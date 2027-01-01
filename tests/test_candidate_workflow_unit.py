@@ -2138,6 +2138,22 @@ def test_an_enumeration_is_created_with_a_spending_cap_of_zero_on_the_wire(
     assert sent[0]["approveAmount"] == 0
 
 
+def test_the_docstrings_say_a_search_and_an_enumeration_are_both_created_with_a_cap_of_zero() -> (
+    None
+):
+    """Both docstrings describe what the wire tests pin: an approve amount of 0 for each, never none."""
+    module_text = " ".join((candidate_workflow.__doc__ or "").split())
+    class_text = " ".join((CandidateWorkflow.__doc__ or "").split())
+
+    assert (
+        "Both are created with an approve amount of 0, so one that becomes priced "
+        "is parked as a quote" in module_text
+    )
+    assert "is created without one" not in module_text
+    assert "Both are created with an approve amount of 0" in class_text
+    assert "created without an approve" not in class_text
+
+
 def test_a_search_is_created_with_a_spending_cap_of_zero_on_the_wire(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
