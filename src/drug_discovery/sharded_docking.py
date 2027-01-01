@@ -1699,6 +1699,24 @@ def _execution_ids_upto(rows: pd.DataFrame, last_round: int) -> list[str]:
     return ids
 
 
+def _stands(row: pd.Series) -> bool:
+    """Return whether an execution of a shard is the shard's own, whatever else exists for it.
+
+    One that was confirmed, is running or has ended stands: it is adopted, also
+    next to the parts of the shard. A quote, and an execution the platform has
+    not quoted yet, do not: nothing was confirmed for them, so parts that an
+    earlier call made and paid for replace them, and the shard is not paid for
+    twice.
+
+    Args:
+        row: An execution row of the run's listing.
+
+    Returns:
+        ``True`` when the execution was confirmed, is running or has ended.
+    """
+    return _proceeding_rank(row) == 0
+
+
 def _live_groups(rows: pd.DataFrame) -> dict[str, list[tuple[str, str]]]:
     """Group the live docking executions by name, the one that proceeds first.
 
@@ -2530,6 +2548,12 @@ class _Driver:
     def _prepare(self, shard: _Shard, rows: pd.DataFrame) -> None:
         """Adopt the execution of a shard if there is one, else create and quote it.
 
+        An execution of the whole shard that stands (it was confirmed, is running
+        or has ended) is adopted, also when an earlier call split the shard and
+        paid for its parts. One that is only a quote, or that the platform has
+        not quoted yet, gives way to those parts: confirming it would pay for
+        the shard a second time.
+
         Runs in a worker thread.
 
         Args:
@@ -2541,7 +2565,7 @@ class _Driver:
         self._identify(shard)
         row = self._find_here(shard, rows)
         moved = None if row is not None else self._find_moved(shard, rows)
-        if row is not None and row[_STATUS] != _QUOTED:
+        if row is not None and _stands(row):
             self._take(shard, row)
         elif moved is not None:
             logger.info(
@@ -2571,7 +2595,8 @@ class _Driver:
             rows: The run's executions.
 
         Returns:
-            The oldest such execution that may be adopted, or ``None``.
+            The execution of these ligands that is nearest to being paid for (the
+            oldest when several are as near), or ``None``.
         """
         docking = _docking_rows(rows)
         same = docking[docking[_HASH] == shard.digest]
@@ -2591,7 +2616,9 @@ class _Driver:
         ]
         if not found:
             return None
-        return order_executions(pd.DataFrame(found)).iloc[0]
+        ordered = order_executions(pd.DataFrame(found))
+        ranks = [_proceeding_rank(row) for _, row in ordered.iterrows()]
+        return ordered.iloc[ranks.index(min(ranks))]
 
     def _layout_hashes(self, shard: _Shard) -> set[str]:
         """Return the hashes of a shard and of every part it could be split into.
@@ -2628,7 +2655,7 @@ class _Driver:
         """
         self._identify(shard)
         row = self._find_here(shard, rows)
-        if row is not None and row[_STATUS] != _QUOTED:
+        if row is not None and _stands(row):
             return False
         if row is None and self._find_moved(shard, rows) is not None:
             return False
@@ -2884,15 +2911,17 @@ class _Driver:
     def _adopt_parts(
         self, shard: _Shard, parent: pd.Series | None, rows: pd.DataFrame
     ) -> None:
-        """Use the parts an earlier call made of a shard, and drop a late parent quote.
+        """Use the parts an earlier call made of a shard, and drop a late parent.
 
-        An execution of the whole shard that is still only a quote can exist next
-        to its parts when its create landed after the split. It is never
-        confirmed, and it is cancelled unless quotes are to be kept.
+        An execution of the whole shard that is still only a quote, or that the
+        platform has not quoted yet, can exist next to its parts when its create
+        landed after the split. It is never confirmed, and it is cancelled unless
+        quotes are to be kept. One that has not been quoted is not waited for.
 
         Args:
             shard: The shard.
-            parent: The row of the whole shard's quote, or ``None``.
+            parent: The row of the whole shard's execution that does not stand,
+                or ``None``.
             rows: The run's executions.
         """
         logger.info(
@@ -2900,7 +2929,8 @@ class _Driver:
         )
         if parent is not None:
             logger.warning(
-                "dock: %s also exists as a quote of the whole shard; it is not used",
+                "dock: %s also exists as an execution of the whole shard that "
+                "nothing confirmed; it is not used",
                 shard.label,
             )
             if self._ctx.cancel_quoted_on_stop:
